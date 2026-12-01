@@ -100,6 +100,15 @@ class HarnessProfile:
     observation_notes: tuple[str, ...] = ()
     legacy: bool = False
     values: dict[str, str] = field(default_factory=dict)  # extra template values (date, model)
+    # What Harbor's integration of this harness does with a task's MCP servers, skills and multi-step sessions
+    # (HARBOR_INTEGRATION below): mcp "tools" (function tools named by mcp_naming), "prompt" (listed in the
+    # instruction, as terminus-2 and mini-swe-agent do; "prompt-shlex": swe-agent's quoting) or "none"; skills
+    # "prompt" (an <available_skills> block in the instruction) or "none"; resume: the harness can continue its
+    # session in the next step of a multi-step task (Harbor refuses resume_trajectory otherwise)
+    mcp: str = "tools"
+    mcp_naming: str = "claude-code"  # claude-code: mcp__<server>__<tool>; single: <server>_<tool>; double: <server>__<tool>
+    skills: str = "prompt"
+    resume: bool = False
 
     @property
     def id(self) -> str:
@@ -259,12 +268,39 @@ def register(name: str, version: str, factory: Callable[[], HarnessProfile], def
     _REGISTRY[f"{name}@{version}"] = factory
 
 
+# Harbor's integration of each emulated harness (harbor @86f2367: each agent's AgentCapabilities in
+# src/harbor/agents/installed/<agent>.py and src/harbor/agents/terminus_2/terminus_2.py): (mcp, mcp_naming, skills,
+# resume). MCP "tools" means the harness registers the servers natively; this runtime then gives their tools to the
+# policy under the harness's own naming where it is known (opencode: <server>_<tool>, goose: <server>__<tool>) and
+# Claude Code's mcp__<server>__<tool> otherwise. Skills "prompt" for a harness that registers skills natively (it
+# copies them to its own skills directory) is an approximation: terminus-2's <available_skills> block stands for the
+# harness's own skill listing. A profile missing from the table keeps its fields' defaults.
+HARBOR_INTEGRATION: dict[str, tuple[str, str, str, bool]] = {
+    "palingenesis-default": ("tools", "claude-code", "prompt", True),
+    "terminus-2": ("prompt", "claude-code", "prompt", False),
+    "mini-swe-agent": ("prompt", "claude-code", "none", False),
+    "mini-swe-agent-text": ("prompt", "claude-code", "none", False),
+    "swe-agent": ("prompt-shlex", "claude-code", "none", False),
+    "openhands-sdk": ("tools", "claude-code", "prompt", False),
+    "opencode": ("tools", "single", "prompt", True),
+    "pi": ("tools", "claude-code", "prompt", True),
+    "goose": ("tools", "double", "prompt", True),
+    "hermes": ("tools", "claude-code", "prompt", True),
+    "kimi-cli": ("tools", "claude-code", "prompt", True),
+    "qwen-code": ("tools", "claude-code", "prompt", True),
+}
+
+
 def get_profile(key: str) -> HarnessProfile:
     from palingenesis.rl.envs.harness import profiles  # noqa: F401 — registers the built-in profiles
 
     if key not in _REGISTRY:
         raise KeyError(f"unknown harness profile {key!r}; known: {', '.join(sorted(k for k in _REGISTRY if '@' in k))}")
-    return _REGISTRY[key]()
+    profile = _REGISTRY[key]()
+    integration = HARBOR_INTEGRATION.get(profile.name)
+    if integration is not None:
+        profile.mcp, profile.mcp_naming, profile.skills, profile.resume = integration
+    return profile
 
 
 def available() -> list[str]:
