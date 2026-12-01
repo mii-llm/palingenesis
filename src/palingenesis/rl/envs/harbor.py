@@ -780,6 +780,13 @@ class DockerRuntime:
 
     def _start_legacy(self, provision: bool, allow_internet: bool | None) -> None:
         env = self.task.environment
+        override = self.options.agent_network if provision else None  # the agent's container (HarborEnv / CLI option)
+        if override is not None:
+            if override.mode == ALLOWLIST:
+                raise TaskFormatError(
+                    f"{self.task.name}: an allowlist needs the Harbor reading of task.toml (declare schema_version)"
+                )
+            allow_internet = override.mode == PUBLIC
         image = build_image(self.task)
         args = [
             "run",
@@ -1327,7 +1334,11 @@ class DockerRuntime:
         if isolated:
             clean = DockerRuntime(self.task, self.workdir, self.max_output)
             try:
-                clean.start(provision=False, allow_internet=self.task.verifier.get("allow_internet"))
+                override = self.options.verifier_network
+                if override is not None and override.mode == ALLOWLIST:
+                    raise TaskFormatError(f"{self.task.name}: an allowlist needs the Harbor reading of task.toml")
+                allow = self.task.verifier.get("allow_internet") if override is None else override.mode == PUBLIC
+                clean.start(provision=False, allow_internet=allow)
                 clean.exec(f"rm -rf {shlex.quote(self.workdir)}", timeout=30, workdir="/")
                 self.copy_dir(self.workdir, clean, str(Path(self.workdir).parent))
                 return clean._verify_legacy(False, final_message, capture)

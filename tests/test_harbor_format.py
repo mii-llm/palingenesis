@@ -646,6 +646,20 @@ command = "dump-stats > /tmp/stats.json"
     assert any("down" in a for a, _ in composed if isinstance(a, tuple))
 
 
+def test_network_overrides_reach_palingenesis_tasks(tmp_path, daemon):
+    env = harbor.HarborEnv(agent_network="public", verifier_network="no-network")
+    env.reset(task_dir=str(FIXTURE))
+    try:
+        assert "--network" not in daemon.containers[env.rt.name]["args"]  # the fixture is offline by default
+        env.get_reward()
+        clean = [c for n, c in daemon.containers.items() if n != env.rt.name]
+        assert clean and clean[0]["args"][clean[0]["args"].index("--network") + 1] == "none"
+    finally:
+        env.close()
+    with pytest.raises(TaskFormatError, match="allowlist"):
+        harbor.HarborEnv(agent_network="allowlist:pypi.org").reset(task_dir=str(FIXTURE))
+
+
 def test_users_that_do_not_exist_fail_the_start_clearly(tmp_path, daemon):
     root = make_task(tmp_path / "t", '[agent]\nuser = "nobody-here"\n')
     env = harbor.HarborEnv()
