@@ -1,16 +1,18 @@
 """harbor: the Harbor / shell-task family (palingenesis.rl.envs.harbor) as a catalogue entry.
 
-A Harbor task is a directory: an instruction, a Docker environment, tests that write the reward, optionally an
-oracle solution. The catalogue adds nothing to how they run (HarborEnv, with harness profiles, is the environment);
-it makes them discoverable and puts them under the same commands as every other environment:
+A Harbor task is a directory in Harbor's task format: an instruction, a Docker environment (optionally with compose
+sidecars), tests that write the reward, optionally an oracle solution and multiple steps. The catalogue adds nothing
+to how they run (HarborEnv, with harness profiles, is the environment); it makes them discoverable and puts them under
+the same commands as every other environment:
 
     pgs env test harbor --dataset data/harbor_tasks      each task's oracle / nop check (Docker)
     pgs env run  harbor --dataset data/harbor_tasks --model M --k 4
     pgs env rows harbor --dataset data/harbor_tasks -o rows.jsonl
 
-The audit is each task's own: solution/solve.sh (or the oracle reply) must score 1, doing nothing must not, and a
-reply-graded task must score 0 on an empty reply (rl.envs.harbor.check_task). There is no built-in dataset: tasks
-are yours, or a published task set you downloaded (check its licence).
+The audit is each task's own: solution/solve.sh (or each step's, or the oracle reply) must score 1, doing nothing must
+not, and a reply-graded task must score 0 on an empty reply (rl.envs.harbor.check_task). There is no built-in dataset:
+tasks are yours, or a published task set fetched with `pgs harbor fetch <inventory> --out DIR` (check its licence;
+rows their source marks as not for training are left out by default).
 """
 
 from __future__ import annotations
@@ -96,13 +98,15 @@ SPEC = EnvSpec(
     env="palingenesis.rl.envs.harbor:HarborEnv",
     license="Apache-2.0",
     verifier=(
-        "The task's tests/test.sh, run after the episode in a clean container that holds only a copy of the "
-        "working directory, writes the reward. Audited per task: the oracle solution must score 1, doing nothing "
-        "must not."
+        "The task's tests/test.sh writes the reward after the episode: in the agent's container or a separate one "
+        "that receives the declared artifacts (Harbor's verifier modes), or, for tasks in the library's earlier "
+        "format, in a clean container that holds only a copy of the working directory. Audited per task: the oracle "
+        "solution must score 1, doing nothing must not."
     ),
     datasets={
         "tasks": DatasetSpec(
-            description="Your task directories: pass --dataset <dir> (rows are built with harbor_rows).",
+            description="Your task directories, or ones `pgs harbor fetch` wrote: pass --dataset <dir> (rows are "
+            "built with harbor_rows).",
         )
     },
     sandbox="docker",
@@ -111,7 +115,7 @@ SPEC = EnvSpec(
     audit=audit_tasks,
     tags=("multi-turn", "agentic", "docker", "harness-profiles"),
     notes=(
-        "env_args take HarborEnv's options (tools, profiles: {opencode: 1, pi: 1}, ...); see the Harbor and "
-        "Harness Profiles guides."
+        "env_args take HarborEnv's options (tools, profiles: {opencode: 1, pi: 1}, agent_network: no-network, "
+        "shared_verifier: isolated, ...); see the Harbor and Harness Profiles guides."
     ),
 )

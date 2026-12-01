@@ -51,7 +51,7 @@ Every environment below generates its own rows (seeded, unlimited, licence Apach
 | `json-extraction` | extraction | 1 | The JSON validates against the row's JSON Schema and every value equals the gold. | |
 | `wordle`, `number-guess` | games | up to 8 / 13 | The secret was played as a guess within the budget. Native tool calls, or `<guess>...</guess>` in text. | |
 | `corpus-qa` | search | up to 10 | `ANSWER:` line equals the gold by normalized exact match; the corpus is fictional, so the answer must be retrieved (BM25 `search`, `read`). | your corpus |
-| `harbor` | shell | up to 40 | The task's own `tests/test.sh` in a clean container ([Harbor](harbor.md), with [harness profiles](harness-profiles.md)). | your task directories |
+| `harbor` | shell | up to 40 | The task's own `tests/test.sh`, in the agent's container or a separate one ([Harbor](harbor.md), with [harness profiles](harness-profiles.md)). | your task directories, or a Hub inventory (`pgs harbor fetch`) |
 
 `instruction-following` is evaluation-only by design: its checks read form, not content, so text that says nothing and satisfies every constraint gets the full reward. As an evaluation of a model that is trying to answer, the pass rate measures instruction following; as an RL reward on its own it teaches filler. `pgs env rows` refuses it unless you pass `--allow-eval-only`; pair it with a content reward (a judge) if you train on it.
 

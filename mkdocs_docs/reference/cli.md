@@ -120,7 +120,10 @@ Harbor task directories (one Docker environment with tests per task). See [Harbo
 
 ```bash
 pgs harbor check data/harbor_tasks [--workers 8] [--json] [--workdir /app]   # oracle must pass, nop must not; exit 1 if any task is invalid
-pgs harbor rows  data/harbor_tasks data/harbor_rows.jsonl [--no-system]      # training rows {task_dir, messages}
+          [--max-image-gb 8] [--cleanup-images] [--agent-network no-network] [--shared-verifier isolated] [--allow-gpus]
+pgs harbor rows  data/harbor_tasks data/harbor_rows.jsonl [--no-system] [--agent-network no-network]   # rows {task_dir, messages}
+pgs harbor inspect data/harbor_tasks/<task>                                  # reading, network per phase, users, verifier (no Docker)
+pgs harbor fetch harness-hub/UltraTerminal --out data/ut [--pool P] [--per-pool N] [--filter K=V] [--include-restricted]
 ```
 
 ### harness

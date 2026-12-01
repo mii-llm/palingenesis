@@ -33,7 +33,7 @@ Commands:
   distill-cache  Precompute a teacher's top-k targets for off-policy distillation (HF or vLLM)
   distill-score  Annotate an mcqa distillation pool with the teacher's answers (filter before training)
   rl          Reinforcement learning: rollouts scored by rewards (math, code, tools, your own)
-  harbor      Harbor task directories (Docker envs with tests): check oracle/nop, export RL rows
+  harbor      Harbor tasks (Docker envs with tests): check oracle/nop, inspect, fetch from the Hub, RL rows
   env         Environment catalogue: list, info, test (oracle / degenerate audit), run (pass@k), rows, new
   scenario    Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout
   harness     Harness profiles for Harbor tasks: list, record a real harness's requests (capture)

@@ -136,7 +136,11 @@ Training issue?
 │   │   (instruction-following: form checks, no content check) are refused: pair them with a content reward
 │   ├── A policy found a shortcut the audit missed: add it to the entry's degenerate policies, fix the verifier
 │   │   (score the outcome, one committed answer place, gold outside the sandbox, a hidden twin), bump the version
-│   └── New environment: pgs env new <publisher>/<name> (environment, EnvSpec, entry point, audit test)
+│   ├── New environment: pgs env new <publisher>/<name> (environment, EnvSpec, entry point, audit test)
+│   └── Harbor task sets (Docker): pgs harbor fetch <hub inventory> --out DIR (rows marked not for training are left
+│       out), pgs harbor inspect <task> (reading, network per phase, users, verifier), pgs harbor check DIR
+│       [--max-image-gb 8 --cleanup-images]; Harbor tasks default to public network: train offline with
+│       env.args.agent_network: no-network; shared-verifier tasks: shared_verifier: isolated (see the Harbor guide)
 ├── Multi-role RL (pgs rl with a scenario: section; CPU-tested only, GPU validation pending)
 │   ├── Data: an ordinary RL dataset plus a pattern (scenario.type solve_check | handoff | lead_workers, scored by
 │   │   the rewards: section; plan_execute on Harbor rows); pgs scenario patterns lists row fields and options
