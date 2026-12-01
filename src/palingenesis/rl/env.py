@@ -32,6 +32,10 @@ An environment is any class. Per trajectory, the trainer takes an instance from 
         An environment with a tool_deadline attribute gets, before each tool call, the time.monotonic() value at which
         the trainer stops waiting for that call (env.tool_timeout after it was issued), so a synchronous tool, which
         keeps running in its worker thread after that, can stop (and kill) what it started by then (HarborEnv does).
+    check_row(self, row) -> list[str]                    optional, sync
+        What keeps a row from running in this environment, one message each; the trainer checks the first rows of
+        the dataset before a run and stops on a problem (HarborEnv: a multi-step task that needs the harbor_steps
+        scenario).
     unknown_tool(self, name, arguments) -> str           optional, sync or async
         The answer to a call of a tool the episode does not expose (None, or no method: "Error: unknown tool ...").
     observation_notes                                    optional attribute, read after each tool turn
@@ -100,6 +104,7 @@ logger = logging.getLogger(__name__)
 
 _LIFECYCLE = (
     "reset",
+    "check_row",
     "get_reward",
     "close",
     "aclose",
@@ -255,6 +260,13 @@ class EnvPool:
         finally:
             if self.slots is not None:
                 self.slots.release()
+
+    def check_rows(self, rows: list[dict], limit: int = 200) -> list[str]:
+        """The problems the environment's check_row(row) finds in the first `limit` rows (none without the method)."""
+        probe = self.free[0] if self.free else self._new()
+        if not hasattr(probe, "check_row"):
+            return []
+        return [problem for row in rows[:limit] for problem in probe.check_row(row)]
 
     async def shutdown(self) -> None:
         """Close what pooled instances hold open across episodes (their aclose(), if any)."""

@@ -299,10 +299,13 @@ def evaluate(spec, engine, tokenizer, rows: list[dict], k: int = 4, env_args: di
 
     episode_args.setdefault("max_turns", spec.max_turns)
     episode_args.setdefault("max_new_tokens", spec.max_new_tokens)
+    args = {**spec.env_args, **(env_args or {})}
+    scenario = spec.scenario(rows, args) if spec.scenario is not None else None
     start = time.perf_counter()
-    groups = run_episodes(
-        engine, tokenizer, rows, spec.env_class(), {**spec.env_args, **(env_args or {})}, k=k, **episode_args
-    )
+    if scenario is not None:  # episodes of several sessions (Harbor's multi-step tasks): one result per episode
+        groups = run_episodes(engine, tokenizer, rows, None, None, k=k, scenario=scenario, **episode_args)
+    else:
+        groups = run_episodes(engine, tokenizer, rows, spec.env_class(), args, k=k, **episode_args)
     return summarize(spec, rows, groups, time.perf_counter() - start, k)
 
 

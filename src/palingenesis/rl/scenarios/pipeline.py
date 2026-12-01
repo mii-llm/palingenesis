@@ -37,6 +37,7 @@ from palingenesis.rl.pipeline import RLBatch, RLPipeline
 from palingenesis.rl.scenarios.base import Scenario
 from palingenesis.rl.scenarios.credit import RowGroup
 from palingenesis.rl.scenarios.runtime import (
+    EnvPort,
     Episode,
     Host,
     LiveSession,
@@ -45,6 +46,7 @@ from palingenesis.rl.scenarios.runtime import (
     RolloutSession,
     ScenarioError,
     Session,
+    SessionEnv,
     SessionPort,
 )
 
@@ -265,13 +267,20 @@ class ScenarioPipeline(RLPipeline, Host):
                 messages.insert(0, {"role": "system", "content": spec.system_prompt})
         if spec.partner is not None:
             turns = limits.get("max_turns") or PARTNER_TURNS
+            if isinstance(tools, SessionEnv):
+                tools = await tools.tools()
             return PartnerSession(session, spec.partner, tools, turns, conversational, episode.row)
         session.trained = spec.train
         view = copy.copy(self)  # the turn loop with this session's engine, limits and port
         view.client, view.config = self.clients[spec.engine], self.role_configs[session.role]
         view.observation_loss = False  # another role's text is not the environment's output
         view.reported_errors = 5  # failures are counted per episode (episode/failed), not logged per session
-        port = SessionPort(tools, conversational, view.client)
+        if isinstance(tools, SessionEnv):  # an environment the scenario keeps across sessions (harbor_steps)
+            port = EnvPort(tools.env, await tools.schemas(), conversational, view.client)
+            if port.episode_info:
+                session.info["episode_info"] = dict(port.episode_info)
+        else:
+            port = SessionPort(tools, conversational, view.client)
         if port.schemas:
             session.info["tools"] = port.schemas
         view.env_pool = _PortPool(port)
@@ -318,16 +327,21 @@ class ScenarioPipeline(RLPipeline, Host):
         results = await asyncio.gather(*(self._run_episode(row, gid, k, temperature, training) for k in range(size)))
         group = RowGroup()
         outcomes: list[float] = []
+        episodic = bool(getattr(self.scenario, "episodic_outcome", False))
         dumping = bool(self.config.logging.dump_trajectories) and self.config.logging.dump_content
         for episode, failure in results:
             self.episode_counts["episodes"] += 1
             self.episode_counts["failed"] += failure is not None
             self.episode_counts["sessions"] += len(episode.sessions)
             self.episode_counts["messages"] += len(episode.log)
+            outcome = None if failure or not episodic else self.scenario.episode_outcome(episode)
+            group.episodes.append({"episode": episode.index, "outcome": outcome, "failure": failure})
+            if outcome is not None:
+                outcomes.append(outcome)
             first = True
             for session in episode.sessions:
                 value = None if failure else self.scenario.reward(session.role, session.rewards)
-                if session.role == self.outcome_role and value is not None:
+                if not episodic and session.role == self.outcome_role and value is not None:
                     outcomes.append(value)
                 t = session.trajectory
                 if t is None:
@@ -345,6 +359,8 @@ class ScenarioPipeline(RLPipeline, Host):
                     t.trained = False
                 if session.info.get("tools"):
                     t.info["tools"] = session.info["tools"]
+                if session.info.get("episode_info"):  # e.g. the harness profile drawn (as single-agent rollouts)
+                    t.info.update(session.info["episode_info"])
                 if failure:
                     t.info["episode_error"] = failure
                 if revisit:
@@ -424,5 +440,22 @@ class ScenarioPipeline(RLPipeline, Host):
         return stats
 
     def _outcome_stats(self, groups: list) -> dict[str, float]:
-        """pass@1 / pass@G and reward_all of the outcome role (the task), per row."""
-        return super()._outcome_stats([[t for t in g if t.role == self.outcome_role] for g in groups])
+        """pass@1 / pass@G and reward_all of the outcome role (the task), per row; for a scenario whose outcome is the
+        episode's (Scenario.episodic_outcome: harbor_steps' trial reward), over the episodes, not the sessions."""
+        stats = super()._outcome_stats([[t for t in g if t.role == self.outcome_role] for g in groups])
+        episodes = [
+            [e["outcome"] for e in getattr(g, "episodes", []) if e["outcome"] is not None]
+            for g in groups
+            if getattr(self.scenario, "episodic_outcome", False)
+        ]
+        episodes = [e for e in episodes if e]
+        if episodes:
+            threshold = self.config.data.success_threshold
+            values = [v for e in episodes for v in e]
+            stats["outcome/reward_all"] = sum(values) / len(values)
+            stats["outcome/pass@1"] = sum(v >= threshold for v in values) / len(values)
+            stats[f"outcome/pass@{self.config.rollout.group_size}"] = sum(
+                any(v >= threshold for v in e) for e in episodes
+            ) / len(episodes)
+            stats["outcome/groups"] = float(len(episodes))
+        return stats

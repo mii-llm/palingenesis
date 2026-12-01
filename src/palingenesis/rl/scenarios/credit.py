@@ -42,7 +42,13 @@ from palingenesis.rl.trajectory import group_is_informative
 
 class RowGroup(list):
     """The trajectories of one row's episodes, all roles together: what the pipeline hands on as one "group"
-    (kept, carried, dropped as stale and dumped as a whole), split into comparison groups for training."""
+    (kept, carried, dropped as stale and dumped as a whole), split into comparison groups for training. `episodes`:
+    one {"episode", "outcome", "failure"} per episode of the row (outcome: the scenario's episode-level outcome, or
+    None), including episodes that left no trajectory."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.episodes: list[dict] = []
 
     @property
     def comparison_groups(self) -> list[list[Any]]:

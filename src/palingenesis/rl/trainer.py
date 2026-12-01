@@ -276,6 +276,13 @@ class RLTrainer:
                     f"do not fit scenario {self.scenario.name}. The first: {problems[0]}"
                 )
             self.scenario.prepare(train_rows)
+        elif self.env_pool is not None:  # an environment that checks its rows (HarborEnv: multi-step tasks)
+            problems = self.env_pool.check_rows(train_rows)
+            if problems:
+                raise RLConfigError(
+                    f"{len(problems)} of the first {min(200, len(train_rows))} rows of "
+                    f"{config.data.dataset or 'the dataset'} cannot run in {self.env_pool.name}. The first: {problems[0]}"
+                )
         logger.info(
             "RL: %d training prompts, %d held out%s; rewards %s; env %s",
             len(train_rows),

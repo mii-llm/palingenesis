@@ -294,6 +294,110 @@ class SessionPort:
         return self._with_notes(reply)
 
 
+class SessionEnv:
+    """An environment object (the protocol of palingenesis.rl.env: tool_schemas / call_tool or tool methods, done,
+    text_actions, observation_text, unknown_tool, observation_notes, episode_info, tool_deadline) that a session acts
+    in, passed as its `tools`: `await episode.run(role, messages, tools=SessionEnv(env))`. A trained session reaches it
+    exactly as a single-agent rollout does (the environment's schemas, text protocol, harness notes and episode
+    kwargs), and the scenario keeps it alive across sessions: several sessions in one container, one after another.
+    A call after which env.done is set ends the session. `partner_tools`: extra tools for scripted partners only
+    (an oracle's privileged access), never shown to the policy."""
+
+    def __init__(self, env: Any, partner_tools: dict[str, Callable] | None = None, timeout: float = 600.0):
+        self.env, self.partner_tools, self.timeout = env, dict(partner_tools or {}), timeout
+
+    async def schemas(self) -> list[dict]:
+        from palingenesis.rl.chat import tool_schema
+        from palingenesis.rl.env import call_sync_or_async, env_tools, normalize_tool
+
+        if hasattr(self.env, "tool_schemas"):
+            return [normalize_tool(s) for s in await call_sync_or_async(self.env.tool_schemas)]
+        return [tool_schema(fn, name) for name, fn in env_tools(self.env).items()]
+
+    async def tools(self) -> dict[str, Callable]:
+        """The environment's tools as async callables (for partner sessions)."""
+        from palingenesis.rl.env import ToolFailed, run_tool
+
+        env, out = self.env, {}
+        for schema in await self.schemas():
+            name = schema["function"]["name"]
+
+            async def call(_name=name, **arguments):
+                result, failed = await run_tool(env, _name, arguments, self.timeout)
+                if getattr(env, "done", False):
+                    raise EndSession(result if isinstance(result, str) else getattr(result, "text", str(result)))
+                if failed:
+                    raise ToolFailed(str(result).removeprefix("Error: "))
+                return result
+
+            call.schema = schema
+            out[name] = call
+        return {**out, **self.partner_tools}
+
+
+class EnvPort(SessionPort):
+    """The port of a session acting in an environment object (SessionEnv): the environment's protocol, passed
+    through."""
+
+    def __init__(self, env: Any, schemas: list[dict], conversational: bool = False, client: Any = None):
+        super().__init__(None, conversational, client)
+        self.env = env
+        self.schemas = list(schemas)
+
+    @property
+    def done(self) -> bool:
+        return self._ended or bool(getattr(self.env, "done", False))
+
+    @done.setter
+    def done(self, value: bool) -> None:
+        self._ended = bool(value)
+
+    @property
+    def tool_deadline(self):
+        return getattr(self.env, "tool_deadline", None)
+
+    @tool_deadline.setter
+    def tool_deadline(self, value) -> None:
+        if hasattr(self.env, "tool_deadline"):
+            self.env.tool_deadline = value
+
+    @property
+    def observation_notes(self) -> tuple:
+        return tuple(getattr(self.env, "observation_notes", ()) or ())
+
+    @property
+    def episode_info(self) -> dict:
+        return getattr(self.env, "episode_info", None) or {}
+
+    def text_actions(self, content: str) -> list[tuple[str, dict]] | None:
+        if self.conversational:
+            return super().text_actions(content)
+        return self.env.text_actions(content) if hasattr(self.env, "text_actions") else None
+
+    def observation_text(self, results: list[tuple[str, str]]) -> str:
+        if hasattr(self.env, "observation_text"):
+            return self.env.observation_text(results)
+        return super().observation_text(results)
+
+    async def unknown_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        from palingenesis.rl.env import call_sync_or_async
+
+        if not hasattr(self.env, "unknown_tool"):
+            return None
+        return await call_sync_or_async(self.env.unknown_tool, name, arguments)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        from palingenesis.rl.env import call_sync_or_async, env_tools
+
+        if name == "reply" and self.conversational:
+            return await self._exchange(str(arguments.get("text", "")))
+        if hasattr(self.env, "call_tool"):
+            result = await call_sync_or_async(self.env.call_tool, name, arguments)
+        else:
+            result = await call_sync_or_async(env_tools(self.env)[name], **arguments)
+        return self._with_notes(result)
+
+
 class RolloutSession(LiveSession):
     """A trained session: `rollout` is the coroutine of the pipeline's turn loop on `port`, returning the
     trajectory. Its turns are one token sequence; `say` only passes messages in and out of it."""
@@ -558,6 +662,8 @@ class PartnerHost(Host):
 
     async def open(self, episode, session, messages, tools, conversational, limits) -> LiveSession:
         turns = limits.get("max_turns") or self.max_turns
+        if isinstance(tools, SessionEnv):
+            tools = await tools.tools()
         return PartnerSession(session, self.partner(session.role), tools, turns, conversational, episode.row)
 
 

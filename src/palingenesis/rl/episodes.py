@@ -24,11 +24,62 @@ the sampled turns only. t.info["replay"]: {messages, calls, mismatches, first_mi
 a result compared with the recorded one as an observation is shown (sanitized, truncated), trailing whitespace aside.
 A call that fails where the recording did not, or an environment that ends the episode during the replay, gives
 finish "error" with no turn sampled. Not for text-protocol profiles or environments; refused in training.
+scenario: a palingenesis.rl.scenarios Scenario to run instead of `env` (each row is k episodes of it); each group is
+then a list of EpisodeResult: e.reward is the scenario's episode outcome (harbor_steps: Harbor's trial reward of a
+multi-step task), e.sessions its trajectories. episode_timeout bounds one episode (seconds).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Callable
+
+
+@dataclass
+class EpisodeResult:
+    """One episode of a scenario, for evaluation (run_episodes with a scenario): its outcome as the reward and its
+    sessions' trajectories. The attributes the catalogue's summaries read are those of a Trajectory."""
+
+    reward: float
+    scored: bool
+    finish: str
+    sessions: list = field(default_factory=list)
+    rewards: dict = field(default_factory=dict)
+    info: dict = field(default_factory=dict)
+
+    @property
+    def tool_calls(self) -> int:
+        return sum(t.tool_calls for t in self.sessions)
+
+    @property
+    def tool_errors(self) -> int:
+        return sum(t.tool_errors for t in self.sessions)
+
+    @property
+    def sampled_tokens(self) -> int:
+        return sum(t.sampled_tokens for t in self.sessions)
+
+    @property
+    def turns(self) -> int:
+        return sum(t.turns for t in self.sessions)
+
+    @property
+    def messages(self) -> list[dict]:
+        return self.sessions[-1].messages if self.sessions else []
+
+
+def _episodes(group) -> list[EpisodeResult]:
+    """A scenario's row group (credit.RowGroup) as one EpisodeResult per episode: the scenario's episode outcome as
+    the reward (unscored when it has none), the last session's finish (or "error" for a failed episode)."""
+    out = []
+    for entry in group.episodes:
+        sessions = [t for t in group if t.episode == entry["episode"]]
+        outcome = entry["outcome"]
+        finish = "error" if entry["failure"] else (sessions[-1].finish if sessions else "error")
+        rewards = dict(sessions[-1].rewards) if sessions else {}
+        info = {"sessions": len(sessions), **({"episode_error": entry["failure"]} if entry["failure"] else {})}
+        out.append(EpisodeResult(float(outcome or 0.0), outcome is not None, finish, sessions, rewards, info))
+    return out
 
 
 def run_episodes(
@@ -51,6 +102,8 @@ def run_episodes(
     max_tool_output_tokens: int = 1536,
     tool_parser: str = "auto",
     stop_resample: int = 0,
+    scenario: Any = None,
+    episode_timeout: float = 86400.0,
 ) -> list[list[Any]]:
     import torch
 
@@ -89,18 +142,22 @@ def run_episodes(
         chat = ChatFormat(tokenizer, eot, kwargs, _think_tags(tokenizer, kwargs))
     except Exception:  # noqa: BLE001 — a template without think tags
         chat = ChatFormat(tokenizer, eot, kwargs)
-    pipeline = RLPipeline(
-        tokenizer,
-        chat,
-        engine,
-        PublishedWeights(torch.nn.Linear(1, 1)),
-        config,
-        PromptSampler(rows),
-        [],
-        EnvPool(env, env_args or {}, max_concurrent),
-        None,
-        stop_ids,
-    )
+    args = (tokenizer, chat, engine, PublishedWeights(torch.nn.Linear(1, 1)), config, PromptSampler(rows), [])
+    if scenario is not None:  # episodes of several sessions (harbor_steps: a trajectory per step of a Harbor task)
+        from palingenesis.rl.scenarios.pipeline import ScenarioPipeline, resolve_roles
+
+        config.set("scenario.timeout", episode_timeout)
+        scenario.bind([], None, config)
+        bad = [problem for row in rows for problem in scenario.check_row(row)]
+        if bad:
+            raise ValueError(f"run_episodes: {len(bad)} rows do not fit scenario {scenario.name}: {bad[0]}")
+        scenario.prepare(rows)
+        pipeline = ScenarioPipeline(*args, None, None, stop_ids, scenario=scenario, roles=resolve_roles(config, scenario))
+        try:
+            return [_episodes(group) for group in pipeline._await(pipeline._eval(rows, temperature, k))]
+        finally:
+            pipeline.close()
+    pipeline = RLPipeline(*args, EnvPool(env, env_args or {}, max_concurrent), None, stop_ids)
     try:
         return pipeline._await(pipeline._eval(rows, temperature, k))
     finally:

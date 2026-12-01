@@ -149,6 +149,9 @@ class EnvSpec:
     oracle: Policy | None = None
     degenerate: dict[str, Policy] = field(default_factory=dict)
     audit: Callable[..., dict] | None = None  # replaces the scripted audit (Harbor: the tasks' own oracle / nop)
+    # scenario(rows, env_args) -> a palingenesis.rl.scenarios Scenario, or None: rows whose episodes are several
+    # sessions (Harbor's multi-step tasks: a session per step) are evaluated through it (pgs env run)
+    scenario: Callable[..., Any] | None = None
     requires: tuple[str, ...] = ()  # importable modules the environment needs beyond palingenesis' own
     tags: tuple[str, ...] = ()
     notes: str = ""
