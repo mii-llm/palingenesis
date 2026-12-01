@@ -134,7 +134,7 @@ def test_docker_mcp_sidecars_are_reached_through_the_task_network_and_skills_are
         assert "<location>/skills/pdf-tools/SKILL.md</location>" in extra
         assert "Use pdftk." in env.call_tool("bash", {"command": "cat /skills/pdf-tools/SKILL.md"})
         if network == "no-network":
-            probe = "python3 -c \"import urllib.request; urllib.request.urlopen('https://pypi.org', timeout=5)\" && echo online || echo offline"
+            probe = "python3 -c \"import urllib.request; urllib.request.urlopen('https://pypi.org', timeout=5)\" 2>/dev/null && echo online || echo offline"
             assert env.call_tool("bash", {"command": probe, "timeout": 30}).strip().endswith("offline")
     finally:
         env.close()
