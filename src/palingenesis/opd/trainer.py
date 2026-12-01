@@ -116,6 +116,7 @@ class OPDTrainer:
     """
 
     plugins = PolicyPlugins([], None, "distill")  # replaced in __init__ (a default for partly built trainers)
+    lr_scales: tuple[float, ...] = ()  # per optimizer group, relative to train.learning_rate (see __init__)
 
     def __init__(self, config: OPDConfig, source: PromptSource | None = None):
         for warning in config.validate():
@@ -350,6 +351,11 @@ class OPDTrainer:
             cls = bnb.optim.PagedAdamW8bit if config.train.optimizer == "paged_adamw8bit" else bnb.optim.AdamW8bit
             self.opt = cls(self.student.parameters(), lr=config.train.learning_rate, weight_decay=0.0)
         self.plugins.param_groups(self.student, self.opt)
+        # Each group's rate relative to train.learning_rate (plugin groups: latent weights, scales, LoRA+ B):
+        # the schedule multiplies it, as pgs train's LambdaLR does. Kept here, not in the groups: a resume
+        # restores the groups' saved rates, which are already scheduled.
+        base = config.train.learning_rate
+        self.lr_scales = tuple(g["lr"] / base if base else 1.0 for g in self.opt.param_groups)
         self.cmr = None
         if config.cmr.enabled:  # common-mode rejection: hold the twins' common decision margin (palingenesis.cmr)
             from palingenesis.cmr import CommonModeRejection
@@ -792,8 +798,8 @@ class OPDTrainer:
                     self.weights.publish()  # the producer waits for this step's version
                     continue
                 lr = self._lr_at(step)
-                for group in self.opt.param_groups:
-                    group["lr"] = lr
+                for i, group in enumerate(self.opt.param_groups):
+                    group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                 t1 = time.perf_counter()
                 self.student.train()
                 if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's

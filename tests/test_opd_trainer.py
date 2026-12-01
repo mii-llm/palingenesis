@@ -436,3 +436,60 @@ def test_pruning_keeps_complete_checkpoints_past_an_interrupted_save(tmp_path):
     add(140)
     assert prune() == [120, 140]  # the interrupted step_100 is now older than every kept one
     assert prunable_checkpoints(str(tmp_path), 0) == []  # 0 = keep all
+
+
+def test_plugin_param_groups_keep_their_learning_rate(tmp_path):
+    """A plugin's optimizer group (here TernaryQAT's latent weights, one group per tensor with
+    latent_lr_relative, and its learned scales at scale_lr) follows the schedule relative to its own rate:
+    the step must not reset every group to train.learning_rate."""
+    from palingenesis.opd.config import OPDConfig
+    from palingenesis.opd.trainer import OPDTrainer
+
+    student = tiny_model(tmp_path, "Qwen/Qwen3-0.6B", "student", 0)
+    config = OPDConfig()
+    for key, value in {
+        "model.student": student,
+        "model.use_liger_kernel": False,
+        "model.chat_template_kwargs": {"enable_thinking": False},
+        "teachers.fp.model": student,
+        "sources.s.path": write_prompts(tmp_path / "prompts.jsonl", 8),
+        "sources.s.max_new_tokens": 4,
+        "sources.s.dev_size": 2,
+        "rollout.batch_prompts": 2,
+        "rollout.group_size": 2,
+        "train.output_dir": str(tmp_path / "run"),
+        "train.steps": 3,
+        "train.save_steps": 0,
+        "train.learning_rate": 1e-3,
+        "train.warmup_steps": 1,
+        "train.eval_every": 0,
+        "plugins.custom": [
+            {
+                "class": "palingenesis.qat:TernaryQAT",
+                "args": {
+                    "group_size": 16,
+                    "latent_lr": 0.01,
+                    "latent_lr_relative": True,
+                    "scale_mode": "learned",
+                    "scale_lr": 0.05,
+                },
+            }
+        ],
+    }.items():
+        config.set(key, value, "test")
+    trainer = OPDTrainer(config)
+    built = [g["lr"] for g in trainer.opt.param_groups]
+    assert len(set(built)) > 2 and built[-1] == 0.05  # base group, per-tensor latent groups, scales
+    seen, step = [], trainer.opt.step
+
+    def recording_step(*args, **kwargs):
+        seen.append([g["lr"] for g in trainer.opt.param_groups])
+        return step(*args, **kwargs)
+
+    trainer.opt.step = recording_step
+    trainer._log = lambda *args, **kwargs: None
+    trainer.train()
+    assert len(seen) == 3
+    for k, lrs in enumerate(seen):
+        factor = trainer._lr_at(k) / 1e-3
+        assert lrs == pytest.approx([b * factor for b in built])
