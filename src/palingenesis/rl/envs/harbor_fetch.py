@@ -116,12 +116,23 @@ def download_file(repo: str, path: str, revision: str | None) -> Path:
 
 
 def download_dir(repo: str, path: str, revision: str | None, dest: Path) -> Path:
-    """Download a repository directory into dest/<path>; returns that directory."""
-    from huggingface_hub import snapshot_download
+    """Download a repository directory into dest/<path>; returns that directory. Lists only that directory (a task
+    repository can hold tens of thousands of files, and listing all of them is slow and rate-limited)."""
+    from huggingface_hub import HfApi, hf_hub_download
 
-    snapshot_download(repo, repo_type="dataset", revision=revision, allow_patterns=[f"{path.strip('/')}/**"],
-                      local_dir=str(dest))  # fmt: skip
-    return dest / path.strip("/")
+    path = path.strip("/")
+    files = [
+        f.path
+        for f in HfApi().list_repo_tree(repo, path_in_repo=path, recursive=True, repo_type="dataset", revision=revision)
+        if hasattr(f, "size") and not hasattr(f, "tree_id")
+    ]
+    if not files:
+        raise FileNotFoundError(f"{repo}@{revision or 'main'}: no files under {path}")
+    for name in files:
+        if ".." in PurePosixPath(name).parts or PurePosixPath(name).is_absolute():
+            raise ValueError(f"{repo}: unsafe path {name!r}")
+        hf_hub_download(repo, name, repo_type="dataset", revision=revision, local_dir=str(dest))
+    return dest / path
 
 
 # ------------------------------------------------------------------ selection
