@@ -269,6 +269,7 @@ def test_prompt_listing_is_terminus_and_swe_agent_wording():
 def test_docker_launcher_runs_stdio_in_the_agent_container_and_http_through_a_helper(monkeypatch):
     daemon = FakeDaemon()
     monkeypatch.setattr(harbor, "_docker", daemon)
+    monkeypatch.setattr(harbor, "_live", set())  # (the stand-in runtime below is never stopped)
 
     class Runtime:
         name, workdir, sidecar, helpers = "pgs-abc", "/app", "pgs-abc-net", []

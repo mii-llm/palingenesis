@@ -276,6 +276,9 @@ class ScenarioPipeline(RLPipeline, Host):
         view.observation_loss = False  # another role's text is not the environment's output
         view.reported_errors = 5  # failures are counted per episode (episode/failed), not logged per session
         if isinstance(tools, SessionEnv):  # an environment the scenario keeps across sessions (harbor_steps)
+            view.config = copy.copy(view.config)  # its tool calls are the environment's: the SessionEnv's timeout
+            view.config.env = copy.copy(view.config.env)
+            view.config.env.tool_timeout = float(tools.timeout)
             port = EnvPort(tools.env, await tools.schemas(), conversational, view.client)
             if port.episode_info:
                 session.info["episode_info"] = dict(port.episode_info)

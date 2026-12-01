@@ -83,7 +83,8 @@ def test_fresh_sessions_one_per_step_paid_the_trial_reward(tmp_path, daemon):
     assert first.rewards["trial"] == second.rewards["trial"] == 0.5
     assert (first.rewards["step"], second.rewards["step"]) == (1.0, 0.0)
     assert scenario.reward("agent", first.rewards) == 0.5 and scenario.episode_outcome(episode) == 0.5
-    assert first.rewards["metric/step"] == 1 and second.rewards["metric/steps_completed"] == 1.0
+    assert first.rewards["metric/step"] == 1 and first.rewards["metric/steps"] == 2
+    assert second.rewards["metric/steps_completed"] == 1.0
     # per-step credit instead
     per_step = build_scenario("harbor_steps", {"weights": {"agent": {"trial": 0, "step": 1}}})
     assert (per_step.reward("agent", first.rewards), per_step.reward("agent", second.rewards)) == (1.0, 0.0)

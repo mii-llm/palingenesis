@@ -19,7 +19,8 @@ task set may mix both.
       timeout: 3600                                       # an episode is every step of a task
       args:
         env_args: {step_sessions: fresh, agent_network: no-network}   # HarborEnv's options
-        max_turns: 40                                      # per session (a row's own max_turns wins)
+        max_turns: 40                                      # per session (a row's own max_turns wins; default
+        tool_timeout: 120                                  # env.max_turns / env.tool_timeout of the run)
 
 Sessions (env_args.step_sessions):
 
@@ -93,11 +94,13 @@ class HarborSteps(Scenario):
         self.mode = self.env_args.get("step_sessions", "fresh")
         if self.mode not in MODES:
             raise ValueError(f"harbor_steps: env_args.step_sessions must be one of {', '.join(MODES)}")
-        if max_turns is not None and max_turns < 1 or tool_timeout is not None and not tool_timeout > 0:
+        if (max_turns is not None and max_turns < 1) or (tool_timeout is not None and not tool_timeout > 0):
             raise ValueError("harbor_steps: max_turns and tool_timeout must be > 0")
         if max_concurrent < 1:
             raise ValueError("harbor_steps: max_concurrent must be >= 1")
-        self.max_turns, self.tool_timeout, self.max_concurrent = max_turns, tool_timeout, max_concurrent
+        # None: the run's env.max_turns / env.tool_timeout once bound (16 turns, 120 s without a run)
+        self.max_turns, self.tool_timeout, self.max_concurrent = max_turns or 16, tool_timeout or 120.0, max_concurrent
+        self._given = {"max_turns": max_turns is not None, "tool_timeout": tool_timeout is not None}
         self.prompt_field = prompt_field
         self._factory: Any = None
         self._environment()  # the arguments are checked now (a profile name, an option), not in the first episode
@@ -113,8 +116,10 @@ class HarborSteps(Scenario):
     def bind(self, rewards: list, sandbox: Any = None, config: Any = None) -> None:
         if config is not None:
             self.prompt_field = self.prompt_field or config.data.prompt_field
-            self.max_turns = self.max_turns or config.env.max_turns
-            self.tool_timeout = self.tool_timeout or config.env.tool_timeout
+            if not self._given["max_turns"]:
+                self.max_turns = config.env.max_turns
+            if not self._given["tool_timeout"]:
+                self.tool_timeout = float(config.env.tool_timeout)
 
     # ------------------------------------------------------------------ rows
 
@@ -198,12 +203,14 @@ class HarborSteps(Scenario):
             pending.append(future)
             return await asyncio.shield(future)
 
-        limits: dict[str, int] = {"max_turns": row_limit(row, "max_turns") or self.max_turns or 40}
+        limits: dict[str, int] = {"max_turns": row_limit(row, "max_turns") or self.max_turns}
         if row_limit(row, "max_completion_tokens"):
             limits["max_completion_tokens"] = row_limit(row, "max_completion_tokens")
         records: list[tuple[Any, dict | None]] = []
+        steps = 0
         try:
             env = self._environment()
+            env.episode_group = episode.group  # a harness profile per GRPO group, as in single-agent RL
             opening = await blocking(env.reset, **row)
             if isinstance(opening, list):
                 messages = [dict(m) for m in opening]
@@ -216,7 +223,7 @@ class HarborSteps(Scenario):
             index = 0
             while True:
                 slot = env.task.spec.steps[index].name if steps and self.mode != "one_trajectory" else ""
-                tools = SessionEnv(env, oracle, self.tool_timeout or 600.0)
+                tools = SessionEnv(env, oracle, self.tool_timeout)
                 session = await episode.run("agent", messages, tools=tools, slot=slot, **limits)
                 if self.mode == "one_trajectory":  # the environment ran every step itself
                     trial = await blocking(env.get_reward, session.messages)
@@ -244,7 +251,7 @@ class HarborSteps(Scenario):
                     cancelled = stop
             if cancelled is not None:
                 raise cancelled
-        self._score(episode, records, env)
+        self._score(episode, records, env, steps)
 
     def _oracle_tool(self, env: Any, blocking):
         async def harbor_oracle() -> str:
@@ -254,13 +261,13 @@ class HarborSteps(Scenario):
 
         return harbor_oracle
 
-    def _score(self, episode: Episode, records: list, env: Any) -> None:
+    def _score(self, episode: Episode, records: list, env: Any, steps: int) -> None:
         trial = dict(episode.shared.get("trial") or {})
         valid = bool(trial) and not trial.get("metric/verifier_failed") and not trial.get("metric/setup_failed")
         main = trial.get("reward") if valid else None
         episode.shared["outcome"] = main
         key = getattr(env, "reward_key", "reward")
-        n = max(1, env.step_count) if env is not None else 1
+        n = max(1, steps)  # (the environment is closed by now)
         for position, (session, result) in enumerate(records):
             session.reward("trial", main)
             own = None

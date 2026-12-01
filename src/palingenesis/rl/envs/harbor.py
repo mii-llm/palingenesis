@@ -1862,6 +1862,17 @@ class HarborEnv:
         self.done = False
         self.rt.start()
         self._start_clock()
+        if drawn is not None:  # ---- harness profiles hook: the profile's session on this container
+            from palingenesis.rl.envs.harness import Session
+
+            self.session = Session(drawn, self.rt)
+            kwargs = self.profile_chat_kwargs.get(
+                drawn.name, self.profile_chat_kwargs.get(drawn.id, drawn.chat_template_kwargs)
+            )
+            self.episode_info = {"harness_profile": drawn.id,
+                                 **({"chat_template_kwargs": dict(kwargs)} if kwargs else {})}  # fmt: skip
+            if drawn.image_results:  # where this harness puts a tool's images (multimodal policies)
+                self.episode_info["image_results"] = drawn.image_results
         try:
             self._agent_integrations()
         except BaseException:
@@ -1869,19 +1880,9 @@ class HarborEnv:
             raise
         user = next((m.get("content") for m in reversed(row.get("messages") or []) if m.get("role") == "user"), None)
         instruction = user if isinstance(user, str) and user else self.task.instruction
-        if drawn is None:  # appended to the row's user turn after a blank line (the pipeline's join)
-            return self.extra.lstrip("\n") or None
-        # ---- harness profiles hook: the profile's conversation (None for palingenesis-default: the row's own)
-        from palingenesis.rl.envs.harness import Session
-
-        self.session = Session(drawn, self.rt)
-        kwargs = self.profile_chat_kwargs.get(
-            drawn.name, self.profile_chat_kwargs.get(drawn.id, drawn.chat_template_kwargs)
-        )
-        self.episode_info = {"harness_profile": drawn.id, **({"chat_template_kwargs": dict(kwargs)} if kwargs else {})}
-        if drawn.image_results:  # where this harness puts a tool's images (multimodal policies)
-            self.episode_info["image_results"] = drawn.image_results
-        conversation = self.session.conversation(instruction + self.extra)
+        # the profile's conversation; None (no profile, palingenesis-default@1): the row's own, to which the MCP
+        # listing and the skills are appended after a blank line (the pipeline's join)
+        conversation = self.session.conversation(instruction + self.extra) if self.session is not None else None
         return (self.extra.lstrip("\n") or None) if conversation is None else conversation
 
     def _start_clock(self) -> None:
@@ -1964,15 +1965,7 @@ class HarborEnv:
         process spawns them anew); the agent's time limit restarts."""
         self.done = False
         self._start_clock()
-        if self.bridge is not None:
-            try:
-                self.bridge.restart_stdio()
-            except Exception as e:  # noqa: BLE001
-                from palingenesis.rl.envs.harbor_mcp import MCPError
-
-                if not isinstance(e, MCPError):
-                    raise
-                raise RuntimeError(f"{self.task.name}: {e}") from None
+        self._restart_stdio()
         instruction = self.step_instruction()
         if not fresh:
             if self.session is not None:
@@ -1994,6 +1987,20 @@ class HarborEnv:
         else:
             out[last] = {**out[last], "content": instruction + self.extra}
         return out
+
+    def _restart_stdio(self) -> None:
+        """A new agent session: its stdio MCP servers start anew, as the step's agent user."""
+        if self.bridge is None:
+            return
+        from palingenesis.rl.envs.harbor_mcp import MCPError
+
+        launcher = getattr(self.bridge, "launcher", None)
+        if hasattr(launcher, "user"):
+            launcher.user = step_user(self.task.spec, self.rt.step, "agent")
+        try:
+            self.bridge.restart_stdio()
+        except MCPError as e:
+            raise RuntimeError(f"{self.task.name}: {e}") from None
 
     def finish_step(self, messages: list[dict] | None = None) -> tuple[dict[str, float] | None, bool]:
         """Verify the current step with the session's final message; (the step's rewards or None, whether the task
@@ -2173,8 +2180,7 @@ class HarborEnv:
         instruction = rt.next_step()
         if instruction is None:
             return None
-        if self.bridge is not None:
-            self.bridge.restart_stdio()
+        self._restart_stdio()
         return f"Step {rt.step_index} of {n} is complete. Step {rt.step_index + 1} of {n}:\n\n{instruction}"
 
     # ---------------------------------------------------------------- reward
