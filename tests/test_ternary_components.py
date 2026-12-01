@@ -202,6 +202,11 @@ def test_layout_and_latent_copy_follow_the_names_in_the_written_files(tmp_path):
     keys = ["model.layers.0.mlp.up_proj.weight", "model.embed_tokens.weight", "lm_head.weight", "x.weight"]
     assert saved_names(keys, disk) == {keys[0]: disk[0], keys[1]: disk[1], "x.weight": "x.weight"}
     assert saved_names(["a.q_proj.weight"], ["m.0.q_proj.weight", "m.1.q_proj.weight"]) == {}  # ambiguous
+    # Qwen3.5 checkpoints also store an MTP block: layer 0 of the text tower must not tie with mtp.layers.0
+    mtp = ["mtp.layers.0.mlp.up_proj.weight", "mtp.layers.0.self_attn.q_proj.weight", "mtp.fc.weight"]
+    text = ["model.language_model.layers.0.mlp.up_proj.weight", "model.language_model.layers.0.self_attn.q_proj.weight"]
+    trained = ["model.layers.0.mlp.up_proj.weight", "model.layers.0.self_attn.q_proj.weight"]
+    assert saved_names(trained, mtp + text) == dict(zip(trained, text))
     # an export stored under prefixed names: the layout and the latent copy use the stored names
     plugin = TernaryQAT(group_size=16, scale="mse", save_latent=True)
     model = plugin.transform_model(H.tiny_llama(64, hidden=32), _ctx())

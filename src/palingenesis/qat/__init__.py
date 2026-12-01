@@ -296,26 +296,36 @@ def saved_names(keys, saved) -> dict[str, str]:
     """{training-time key: name in the written model files}. An export may be written under other names than the
     trained model's (a text tower trained as `model.layers...` and stored as `model.language_model.layers...`):
     a key maps to itself when present, else to the one saved name sharing the longest run of trailing name
-    components (at least two). Keys without a counterpart (the second name of a tied tensor) are left out."""
+    components (at least two); among names that tie on it, the one sharing the longest run of leading components
+    (`model.layers.0.mlp...` -> `model.language_model.layers.0.mlp...`, not the MTP block's `mtp.layers.0.mlp...`).
+    Keys without a unique counterpart (the second name of a tied tensor) are left out."""
     saved = list(saved)
     present = set(saved)
-    tails = [(name, name.split(".")[::-1]) for name in saved]
+
+    def run(a, b) -> int:
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return n
+
+    names = [(name, name.split(".")) for name in saved]
     out = {}
     for key in keys:
         if key in present:
             out[key] = key
             continue
-        parts = key.split(".")[::-1]
-        best, best_n, unique = None, 1, False
-        for name, rev in tails:
-            n = 0
-            for a, b in zip(parts, rev):
-                if a != b:
-                    break
-                n += 1
-            if n > best_n:
-                best, best_n, unique = name, n, True
-            elif n == best_n and best is not None:
+        parts = key.split(".")
+        best, best_score, unique = None, (1, -1), False
+        for name, comps in names:
+            tail = run(parts[::-1], comps[::-1])
+            if tail < 2:
+                continue
+            score = (tail, run(parts, comps))
+            if score > best_score:
+                best, best_score, unique = name, score, True
+            elif score == best_score:
                 unique = False
         if best is not None and unique:
             out[key] = best
