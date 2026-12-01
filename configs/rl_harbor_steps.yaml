@@ -1,0 +1,59 @@
+# RL on Harbor tasks run as Harbor runs them: a multi-step task ([[steps]]) is one container and one agent session per
+# step (a fresh conversation per step, Harbor's default), each session a trajectory of its own, every session paid the
+# task's trial reward (multi_step_reward_strategy over the steps that ran; min_reward ends a task early). Single-step
+# tasks are one session, so a task set may mix both (guides/harbor.md, Multi-step tasks).
+#
+#   pgs harbor check data/harbor_tasks             # oracle / nop through every step (the trial reward)
+#   pgs harbor rows  data/harbor_tasks data/harbor_rows.jsonl
+#   pgs scenario check --config configs/rl_harbor_steps.yaml       # the oracle and an idle agent (starts containers)
+#   pgs rl --config configs/rl_harbor_steps.yaml
+#
+# No env: and no rewards: section: the scenario runs HarborEnv itself (env_args are its options) and the tasks' tests
+# are the reward.
+
+model:
+  policy: Qwen/Qwen3.5-0.8B
+  chat_template_kwargs: {enable_thinking: false}
+
+data:
+  dataset: data/harbor_rows.jsonl
+  prompt_field: messages
+
+scenario:
+  type: harbor_steps
+  timeout: 3600                    # seconds per episode: every step of a task, verification included
+  args:
+    max_turns: 16                  # per session (a row's own "max_turns" wins)
+    tool_timeout: 120
+    max_concurrent: 64             # containers alive at once (one per episode)
+    env_args:
+      step_sessions: fresh         # fresh (Harbor's default) | continue (resume_trajectory) | one_trajectory
+      agent_network: no-network    # train offline whatever the tasks allow
+      # profiles: {palingenesis-default: 1, opencode: 1, pi: 1}
+    # weights: {agent: {trial: 0, step: 1}}   # pay each session its own step's reward instead of the trial's
+
+roles:
+  agent: {max_completion_tokens: 6144}      # one session's budget, over all its turns
+
+rollout:
+  backend: vllm
+  batch_prompts: 16
+  group_size: 8
+  max_new_tokens: 1024
+  max_model_len: 16384
+  gpu_memory_utilization: 0.4
+
+loss:
+  advantage_std: role
+  advantage_std_floor: 0.05
+
+train:
+  output_dir: runs/rl_harbor_steps
+  steps: 200
+  learning_rate: 1.0e-6
+  eval_every: 25
+  eval_samples: 32
+  save_steps: 50
+
+logging:
+  dump_trajectories: 10
