@@ -990,17 +990,22 @@ user = "root"
 
 @docker
 def test_docker_network_modes_and_allowlist(tmp_path):
-    probe = ("python3 - <<'EOF'\nimport socket,sys\nok=[]\nfor h in ('pypi.org','example.com'):\n    try:\n"
-             "        socket.create_connection((h,443),timeout=8).close(); ok.append(h)\n    except OSError: pass\n"
-             "print(' '.join(ok) or 'none')\nEOF")  # fmt: skip
-    for mode, expect in [("no-network", "none"), ("public", "pypi.org example.com"),
-                         ('allowlist"\nallowed_hosts = ["pypi.org', "pypi.org")]:  # fmt: skip
-        root = make_task(tmp_path / mode[:9], f'schema_version = "1.4"\n[agent]\nnetwork_mode = "{mode}"\n')
+    # A transparent egress proxy accepts every TCP connect locally and drops what the policy refuses, so the probe
+    # must exchange data (an HTTPS request), not only connect.
+    probe = ("python3 - <<'EOF'\nimport urllib.request\nok=[]\nfor h in ('pypi.org','example.com'):\n    try:\n"
+             "        urllib.request.urlopen('https://'+h+'/',timeout=10).read(1); ok.append(h)\n"
+             "    except Exception: pass\nprint(' '.join(ok) or 'none')\nEOF")  # fmt: skip
+    for name, agent, expect in [
+        ("none", 'network_mode = "no-network"', "none"),
+        ("public", 'network_mode = "public"', "pypi.org example.com"),
+        ("allow", 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]', "pypi.org"),
+    ]:
+        root = make_task(tmp_path / name, f'schema_version = "1.4"\n[agent]\n{agent}\n')
         env = harbor.HarborEnv()
         env.reset(task_dir=str(root))
         try:
             out = env.call_tool("bash", {"command": probe, "timeout": 60})
-            assert out.strip().splitlines()[-1] == expect, (mode, out)
+            assert out.strip().splitlines()[-1] == expect, (name, out)
         finally:
             env.close()
 
