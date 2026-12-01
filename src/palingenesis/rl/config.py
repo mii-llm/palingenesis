@@ -573,7 +573,8 @@ class RLScenarioConfig:
     # A multi-role scenario (palingenesis.rl.scenarios). Empty = single-agent RL. With a scenario, every group is
     # rollout.group_size episodes of it on one row of data.dataset, and `roles:` says who plays each role.
     #   a pattern over your own RL dataset (solve_check, handoff, lead_workers): rows as for single-agent RL, final
-    #     answers scored by the `rewards:` section; plan_execute: Harbor rows, scored by the task's tests
+    #     answers scored by the `rewards:` section; plan_execute: Harbor rows, scored by the task's tests;
+    #     harbor_steps: Harbor rows, a session per step of a multi-step task, paid Harbor's trial reward
     #   a scenario with its own generator and verifier (take_away, ledger_sum, checked_answer): rows from
     #     `pgs scenario generate`, no `rewards:` section
     #   your own: "module:Class" / "path/to/file.py:Class"

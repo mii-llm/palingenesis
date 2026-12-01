@@ -130,13 +130,46 @@ def test_invalid_configurations_are_rejected_with_clear_errors(tmp_path):
         parse_task({"environment": {"workdir": "app"}})
 
 
-def test_agent_only_fields_are_reported_not_silently_ignored():
+def test_unenforceable_and_unknown_fields_are_reported_not_silently_ignored():
     spec = parse_task({"schema_version": "1.4", "environment": {
         "mcp_servers": [{"name": "db", "transport": "streamable-http", "url": "http://db:8000/mcp"}],
-        "skills_dir": "/skills", "gpu_types": ["H100"]}, "verifier": {"typo_field": 1}})  # fmt: skip
+        "skills_dir": "/skills", "gpu_types": ["H100"]}, "verifier": {"typo_field": 1,
+        "environment": {"skills_dir": "/v"}}})  # fmt: skip
     text = "\n".join(spec.warnings)
-    assert "mcp_servers" in text and "skills_dir" in text and "gpu_types" in text
-    assert "unknown field(s) in verifier: typo_field" in text
+    assert "gpu_types" in text and "unknown field(s) in verifier: typo_field" in text
+    # MCP servers and skills are the agent's (supported); a verifier environment's are ignored, and said so
+    assert "verifier.environment: mcp_servers and skills_dir" in text and "environment.mcp_servers" not in text
+    assert spec.environment.mcp_servers[0].transport == "streamable-http" and spec.environment.skills_dir == "/skills"
+
+
+def test_mcp_servers_are_validated_like_harbor(monkeypatch):
+    from palingenesis.rl.envs.harbor_spec import resolve_header
+
+    def servers(*entries):
+        return parse_task({"schema_version": "1.4", "environment": {"mcp_servers": list(entries)}}).environment.mcp_servers
+
+    s = servers({"name": "a", "transport": "http", "url": "http://a/mcp", "headers": {"Authorization": "Bearer ${TOK}"}},
+                {"name": "b", "url": "http://b/sse"}, {"name": "c", "transport": "stdio", "command": "srv", "args": ["-v"]})  # fmt: skip
+    assert [x.transport for x in s] == ["streamable-http", "sse", "stdio"] and s[2].args == ("-v",)
+    for bad, match in [
+        ({"name": "x", "transport": "stdio"}, "needs a command"),
+        ({"name": "x", "transport": "ws", "url": "ws://x"}, "unknown transport"),
+        ({"name": "x", "transport": "stdio", "command": "s", "headers": {"A": "b"}}, "only supported for HTTP"),
+        ({"name": "x", "url": "http://x", "headers": {"Bad Name": "v"}}, "invalid HTTP header name"),
+        ({"name": "x", "url": "http://x", "headers": {"Authorization": "Bearer abc123"}}, "credentials"),
+        ({"name": "x", "url": "http://x", "headers": {"X-Api-Key": "${KEY:-literal}"}}, "credentials"),
+        ({"name": "x", "url": "http://x", "headers": {"X-Trace": "${BROKEN"}}, "template"),
+    ]:
+        with pytest.raises(TaskFormatError, match=match):
+            servers(bad)
+    with pytest.raises(TaskFormatError, match="unique"):
+        servers({"name": "a", "url": "http://a"}, {"name": "a", "url": "http://b"})
+    with pytest.raises(TaskFormatError, match="absolute"):
+        parse_task({"schema_version": "1.4", "environment": {"skills_dir": "skills"}})
+    # a non-credential header may hold literal text and defaults; templates resolve from the given lookup only
+    assert resolve_header("v=${A:-1}/${B}", {"B": "2"}.get) == "v=1/2"
+    with pytest.raises(TaskFormatError, match="not set"):
+        resolve_header("${MISSING}", {}.get)
 
 
 def test_allowed_hosts_are_validated_and_normalised_like_harbor():
@@ -751,8 +784,12 @@ def test_multi_step_episode_advances_on_submit_and_rolls_up_rewards(tmp_path, da
 
     daemon.on(lambda c: c == "/tests/test.sh", run_tests)
     rows = harbor.harbor_rows(root)
-    assert rows[0]["messages"][-1]["content"] == "Write one." and "another step" in rows[0]["messages"][0]["content"]
-    env = harbor.HarborEnv()
+    assert rows[0]["messages"][-1]["content"] == "Write one." and "submit" in rows[0]["messages"][0]["content"]
+    with pytest.raises(TaskFormatError, match="harbor_steps"):  # Harbor's default: a session per step
+        harbor.HarborEnv().reset(task_dir=str(root))
+    assert "harbor_steps" in harbor.HarborEnv().check_row(rows[0])[0]
+    assert harbor.HarborEnv(step_sessions="one_trajectory").check_row(rows[0]) == []
+    env = harbor.HarborEnv(step_sessions="one_trajectory")
     env.reset(task_dir=str(root))
     try:
         fs = daemon.fs(env.rt.name)
@@ -765,7 +802,7 @@ def test_multi_step_episode_advances_on_submit_and_rolls_up_rewards(tmp_path, da
     finally:
         env.close()
     # an episode that stops inside step one: step two counts 0, so stopping early does not pay
-    env = harbor.HarborEnv()
+    env = harbor.HarborEnv(step_sessions="one_trajectory")
     env.reset(task_dir=str(root))
     try:
         daemon.fs(env.rt.name)["/app/one.txt"] = b"1"
@@ -779,7 +816,7 @@ def test_multi_step_min_reward_stops_the_task(tmp_path, daemon):
     root = _multi_step_task(tmp_path, strategy="final", min_reward=1.0)
     daemon.on(lambda c: c == "/tests/test.sh", lambda name, *a: (daemon.fs(name).update(
         {"/logs/verifier/reward.txt": b"0"}), (0, b""))[1])  # fmt: skip
-    env = harbor.HarborEnv()
+    env = harbor.HarborEnv(step_sessions="one_trajectory")
     env.reset(task_dir=str(root))
     try:
         assert env.call_tool("submit", {}) == "Submitted." and env.done

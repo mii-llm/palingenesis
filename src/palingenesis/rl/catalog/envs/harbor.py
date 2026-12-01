@@ -18,6 +18,7 @@ rows their source marks as not for training are left out by default).
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from palingenesis.rl.catalog.spec import DatasetSpec, EnvSpec
@@ -90,6 +91,19 @@ def audit_tasks(spec: EnvSpec, n: int = 0, seed: int = 0, dataset: str = "", row
     }
 
 
+def step_scenario(rows: list[dict], env_args: dict) -> Any:
+    """The harbor_steps scenario when a row's task has [[steps]] and runs them as sessions (Harbor's default): its
+    episodes then report Harbor's trial reward, one result per episode. None otherwise (HarborEnv alone)."""
+    from palingenesis.rl.envs.harbor_spec import load_toml
+    from palingenesis.rl.scenarios.base import build_scenario
+
+    if env_args.get("step_sessions", "fresh") == "one_trajectory":
+        return None
+    if not any(load_toml(Path(row["task_dir"])).get("steps") for row in rows if row.get("task_dir")):
+        return None
+    return build_scenario("harbor_steps", {"env_args": dict(env_args)})
+
+
 SPEC = EnvSpec(
     name="harbor",
     version="1.0.0",
@@ -113,9 +127,11 @@ SPEC = EnvSpec(
     max_turns=40,
     max_new_tokens=2048,
     audit=audit_tasks,
+    scenario=step_scenario,
     tags=("multi-turn", "agentic", "docker", "harness-profiles"),
     notes=(
         "env_args take HarborEnv's options (tools, profiles: {opencode: 1, pi: 1}, agent_network: no-network, "
-        "shared_verifier: isolated, ...); see the Harbor and Harness Profiles guides."
+        "shared_verifier: isolated, step_sessions: fresh, ...); multi-step tasks run as one session per step (the "
+        "harbor_steps scenario) and report Harbor's trial reward; see the Harbor and Harness Profiles guides."
     ),
 )

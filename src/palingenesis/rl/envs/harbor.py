@@ -21,7 +21,9 @@ library's historical semantics for its own earlier format (harbor_spec.TaskSpec.
   egress-control sidecar, harbor_egress), the agent and the verifier as their configured users, the verifier in the
   agent's container ("shared", the default) or in a separate container whose image follows Harbor's precedence, with
   the declared artifacts copied in (sanitised: setuid bits cleared, special files and escaping links dropped), ${VAR}
-  templates resolved from the host, healthchecks with Docker's semantics, [[steps]] in one continuing episode.
+  templates resolved from the host, healthchecks with Docker's semantics, [[steps]] as one agent session per step in
+  one container (the harbor_steps scenario; or one conversation, step_sessions="one_trajectory"), MCP servers bridged
+  as tools from inside the sandbox's network (harbor_mcp), skills listed in the instruction.
 - palingenesis tasks (no schema version, only shared fields): no network unless allow_internet, the working directory
   /workdir (or [environment] workdir), environment/workdir/ copied into it and environment/setup.sh run once, the
   tests in a clean container from the same image holding only a copy of the working directory.
@@ -48,7 +50,8 @@ user. The reward is the verifier's number, or its components (a reward.json dict
     pgs harbor check <tasks_dir> [--workers 8]      oracle / nop check of every task (exit 1 if any is invalid)
     pgs harbor rows <tasks_dir> <out.jsonl>          training rows for the env above
     pgs harbor inspect <task_dir>                    how a task is read: semantics, network per phase, users, images
-    pgs harbor fetch <dataset> --out DIR             task directories from a Hub inventory (harbor_fetch)
+    pgs harbor fetch <source> --out DIR              task directories from Harbor Hub, a registry, a dataset.toml,
+                                                     a Git repository or a Hub inventory (harbor_fetch)
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -243,12 +247,50 @@ def system_prompt(task: HarborTask, agent_network: NetworkPolicy | None = None) 
     elif policy.mode == ALLOWLIST:
         facts.append("network access is limited to " + (", ".join(policy.hosts) or "nothing"))
     end = "call submit and tell the user briefly what you did."
-    if task.spec.steps:
-        end = "call submit; the task may continue with another step."
     return (
         "You work in a Linux container through tools" + "".join(f"; {f}" for f in facts) + ". "
         f"Inspect before you change things, check your result, then {end}"
     )
+
+
+_FRONT_MATTER = re.compile(r"^---\n(.*?)\n---", re.DOTALL)
+SKILLS_LEAD = (
+    "\n\nSkills (folders of instructions and files for particular kinds of work; read a skill's SKILL.md before you "
+    "use it):"
+)
+
+
+def skill_front_matter(text: str) -> dict[str, str] | None:
+    """name and description of a SKILL.md's YAML front matter (None without both), as terminus-2 reads them."""
+    import yaml
+
+    m = _FRONT_MATTER.match(text)
+    if not m:
+        return None
+    try:
+        data = yaml.safe_load(m.group(1))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(data, dict) or "name" not in data or "description" not in data:
+        return None
+    return {"name": str(data["name"]), "description": str(data["description"])}
+
+
+def skills_block(entries: list[tuple[str, str, str]]) -> str:
+    """terminus-2's <available_skills> block (harbor: src/harbor/agents/terminus_2/terminus_2.py,
+    _build_skills_section): name, description and the SKILL.md location of each skill."""
+    from xml.etree.ElementTree import Element, SubElement, indent, tostring
+
+    if not entries:
+        return ""
+    root = Element("available_skills")
+    for name, description, location in entries:
+        skill = SubElement(root, "skill")
+        SubElement(skill, "name").text = name
+        SubElement(skill, "description").text = description
+        SubElement(skill, "location").text = location
+    indent(root, space="  ")
+    return "\n" + tostring(root, encoding="unicode")
 
 
 def task_dirs(tasks_dir: str | Path) -> list[Path]:
@@ -718,6 +760,9 @@ class DockerRuntime:
         self.step_results: list[dict | None] = []
         self.step_verified = False
         self.stopped_early = False
+        self.verifier_failed = False  # a step's verification gave no reward (Harbor: no verifier result)
+        self.setup_failed = False  # a later step's files, setup.sh or healthcheck failed
+        self.helpers: list[str] = []  # helper containers in this sandbox's network namespace (the MCP bridge)
         self._shared_dirty = False
 
     # ---------------------------------------------------------------- planning
@@ -1083,13 +1128,19 @@ class DockerRuntime:
 
     def finish_step(self, final_message: str | None = None) -> tuple[dict[str, float] | None, bool]:
         """Verify the current step of a multi-step task; returns (its rewards, whether the task stops here: the last
-        step, or its min_reward not met)."""
+        step, its min_reward not met, or no verifier result). A verifier that fails (no reward file, an unparsable
+        one, a timeout) leaves the step without a result, as Harbor's error policy does: the task stops there and
+        the trial's reward is not valid (verifier_failed)."""
         step = self.step
         try:
             rewards = self._verify_step(final_message, None, step)
         except Exception as e:  # noqa: BLE001 — a broken verifier: no result for the step, the task stops
             logger.warning("%s: step %r failed to verify: %s", self.task.name, step.name, e)
             rewards = None
+        if rewards is not None and rewards.get("metric/verifier_failed"):
+            rewards = None
+        if rewards is None:
+            self.verifier_failed = True
         self.step_results.append(rewards)
         self.step_verified = True
         last = self.step_index == len(self.spec.steps) - 1
@@ -1099,12 +1150,16 @@ class DockerRuntime:
         return rewards, last or rewards is None or failure is not None
 
     def next_step(self) -> str | None:
-        """Start the next step; returns its instruction, or None when its setup failed (the task stops there)."""
+        """Start the next step; returns its instruction, or None when its setup failed: the task stops there, and the
+        step counts as executed without a verifier result (Harbor's StepResult with an exception), so a "final" trial
+        reward has no valid value."""
         try:
             self._prepare_step(self.step_index + 1)
         except Exception as e:  # noqa: BLE001
             logger.warning("%s: step %d failed to start: %s", self.task.name, self.step_index + 1, e)
             self.stopped_early = True
+            self.setup_failed = True
+            self.step_results.append(None)
             return None
         return self.task.step_instruction(self.step_index)
 
@@ -1234,6 +1289,29 @@ class DockerRuntime:
         r = self.exec(f"head -c {limit} {shlex.quote(path)}", timeout=30)
         return r.stdout if r.exit_code == 0 else None
 
+    def discover_skills(self, skills_dir: str, user=_CURRENT) -> list[tuple[str, str, str]]:
+        """The skills under skills_dir as terminus-2 finds them: <dir>/<skill>/SKILL.md with name and description in
+        its front matter; (name, description, SKILL.md path), sorted by path. Read as the agent's user."""
+        user = self.user if user is _CURRENT else user
+        script = (
+            f'd={shlex.quote(skills_dir)}; [ -d "$d" ] || exit 0; '
+            'find "$d" -mindepth 2 -maxdepth 2 -name SKILL.md -type f | sort | '
+            "while IFS= read -r f; do printf '\\036%s\\037' \"$f\"; head -c 16384 \"$f\"; done"
+        )
+        args = ["exec", *(["-u", str(user)] if user is not None else []), "-w", "/", self.name, "sh", "-c", script]
+        r = _docker(*args, check=False, timeout=60, limit=CAPTURE_LIMIT)
+        if r.returncode != 0:
+            logger.warning("%s: cannot list the skills in %s: %s", self.task.name, skills_dir,
+                           r.stderr.decode(errors="replace")[-200:])  # fmt: skip
+            return []
+        entries = []
+        for chunk in r.stdout.decode(errors="replace").split("\x1e")[1:]:
+            path, _, text = chunk.partition("\x1f")
+            meta = skill_front_matter(text)
+            if meta is not None:
+                entries.append((meta["name"], meta["description"], path))
+        return entries
+
     def get_dir(self, path: str) -> bytes:
         """The tar stream of a directory in the container."""
         out = _docker("cp", f"{self.name}:{path}", "-", timeout=120, limit=GET_DIR_LIMIT).stdout
@@ -1319,10 +1397,23 @@ class DockerRuntime:
         n = len(self.spec.steps)
         if not self.stopped_early:
             results += [{}] * (n - len(results))  # never reached: zero, so ending an episode early does not pay
+        return self._trial_out(results)
+
+    def trial_rewards(self) -> dict[str, float]:
+        """Harbor's trial reward of a multi-step task run one session per step (src/harbor/trial/trial.py,
+        _select_multi_step_reward): "final" is the last executed step's result, "mean" the per-key mean over the
+        executed steps that have one; steps that never ran do not count."""
+        return self._trial_out(list(self.step_results))
+
+    def _trial_out(self, results: list[dict | None]) -> dict[str, float]:
         rewards = aggregate_steps(results, self.spec.reward_strategy)
         out = dict(rewards) if rewards else dict(FAILED)
         out.setdefault("reward", 0.0)
-        out["metric/steps_completed"] = sum(r is not None for r in self.step_results) / n
+        if self.verifier_failed:
+            out["metric/verifier_failed"] = 1.0
+        if self.setup_failed:
+            out["metric/setup_failed"] = 1.0
+        out["metric/steps_completed"] = sum(r is not None for r in self.step_results) / len(self.spec.steps)
         return out
 
     def _verify_legacy(self, isolated: bool, final_message: str | None, capture: bytes | None) -> dict[str, float]:
@@ -1539,6 +1630,11 @@ class DockerRuntime:
         if not self.started:
             return
         self.started = False
+        for name in self.helpers:  # first: they live in this sandbox's network namespace
+            if _remove([name]):
+                with _live_lock:
+                    _live.discard(name)
+        self.helpers = []
         if self.project is not None:
             r = _compose(*self.project, "down", "-v", "--remove-orphans", "-t", "2", timeout=300, check=False)
             if r.returncode == 0:
@@ -1596,6 +1692,10 @@ TOOL_SCHEMAS = {
 }
 
 
+STEP_SESSIONS = ("fresh", "continue", "one_trajectory")
+MCP_MODES = ("auto", "tools", "prompt", "off")
+
+
 class HarborEnv:
     """palingenesis environment over Harbor task directories: a fresh container per episode, coding-agent tools,
     the task's tests as the reward. Rows carry "task_dir". Synchronous (the pipeline runs sync methods in worker threads),
@@ -1610,12 +1710,29 @@ class HarborEnv:
     policy, e.g. agent_network="no-network" trains Harbor tasks offline whatever they allow; shared_verifier="isolated"
     grades Harbor shared-verifier tasks in a fresh container (working directory and artifacts copied) instead of the
     agent's; allow_gpus gives containers the GPUs a task requests; default_cpus / default_memory_mb bound a task that
-    sets no limits (None: unbounded, as Harbor); enforce_agent_timeout ends the episode once [agent] timeout_sec of
-    wall-clock time has passed (off by default: in training that time includes waiting for the sampler).
+    sets no limits (None: unbounded, as Harbor); enforce_agent_timeout ends the episode (or the step's session) once
+    [agent] timeout_sec of wall-clock time has passed (off by default: in training that time includes waiting for the
+    sampler).
 
-    A multi-step task ([[steps]]) is one episode: submit ends a step, its tests run (min_reward may stop the task), the
-    next step's files and setup are applied in the same container and its instruction comes back as the submit
-    result, as in Harbor's resumed-session mode; the reward is the task's multi_step_reward_strategy over the steps."""
+    Multi-step tasks ([[steps]]), step_sessions: "fresh" (Harbor's default: every step is a new agent session in the
+    same container) and "continue" (Harbor's resume_trajectory: each step's session continues the previous one's
+    conversation) give one trajectory per step and are run by the harbor_steps scenario
+    (palingenesis.rl.scenarios.library.harbor_steps), which drives this environment through begin_session /
+    finish_step / next_step / trial_rewards. "one_trajectory" keeps every step in one conversation: submit ends a
+    step, its tests run (min_reward may stop the task), the next step's files and setup are applied and its
+    instruction comes back as the submit result; the reward is the task's multi_step_reward_strategy over the steps,
+    unreached steps counting 0. Used directly as an environment (one trajectory per episode), a multi-step task needs
+    "one_trajectory" (check_row and reset say so).
+
+    MCP servers ([[environment.mcp_servers]], palingenesis.rl.envs.harbor_mcp): mcp "auto" presents them as the
+    harness profile's Harbor integration does (function tools for HarborEnv's own dialect and native harnesses, a
+    listing in the instruction for terminus-2 / mini-swe-agent / swe-agent); "tools", "prompt" or "off" force one.
+    mcp_env: the agent environment header templates read first (Harbor's --ae); mcp_host_variables: host variables
+    they may read (names, or True for any; none by default: Harbor asks before a task reads host variables);
+    mcp_startup_timeout: seconds to connect every server at the start of an episode (a server that cannot be used
+    fails the episode start); mcp_call_timeout: the longest one call may take; mcp_images: image content reaches a
+    multimodal policy as images (else a placeholder). skills: list the skills of [environment] skills_dir in the
+    instruction, as Harbor's skill-capable harnesses do (the directory stays in the sandbox)."""
 
     episode_group = None  # the trainer sets the GRPO group id here before reset (harness profiles: one per group)
     tool_deadline = None  # time.monotonic() at which the trainer stops waiting for the tool call it is issuing
@@ -1639,9 +1756,23 @@ class HarborEnv:
         default_cpus: float | None = 1.0,
         default_memory_mb: int | None = 2048,
         enforce_agent_timeout: bool = False,
+        step_sessions: str = "fresh",
+        mcp: str = "auto",
+        mcp_env: dict[str, str] | None = None,
+        mcp_host_variables: list[str] | bool = (),
+        mcp_startup_timeout: float = 30.0,
+        mcp_call_timeout: float = 120.0,
+        mcp_images: bool = False,
+        skills: bool = True,
     ):
         if shared_verifier not in ("task", "isolated"):
             raise ValueError(f"shared_verifier must be 'task' or 'isolated', not {shared_verifier!r}")
+        if step_sessions not in STEP_SESSIONS:
+            raise ValueError(f"step_sessions must be one of {', '.join(STEP_SESSIONS)}, not {step_sessions!r}")
+        if mcp not in MCP_MODES:
+            raise ValueError(f"mcp must be one of {', '.join(MCP_MODES)}, not {mcp!r}")
+        if not mcp_startup_timeout > 0 or not mcp_call_timeout > 0:
+            raise ValueError("mcp_startup_timeout and mcp_call_timeout must be > 0")
         self.semantics = semantics
         self.options = RuntimeOptions(
             agent_network=parse_network_override(agent_network),
@@ -1652,6 +1783,15 @@ class HarborEnv:
             default_memory_mb=default_memory_mb,
         )
         self.enforce_agent_timeout = enforce_agent_timeout
+        self.step_sessions = step_sessions
+        self.step_driver = False  # True when a scenario runs the steps as sessions (harbor_steps sets it)
+        self.mcp_mode = mcp
+        self.mcp_env = {str(k): str(v) for k, v in (mcp_env or {}).items()}
+        self.mcp_host_variables = True if mcp_host_variables is True else tuple(mcp_host_variables or ())
+        self.mcp_startup_timeout = float(mcp_startup_timeout)
+        self.mcp_call_timeout = float(mcp_call_timeout)
+        self.mcp_images = mcp_images
+        self.skills = skills
         self._deadline: float | None = None
         self.tool_names = list(tools or TOOL_SCHEMAS)
         self.reward_key = reward_key
@@ -1659,9 +1799,12 @@ class HarborEnv:
         self.max_output = max_output
         self.rt: DockerRuntime | None = None
         self.done = False
+        self.bridge = None  # harbor_mcp.MCPBridge of the episode (MCP servers as tools)
+        self.extra = ""  # text added to every session's instruction (MCP listing, skills)
         # ---- harness profiles hook (palingenesis.rl.envs.harness); None: HarborEnv's own behaviour
         self.harness = None
         self.session = None
+        self.drawn = None
         self.episode_info: dict = {}
         self.profile_chat_kwargs = dict(profile_chat_kwargs or {})  # {profile name: chat_template_kwargs} overrides
         self.images = dict(images or {})  # {task docker_image: image to use}, e.g. -> its tmux variant
@@ -1669,24 +1812,65 @@ class HarborEnv:
             from palingenesis.rl.envs.harness import HarnessMix
 
             self.harness = HarnessMix(profile, profiles, profile_seed)
+            if step_sessions == "continue":
+                refused = sorted(p.name for p in self.harness.profiles.values() if not p.resume)
+                if refused:
+                    raise ValueError(
+                        f"step_sessions='continue' with profile(s) {', '.join(refused)}: Harbor cannot resume their "
+                        "harnesses' sessions between steps (it refuses resume_trajectory for them); use 'fresh'"
+                    )
 
-    def reset(self, task_dir: str, **row) -> list[dict] | None:
+    # ---------------------------------------------------------------- rows
+
+    def check_row(self, row: dict) -> list[str]:
+        """What keeps a row from running in this environment (the trainer checks its first rows before a run)."""
+        task_dir = row.get("task_dir")
+        if not task_dir:
+            return [f"no 'task_dir' (the Harbor task directory) in the row; columns: {sorted(row)}"]
+        try:
+            raw = load_toml(Path(task_dir))
+        except (TaskFormatError, OSError) as e:
+            return [f"{task_dir}: {e}"]
+        if raw.get("steps") and not self.step_driver and self.step_sessions != "one_trajectory":
+            return [self._sessions_message(Path(task_dir).name)]
+        return []
+
+    def _sessions_message(self, name: str) -> str:
+        return (
+            f"task {name} has [[steps]]: Harbor runs each step as a new agent session (step_sessions="
+            f"{self.step_sessions!r}), which one trajectory cannot hold. Train it with the harbor_steps scenario "
+            "(scenario: {type: harbor_steps, args: {env_args: {...}}}: one trajectory per step), or set "
+            "env.args.step_sessions: one_trajectory to run every step in one conversation"
+        )
+
+    # ---------------------------------------------------------------- episode
+
+    def reset(self, task_dir: str, **row) -> list[dict] | str | None:
         self.close()
         self.task = HarborTask.load(task_dir, self.semantics)
         self.task.options = self.options
+        if self.task.spec.steps and not self.step_driver and self.step_sessions != "one_trajectory":
+            raise TaskFormatError(self._sessions_message(self.task.name))
         drawn = self.harness.draw({**row, "task_dir": task_dir}, self.episode_group) if self.harness else None
+        self.drawn = drawn
         image = self.task.environment.get("docker_image")
         if image in self.images:  # another image for the same task (one with tmux for terminus-2)
             self.task.config.setdefault("environment", {})["docker_image"] = self.images[image]
             self.task.spec.environment.docker_image = self.images[image]
-        timeout = self.task.agent_timeout if self.task.harbor else None
-        self._deadline = time.monotonic() + timeout if self.enforce_agent_timeout and timeout else None
         cap = self.max_output if drawn is None or drawn.legacy else max(self.max_output, drawn.runtime_max_output)
         self.rt = DockerRuntime(self.task, self.workdir, cap)  # workdir None: the task's (or /workdir)
         self.done = False
         self.rt.start()
-        if drawn is None:
-            return None
+        self._start_clock()
+        try:
+            self._agent_integrations()
+        except BaseException:
+            self.close()
+            raise
+        user = next((m.get("content") for m in reversed(row.get("messages") or []) if m.get("role") == "user"), None)
+        instruction = user if isinstance(user, str) and user else self.task.instruction
+        if drawn is None:  # appended to the row's user turn after a blank line (the pipeline's join)
+            return self.extra.lstrip("\n") or None
         # ---- harness profiles hook: the profile's conversation (None for palingenesis-default: the row's own)
         from palingenesis.rl.envs.harness import Session
 
@@ -1697,13 +1881,162 @@ class HarborEnv:
         self.episode_info = {"harness_profile": drawn.id, **({"chat_template_kwargs": dict(kwargs)} if kwargs else {})}
         if drawn.image_results:  # where this harness puts a tool's images (multimodal policies)
             self.episode_info["image_results"] = drawn.image_results
-        user = next((m.get("content") for m in reversed(row.get("messages") or []) if m.get("role") == "user"), None)
-        return self.session.conversation(user if isinstance(user, str) and user else self.task.instruction)
+        conversation = self.session.conversation(instruction + self.extra)
+        return (self.extra.lstrip("\n") or None) if conversation is None else conversation
 
-    def tool_schemas(self) -> list[dict]:
+    def _start_clock(self) -> None:
+        if not (self.enforce_agent_timeout and self.task.harbor):
+            self._deadline = None
+            return
+        step = self.rt.step if self.rt is not None else None
+        timeout = step_timeout(self.task.spec, step, "agent") if self.task.spec.steps else self.task.agent_timeout
+        self._deadline = time.monotonic() + timeout if timeout else None
+
+    @property
+    def _mcp_presentation(self) -> str:
+        """How this episode presents the task's MCP servers: tools, prompt, prompt-shlex or none."""
+        if self.mcp_mode == "off":
+            return "none"
+        profile = self.drawn
+        native = profile is None or profile.legacy or profile.protocol.native
+        if self.mcp_mode == "tools":
+            if not native:
+                raise TaskFormatError(f"mcp='tools' needs function calling; profile {profile.id} uses a text protocol")
+            return "tools"
+        if self.mcp_mode == "prompt":
+            return "prompt"
+        return "tools" if profile is None or profile.legacy else profile.mcp
+
+    def _agent_integrations(self) -> None:
+        """MCP servers and skills, as the harness's Harbor integration presents them (connected after the sandbox
+        is up, before the agent's first turn)."""
+        from palingenesis.rl.envs import harbor_mcp
+
+        env = self.task.spec.environment
+        self.extra = ""
+        servers = list(env.mcp_servers) if self.task.harbor else []
+        presentation = self._mcp_presentation if servers else "none"
+        if presentation == "tools":
+            user = step_user(self.task.spec, self.rt.step, "agent")
+            launcher = harbor_mcp.DockerLauncher(self.rt, user, self.mcp_env, self.mcp_host_variables, _docker,
+                                                 self.mcp_startup_timeout)  # fmt: skip
+            naming = harbor_mcp.NAMING["claude-code" if self.drawn is None else self.drawn.mcp_naming]
+            self.bridge = harbor_mcp.MCPBridge(servers, launcher, naming, self.mcp_startup_timeout,
+                                               self.mcp_call_timeout, self.mcp_images)  # fmt: skip
+            try:
+                self.bridge.connect()
+            except harbor_mcp.MCPError as e:
+                raise RuntimeError(f"{self.task.name}: {e}") from None
+            clash = set(self.bridge.routes) & {s["function"]["name"] for s in self._own_schemas()}
+            if clash:
+                raise TaskFormatError(f"{self.task.name}: MCP tool names clash with the agent's tools: {sorted(clash)}")
+        elif presentation in ("prompt", "prompt-shlex"):
+            self.extra += harbor_mcp.prompt_listing(servers, quoted=presentation == "prompt-shlex")
+        elif servers and self.drawn is not None:
+            warn_once(f"Harbor task format: harness profile {self.drawn.name} does not expose MCP servers (as in Harbor)")
+        skills_on = self.skills and self.task.harbor and env.skills_dir
+        if skills_on and (self.drawn is None or self.drawn.legacy or self.drawn.skills == "prompt"):
+            entries = self.rt.discover_skills(env.skills_dir, step_user(self.task.spec, self.rt.step, "agent"))
+            block = skills_block(entries)
+            if block and self.drawn is not None and self.drawn.name == "terminus-2":
+                self.extra += block  # exactly terminus-2's
+            elif block:
+                self.extra += SKILLS_LEAD + block
+
+    # ---------------------------------------------------------------- sessions (harbor_steps)
+
+    @property
+    def step_count(self) -> int:
+        """The task's steps (0: a single-step task)."""
+        return len(self.task.spec.steps) if self.rt is not None and self.task.harbor else 0
+
+    def step_instruction(self) -> str:
+        """The current step's instruction (the task's for a single-step task)."""
+        if not self.step_count:
+            return self.task.instruction
+        return self.task.step_instruction(self.rt.step_index)
+
+    def begin_session(self, messages: list[dict], fresh: bool = True) -> list[dict]:
+        """Start the agent session of the current step (after next_step). fresh: a new session (Harbor's default) on
+        `messages` (the row's conversation): the harness's starting conversation for the step's instruction, or the
+        row's messages with their last user turn replaced by it; else (continue) `messages` is the previous session's
+        conversation and the instruction is appended as a new user turn. Stdio MCP servers restart (a new harness
+        process spawns them anew); the agent's time limit restarts."""
+        self.done = False
+        self._start_clock()
+        if self.bridge is not None:
+            try:
+                self.bridge.restart_stdio()
+            except Exception as e:  # noqa: BLE001
+                from palingenesis.rl.envs.harbor_mcp import MCPError
+
+                if not isinstance(e, MCPError):
+                    raise
+                raise RuntimeError(f"{self.task.name}: {e}") from None
+        instruction = self.step_instruction()
+        if not fresh:
+            if self.session is not None:
+                self.session.done, self.session.answer = False, None
+            return [*[dict(m) for m in messages], {"role": "user", "content": instruction}]
+        if self.drawn is not None and not self.drawn.legacy:
+            from palingenesis.rl.envs.harness import Session
+
+            self.session = Session(self.drawn, self.rt)
+            return self.session.conversation(instruction + self.extra)
+        if self.drawn is not None:
+            from palingenesis.rl.envs.harness import Session
+
+            self.session = Session(self.drawn, self.rt)
+        out = [dict(m) for m in messages]
+        last = next((i for i in range(len(out) - 1, -1, -1) if out[i].get("role") == "user"), None)
+        if last is None:
+            out.append({"role": "user", "content": instruction + self.extra})
+        else:
+            out[last] = {**out[last], "content": instruction + self.extra}
+        return out
+
+    def finish_step(self, messages: list[dict] | None = None) -> tuple[dict[str, float] | None, bool]:
+        """Verify the current step with the session's final message; (the step's rewards or None, whether the task
+        stops: the last step, a min_reward not met, or no verifier result). A single-step task: its verification,
+        and the task stops."""
+        final = self._final_message(messages)
+        if not self.step_count:
+            try:
+                rewards = self.rt.verify(final_message=final)
+            except Exception as e:  # noqa: BLE001 — a broken verifier scores nothing
+                logger.warning("verifier failed for %s: %s", self.task.name, e)
+                rewards = None
+            if rewards is not None and rewards.get("metric/verifier_failed"):
+                rewards = None
+            self.rt.step_results.append(rewards)
+            self.rt.verifier_failed = rewards is None
+            return rewards, True
+        return self.rt.finish_step(final)
+
+    def next_step(self) -> bool:
+        """Prepare the next step in the same container (its files, setup.sh, healthcheck); False when it failed."""
+        return self.rt.next_step() is not None
+
+    def trial_rewards(self) -> dict[str, float]:
+        """Harbor's trial reward over the steps run so far (DockerRuntime.trial_rewards; a single-step task: its
+        verification), with metric/verifier_failed and metric/setup_failed when the reward is not valid."""
+        if not self.step_count:
+            result = self.rt.step_results[-1] if self.rt.step_results else None
+            return dict(result) if result is not None else dict(FAILED)
+        return self.rt.trial_rewards()
+
+    # ---------------------------------------------------------------- tools
+
+    def _own_schemas(self) -> list[dict]:
         if self.session is not None and not self.session.profile.legacy:  # harness profiles hook
             return self.session.tool_schemas()
         return [TOOL_SCHEMAS[n] for n in self.tool_names]
+
+    def tool_schemas(self) -> list[dict]:
+        own = self._own_schemas()
+        if self.bridge is not None:
+            return own + self.bridge.schemas()
+        return own
 
     def text_actions(self, content: str) -> list[tuple[str, dict]] | None:
         """Harness profiles hook: a text protocol's actions, or a format error the harness answers (None: no action,
@@ -1745,14 +2078,30 @@ class HarborEnv:
         finally:
             _TOOL_CALL.deadline = None
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    def call_tool(self, name: str, arguments: dict[str, Any]):
         with self._tool_call():
             return self._call_tool(name, arguments)
 
-    def _call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    def _call_mcp(self, name: str, arguments: dict[str, Any]):
+        from palingenesis.rl.env import ToolFailed, ToolOutput
+        from palingenesis.rl.envs.harbor_mcp import MCPError
+
+        deadline = getattr(_TOOL_CALL, "deadline", None)
+        timeout = None if deadline is None else max(1.0, deadline - time.monotonic())
+        try:
+            text, pictures, failed = self.bridge.call(name, arguments, timeout)
+        except MCPError as e:
+            raise ToolFailed(str(e)) from None
+        if failed:
+            raise ToolFailed(text or "the tool reported an error")
+        return ToolOutput(text, pictures) if pictures else text
+
+    def _call_tool(self, name: str, arguments: dict[str, Any]):
         if self._deadline is not None and time.monotonic() > self._deadline:
             self.done = True
-            return f"Error: the task's time limit ({self.task.agent_timeout:g} s) has passed; the episode is over."
+            return "Error: the task's time limit has passed; the episode is over."
+        if self.bridge is not None and name in self.bridge.routes:
+            return self._call_mcp(name, arguments)
         if self.session is not None and not self.session.profile.legacy:  # harness profiles hook
             out = self.session.call_tool(name, arguments)
             self.done = self.session.done
@@ -1802,8 +2151,16 @@ class HarborEnv:
         return f"Error: unknown tool {name!r}"
 
     def _more_steps(self) -> bool:
+        """One-conversation mode only: submit advances to the next step (sessions are the scenario's)."""
         rt = self.rt
-        return rt is not None and self.task.harbor and bool(self.task.spec.steps) and not rt.step_verified
+        return (
+            rt is not None
+            and self.step_sessions == "one_trajectory"
+            and not self.step_driver
+            and self.task.harbor
+            and bool(self.task.spec.steps)
+            and not rt.step_verified
+        )
 
     def _advance(self) -> str | None:
         """A multi-step task's submit: the current step is verified; the next one's instruction (None: the task
@@ -1816,7 +2173,17 @@ class HarborEnv:
         instruction = rt.next_step()
         if instruction is None:
             return None
+        if self.bridge is not None:
+            self.bridge.restart_stdio()
         return f"Step {rt.step_index} of {n} is complete. Step {rt.step_index + 1} of {n}:\n\n{instruction}"
+
+    # ---------------------------------------------------------------- reward
+
+    def _final_message(self, messages: list[dict] | None) -> str | None:
+        final = next((m.get("content") or "" for m in reversed(messages or []) if m.get("role") == "assistant"), None)
+        if self.session is not None:  # harness profiles hook: the profile's answer rule
+            final = self.session.final_message(messages)
+        return final
 
     def get_reward(self, messages: list[dict] | None = None):
         """The verifier's reward; with the conversation (the RL pipeline passes it), the last assistant reply is given
@@ -1824,14 +2191,17 @@ class HarborEnv:
         rt = self.rt
         if rt is None:
             return None
-        final = next((m.get("content") or "" for m in reversed(messages or []) if m.get("role") == "assistant"), None)
-        if self.session is not None:  # harness profiles hook: the profile's answer rule
-            final = self.session.final_message(messages)
+        final = self._final_message(messages)
         try:
             comps = rt.verify(final_message=final)
         except Exception as e:  # noqa: BLE001 — a broken verifier scores 0 and is flagged
             logger.warning("verifier failed for %s: %s", self.task.name, e)
             comps = {"reward": 0.0, "metric/verifier_failed": 1.0}
+        return self.reward_components(comps)
+
+    def reward_components(self, comps: dict[str, float]) -> dict[str, float]:
+        """A verifier result as the environment reward: the reward_key component as "reward", the others as
+        metrics, and the harness profile's share and reward."""
         main = comps.get(self.reward_key, next(iter(comps.values()), 0.0))
         out = {
             "reward": float(main),
@@ -1845,6 +2215,12 @@ class HarborEnv:
 
     def close(self) -> None:
         self.session = None
+        if self.bridge is not None:
+            bridge, self.bridge = self.bridge, None
+            try:
+                bridge.close()
+            except Exception:  # noqa: BLE001 — the containers go with the runtime anyway
+                logger.debug("closing the MCP bridge failed", exc_info=True)
         if self.rt is not None:
             rt, self.rt = self.rt, None
             rt.stop()
@@ -1856,7 +2232,8 @@ class HarborEnv:
 
 
 def _oracle_harbor(rt: DockerRuntime, task: HarborTask, out: dict) -> dict[str, float]:
-    """Harbor's oracle agent through every step: solve.sh, the step's tests, min_reward, the next step."""
+    """Harbor's oracle agent through every step: solve.sh, the step's tests, min_reward, the next step; the trial
+    reward."""
     if not task.spec.steps:
         r = rt.run_oracle(None)
         out["oracle_exit"] = r.exit_code
@@ -1869,7 +2246,17 @@ def _oracle_harbor(rt: DockerRuntime, task: HarborTask, out: dict) -> dict[str, 
         if stop or rt.next_step() is None:
             break
     out["oracle_exit"] = max(exits, key=abs)
-    return rt.verify()
+    return rt.trial_rewards()
+
+
+def _nop_steps(rt: DockerRuntime, final_message: str | None) -> dict[str, float]:
+    """Harbor's nop agent on a multi-step task: every step's session does nothing and is verified, until min_reward
+    stops the task; the trial reward."""
+    while True:
+        _, stop = rt.finish_step(final_message)
+        if stop or rt.next_step() is None:
+            break
+    return rt.trial_rewards()
 
 
 def _has_oracle(task: HarborTask) -> bool:
@@ -1937,6 +2324,9 @@ def check_task(
                 rt.put_dir(sol, "/solution")
                 r = rt.exec("bash /solution/solve.sh", timeout=task.agent_timeout)
                 out["oracle_exit"] = r.exit_code
+            if mode != "oracle" and task.harbor and task.spec.steps:
+                out[mode] = _nop_steps(rt, final).get("reward", 0.0)
+                continue
             out[mode] = rt.verify(final_message=final).get("reward", 0.0)
         except Exception as e:  # noqa: BLE001
             out[mode] = None
@@ -2016,6 +2406,15 @@ def describe_task(task_dir: str | Path, semantics: str = "auto", options: Runtim
     }
     if task.fetched:
         out["fetched"] = {k: v for k, v in task.fetched.items() if k != "row"}
+    if spec.environment.mcp_servers:
+        out["mcp_servers"] = [
+            {"name": s.name, "transport": s.transport,
+             **({"command": shlex.join([s.command, *s.args])} if s.transport == "stdio" else {"url": s.url}),
+             **({"headers": sorted(k for k, _ in s.headers)} if s.headers else {})}
+            for s in spec.environment.mcp_servers
+        ]  # fmt: skip
+    if spec.environment.skills_dir:
+        out["skills_dir"] = spec.environment.skills_dir
     phases = []
     for step in spec.steps or [None]:
         plan = network_plan(spec, step, o.agent_network, o.verifier_network)

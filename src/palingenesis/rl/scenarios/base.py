@@ -49,6 +49,9 @@ class Scenario:
     # role's positive weights; a zero-sum game sets its own, since its oracles cannot both win)
     oracle_floor: dict[str, float] = {}
     uses_rewards = False  # True: sessions are scored by the run's `rewards:` functions (patterns), given by `bind`
+    # True: the task's outcome is the episode's (episode_outcome), not each session's of the outcome role: the
+    # sampler's retire / retry signal and outcome/pass@k count episodes (harbor_steps: one session per step)
+    episodic_outcome = False
     fields: dict[str, str] = {}  # the row fields it reads: {name: what it holds}
     check_rows = 200  # the rows `pgs scenario check` samples by default
 
@@ -83,6 +86,10 @@ class Scenario:
     def advice(self, rows: list[dict]) -> list[str]:
         """Warnings about rows that are valid but make the task degenerate (`pgs scenario check` prints them)."""
         return []
+
+    def episode_outcome(self, episode: Episode) -> float | None:
+        """The episode's outcome when episodic_outcome is set (None: it cannot be judged)."""
+        return None
 
     def reward(self, role: str, components: dict[str, float | None]) -> float | None:
         """A session's reward from its components: the weighted sum of those that apply (not None, not
@@ -148,10 +155,11 @@ BUILTIN = {
     "handoff": "palingenesis.rl.scenarios.library.handoff:Handoff",
     "lead_workers": "palingenesis.rl.scenarios.library.lead_workers:LeadWorkers",
     "plan_execute": "palingenesis.rl.scenarios.library.plan_execute:PlanExecute",
+    "harbor_steps": "palingenesis.rl.scenarios.library.harbor_steps:HarborSteps",
 }
 # the built-ins that have a generator of their own, and those that run on a dataset you bring (patterns)
 GENERATED = ("take_away", "ledger_sum", "checked_answer")
-PATTERNS = ("solve_check", "handoff", "lead_workers", "plan_execute")
+PATTERNS = ("solve_check", "handoff", "lead_workers", "plan_execute", "harbor_steps")
 
 
 def scenario_class(spec: str) -> type[Scenario]:

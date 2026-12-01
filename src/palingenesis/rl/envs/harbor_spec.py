@@ -3,7 +3,7 @@
 The Harbor task format (harborframework.com, "Tasks" and "task.toml" reference) is read here into plain dataclasses,
 with every field either implemented by the local Docker runtime (palingenesis.rl.envs.harbor), mapped from a deprecated
 spelling, or reported: a field the runtime cannot honour raises TaskFormatError (it would change what the task
-measures) or is listed in TaskSpec.warnings (it only concerns an external agent, e.g. MCP servers or skills).
+measures) or is listed in TaskSpec.warnings (a field this runtime ignores, e.g. gpu_types).
 
 Two readings of a task.toml exist, and TaskSpec.semantics says which one applies:
 
@@ -17,7 +17,8 @@ Two readings of a task.toml exist, and TaskSpec.semantics says which one applies
 
 Resolution follows the reference implementation (harbor, src/harbor/models/task/config.py, verifier_mode.py and
 src/harbor/trial/network_policy.py): the verifier mode table, the image precedence of a separate verifier, the network
-baseline of each sandbox and the per-phase overrides.
+baseline of each sandbox and the per-phase overrides. [[environment.mcp_servers]] follow MCPServerConfig (same file)
+and the header templating of src/harbor/utils/env.py and src/harbor/agents/mcp_headers.py.
 """
 
 from __future__ import annotations
@@ -211,6 +212,111 @@ class Healthcheck:
     start_period_sec: float = 0.0
     start_interval_sec: float = 5.0
     retries: int = 3
+
+
+MCP_TRANSPORTS = ("stdio", "sse", "streamable-http")
+_HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_EMBEDDED = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_SENSITIVE_KEY = re.compile(r"(KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
+_NO_DEFAULT = r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}"
+_TEMPLATED_CREDENTIAL = re.compile(rf"\s*(?:[A-Za-z]+\s+)?{_NO_DEFAULT}(?:[\s:-]*{_NO_DEFAULT})*\s*")
+
+
+@dataclass(frozen=True)
+class MCPServer:
+    """An [[environment.mcp_servers]] entry (Harbor: src/harbor/models/task/config.py, MCPServerConfig). headers keep
+    their ${VAR} templates; resolve_header fills them in when an episode connects."""
+
+    name: str
+    transport: str = "sse"
+    url: str | None = None
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    headers: tuple[tuple[str, str], ...] = ()
+
+
+def sensitive_header(name: str) -> bool:
+    """Harbor's credential headers (src/harbor/utils/env.py): a sensitive word in the name, or a cookie header."""
+    return bool(_SENSITIVE_KEY.search(name)) or name.lower() in ("cookie", "set-cookie")
+
+
+def resolve_header(value: str, get_env) -> str:
+    """Expand ${VAR} and ${VAR:-default} inside a header value (Harbor's resolve_embedded_env_vars): get_env(name)
+    returns the value or None; a missing variable without a default raises TaskFormatError. No shell is involved."""
+    if "${" in _EMBEDDED.sub(" ", value):
+        raise TaskFormatError("invalid environment variable template")
+
+    def substitute(m: re.Match) -> str:
+        name, default = m.groups()
+        if default is not None and "${" in default:
+            raise TaskFormatError("invalid environment variable template")
+        found = get_env(name)
+        if found is not None:
+            return found
+        if default is not None:
+            return default
+        raise TaskFormatError(f"environment variable {name!r} is not set")
+
+    out = _EMBEDDED.sub(substitute, value)
+    if "\r" in out or "\n" in out:
+        raise TaskFormatError("a header value must not contain newlines")
+    return out
+
+
+def header_variables(value: str) -> list[str]:
+    return [m.group(1) for m in _EMBEDDED.finditer(value)]
+
+
+def _mcp_server(raw: Any, where: str) -> MCPServer:
+    """Harbor's MCPServerConfig validation: transport (legacy "http" is streamable-http), url or command, header names,
+    no newlines, templates well formed, credentials only as ${VAR} without a literal default."""
+    server = _table(raw, where)
+    name = server.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise TaskFormatError(f"{where} entries need a name")
+    where = f"{where} {name!r}"
+    transport = server.get("transport", "sse")
+    transport = "streamable-http" if transport == "http" else transport
+    if transport not in MCP_TRANSPORTS:
+        raise TaskFormatError(f"{where}: unknown transport {transport!r} (stdio, sse or streamable-http)")
+    headers = server.get("headers") or {}
+    if not isinstance(headers, dict):
+        raise TaskFormatError(f"{where}: headers must be a table of strings")
+    for key, value in headers.items():
+        if not isinstance(value, str):
+            raise TaskFormatError(f"{where}: header {key!r} must be a string")
+        if not _HEADER_NAME.fullmatch(str(key)):
+            raise TaskFormatError(f"{where}: invalid HTTP header name {key!r}")
+        if "\r" in value or "\n" in value:
+            raise TaskFormatError(f"{where}: header {key!r} must not contain newlines")
+        resolve_header(value, lambda _: "")  # well-formed templates
+        defaults = [(m.group(1), m.group(2)) for m in _EMBEDDED.finditer(value)]
+        literal = any(d and (sensitive_header(key) or _SENSITIVE_KEY.search(v)) for v, d in defaults) or (
+            sensitive_header(key) and bool(value.strip()) and not _TEMPLATED_CREDENTIAL.fullmatch(value)
+        )
+        if literal:
+            raise TaskFormatError(
+                f"{where}: header {key!r} must reference credentials as ${{VAR}} without a default, such as "
+                "'Bearer ${TOKEN}'"
+            )
+    args = server.get("args") or []
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise TaskFormatError(f"{where}: args must be a list of strings")
+    if transport == "stdio":
+        if not server.get("command"):
+            raise TaskFormatError(f"{where}: transport 'stdio' needs a command")
+        if headers:
+            raise TaskFormatError(f"{where}: headers are only supported for HTTP transports")
+    elif not server.get("url"):
+        raise TaskFormatError(f"{where}: transport {transport!r} needs a url")
+    return MCPServer(
+        name=name,
+        transport=transport,
+        url=server.get("url") or None,
+        command=server.get("command") or None,
+        args=tuple(args),
+        headers=tuple((str(k), str(v)) for k, v in headers.items()),
+    )
 
 
 @dataclass
@@ -439,20 +545,16 @@ def parse_environment(raw: dict, where: str, harbor: bool, notes: list[str]) -> 
     tpu = raw.get("tpu")
     if tpu is not None:
         raise TaskFormatError(f"{where}.tpu: TPU slices are not available to local Docker containers")
-    servers = raw.get("mcp_servers") or []
-    if not isinstance(servers, list):
+    raw_servers = raw.get("mcp_servers") or []
+    if not isinstance(raw_servers, list):
         raise TaskFormatError(f"{where}.mcp_servers must be an array of tables")
-    for server in servers:
-        server = _table(server, f"{where}.mcp_servers")
-        transport = {"http": "streamable-http"}.get(server.get("transport", "sse"), server.get("transport", "sse"))
-        if not server.get("name"):
-            raise TaskFormatError(f"{where}.mcp_servers entries need a name")
-        if transport not in ("stdio", "sse", "streamable-http"):
-            raise TaskFormatError(f"{where}.mcp_servers {server['name']!r}: unknown transport {transport!r}")
-        if transport == "stdio" and not server.get("command"):
-            raise TaskFormatError(f"{where}.mcp_servers {server['name']!r}: transport 'stdio' needs a command")
-        if transport != "stdio" and not server.get("url"):
-            raise TaskFormatError(f"{where}.mcp_servers {server['name']!r}: transport {transport!r} needs a url")
+    servers = [_mcp_server(s, f"{where}.mcp_servers") for s in raw_servers]
+    names = [s.name for s in servers]
+    if len(set(names)) != len(names):
+        raise TaskFormatError(f"{where}.mcp_servers: names must be unique ({', '.join(names)})")
+    skills_dir = raw.get("skills_dir")
+    if skills_dir is not None and (not isinstance(skills_dir, str) or not skills_dir.startswith("/")):
+        raise TaskFormatError(f"{where}.skills_dir must be an absolute path in the sandbox, not {skills_dir!r}")
     gpus = raw.get("gpus")
     if gpus is not None and (isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 0):
         raise TaskFormatError(f"{where}.gpus must be a non-negative integer")
@@ -473,8 +575,8 @@ def parse_environment(raw: dict, where: str, harbor: bool, notes: list[str]) -> 
         workdir=workdir,
         network=_network_fields(raw, where, True, PUBLIC if harbor else NO_NETWORK),
         pids_limit=None if raw.get("pids_limit") is None else int(raw["pids_limit"]),
-        mcp_servers=list(servers),
-        skills_dir=raw.get("skills_dir"),
+        mcp_servers=servers,
+        skills_dir=skills_dir,
         declared=frozenset(raw),
     )
 
@@ -668,14 +770,10 @@ def _check_supported(spec: TaskSpec) -> None:
     for where, env in envs:
         if env.os != "linux":
             raise TaskFormatError(f"{where}.os = {env.os!r}: only Linux containers are supported by this runtime")
-        if env.mcp_servers:
+        if where != "environment" and (env.mcp_servers or env.skills_dir):
             spec.warnings.append(
-                f"{where}.mcp_servers is not registered with the policy: HarborEnv's tools do not include MCP clients "
-                "(compose services still run and stay reachable from the shell)"
-            )
-        if env.skills_dir:
-            spec.warnings.append(
-                f"{where}.skills_dir is not passed to the policy (it stays readable at {env.skills_dir} in the image)"
+                f"{where}: mcp_servers and skills_dir of a verifier's environment are ignored (they are the agent's: "
+                "[environment] declares them)"
             )
         if env.gpu_types:
             spec.warnings.append(f"{where}.gpu_types cannot be enforced by local Docker (any GPU is used)")
