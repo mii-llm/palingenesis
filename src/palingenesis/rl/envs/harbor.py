@@ -1,29 +1,36 @@
-"""Harbor task environments: one directory per task, run in a local Docker container, rewarded by the task's tests.
+"""Harbor task environments: one directory per task, run in local Docker containers, rewarded by the task's tests.
 
-A task directory follows the Harbor layout (harborframework.com; the format used by e.g. SmolDataEnvs):
+A task directory follows the Harbor task format (harborframework.com, "Tasks"; read by harbor_spec):
 
-    task.toml            [task] name/description, [environment] resources / network / env / healthcheck / workdir
-                         (default /workdir), [verifier] timeout + env + allow_internet (default: the environment's;
-                         e.g. an LLM judge while the agent stays offline), [agent] timeout, [metadata] anything
-    instruction.md       what the agent is asked to do (the prompt)
-    environment/         Docker build context (Dockerfile + files), or [environment] docker_image to reuse a prebuilt
-                         image; environment/workdir/ (optional) is copied into the working directory at start and
-                         environment/setup.sh (optional) runs once after it (a database, a git repository), so many
-                         small tasks can share one image
-    tests/test.sh        the verifier: runs after the episode, writes /logs/verifier/reward.txt (a number) or
-                         reward.json ({"name": value, ...}); anything else in tests/ is copied to /tests; the agent's
-                         final message (when the trainer passes the conversation) is at /logs/agent/final_message.md;
-                         [verifier] capture (optional) is a command run in the agent's container right before the
-                         tests (as root, cwd /), whose stdout reaches them as /logs/agent/capture.json: live state the
-                         copied working directory cannot carry (processes, listening ports, owners, git internals)
-    solution/solve.sh    optional oracle solution (used by check_task: the oracle must pass, doing nothing must not)
+    task.toml            [task] name, [environment] image / resources / network / env / healthcheck / workdir,
+                         [agent] timeout / user / network, [verifier] timeout / env / user / network / environment_mode
+                         / [verifier.environment] / [[verifier.collect]], [solution] env, artifacts, [[steps]]
+    instruction.md       what the agent is asked to do (the prompt; leading canary comments are removed)
+    environment/         Docker build context (Dockerfile, or docker-compose.yaml with sidecar services), or files
+                         uploaded into the working directory of a prebuilt [environment] docker_image
+    tests/test.sh        the verifier: writes /logs/verifier/reward.txt (a number) or reward.json ({"name": value});
+                         tests/Dockerfile (or docker-compose.yaml) builds a dedicated verifier image with the tests inside
+    solution/solve.sh    optional oracle solution (check_task: the oracle must pass, doing nothing must not)
+    steps/<name>/        multi-step tasks: instruction.md, tests/, solution/, workdir/ (+ setup.sh) per step
 
-palingenesis runs tasks itself (no Harbor dependency): images are built once per build-context hash and cached,
-each episode gets a fresh container with the task's CPU / memory limits and no network unless the task allows it,
-the healthcheck runs before the agent, and the tests run after it in a clean container from the same image holding
-only a copy of the working directory: nothing the agent leaves running or patched outside it (a background process
-forging the reward, an edited package) reaches the verifier. The agent is the policy being trained, through
-the ordinary environment protocol:
+palingenesis runs tasks itself (no Harbor dependency), with Harbor's semantics for tasks written for Harbor and the
+library's historical semantics for its own earlier format (harbor_spec.TaskSpec.semantics):
+
+- Harbor tasks (a schema_version, or any field only Harbor defines): network per Harbor (baseline "public" unless
+  [environment] network_mode says otherwise, [agent] / [verifier] phase overrides, allowlists enforced by an
+  egress-control sidecar, harbor_egress), the agent and the verifier as their configured users, the verifier in the
+  agent's container ("shared", the default) or in a separate container whose image follows Harbor's precedence, with
+  the declared artifacts copied in (sanitised: setuid bits cleared, special files and escaping links dropped), ${VAR}
+  templates resolved from the host, healthchecks with Docker's semantics, [[steps]] in one continuing episode.
+- palingenesis tasks (no schema version, only shared fields): no network unless allow_internet, the working directory
+  /workdir (or [environment] workdir), environment/workdir/ copied into it and environment/setup.sh run once, the
+  tests in a clean container from the same image holding only a copy of the working directory.
+
+Both read [verifier] capture (a command run as root in the agent's container right before the tests, whose stdout
+reaches them as /logs/agent/capture.json) and give the tests the agent's final message as /logs/agent/final_message.md
+when the trainer passes the conversation. Images are built once per build-context hash and cached; each episode gets
+fresh containers with the task's CPU / memory limits. The agent is the policy being trained, through the ordinary
+environment protocol:
 
     env:
       type: palingenesis.rl.envs.harbor:HarborEnv
@@ -34,24 +41,14 @@ the ordinary environment protocol:
 
 Tools (native function calling; text protocols work through palingenesis.rl.env text_actions): bash(command,
 timeout), read_file(path), write_file(path, content), str_replace(path, old, new) (exact text, must occur once),
-submit() (ends the episode); files the tools write belong to the image's default user, so an unprivileged image user
-can still change them from the shell. The reward is the verifier's number, or its components (a reward.json dict: every key is
-logged as env/<key>, "reward" or the first key is the reward unless the caller maps them).
-
-Only tasks that use upstream Harbor features alone (instruction.md, environment/ Dockerfile or docker_image, tests/,
-solution/, an "org/name" [task] name) also run unchanged under the Harbor CLI (checked against harbor 0.24.0) with
-external harnesses (claude-code, codex, opencode, mini-swe-agent) against an OpenAI-compatible endpoint serving the
-policy, for evaluation or SFT data (not token-exact RL trajectories); that path needs the harbor package and is not
-wrapped here. environment/workdir/, environment/setup.sh, [verifier] capture and /logs/agent/final_message.md are
-palingenesis extensions: the Harbor CLI does not stage workdir/ or run setup.sh (both land as plain files), ignores
-capture (its tests run in the agent's container) and never writes the final message, so tests that grade the reply
-score 0 there. Such tasks need converting for the CLI: Harbor's single-step [[steps]] layout (steps/main/
-instruction.md, workdir/ with workdir/setup.sh, solution/, tests/) stages the files and runs the setup, and a
-reply-graded task must have the agent write its answer to a file the tests read. This module does not read the
-[[steps]] layout.
+submit() (ends the episode, or the current step of a multi-step task); files the tools write belong to the agent's
+user. The reward is the verifier's number, or its components (a reward.json dict: every key is logged as env/<key>,
+"reward" or the first key is the reward unless the caller maps them).
 
     pgs harbor check <tasks_dir> [--workers 8]      oracle / nop check of every task (exit 1 if any is invalid)
     pgs harbor rows <tasks_dir> <out.jsonl>          training rows for the env above
+    pgs harbor inspect <task_dir>                    how a task is read: semantics, network per phase, users, images
+    pgs harbor fetch <dataset> --out DIR             task directories from a Hub inventory (harbor_fetch)
 """
 
 from __future__ import annotations
@@ -62,24 +59,78 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import shlex
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
-import tomllib
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from palingenesis.rl.envs.harbor_spec import (
+    ALLOWLIST,
+    ARTIFACTS_DIR,
+    NO_NETWORK,
+    PUBLIC,
+    SEPARATE,
+    SHARED,
+    Artifact,
+    EnvConfig,
+    NetworkPlan,
+    NetworkPolicy,
+    StepSpec,
+    TaskFormatError,
+    TaskSpec,
+    aggregate_steps,
+    ignored_files,
+    load_toml,
+    min_reward_failure,
+    network_plan,
+    parse_network_override,
+    parse_task,
+    resolve_env,
+    step_timeout,
+    step_user,
+    strip_canary,
+    verifier_definition,
+    verifier_mode,
+    warn_once,
+)
+
 logger = logging.getLogger(__name__)
 
 IMAGE_PREFIX = "pgs-harbor"
+FETCH_RECORD = ".pgs-fetch.json"  # written by `pgs harbor fetch`: the inventory row's image override and provenance
 
 
 # ------------------------------------------------------------------ task
+
+
+@dataclass
+class RuntimeOptions:
+    """How HarborEnv / check_task run tasks (not part of the task format).
+
+    agent_network / verifier_network: replace the task's agent / verifier phase policy (NetworkPolicy, or None for the
+    task's own). shared_verifier: "task" (Harbor's shared verifier grades in the agent's container) or "isolated"
+    (grade a shared-mode task in a fresh container holding a copy of the working directory and the artifacts, so a
+    process the agent left running cannot reach the verifier). allow_gpus: give containers the GPUs a task requests
+    (refused by default: a training host's GPUs are not the task's). default_cpus / default_memory_mb: limits for a task
+    that sets none (None: no limit, Harbor's behaviour). timeout_cap: the longest an oracle or a verifier may run
+    when the task sets no timeout (seconds)."""
+
+    agent_network: NetworkPolicy | None = None
+    verifier_network: NetworkPolicy | None = None
+    shared_verifier: str = "task"
+    allow_gpus: bool = False
+    default_cpus: float | None = 1.0
+    default_memory_mb: int | None = 2048
+    timeout_cap: float = 3600.0
 
 
 @dataclass
@@ -88,20 +139,34 @@ class HarborTask:
     name: str
     instruction: str
     config: dict = field(default_factory=dict)
+    spec: TaskSpec | None = None
+    options: RuntimeOptions = field(default_factory=RuntimeOptions)
+    fetched: dict = field(default_factory=dict)
 
     @classmethod
-    def load(cls, root: str | Path) -> "HarborTask":
+    def load(cls, root: str | Path, semantics: str = "auto") -> "HarborTask":
+        """Read a task directory. semantics: "auto" (harbor_spec.detect_semantics), "harbor" or "palingenesis". A
+        FETCH_RECORD's docker_image replaces [environment] docker_image (an inventory's runnable image)."""
         root = Path(root)
-        config = (
-            tomllib.loads((root / "task.toml").read_text(encoding="utf-8")) if (root / "task.toml").exists() else {}
-        )
-        instruction = (
-            (root / "instruction.md").read_text(encoding="utf-8")
-            if (root / "instruction.md").exists()
-            else config.get("task", {}).get("description", "")
-        )
+        config = load_toml(root)
+        fetched = {}
+        record = root / FETCH_RECORD
+        if record.is_file():
+            fetched = json.loads(record.read_text(encoding="utf-8"))
+            if fetched.get("docker_image"):
+                config.setdefault("environment", {})["docker_image"] = fetched["docker_image"]
+        spec = parse_task(config, root, semantics)
+        for note in spec.warnings:
+            warn_once(f"Harbor task format: {note}")
+        if spec.steps:
+            instruction = strip_canary((root / "steps" / spec.steps[0].name / "instruction.md").read_text("utf-8"))
+        elif (root / "instruction.md").exists():
+            instruction = (root / "instruction.md").read_text(encoding="utf-8")
+            instruction = strip_canary(instruction) if spec.harbor else instruction
+        else:
+            instruction = config.get("task", {}).get("description", "")
         name = config.get("task", {}).get("name") or root.name
-        return cls(root, name, instruction.strip(), config)
+        return cls(root, name, instruction.strip(), config, spec, RuntimeOptions(), fetched)
 
     # sections with defaults
     @property
@@ -113,33 +178,49 @@ class HarborTask:
         return self.config.get("verifier", {})
 
     @property
+    def harbor(self) -> bool:
+        return self.spec is not None and self.spec.harbor
+
+    @property
     def workdir(self) -> str | None:
-        """[environment] workdir: the task's working directory, when it is not /workdir."""
+        """[environment] workdir: the task's working directory, when it is not the default (/workdir for
+        palingenesis tasks, the image's WORKDIR for Harbor tasks)."""
         return self.environment.get("workdir")
 
     @property
-    def agent_timeout(self) -> float:
-        return float(self.config.get("agent", {}).get("timeout_sec", 900))
+    def agent_timeout(self) -> float | None:
+        """[agent] timeout_sec: None means no limit for a Harbor task, 900 s for a palingenesis task."""
+        value = self.config.get("agent", {}).get("timeout_sec")
+        if value is None:
+            return None if self.harbor else 900.0
+        return float(value)
+
+    def step_instruction(self, index: int) -> str:
+        step = self.spec.steps[index]
+        return strip_canary((self.root / "steps" / step.name / "instruction.md").read_text("utf-8")).strip()
 
     @property
     def build_context(self) -> Path:
         return self.root / "environment"
 
-    def context_hash(self) -> str:
-        """Hash of the build context (file paths + bytes): tasks sharing an environment share an image."""
-        h = hashlib.sha256()
-        ctx = self.build_context
-        if not ctx.exists():
-            return "noctx"
-        for p in sorted(ctx.rglob("*")):
-            if p.is_file():
-                h.update(str(p.relative_to(ctx)).encode())
-                h.update(p.read_bytes())
-        return h.hexdigest()[:16]
+    def context_hash(self, directory: Path | None = None) -> str:
+        """Hash of a build context (file paths + bytes): tasks sharing an environment share an image."""
+        return _dir_hash(directory or self.build_context)
 
     def image(self) -> str:
         explicit = self.environment.get("docker_image")
         return explicit or f"{IMAGE_PREFIX}:{self.context_hash()}"
+
+
+def _dir_hash(ctx: Path) -> str:
+    h = hashlib.sha256()
+    if not ctx.exists():
+        return "noctx"
+    for p in sorted(ctx.rglob("*")):
+        if p.is_file():
+            h.update(str(p.relative_to(ctx)).encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
 
 
 SYSTEM = (
@@ -148,17 +229,51 @@ SYSTEM = (
 )
 
 
-def harbor_rows(tasks_dir: str | Path, system: str | None = SYSTEM) -> list[dict]:
-    """Training rows for a directory of task directories: {"task_dir", "messages": [system, instruction as the user
-    turn]}; system=None leaves the system prompt out."""
-    rows = []
-    for d in sorted(Path(tasks_dir).iterdir()):
-        if (d / "instruction.md").exists() or (d / "task.toml").exists():
-            t = HarborTask.load(d)
-            head = [{"role": "system", "content": system}] if system else []
-            rows.append({"task_dir": str(d), "messages": head + [{"role": "user", "content": t.instruction}]})
-    return rows
+def system_prompt(task: HarborTask, agent_network: NetworkPolicy | None = None) -> str:
+    """The default system prompt of a task's rows: SYSTEM for palingenesis tasks; for a Harbor task, what holds for
+    it (its declared working directory, its agent-phase network)."""
+    if not task.harbor:
+        return SYSTEM
+    facts = []
+    if task.workdir:
+        facts.append(f"the working directory is {task.workdir}")
+    policy = network_plan(task.spec, task.spec.steps[0] if task.spec.steps else None, agent_network).agent_phase
+    if policy.mode == NO_NETWORK:
+        facts.append("there is no internet")
+    elif policy.mode == ALLOWLIST:
+        facts.append("network access is limited to " + (", ".join(policy.hosts) or "nothing"))
+    end = "call submit and tell the user briefly what you did."
+    if task.spec.steps:
+        end = "call submit; the task may continue with another step."
+    return (
+        "You work in a Linux container through tools" + "".join(f"; {f}" for f in facts) + ". "
+        f"Inspect before you change things, check your result, then {end}"
+    )
 
+
+def task_dirs(tasks_dir: str | Path) -> list[Path]:
+    """One task directory, or the task directories directly under a folder."""
+    root = Path(tasks_dir)
+    if (root / "task.toml").exists() or (root / "instruction.md").exists():
+        return [root]
+    return sorted(d for d in root.iterdir() if (d / "instruction.md").exists() or (d / "task.toml").exists())
+
+
+def harbor_rows(
+    tasks_dir: str | Path, system: str | None = SYSTEM, semantics: str = "auto", agent_network: str | None = None
+) -> list[dict]:
+    """Training rows for a directory of task directories: {"task_dir", "messages": [system, instruction as the user
+    turn]}; system=None leaves the system prompt out. The default SYSTEM is replaced per task by system_prompt (it
+    states only what holds for the task); another string is used as it is. A multi-step task's user turn is its first
+    step's instruction (the next ones arrive when the agent submits a step)."""
+    rows = []
+    override = parse_network_override(agent_network)
+    for d in task_dirs(tasks_dir):
+        t = HarborTask.load(d, semantics)
+        text = system_prompt(t, override) if system == SYSTEM else system
+        head = [{"role": "system", "content": text}] if text else []
+        rows.append({"task_dir": str(d), "messages": head + [{"role": "user", "content": t.instruction}]})
+    return rows
 
 # ------------------------------------------------------------------ docker
 
@@ -341,8 +456,13 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _owner_label() -> str:
+    return f"{_HOST}:{os.getpid()}"
+
+
 def sweep_orphans() -> int:
-    """Remove episode containers whose owning process on this host has exited; returns how many."""
+    """Remove episode containers (and the Compose networks of episodes) whose owning process on this host has exited;
+    returns how many containers."""
     try:
         r = _docker(
             "ps",
@@ -366,6 +486,24 @@ def sweep_orphans() -> int:
         _remove(dead[i : i + 100], timeout=300)
     if dead:
         logger.warning("removed %d Harbor containers left behind by exited runs", len(dead))
+    try:
+        r = _docker(
+            "network",
+            "ls",
+            "--filter",
+            f"label={_LABEL}",
+            "--format",
+            f'{{{{.Name}}}} {{{{.Label "{_LABEL}"}}}}',
+            check=False,
+            timeout=60,
+        )
+        for line in r.stdout.decode(errors="replace").splitlines():
+            name, _, owner = line.strip().partition(" ")
+            host, _, pid = owner.rpartition(":")
+            if host == _HOST and pid.isdigit() and not _pid_alive(int(pid)):
+                _docker("network", "rm", name, check=False, timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
     return len(dead)
 
 
@@ -378,29 +516,67 @@ def _sweep_once() -> None:
     sweep_orphans()
 
 
+_live_projects: dict[str, list[str]] = {}  # Compose projects of live episodes: name -> `docker compose` arguments
+
+
 @atexit.register
 def _remove_live() -> None:
     with _live_lock:
         names = sorted(_live)
         _live.clear()
+        projects = dict(_live_projects)
+        _live_projects.clear()
+    for args in projects.values():
+        _compose(*args, "down", "-v", "--remove-orphans", "-t", "2", timeout=300, check=False)
     for i in range(0, len(names), 100):
         _remove(names[i : i + 100], timeout=300)
+
+
+created_images: set[str] = set()  # images this process pulled or built (pgs harbor check --cleanup-images)
+
+
+def ensure_image(image: str | None, build_dir: Path | None, timeout: float | None = None, what: str = "") -> str:
+    """A prebuilt image (pulled when missing), or the image of a build context (built once, tagged with the hash of the
+    context's files so tasks that share an environment share the image); returns its tag."""
+    tag = image or f"{IMAGE_PREFIX}:{_dir_hash(build_dir)}"
+    if _docker("image", "inspect", tag, check=False).returncode == 0:
+        return tag
+    if image:
+        r = _docker("pull", tag, timeout=timeout or 1800, check=False)
+        if r.returncode != 0:
+            raise RuntimeError(f"docker pull {tag} failed for {what}: {r.stderr.decode(errors='replace')[-600:]}")
+        created_images.add(tag)
+        return tag
+    if build_dir is None or not (build_dir / "Dockerfile").is_file():
+        raise TaskFormatError(f"{what}: no Dockerfile in {build_dir} and no docker_image to use instead")
+    r = _docker("build", "-q", "-t", tag, str(build_dir), timeout=timeout or 600, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"docker build failed for {what}: {r.stderr.decode(errors='replace')[-800:]}")
+    created_images.add(tag)
+    return tag
 
 
 def build_image(task: HarborTask, timeout: float | None = None) -> str:
     """Build (once) the image of a task's environment; returns its tag. An explicit [environment].docker_image is
     pulled instead."""
-    tag = task.image()
-    if _docker("image", "inspect", tag, check=False).returncode == 0:
-        return tag
-    if task.environment.get("docker_image"):
-        _docker("pull", tag, timeout=timeout or 1800)
-        return tag
-    timeout = timeout or float(task.environment.get("build_timeout_sec", 600))
-    r = _docker("build", "-q", "-t", tag, str(task.build_context), timeout=timeout, check=False)
-    if r.returncode != 0:
-        raise RuntimeError(f"docker build failed for {task.name}: {r.stderr.decode()[-800:]}")
-    return tag
+    explicit = task.environment.get("docker_image")
+    return ensure_image(
+        explicit,
+        None if explicit else task.build_context,
+        timeout or (None if explicit else float(task.environment.get("build_timeout_sec", 600))),
+        task.name,
+    )
+
+
+def _compose(*args: str, env: dict | None = None, timeout: float | None = None, check: bool = True):
+    """`docker compose ...` with an environment for interpolation."""
+    return subprocess.run(
+        ["docker", "compose", *args],
+        capture_output=True,
+        timeout=timeout,
+        check=check,
+        env={**os.environ, **(env or {})},
+    )
 
 
 @dataclass
@@ -411,24 +587,200 @@ class ExecResult:
     timed_out: bool = False
 
 
-class DockerRuntime:
-    """One task episode's container: start (limits, network, env, healthcheck), exec, files, verify, stop."""
+class VerifierError(RuntimeError):
+    """The verifier ran but its reward cannot be used (no reward file, an unparsable or non-finite value, a timeout)."""
 
-    def __init__(self, task: HarborTask, workdir: str | None = None, max_output: int = 16000):
+
+def parse_rewards(reward_json: str | None, reward_txt: str | None) -> dict[str, float]:
+    """Harbor's reward files: reward.json (preferred) is an object of finite numbers, reward.txt one finite number."""
+    if reward_json is not None:
+        if not reward_json.strip():
+            raise VerifierError("reward.json is empty")
+        try:
+            data = json.loads(reward_json)
+        except ValueError:
+            raise VerifierError("reward.json is not valid JSON") from None
+        if not isinstance(data, dict):
+            raise VerifierError("reward.json must hold an object of named numbers")
+        out = {}
+        for key, value in data.items():
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise VerifierError(f"reward.json: {key!r} is not a finite number ({value!r})")
+            out[str(key)] = float(value)
+        return out
+    if reward_txt is not None:
+        if not reward_txt.strip():
+            raise VerifierError("reward.txt is empty")
+        try:
+            value = float(reward_txt)
+        except ValueError:
+            raise VerifierError(f"reward.txt is not a number: {reward_txt[:80]!r}") from None
+        if not math.isfinite(value):
+            raise VerifierError(f"reward.txt is not finite: {value}")
+        return {"reward": value}
+    raise VerifierError("the verifier wrote no /logs/verifier/reward.txt or reward.json")
+
+
+FAILED = {"reward": 0.0, "metric/verifier_failed": 1.0}
+_CURRENT = object()  # exec(user=...): the runtime's current user (self.user)
+
+
+def _sanitised_extract(archive: Path, dest: Path) -> list[str]:
+    """Extract a tar archive with Python's "data" filter (setuid / setgid bits cleared, permissions normalised, special
+    files and links that leave the archive skipped, as Harbor sanitises artifacts); returns the skipped entries."""
+    refused: list[str] = []
+    data_filter = getattr(tarfile, "data_filter", None)
+    if data_filter is None:  # Python < 3.11.4
+        raise RuntimeError("sanitising artifacts needs Python 3.11.4 or newer (tarfile.data_filter)")
+
+    def keep(member, path):
+        try:
+            return data_filter(member, path)
+        except tarfile.FilterError:
+            refused.append(member.name)
+            return None
+
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter=keep)
+    return refused
+
+
+def _stream_to_file(cmd: list[str], path: Path, limit: int, timeout: float, what: str = "the stream") -> int:
+    """Run cmd with its stdout written to path; returns the bytes written. Raises RuntimeError over limit bytes or when
+    the command fails (its stderr in the message), subprocess.TimeoutExpired after timeout seconds."""
+    expired = threading.Event()
+    with open(path, "wb") as f:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err: list = []
+        reader = threading.Thread(target=_drain, args=(p.stderr, 8192, err), daemon=True)
+        reader.start()
+
+        def kill() -> None:
+            expired.set()
+            p.kill()
+
+        timer = threading.Timer(timeout, kill)
+        timer.start()
+        total = 0
+        try:
+            for chunk in iter(lambda: p.stdout.read(65536), b""):
+                total += len(chunk)
+                if total > limit:
+                    p.kill()
+                    raise RuntimeError(f"{what} is over {limit >> 20} MiB")
+                f.write(chunk)
+        finally:
+            timer.cancel()
+            p.wait()
+            p.stdout.close()
+            reader.join(5)
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    if p.returncode:
+        raise RuntimeError((err[0] + err[1]).decode(errors="replace")[-400:] if err else f"exit {p.returncode}")
+    return total
+
+
+class DockerRuntime:
+    """One sandbox of a task episode: the agent's container (role "agent") or a separate verifier's ("verifier").
+    start (image, limits, network, env, users, healthcheck, setup), exec, files, verify, stop."""
+
+    def __init__(
+        self,
+        task: HarborTask,
+        workdir: str | None = None,
+        max_output: int = 16000,
+        role: str = "agent",
+        definition: Any = None,
+        plan: NetworkPlan | None = None,
+    ):
         self.task = task
-        self.workdir = workdir or task.workdir or "/workdir"  # explicit > task.toml [environment] workdir > /workdir
+        self.harbor = bool(getattr(task, "harbor", False))
+        self.role = role
+        self.definition = definition  # harbor_spec.VerifierDefinition of a separate verifier
+        self.explicit_workdir = workdir
+        if self.harbor:  # resolved at start: [environment] workdir, else the image's WORKDIR
+            self.workdir = workdir or (definition.config.workdir if definition is not None else task.workdir) or "/"
+        else:
+            self.workdir = workdir or task.workdir or "/workdir"  # explicit > task.toml [environment] workdir > /workdir
         self.max_output = max_output
         self.name = f"pgs-{uuid.uuid4().hex[:12]}"
         self.started = False
-        self._owner: tuple[int, int] | None = None
+        self._owners: dict[str | None, tuple[int, int]] = {}
+        self.user: str | None = None  # the user commands run as (the agent's, during the agent phase)
+        self.sidecar: str | None = None  # egress-control container (allowlists, per-phase policies)
+        self.project: list[str] | None = None  # `docker compose` arguments of a Compose sandbox
+        self.services: set[str] = set()
+        self.network: NetworkPolicy | None = None
+        self._plan = plan
+        self.step_index = 0
+        self.step_results: list[dict | None] = []
+        self.step_verified = False
+        self.stopped_early = False
+        self._shared_dirty = False
+
+    # ---------------------------------------------------------------- planning
+
+    @property
+    def options(self) -> RuntimeOptions:
+        return getattr(self.task, "options", None) or RuntimeOptions()
+
+    @property
+    def spec(self) -> TaskSpec:
+        return self.task.spec
+
+    @property
+    def step(self) -> StepSpec | None:
+        steps = self.spec.steps if self.spec is not None else []
+        return steps[self.step_index] if steps and self.step_index < len(steps) else None
+
+    def plan(self, step: StepSpec | None = None) -> NetworkPlan:
+        o = self.options
+        return network_plan(self.spec, step, o.agent_network, o.verifier_network)
+
+    def _mode(self, step: StepSpec | None) -> str:
+        mode = verifier_mode(self.spec, step)
+        if mode == SHARED and self.options.shared_verifier == "isolated":
+            return "isolated"
+        return mode
+
+    def _phases(self) -> tuple[NetworkPolicy, list[NetworkPolicy]]:
+        """This sandbox's baseline and every policy it must switch to."""
+        if self.role != "agent":
+            return self._plan.verifier_baseline, [self._plan.verifier_phase]
+        steps = self.spec.steps or [None]
+        plans = [self.plan(s) for s in steps]
+        phases = []
+        for s, p in zip(steps, plans):
+            phases.append(p.agent_phase)
+            if self._mode(s) == SHARED:
+                phases.append(p.verifier_phase)
+        return plans[0].agent_baseline, phases
+
+    # ---------------------------------------------------------------- start
 
     def start(self, provision: bool = True, allow_internet: bool | None = None) -> None:
-        """provision: copy the starting files and run environment/setup.sh (off for the verifier's clean container).
-        allow_internet: overrides the task's [environment] allow_internet (the verifier's container uses
-        [verifier] allow_internet)."""
+        """Start the sandbox. palingenesis tasks: provision copies environment/workdir/ and runs environment/setup.sh
+        (off for the verifier's clean container); allow_internet overrides the task's [environment] allow_internet.
+        Harbor tasks: the agent's sandbox is set up as Harbor does (baseline network, environment upload for a
+        prebuilt image, healthcheck, the first step's files) and left in the agent phase (its user and network)."""
+        _sweep_once()
+        with _live_lock:
+            _live.add(self.name)
+        self.started = True  # before `docker run`: a run that times out or fails may still have created the container
+        try:
+            if self.harbor:
+                self._start_harbor()
+            else:
+                self._start_legacy(provision, allow_internet)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _start_legacy(self, provision: bool, allow_internet: bool | None) -> None:
         env = self.task.environment
         image = build_image(self.task)
-        _sweep_once()
         args = [
             "run",
             "-d",
@@ -436,7 +788,7 @@ class DockerRuntime:
             self.name,
             "--init",
             "--label",
-            f"{_LABEL}={_HOST}:{os.getpid()}",
+            f"{_LABEL}={_owner_label()}",
             "--cpus",
             str(env.get("cpus", 1)),
             "--memory",
@@ -449,18 +801,10 @@ class DockerRuntime:
         for k, v in (env.get("env") or {}).items():
             args += ["-e", f"{k}={os.path.expandvars(str(v))}"]
         args += [image, "sleep", "infinity"]
-        with _live_lock:
-            _live.add(self.name)
-        self.started = True  # before `docker run`: a run that times out or fails may still have created the container
-        try:
-            _docker(*args, timeout=120)
-            self._provision(provision)
-        except BaseException:
-            self.stop()
-            raise
+        _docker(*args, timeout=120)
+        self._provision(provision)
 
     def _provision(self, provision: bool) -> None:
-        env = self.task.environment
         self.exec(f"mkdir -p {shlex.quote(self.workdir)} /logs/verifier", timeout=30, workdir="/")  # may not exist yet
         seed = self.task.build_context / "workdir"  # starting files copied in (many tasks can share one image)
         if provision and seed.exists():
@@ -471,41 +815,315 @@ class DockerRuntime:
             r = self.exec("bash /tmp/pgs_setup.sh && rm -f /tmp/pgs_setup.sh", timeout=300)
             if r.exit_code != 0:
                 raise RuntimeError(f"setup failed for {self.task.name}: {r.stderr[-400:]}")
-        hc = env.get("healthcheck") or {}
-        if hc.get("command"):
-            retries, interval = int(hc.get("retries", 10)), float(hc.get("interval_sec", 2))
-            for _ in range(max(1, retries)):
-                if self.exec(hc["command"], timeout=float(hc.get("timeout_sec", 60))).exit_code == 0:
-                    break
-                import time
+        hc = self.spec.environment.healthcheck if self.spec is not None else None
+        if hc is not None:
+            self.run_healthcheck(hc)
 
-                time.sleep(interval)
-            else:
-                raise RuntimeError(f"healthcheck failed for {self.task.name}")
+    def _start_harbor(self) -> None:
+        spec, root = self.spec, self.task.root
+        baseline, phases = self._phases()
+        dynamic = any(p != baseline for p in phases)
+        if self.role == "agent":
+            config = spec.environment
+            image = config.docker_image
+            build_dir = None if image else root / "environment"
+            compose_dir = root / "environment" if (root / "environment" / "docker-compose.yaml").is_file() else None
+            upload = root / "environment" if self._uploads_environment(image, root / "environment") else None
+            what = self.task.name
+        else:
+            d = self.definition
+            config, image, build_dir = d.config, d.image, d.build_dir
+            compose_dir = build_dir if build_dir is not None and (build_dir / "docker-compose.yaml").is_file() else None
+            upload = None
+            if not d.bundled_tests and self._uploads_environment(image, root / "environment"):
+                upload = root / "environment"
+            what = f"{self.task.name} (verifier)"
+        if build_dir is not None and not (build_dir / "Dockerfile").is_file() and compose_dir is None:
+            raise TaskFormatError(f"{what}: {build_dir.name}/ has no Dockerfile or docker-compose.yaml and no image")
+        main_image = (
+            ensure_image(image, build_dir, config.build_timeout_sec, what)
+            if image or (build_dir is not None and (build_dir / "Dockerfile").is_file())
+            else None
+        )
+        env = resolve_env(config.env, strict=True, where=f"{what}: environment.env")
+        o = self.options
+        cpus = config.cpus if config.cpus is not None else o.default_cpus
+        memory = config.memory_mb if config.memory_mb is not None else o.default_memory_mb
+        if config.storage_mb:
+            warn_once(
+                "Harbor task format: storage_mb is not enforced by local Docker (it needs a storage driver with "
+                "quotas); each file a command writes is capped at 2 GiB instead"
+            )
+        if config.gpus and not o.allow_gpus:
+            raise TaskFormatError(
+                f"{what} requests {config.gpus} GPU(s): pass allow_gpus=True (pgs harbor check --allow-gpus) to give "
+                "task containers GPUs; they are not given by default because a training host's GPUs are in use"
+            )
+        egress = dynamic or baseline.mode == ALLOWLIST or (compose_dir is not None and baseline.mode != PUBLIC)
+        if compose_dir is not None:
+            self._launch_compose(compose_dir, main_image, env, cpus, memory, config, egress, baseline, what)
+        else:
+            self._launch(main_image, env, cpus, memory, config, egress, baseline)
+        self.network = baseline
+        self._root("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 777 /logs/agent /logs/verifier "
+                   "/logs/artifacts")  # fmt: skip
+        self._resolve_workdir(config)
+        if self.role == "agent":
+            for user in sorted({u for s in (spec.steps or [None]) if (u := step_user(spec, s, "agent")) is not None}):
+                self._check_user(user, what)
+        if upload is not None:  # Harbor: a prebuilt image's environment/ files go into the working directory
+            self._copy_in(upload, self.workdir)
+        if self.role != "agent":
+            return
+        if config.healthcheck is not None:
+            self.run_healthcheck(config.healthcheck)
+        if spec.steps:
+            self._prepare_step(0)
+        else:
+            self._enter_agent(None)
+
+    def _check_user(self, user: str, what: str) -> None:
+        r = _docker("exec", "-u", user, self.name, "true", check=False, timeout=30)
+        if r.returncode != 0:
+            raise TaskFormatError(f"{what}: the image has no user {user!r} ({r.stderr.decode(errors='replace')[-200:]})")
+
+    @staticmethod
+    def _uploads_environment(image: str | None, env_dir: Path) -> bool:
+        """Harbor uploads environment/ into the working directory when a prebuilt image replaces its build spec."""
+        if not image or not env_dir.is_dir():
+            return False
+        if (env_dir / "Dockerfile").exists() or (env_dir / "docker-compose.yaml").exists():
+            return False
+        return any(env_dir.iterdir())
+
+    def _run_args(self, cpus, memory, config: EnvConfig) -> list[str]:
+        args = ["--init", "--label", f"{_LABEL}={_owner_label()}"]
+        if cpus:
+            args += ["--cpus", f"{float(cpus):g}"]
+        if memory:
+            args += ["--memory", f"{int(memory)}m"]
+        args += ["--pids-limit", str(config.pids_limit or 512)]
+        if config.gpus and self.options.allow_gpus:
+            args += ["--gpus", str(config.gpus)]
+        return args
+
+    def _launch(self, image, env, cpus, memory, config: EnvConfig, egress: bool, baseline: NetworkPolicy) -> None:
+        args = ["run", "-d", "--name", self.name, *self._run_args(cpus, memory, config)]
+        if egress:
+            from palingenesis.rl.envs import harbor_egress
+
+            sidecar_image = harbor_egress.ensure_image(_docker)
+            self.sidecar = f"{self.name}-net"
+            with _live_lock:
+                _live.add(self.sidecar)
+            _docker(*harbor_egress.run_args(self.sidecar, f"{_LABEL}={_owner_label()}", baseline, sidecar_image),
+                    timeout=120)  # fmt: skip
+            harbor_egress.wait_ready(_docker, self.sidecar)
+            args += ["--network", f"container:{self.sidecar}"]
+        elif baseline.mode == NO_NETWORK:
+            args += ["--network", "none"]
+        for k, v in env.items():
+            args += ["-e", f"{k}={v}"]
+        args += [image, "sleep", "infinity"]
+        _docker(*args, timeout=120)
+
+    def _launch_compose(self, compose_dir: Path, main_image, env, cpus, memory, config, egress, baseline, what) -> None:
+        """A multi-container sandbox: environment/docker-compose.yaml (or tests/ for a verifier) merged over a base
+        that defines the "main" service (this sandbox's container), as Harbor does. Every service joins the egress
+        sidecar's network namespace when the policy is not public (service names then resolve to localhost)."""
+        import yaml
+
+        task_file = compose_dir / "docker-compose.yaml"
+        data = yaml.safe_load(task_file.read_text(encoding="utf-8")) or {}
+        services = dict(data.get("services") or {})
+        if main_image is None and "image" not in (services.get("main") or {}):
+            raise TaskFormatError(f"{what}: the main service needs a Dockerfile or a docker_image")
+        owner = _owner_label()
+        main: dict[str, Any] = {
+            "command": ["sh", "-c", "sleep infinity"],
+            "init": True,
+            "container_name": self.name,
+            "labels": {_LABEL: owner},
+            "environment": env,
+            "pids_limit": config.pids_limit or 512,
+        }
+        if main_image:
+            main["image"] = main_image
+        if cpus:
+            main["cpus"] = float(cpus)
+        if memory:
+            main["mem_limit"] = f"{int(memory)}m"
+        overlay: dict[str, Any] = {
+            "services": {name: {"labels": {_LABEL: owner}} for name in services if name != "main"},
+            "networks": {"default": {"labels": {_LABEL: owner}}},
+        }
+        tag = _dir_hash(compose_dir)
+        for name, svc in services.items():  # stable image names: episodes share the built sidecar images
+            if name != "main" and isinstance(svc, dict) and svc.get("build") and not svc.get("image"):
+                overlay["services"][name]["image"] = f"{IMAGE_PREFIX}-svc:{tag}-{name}"
+        if egress:
+            from palingenesis.rl.envs import harbor_egress
+
+            sidecar_image = harbor_egress.ensure_image(_docker)
+            self.sidecar = f"{self.name}-net"
+            overlay["services"]["pgs-egress"] = {
+                "image": sidecar_image,
+                "container_name": self.sidecar,
+                "entrypoint": ["/opt/egress/entrypoint.sh"],
+                "init": True,
+                "cap_add": ["NET_ADMIN", "NET_RAW"],
+                "environment": {"EGRESS_INITIAL_MODE": baseline.mode, "EGRESS_INITIAL_HOSTS": " ".join(baseline.hosts)},
+                "labels": {_LABEL: owner},
+                "extra_hosts": [f"{n}:127.0.0.1" for n in sorted({"main", *services})],
+                "healthcheck": {"test": ["CMD", "test", "-f", harbor_egress.READY_FILE], "interval": "1s",
+                                "retries": 60},
+            }  # fmt: skip
+            for name in {"main", *services}:
+                svc = services.get(name) or {}
+                if name == "main" or not ({"network_mode", "networks"} & set(svc)):
+                    overlay["services"].setdefault(name, {})["network_mode"] = "service:pgs-egress"
+        files = Path(tempfile.mkdtemp(prefix="pgs-compose-"))
+        (files / "base.json").write_text(json.dumps({"services": {"main": main}}))
+        (files / "overlay.json").write_text(json.dumps(overlay))
+        self.project = [
+            "-p",
+            self.name,
+            "--project-directory",
+            str(compose_dir),
+            "-f",
+            str(files / "base.json"),
+            "-f",
+            str(task_file),
+            "-f",
+            str(files / "overlay.json"),
+        ]
+        self._compose_files = files
+        self.services = set(services) - {"main"}
+        with _live_lock:
+            _live_projects[self.name] = list(self.project)
+        compose_env = {**env, "CONTEXT_DIR": str(compose_dir), "MAIN_IMAGE_NAME": main_image or "",
+                       "PREBUILT_IMAGE_NAME": main_image or ""}  # fmt: skip
+        r = _compose(*self.project, "up", "-d", "--wait", env=compose_env,
+                     timeout=max(300.0, config.build_timeout_sec), check=False)  # fmt: skip
+        if r.returncode != 0:
+            raise RuntimeError(f"docker compose up failed for {what}: {r.stderr.decode(errors='replace')[-800:]}")
+
+    def _resolve_workdir(self, config: EnvConfig) -> None:
+        if self.explicit_workdir or config.workdir:
+            self.workdir = self.explicit_workdir or config.workdir
+            self._root(f"mkdir -p {shlex.quote(self.workdir)}")
+            return
+        r = _docker("exec", self.name, "pwd", check=False, timeout=30)  # the image's WORKDIR
+        self.workdir = (r.stdout.decode(errors="replace").strip() or "/") if r.returncode == 0 else "/"
+
+    def _enter_agent(self, step: StepSpec | None) -> None:
+        self.set_network(self.plan(step).agent_phase)
+        self.user = step_user(self.spec, step, "agent")
+
+    def set_network(self, policy: NetworkPolicy) -> None:
+        """Switch this sandbox's network policy (only a sandbox started with egress control can)."""
+        if policy == self.network:
+            return
+        if self.sidecar is None:
+            raise RuntimeError(f"cannot switch the network to {policy.describe()}: no egress control on {self.name}")
+        from palingenesis.rl.envs import harbor_egress
+
+        harbor_egress.apply(_docker, self.sidecar, policy)
+        self.network = policy
+
+    def run_healthcheck(self, hc) -> None:
+        """Docker HEALTHCHECK semantics: failures in the start period do not count, then retries consecutive failures
+        fail the start (as the container's default user, in the working directory)."""
+        start_end = time.monotonic() + hc.start_period_sec
+        failures = 0
+        while True:
+            in_start = time.monotonic() < start_end
+            r = self.exec(hc.command, timeout=hc.timeout_sec, user=None)
+            if r.exit_code == 0:
+                return
+            if in_start:
+                time.sleep(hc.start_interval_sec)
+                continue
+            failures += 1
+            if failures >= max(1, hc.retries):
+                raise RuntimeError(f"healthcheck failed for {self.task.name}: {hc.command}")
+            time.sleep(hc.interval_sec)
+
+    # ---------------------------------------------------------------- multi-step
+
+    def _prepare_step(self, index: int) -> None:
+        """A step's start: the previous shared verifier's files removed, steps/<name>/workdir/ copied into the working
+        directory (as Harbor's upload does: owned by root), its setup.sh run with bash as the step's agent user, its
+        healthcheck, the agent phase."""
+        self.step_index = index
+        self.step_verified = False
+        step = self.spec.steps[index]
+        if self._shared_dirty:
+            self._root("rm -rf /tests /logs/verifier && mkdir -p /tests /logs/verifier && chmod 777 /logs/verifier")
+            self._shared_dirty = False
+        user = step_user(self.spec, step, "agent")
+        seed = self.task.root / "steps" / step.name / "workdir"
+        if seed.is_dir():
+            self._copy_in(seed, self.workdir)
+            if (seed / "setup.sh").is_file():
+                timeout = self.options.timeout_cap
+                r = self.exec(f"bash {shlex.quote(self.workdir.rstrip('/') + '/setup.sh')}", timeout, user=user)
+                if r.exit_code != 0:
+                    raise RuntimeError(f"step {step.name!r} setup.sh failed (exit {r.exit_code}): {r.stderr[-400:]}")
+        if step.healthcheck is not None:
+            self.run_healthcheck(step.healthcheck)
+        self._enter_agent(step)
+
+    def finish_step(self, final_message: str | None = None) -> tuple[dict[str, float] | None, bool]:
+        """Verify the current step of a multi-step task; returns (its rewards, whether the task stops here: the last
+        step, or its min_reward not met)."""
+        step = self.step
+        try:
+            rewards = self._verify_step(final_message, None, step)
+        except Exception as e:  # noqa: BLE001 — a broken verifier: no result for the step, the task stops
+            logger.warning("%s: step %r failed to verify: %s", self.task.name, step.name, e)
+            rewards = None
+        self.step_results.append(rewards)
+        self.step_verified = True
+        last = self.step_index == len(self.spec.steps) - 1
+        failure = min_reward_failure(rewards, step.min_reward) if step.min_reward is not None else None
+        if rewards is None or failure is not None:
+            self.stopped_early = not last
+        return rewards, last or rewards is None or failure is not None
+
+    def next_step(self) -> str | None:
+        """Start the next step; returns its instruction, or None when its setup failed (the task stops there)."""
+        try:
+            self._prepare_step(self.step_index + 1)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("%s: step %d failed to start: %s", self.task.name, self.step_index + 1, e)
+            self.stopped_early = True
+            return None
+        return self.task.step_instruction(self.step_index)
+
+    # ---------------------------------------------------------------- exec and files
 
     def exec(
-        self, command: str, timeout: float = 60, env: dict | None = None, workdir: str | None = None
+        self, command: str, timeout: float = 60, env: dict | None = None, workdir: str | None = None, user=_CURRENT
     ) -> ExecResult:
         deadline = getattr(_TOOL_CALL, "deadline", None)
         if deadline is not None:  # inside a tool call: done by the trainer's deadline, whatever timeout was asked
             timeout = max(1.0, min(timeout, deadline - time.monotonic()))
         tag = uuid.uuid4().hex[:16]  # inherited by every process the command starts: what a timeout kills
+        user = self.user if user is _CURRENT else user
         args = ["exec", "-e", f"{EXEC_TAG}={tag}"]
+        if user is not None:
+            args += ["-u", str(user)]
         for k, v in (env or {}).items():
             args += ["-e", f"{k}={v}"]
-        args += [
-            "-w",
-            workdir or self.workdir,
-            self.name,
-            "bash",
-            "-lc",
-            f"ulimit -f {FILE_LIMIT_KB} 2>/dev/null; {command}",
-        ]
+        # Harbor runs `bash -c` (a login shell would reset a PATH set in [environment.env]); palingenesis tasks keep -lc
+        args += ["-w", workdir or self.workdir, self.name, "bash", "-c" if self.harbor else "-lc",
+                 f"ulimit -f {FILE_LIMIT_KB} 2>/dev/null; {command}"]  # fmt: skip
         try:
             limit = min(4 * self.max_output + 4096, EXEC_LIMIT)  # chars <= 4 bytes
             r = _docker(*args, timeout=timeout, check=False, limit=limit)
         except subprocess.TimeoutExpired:
-            self._kill_tagged(tag)
+            self._kill_tagged(tag, user)
             return ExecResult(124, "", f"timed out after {timeout:g} s", True)
         cut = self.max_output
         out, err = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
@@ -519,7 +1137,15 @@ class DockerRuntime:
             out = out[: cut // 2] + f"\n... [{len(out) - cut} characters cut] ...\n" + out[-cut // 2 :]
         return ExecResult(r.returncode, out, err[-cut:])
 
-    def _kill_tagged(self, tag: str) -> None:
+    def _root(self, command: str, timeout: float = 60, check: bool = True, container: str | None = None):
+        """A shell command as root in / (the runtime's own housekeeping, never the agent's)."""
+        r = _docker("exec", "-u", "0", "-w", "/", container or self.name, "sh", "-c", command, check=False,
+                    timeout=timeout, limit=CAPTURE_LIMIT)  # fmt: skip
+        if check and r.returncode != 0:
+            raise RuntimeError(f"{self.task.name}: `{command[:120]}` failed: {r.stderr.decode(errors='replace')[-300:]}")
+        return r
+
+    def _kill_tagged(self, tag: str, user: str | None = None) -> None:
         """Kill the processes of a timed-out command, children included, and nothing else. Killing the docker client
         leaves the command running in the container, and `pkill -f 'bash -lc'` stopped only its shell: an agent's
         `grep -r x /` kept a core busy for the rest of the episode, a new one started at every turn, and the training
@@ -528,35 +1154,36 @@ class DockerRuntime:
         Each command carries its own EXEC_TAG in its environment, which children inherit, so the processes of other
         commands and the task's own services are left alone. Reading /proc/<pid>/environ needs the same uid (or
         CAP_SYS_PTRACE, which containers lack: root is refused on another user's processes), so the script runs as the
-        image's default user, the one the agent's commands run as, then as root for root images. Passes repeat until
-        none finds a tagged process, so a parent forking new children between reads is caught too. Processes that
-        clear their environment (env -i, sudo's env_reset, a hand-built env) escape. POSIX sh and /proc only."""
+        command's user, then as root for root images. Passes repeat until none finds a tagged process, so a parent
+        forking new children between reads is caught too. Processes that clear their environment (env -i, sudo's
+        env_reset, a hand-built env) escape. POSIX sh and /proc only."""
         script = (
             f"t={EXEC_TAG}={tag}; n=0; while [ $n -lt 5 ]; do found=0; for d in /proc/[0-9]*; do "
             "tr '\\000' '\\n' 2>/dev/null < \"$d/environ\" | grep -qxF \"$t\" "
             '&& { kill -9 "${d#/proc/}" 2>/dev/null; found=1; }; done; '
             "[ $found = 0 ] && exit 0; n=$((n + 1)); done; exit 1"
         )
-        for user in ((), ("-u", "0")):
+        for who in (("-u", str(user)) if user is not None else (), ("-u", "0")):
             try:
-                r = _docker("exec", *user, self.name, "sh", "-c", script, check=False, timeout=30)
+                r = _docker("exec", *who, self.name, "sh", "-c", script, check=False, timeout=30)
             except subprocess.TimeoutExpired:
                 r = None
             if r is None or r.returncode != 0:
-                who = "root" if user else "the default user"
-                logger.warning("processes of a timed-out command in %s may survive (killer as %s)", self.name, who)
+                name = "root" if who == ("-u", "0") else (user or "the default user")
+                logger.warning("processes of a timed-out command in %s may survive (killer as %s)", self.name, name)
 
-    def owner(self) -> tuple[int, int]:
-        """uid / gid of the image's default user (what the agent's shell runs as)."""
-        if self._owner is None:
-            r = self.exec("id -u; id -g", timeout=30, workdir="/")
+    def owner(self, user=_CURRENT) -> tuple[int, int]:
+        """uid / gid of a user (default: the runtime's current user, else the image's default user)."""
+        user = self.user if user is _CURRENT else user
+        if user not in self._owners:
+            r = self.exec("id -u; id -g", timeout=30, workdir="/", user=user)
             ids = r.stdout.split()
-            self._owner = (int(ids[0]), int(ids[1])) if r.exit_code == 0 and len(ids) >= 2 else (0, 0)
-        return self._owner
+            self._owners[user] = (int(ids[0]), int(ids[1])) if r.exit_code == 0 and len(ids) >= 2 else (0, 0)
+        return self._owners[user]
 
     def put_files(self, files: dict[str, bytes | str], dest: str = "/", as_user: bool = False) -> None:
-        """Copy files in. as_user: owned by the image's default user (docker cp otherwise creates them as root, which
-        an unprivileged image user cannot change afterwards)."""
+        """Copy files in. as_user: owned by the current user (the agent's; docker cp otherwise creates them as root,
+        which an unprivileged user cannot change afterwards)."""
         uid, gid = self.owner() if as_user else (0, 0)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -575,6 +1202,26 @@ class DockerRuntime:
         }
         if files:
             self.put_files(files, "/")
+
+    def _copy_in(self, local: Path, dest: str, skip: set[Path] = frozenset()) -> None:
+        """Copy a host directory's contents into dest (created), file modes kept, owned by root (as `docker cp`
+        does); files in skip are left out (.harborignore)."""
+        buf = io.BytesIO()
+        base = dest.strip("/")
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for p in sorted(local.rglob("*")):
+                if p in skip or p.is_symlink() and not p.exists():
+                    continue
+                arc = str(Path(base) / p.relative_to(local)) if base else str(p.relative_to(local))
+                info = tar.gettarinfo(str(p), arc)
+                info.uid, info.gid, info.uname, info.gname = 0, 0, "", ""
+                if p.is_file() and not p.is_symlink():
+                    with open(p, "rb") as f:
+                        tar.addfile(info, f)
+                else:
+                    tar.addfile(info)
+        self._root(f"mkdir -p {shlex.quote(dest)}")
+        _docker("cp", "-", f"{self.name}:/", input=buf.getvalue(), timeout=300)
 
     def read_file(self, path: str, limit: int = 200_000) -> str | None:
         r = self.exec(f"head -c {limit} {shlex.quote(path)}", timeout=30)
@@ -623,15 +1270,55 @@ class DockerRuntime:
             raise RuntimeError(f"capture failed for {self.task.name} (exit {r.returncode}): {r.stderr.decode()[-300:]}")
         return r.stdout
 
+    # ---------------------------------------------------------------- oracle
+
+    def run_oracle(self, step: StepSpec | None = None) -> ExecResult:
+        """Harbor's oracle agent: solution/ (or the step's) copied to /solution without .harborignore'd files, then
+        /solution/solve.sh run as the agent's user in the working directory with [solution] env."""
+        root = self.task.root
+        sol = root / "steps" / step.name / "solution" if step is not None else root / "solution"
+        if step is not None and not (sol / "solve.sh").is_file():
+            sol = root / "solution"
+        if not (sol / "solve.sh").is_file():
+            raise FileNotFoundError(f"{self.task.name}: no {sol.relative_to(root)}/solve.sh")
+        self._root("rm -rf /solution && mkdir -p /solution")
+        self._copy_in(sol, "/solution", skip=ignored_files(sol))
+        self._root("chmod +x /solution/solve.sh")
+        env = {**resolve_env(self.spec.solution_env, True, "solution.env"), "DEBIAN_FRONTEND": "noninteractive"}
+        timeout = step_timeout(self.spec, step, "agent") or self.options.timeout_cap
+        return self.exec("/solution/solve.sh", timeout=min(timeout, self.options.timeout_cap), env=env)
+
+    # ---------------------------------------------------------------- verification
+
     def verify(
         self, isolated: bool = True, final_message: str | None = None, capture: bytes | None = None
     ) -> dict[str, float]:
-        """Run the task's tests and read the reward. isolated (default): the working directory is copied into a fresh
-        container from the pristine image and tested there, so nothing the agent left behind (a background process
-        rewriting the reward, a patched package, a pytest.py shadowing pytest) can reach the verifier. That container
-        has network only if [verifier] allow_internet (default: the environment's) allows it. final_message: the
-        agent's last reply, given to the tests as /logs/agent/final_message.md. capture: [verifier] capture output
-        (taken here from the live container when the task sets one)."""
+        """Run the task's tests and read the reward. palingenesis tasks: isolated (default) copies the working
+        directory into a fresh container from the pristine image and tests there, so nothing the agent left behind (a
+        background process rewriting the reward, a patched package, a pytest.py shadowing pytest) can reach the
+        verifier; that container has network only if [verifier] allow_internet (default: the environment's) allows it.
+        Harbor tasks: the verifier runs as the task says (shared, or a separate container with the artifacts); a
+        multi-step task returns its trial reward (verifying the current step if the episode ended inside it; steps it
+        never reached count 0). final_message: the agent's last reply, given to the tests as
+        /logs/agent/final_message.md. capture: [verifier] capture output (taken here from the live container when the
+        task sets one)."""
+        if not self.harbor:
+            return self._verify_legacy(isolated, final_message, capture)
+        if not self.spec.steps:
+            return self._verify_step(final_message, capture, None)
+        if not self.step_verified and not self.stopped_early:
+            self.finish_step(final_message)
+        results = list(self.step_results)
+        n = len(self.spec.steps)
+        if not self.stopped_early:
+            results += [{}] * (n - len(results))  # never reached: zero, so ending an episode early does not pay
+        rewards = aggregate_steps(results, self.spec.reward_strategy)
+        out = dict(rewards) if rewards else dict(FAILED)
+        out.setdefault("reward", 0.0)
+        out["metric/steps_completed"] = sum(r is not None for r in self.step_results) / n
+        return out
+
+    def _verify_legacy(self, isolated: bool, final_message: str | None, capture: bytes | None) -> dict[str, float]:
         tests = self.task.root / "tests"
         if not tests.exists():
             raise FileNotFoundError(f"{self.task.name}: no tests/ directory")
@@ -643,7 +1330,7 @@ class DockerRuntime:
                 clean.start(provision=False, allow_internet=self.task.verifier.get("allow_internet"))
                 clean.exec(f"rm -rf {shlex.quote(self.workdir)}", timeout=30, workdir="/")
                 self.copy_dir(self.workdir, clean, str(Path(self.workdir).parent))
-                return clean.verify(isolated=False, final_message=final_message, capture=capture)
+                return clean._verify_legacy(False, final_message, capture)
             finally:
                 clean.stop()
         self.exec(
@@ -674,18 +1361,190 @@ class DockerRuntime:
         except ValueError:
             pass
         logger.warning("%s: the verifier wrote no reward (exit %s): %s", self.task.name, r.exit_code, r.stderr[-300:])
-        return {"reward": 0.0, "metric/verifier_failed": 1.0}
+        return dict(FAILED)
+
+    def _verify_step(self, final_message: str | None, capture: bytes | None, step: StepSpec | None) -> dict[str, float]:
+        """One Harbor verification pass (a single-step task, or one step): collect hooks and capture in the agent's
+        container, then the tests in the agent's container (shared) or in a separate one holding the artifacts."""
+        spec = self.spec
+        self._run_collect_hooks(step)
+        if capture is None and spec.verifier.capture:
+            capture = self.capture()
+        mode = self._mode(step)
+        plan = self.plan(step)
+        if mode == SHARED:
+            self.set_network(plan.verifier_phase)
+            if step is not None:  # Harbor resets the shared verifier's directories before each step's tests
+                self._root("rm -rf /tests /logs/verifier && mkdir -p /tests /logs/verifier")
+            self._shared_dirty = True
+            return self._grade(self, final_message, capture, step, bundled=False)
+        if mode == "isolated":  # a fresh copy of the agent's environment, with the working directory as an artifact
+            from palingenesis.rl.envs.harbor_spec import VerifierDefinition
+
+            definition = VerifierDefinition(spec.environment, spec.environment.docker_image,
+                                            None if spec.environment.docker_image else self.task.root / "environment",
+                                            False)  # fmt: skip
+            plan = NetworkPlan(plan.agent_baseline, plan.agent_phase, spec.environment.network, plan.verifier_phase)
+            extra = (Artifact(self.workdir),)
+        else:
+            definition = verifier_definition(spec, self.task.root, step)
+            extra = ()
+        staging = Path(tempfile.mkdtemp(prefix="pgs-artifacts-"))
+        verifier = None
+        try:
+            staged = self._collect_artifacts(step, staging, extra)
+            verifier = DockerRuntime(self.task, None, self.max_output, role="verifier", definition=definition, plan=plan)
+            verifier.start()
+            for artifact, path in staged:
+                verifier._restore_artifact(artifact, path)
+            verifier.set_network(plan.verifier_phase)
+            return self._grade(verifier, final_message, capture, step, bundled=definition.bundled_tests)
+        finally:
+            if verifier is not None:
+                verifier.stop()
+            shutil.rmtree(staging, ignore_errors=True)
+
+    def _grade(self, sb: "DockerRuntime", final_message, capture, step: StepSpec | None, bundled: bool) -> dict:
+        """Run the tests in sandbox sb and read its reward (Harbor's Verifier.verify)."""
+        spec, root = self.spec, self.task.root
+        sb._root("rm -f /logs/verifier/reward.txt /logs/verifier/reward.json; mkdir -p /logs/verifier /logs/agent "
+                 "/tests && chmod 777 /logs/verifier /logs/agent")  # fmt: skip
+        if final_message is not None:
+            sb.put_files({"/logs/agent/final_message.md": final_message}, "/")
+        if capture is not None:
+            sb.put_files({"/logs/agent/capture.json": capture}, "/")
+        script = "/tests/test.sh"
+        if not bundled:
+            base = root / "tests"
+            step_tests = root / "steps" / step.name / "tests" if step is not None else None
+            sources = [d for d in (base, step_tests) if d is not None and d.is_dir()]
+            if not sources:
+                raise FileNotFoundError(f"{self.task.name}: no tests/ directory")
+            for d in sources:  # the base tests, then the step's overlaid on them
+                sb._copy_in(d, "/tests", skip=ignored_files(d))
+            if not any((d / "test.sh").is_file() and (d / "test.sh") not in ignored_files(d) for d in sources):
+                raise FileNotFoundError(f"{self.task.name}: no test.sh in {', '.join(str(d) for d in sources)}")
+        sb._root(f"chmod +x {script}", check=False)
+        user = step_user(spec, step, "verifier")
+        if user is not None:
+            sb._check_user(user, f"{self.task.name} (verifier)")
+        env = {**spec.verifier.env, **(step.verifier.env if step is not None else {})}
+        env = resolve_env(env, True, "verifier.env")
+        timeout = step_timeout(spec, step, "verifier") or self.options.timeout_cap
+        r = sb.exec(script, timeout=timeout, env=env, user=user, workdir=sb.workdir)
+        if r.timed_out:
+            logger.warning("%s: the verifier timed out after %g s", self.task.name, timeout)
+            return {**FAILED, "metric/verifier_timeout": 1.0}
+        read = {}
+        for name in ("reward.json", "reward.txt"):
+            out = sb._root(f"cat /logs/verifier/{name}", check=False)
+            read[name] = out.stdout.decode(errors="replace") if out.returncode == 0 else None
+        try:
+            return parse_rewards(read["reward.json"], read["reward.txt"])
+        except VerifierError as e:
+            logger.warning("%s: %s (test.sh exit %s): %s", self.task.name, e, r.exit_code, r.stderr[-300:])
+            return dict(FAILED)
+
+    def _run_collect_hooks(self, step: StepSpec | None) -> None:
+        hooks = list(self.spec.verifier.collect) + (list(step.verifier.collect) if step is not None else [])
+        for hook in hooks:
+            if hook.service == "main":
+                r = self.exec(hook.command, timeout=hook.timeout_sec, user=hook.user)
+                code, err = r.exit_code, r.stderr
+            else:
+                container = self._service_container(hook.service)
+                args = ["exec", *(["-u", hook.user] if hook.user else []), container, "sh", "-c", hook.command]
+                try:
+                    out = _docker(*args, check=False, timeout=hook.timeout_sec, limit=CAPTURE_LIMIT)
+                    code, err = out.returncode, out.stderr.decode(errors="replace")
+                except subprocess.TimeoutExpired:
+                    code, err = 124, "timed out"
+            if code != 0:
+                logger.warning("%s: collect hook in %s failed (exit %s): %s", self.task.name, hook.service, code, err[-200:])
+
+    def _service_container(self, service: str) -> str:
+        if service == "main":
+            return self.name
+        if self.project is None or service not in self.services:
+            raise TaskFormatError(f"{self.task.name}: no Compose service {service!r} (artifacts / collect hooks)")
+        return f"{self.name}-{service}-1"
+
+    def _collect_artifacts(self, step: StepSpec | None, staging: Path, extra=()) -> list[tuple[Artifact, Path]]:
+        """Copy the declared artifacts (and /logs/artifacts) out of the agent's containers into staging, sanitised;
+        a missing artifact is skipped (Harbor's collection is best effort)."""
+        entries = [*self.spec.artifacts, *(step.artifacts if step is not None else []), *extra]
+        if not any(a.main and a.source.rstrip("/") == ARTIFACTS_DIR for a in entries):
+            entries.insert(0, Artifact(ARTIFACTS_DIR))
+        out = []
+        for i, a in enumerate(entries):
+            container = self._service_container(a.service or "main")
+            source = a.source if a.source.startswith("/") else "/" + a.source
+            parent, base = os.path.split(source.rstrip("/") or "/")
+            archive = staging / f"{i}.tar"
+            try:
+                is_dir = self._root(f"test -d {shlex.quote(source)}", check=False, container=container).returncode == 0
+                if a.exclude and is_dir:
+                    excludes = [f"--exclude={p}" for p in a.exclude]
+                    cmd = ["docker", "exec", "-u", "0", container, "tar", "-C", parent or "/", "-cf", "-", *excludes, base]
+                else:
+                    cmd = ["docker", "cp", f"{container}:{source}", "-"]
+                _stream_to_file(cmd, archive, GET_DIR_LIMIT, 300, f"artifact {a.source}")
+                refused = _sanitised_extract(archive, staging / str(i))
+            except (RuntimeError, subprocess.TimeoutExpired, tarfile.TarError) as e:
+                log = logger.debug if a.source == ARTIFACTS_DIR else logger.warning
+                log("%s: artifact %s not collected: %s", self.task.name, a.source, e)
+                continue
+            finally:
+                archive.unlink(missing_ok=True)
+            if refused:
+                logger.warning("%s: skipped %d unsafe entries in artifact %s, e.g. %s", self.task.name, len(refused),
+                               a.source, refused[0])  # fmt: skip
+            path = staging / str(i) / base
+            if path.exists() or path.is_symlink():
+                out.append((a, path))
+        return out
+
+    def _restore_artifact(self, artifact: Artifact, path: Path) -> None:
+        """Put an artifact back at its source path (Harbor: destinations only name host copies)."""
+        target = artifact.source if artifact.source.startswith("/") else "/" + artifact.source
+        if path.is_dir():
+            self._root(f"rm -rf {shlex.quote(target)} && mkdir -p {shlex.quote(target)}")
+            self._copy_in(path, target)
+        elif path.is_file() and not path.is_symlink():
+            self._root(f"mkdir -p {shlex.quote(os.path.dirname(target) or '/')}")
+            data = path.read_bytes()
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                info = tarfile.TarInfo(target.lstrip("/"))
+                info.size, info.mode = len(data), path.stat().st_mode & 0o755
+                tar.addfile(info, io.BytesIO(data))
+            _docker("cp", "-", f"{self.name}:/", input=buf.getvalue(), timeout=300)
+
+    # ---------------------------------------------------------------- stop
 
     def stop(self) -> None:
-        """Remove the container; one that cannot be removed now (a busy daemon) stays in the process's list and is
+        """Remove the container(s); one that cannot be removed now (a busy daemon) stays in the process's list and is
         removed at exit, or by the next run's sweep."""
-        if self.started:
-            self.started = False
-            if _remove([self.name]):
+        if not self.started:
+            return
+        self.started = False
+        if self.project is not None:
+            r = _compose(*self.project, "down", "-v", "--remove-orphans", "-t", "2", timeout=300, check=False)
+            if r.returncode == 0:
                 with _live_lock:
+                    _live_projects.pop(self.name, None)
                     _live.discard(self.name)
+                    if self.sidecar:
+                        _live.discard(self.sidecar)
+            shutil.rmtree(getattr(self, "_compose_files", ""), ignore_errors=True)
+            return
+        names = [self.name] + ([self.sidecar] if self.sidecar else [])
+        for name in names:  # the task container first: it lives in the sidecar's network namespace
+            if _remove([name]):
+                with _live_lock:
+                    _live.discard(name)
             else:
-                logger.warning("could not remove container %s now; it is retried at exit", self.name)
+                logger.warning("could not remove container %s now; it is retried at exit", name)
 
 
 # ------------------------------------------------------------------ environment
@@ -733,7 +1592,19 @@ class HarborEnv:
 
     profile / profiles={name: weight}: harness profiles (palingenesis.rl.envs.harness, docs/harness_profiles.md), the
     prompt, tools, protocol, stop and answer rules of a real agent harness, one per GRPO group; without them the
-    behaviour is HarborEnv's own (the palingenesis-default@1 profile)."""
+    behaviour is HarborEnv's own (the palingenesis-default@1 profile).
+
+    Task format options (harbor_spec): semantics ("auto", "harbor", "palingenesis"); agent_network / verifier_network
+    ("public", "no-network", "allowlist:host,host"; None: the task's policy) replace the task's agent / verifier phase
+    policy, e.g. agent_network="no-network" trains Harbor tasks offline whatever they allow; shared_verifier="isolated"
+    grades Harbor shared-verifier tasks in a fresh container (working directory and artifacts copied) instead of the
+    agent's; allow_gpus gives containers the GPUs a task requests; default_cpus / default_memory_mb bound a task that
+    sets no limits (None: unbounded, as Harbor); enforce_agent_timeout ends the episode once [agent] timeout_sec of
+    wall-clock time has passed (off by default: in training that time includes waiting for the sampler).
+
+    A multi-step task ([[steps]]) is one episode: submit ends a step, its tests run (min_reward may stop the task), the
+    next step's files and setup are applied in the same container and its instruction comes back as the submit
+    result, as in Harbor's resumed-session mode; the reward is the task's multi_step_reward_strategy over the steps."""
 
     episode_group = None  # the trainer sets the GRPO group id here before reset (harness profiles: one per group)
     tool_deadline = None  # time.monotonic() at which the trainer stops waiting for the tool call it is issuing
@@ -749,7 +1620,28 @@ class HarborEnv:
         profile_seed: int = 0,
         profile_chat_kwargs: dict[str, dict] | None = None,
         images: dict[str, str] | None = None,
+        semantics: str = "auto",
+        agent_network: str | None = None,
+        verifier_network: str | None = None,
+        shared_verifier: str = "task",
+        allow_gpus: bool = False,
+        default_cpus: float | None = 1.0,
+        default_memory_mb: int | None = 2048,
+        enforce_agent_timeout: bool = False,
     ):
+        if shared_verifier not in ("task", "isolated"):
+            raise ValueError(f"shared_verifier must be 'task' or 'isolated', not {shared_verifier!r}")
+        self.semantics = semantics
+        self.options = RuntimeOptions(
+            agent_network=parse_network_override(agent_network),
+            verifier_network=parse_network_override(verifier_network),
+            shared_verifier=shared_verifier,
+            allow_gpus=allow_gpus,
+            default_cpus=default_cpus,
+            default_memory_mb=default_memory_mb,
+        )
+        self.enforce_agent_timeout = enforce_agent_timeout
+        self._deadline: float | None = None
         self.tool_names = list(tools or TOOL_SCHEMAS)
         self.reward_key = reward_key
         self.workdir = workdir
@@ -769,11 +1661,15 @@ class HarborEnv:
 
     def reset(self, task_dir: str, **row) -> list[dict] | None:
         self.close()
-        self.task = HarborTask.load(task_dir)
+        self.task = HarborTask.load(task_dir, self.semantics)
+        self.task.options = self.options
         drawn = self.harness.draw({**row, "task_dir": task_dir}, self.episode_group) if self.harness else None
         image = self.task.environment.get("docker_image")
         if image in self.images:  # another image for the same task (one with tmux for terminus-2)
             self.task.config.setdefault("environment", {})["docker_image"] = self.images[image]
+            self.task.spec.environment.docker_image = self.images[image]
+        timeout = self.task.agent_timeout if self.task.harbor else None
+        self._deadline = time.monotonic() + timeout if self.enforce_agent_timeout and timeout else None
         cap = self.max_output if drawn is None or drawn.legacy else max(self.max_output, drawn.runtime_max_output)
         self.rt = DockerRuntime(self.task, self.workdir, cap)  # workdir None: the task's (or /workdir)
         self.done = False
@@ -843,13 +1739,26 @@ class HarborEnv:
             return self._call_tool(name, arguments)
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            self.done = True
+            return f"Error: the task's time limit ({self.task.agent_timeout:g} s) has passed; the episode is over."
         if self.session is not None and not self.session.profile.legacy:  # harness profiles hook
             out = self.session.call_tool(name, arguments)
             self.done = self.session.done
+            if self.done and self._more_steps():
+                nxt = self._advance()
+                if nxt is not None:
+                    self.session.done = self.done = False
+                    out = f"{out}\n\n{nxt}".strip()
             return out
         rt = self.rt
         if name == "submit":
             self.done = True
+            if self._more_steps():
+                nxt = self._advance()
+                if nxt is not None:
+                    self.done = False
+                    return f"Submitted. {nxt}"
             return "Submitted."
         if name == "bash":
             r = rt.exec(str(arguments.get("command", "")), float(arguments.get("timeout") or 60))
@@ -880,6 +1789,23 @@ class HarborEnv:
             rt.put_files({p: new_text}, "/", as_user=True)
             return f"Edited {p}."
         return f"Error: unknown tool {name!r}"
+
+    def _more_steps(self) -> bool:
+        rt = self.rt
+        return rt is not None and self.task.harbor and bool(self.task.spec.steps) and not rt.step_verified
+
+    def _advance(self) -> str | None:
+        """A multi-step task's submit: the current step is verified; the next one's instruction (None: the task
+        stops: last step, a min_reward not met, or a setup that failed)."""
+        rt = self.rt
+        n = len(self.task.spec.steps)
+        _, stop = rt.finish_step()
+        if stop:
+            return None
+        instruction = rt.next_step()
+        if instruction is None:
+            return None
+        return f"Step {rt.step_index} of {n} is complete. Step {rt.step_index + 1} of {n}:\n\n{instruction}"
 
     def get_reward(self, messages: list[dict] | None = None):
         """The verifier's reward; with the conversation (the RL pipeline passes it), the last assistant reply is given
@@ -918,34 +1844,88 @@ class HarborEnv:
 # ------------------------------------------------------------------ validation and external harnesses
 
 
-def check_task(task_dir: str | Path, workdir: str | None = None) -> dict:
-    """Harbor's oracle / nop check: the oracle solution (solution/solve.sh) must pass, doing nothing must not. A
-    reply-graded task's oracle reply is solution/final_message.md (given to the tests as /logs/agent/final_message.md,
-    read as UTF-8, surrounding whitespace stripped like a model's reply); such a task may ship no solve.sh at all (the
-    oracle is then the reply alone). A reply-graded task also runs nop with an empty final message ("nop_reply"),
-    since training always writes the file: tests that pass on an empty reply must score 0 there.
-    workdir: overrides the task's working directory ([environment] workdir, else /workdir)."""
-    task = HarborTask.load(task_dir)
-    out = {"task": task.name}
+def _oracle_harbor(rt: DockerRuntime, task: HarborTask, out: dict) -> dict[str, float]:
+    """Harbor's oracle agent through every step: solve.sh, the step's tests, min_reward, the next step."""
+    if not task.spec.steps:
+        r = rt.run_oracle(None)
+        out["oracle_exit"] = r.exit_code
+        return rt.verify()
+    exits = []
+    while True:
+        r = rt.run_oracle(rt.step)
+        exits.append(r.exit_code)
+        _, stop = rt.finish_step()
+        if stop or rt.next_step() is None:
+            break
+    out["oracle_exit"] = max(exits, key=abs)
+    return rt.verify()
+
+
+def _has_oracle(task: HarborTask) -> bool:
+    if (task.root / "solution" / "solve.sh").exists():
+        return True
+    return task.harbor and bool(task.spec.steps) and all(
+        (task.root / "steps" / s.name / "solution" / "solve.sh").exists() for s in task.spec.steps
+    )
+
+
+def check_task(
+    task_dir: str | Path,
+    workdir: str | None = None,
+    semantics: str = "auto",
+    options: RuntimeOptions | None = None,
+    max_image_bytes: int | None = None,
+) -> dict:
+    """Harbor's oracle / nop check: the oracle solution (solution/solve.sh, or each step's) must pass, doing nothing
+    must not. A reply-graded task's oracle reply is solution/final_message.md (given to the tests as
+    /logs/agent/final_message.md, read as UTF-8, surrounding whitespace stripped like a model's reply); such a task may
+    ship no solve.sh at all (the oracle is then the reply alone). A reply-graded task also runs nop with an empty final
+    message ("nop_reply"), since training always writes the file: tests that pass on an empty reply must score 0 there.
+    workdir: overrides the task's working directory. options: RuntimeOptions (network overrides, GPUs, ...).
+    max_image_bytes: skip the task (valid None, "skipped" says why) when an image it would download is larger."""
+    try:
+        task = HarborTask.load(task_dir, semantics)
+    except (TaskFormatError, OSError, ValueError) as e:
+        return {"task": Path(task_dir).name, "valid": False, "oracle": None, "nop": None,
+                "oracle_error": f"{type(e).__name__}: {e}"[:300]}  # fmt: skip
+    if options is not None:
+        task.options = options
+    out: dict[str, Any] = {"task": task.name}
+    if task.harbor:
+        out["semantics"] = "harbor"
+    if max_image_bytes is not None:
+        for ref in task_images(task):
+            size = image_download_bytes(ref)
+            if size is not None and size > max_image_bytes:
+                out.update(valid=None, skipped=f"image {ref} is {size / 2**30:.1f} GiB to download")
+                return out
     sol = task.root / "solution"
     reply = sol / "final_message.md"
     graded_reply = reply.exists()
     modes = ("nop", "nop_reply", "oracle") if graded_reply else ("nop", "oracle")
     for mode in modes:
-        if mode == "oracle" and not (sol / "solve.sh").exists() and not graded_reply:
+        if mode == "oracle" and not _has_oracle(task) and not graded_reply:
             out["oracle"] = None  # nothing to check the tests against
             continue
         rt = DockerRuntime(task, workdir)
         try:
             rt.start()
             final = "" if mode == "nop_reply" else None
-            if mode == "oracle":
-                if (sol / "solve.sh").exists():
-                    rt.put_dir(sol, "/solution")
-                    r = rt.exec("bash /solution/solve.sh", timeout=task.agent_timeout)
-                    out["oracle_exit"] = r.exit_code
-                if graded_reply:  # reply-graded tasks: the oracle's reply
-                    final = reply.read_text(encoding="utf-8").strip()
+            if mode == "oracle" and graded_reply:  # reply-graded tasks: the oracle's reply
+                final = reply.read_text(encoding="utf-8").strip()
+            if mode == "oracle" and task.harbor:
+                if graded_reply:
+                    if (sol / "solve.sh").exists():
+                        out["oracle_exit"] = rt.run_oracle(None).exit_code
+                    rewards = rt.verify(final_message=final)
+                else:
+                    rewards = _oracle_harbor(rt, task, out)
+                out[mode] = rewards.get("reward", 0.0)
+                continue
+            if mode == "oracle" and (sol / "solve.sh").exists():
+                rt.put_dir(sol, "/solution")
+                r = rt.exec("bash /solution/solve.sh", timeout=task.agent_timeout)
+                out["oracle_exit"] = r.exit_code
             out[mode] = rt.verify(final_message=final).get("reward", 0.0)
         except Exception as e:  # noqa: BLE001
             out[mode] = None
@@ -961,6 +1941,111 @@ def check_task(task_dir: str | Path, workdir: str | None = None) -> dict:
     return out
 
 
+def task_images(task: HarborTask) -> list[str]:
+    """The prebuilt images a task's check would pull (agent and separate verifiers)."""
+    refs = [task.spec.environment.docker_image] if task.spec.environment.docker_image else []
+    for env in [task.spec.verifier.environment] + [s.verifier.environment for s in task.spec.steps]:
+        if env is not None and env.docker_image:
+            refs.append(env.docker_image)
+    return list(dict.fromkeys(refs))
+
+
+_ARCH: list[str] = []
+
+
+def image_download_bytes(ref: str) -> int | None:
+    """The compressed size of an image's layers for this Docker host's platform (0 when it is already present; None
+    when the registry cannot say, e.g. `docker manifest` is unavailable)."""
+    if _docker("image", "inspect", ref, check=False, timeout=60).returncode == 0:
+        return 0
+    if not _ARCH:
+        r = _docker("version", "-f", "{{.Server.Arch}}", check=False, timeout=60)
+        _ARCH.append(r.stdout.decode().strip() or "amd64")
+    try:
+        r = _docker("manifest", "inspect", "-v", ref, check=False, timeout=120)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (ValueError, subprocess.TimeoutExpired):
+        return None
+    if data is None:
+        return None
+    entries = data if isinstance(data, list) else [data]
+
+    def platform(e: dict) -> dict:
+        return (e.get("Descriptor") or {}).get("platform") or {}
+
+    chosen = next((e for e in entries if platform(e).get("architecture") == _ARCH[0]), entries[0] if entries else {})
+    manifest = chosen.get("SchemaV2Manifest") or chosen.get("OCIManifest") or {}
+    layers = manifest.get("layers") or []
+    return sum(int(layer.get("size", 0)) for layer in layers) or None
+
+
+def remove_images(tags: set[str]) -> list[str]:
+    """Remove images (never forced: an image a container still uses stays); returns those removed."""
+    removed = []
+    for tag in sorted(tags):
+        if _docker("image", "rm", tag, check=False, timeout=300).returncode == 0:
+            removed.append(tag)
+    return removed
+
+
+def describe_task(task_dir: str | Path, semantics: str = "auto", options: RuntimeOptions | None = None) -> dict:
+    """How a task is read and would run (pgs harbor inspect): no Docker needed."""
+    task = HarborTask.load(task_dir, semantics)
+    if options is not None:
+        task.options = options
+    spec, o = task.spec, task.options
+    out: dict[str, Any] = {
+        "task": task.name,
+        "semantics": spec.semantics,
+        "schema_version": spec.schema_version,
+        "image": spec.environment.docker_image or f"build {task.build_context}",
+        "workdir": task.workdir or ("/workdir" if not spec.harbor else "the image's WORKDIR"),
+        "compose": (task.root / "environment" / "docker-compose.yaml").is_file(),
+        "warnings": list(spec.warnings),
+    }
+    if task.fetched:
+        out["fetched"] = {k: v for k, v in task.fetched.items() if k != "row"}
+    phases = []
+    for step in spec.steps or [None]:
+        plan = network_plan(spec, step, o.agent_network, o.verifier_network)
+        mode = verifier_mode(spec, step) if spec.harbor else "isolated (palingenesis: a copy of the working directory)"
+        if spec.harbor and mode == SHARED and o.shared_verifier == "isolated":
+            mode = "isolated (shared_verifier=isolated)"
+        entry = {
+            "step": step.name if step else None,
+            "network": {
+                "setup": plan.agent_baseline.describe(),
+                "agent": plan.agent_phase.describe(),
+                "verifier": plan.verifier_phase.describe(),
+            },
+            "agent_user": step_user(spec, step, "agent") or "image default",
+            "verifier_user": step_user(spec, step, "verifier") or "image default",
+            "agent_timeout_sec": step_timeout(spec, step, "agent") if spec.harbor else task.agent_timeout,
+            "verifier_timeout_sec": step_timeout(spec, step, "verifier"),
+            "verifier": mode,
+        }
+        if spec.harbor and mode == SEPARATE:
+            d = verifier_definition(spec, task.root, step)
+            entry["verifier_image"] = d.image or f"build {d.build_dir}"
+            entry["tests"] = "baked into the image" if d.bundled_tests else "uploaded to /tests"
+            entry["artifacts"] = [a.source for a in [*spec.artifacts, *(step.artifacts if step else [])]]
+        phases.append(entry)
+    out["phases"] = phases
+    if spec.steps:
+        out["reward_strategy"] = spec.reward_strategy
+    return out
+
+
+def _options(a) -> RuntimeOptions:
+    return RuntimeOptions(
+        agent_network=parse_network_override(a.agent_network),
+        verifier_network=parse_network_override(a.verifier_network),
+        shared_verifier=a.shared_verifier,
+        allow_gpus=a.allow_gpus,
+        timeout_cap=a.timeout_cap,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import sys
@@ -968,41 +2053,86 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(prog="pgs harbor", description="Harbor task directories for palingenesis RL")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def task_options(p, docker: bool = True) -> None:
+        p.add_argument("--semantics", choices=("auto", "harbor", "palingenesis"), default="auto",
+                       help="how task.toml is read (default: harbor when it declares a schema version or "
+                            "Harbor-only fields)")  # fmt: skip
+        p.add_argument("--agent-network", default=None,
+                       help="replace the agent phase's network: public, no-network or allowlist:host,host")  # fmt: skip
+        if docker:
+            p.add_argument("--verifier-network", default=None, help="replace the verifier phase's network")
+            p.add_argument("--shared-verifier", choices=("task", "isolated"), default="task",
+                           help="isolated: grade shared-verifier Harbor tasks in a fresh container")  # fmt: skip
+            p.add_argument("--allow-gpus", action="store_true", help="give containers the GPUs tasks request")
+            p.add_argument("--timeout-cap", type=float, default=3600.0,
+                           help="longest oracle / verifier run when a task sets no timeout (s)")  # fmt: skip
+
     c = sub.add_parser("check", help="oracle / nop check of every task directory under a folder (or one task)")
     c.add_argument("tasks_dir")
     c.add_argument("--workers", type=int, default=8)
     c.add_argument("--json", action="store_true")
     c.add_argument("--workdir", default=None, help="working directory when the tasks do not set [environment] workdir")
+    c.add_argument("--max-image-gb", type=float, default=None,
+                   help="skip tasks whose prebuilt image is larger than this to download (compressed GiB)")  # fmt: skip
+    c.add_argument("--cleanup-images", action="store_true",
+                   help="remove the images this run pulled or built when it ends (images in use stay)")  # fmt: skip
+    task_options(c)
     r = sub.add_parser("rows", help="write training rows (task_dir + prompt) for HarborEnv")
     r.add_argument("tasks_dir")
     r.add_argument("out")
     r.add_argument("--no-system", action="store_true", help="leave the default system prompt out")
+    task_options(r, docker=False)
+    i = sub.add_parser("inspect", help="how a task is read: semantics, network per phase, users, verifier, images")
+    i.add_argument("task_dir")
+    task_options(i)
+    f = sub.add_parser("fetch", help="materialise task directories from a Hub dataset inventory")
+    from palingenesis.rl.envs.harbor_fetch import add_arguments
+
+    add_arguments(f)
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
-    root = Path(a.tasks_dir)
+    if a.cmd == "fetch":
+        from palingenesis.rl.envs.harbor_fetch import run
+
+        return run(a)
     if a.cmd == "rows":
-        rows = harbor_rows(root, None if a.no_system else SYSTEM)
-        with open(a.out, "w") as f:
-            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        rows = harbor_rows(a.tasks_dir, None if a.no_system else SYSTEM, a.semantics, a.agent_network)
+        with open(a.out, "w") as fh:
+            fh.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
         print(f"{len(rows)} rows -> {a.out}")
         return 0
-    dirs = [root] if (root / "task.toml").exists() else sorted(d for d in root.iterdir() if (d / "task.toml").exists())
-    with ThreadPoolExecutor(a.workers) as ex:
-        results = list(ex.map(lambda d: check_task(d, a.workdir), dirs))
+    if a.cmd == "inspect":
+        print(json.dumps(describe_task(a.task_dir, a.semantics, _options(a)), indent=1, ensure_ascii=False))
+        return 0
+    options = _options(a)
+    limit = None if a.max_image_gb is None else int(a.max_image_gb * 2**30)
+    dirs = task_dirs(a.tasks_dir)
+    try:
+        with ThreadPoolExecutor(max(1, a.workers)) as ex:
+            results = list(ex.map(lambda d: check_task(d, a.workdir, a.semantics, options, limit), dirs))
+    finally:
+        if a.cleanup_images:
+            removed = remove_images(set(created_images))
+            print(f"removed {len(removed)} image(s) this run pulled or built", file=sys.stderr)
     if a.json:
         print(json.dumps(results, indent=1))
     else:
         for res in results:
+            status = "skip" if res.get("skipped") else ("ok  " if res["valid"] else "BAD ")
             print(
-                f"{'ok ' if res['valid'] else 'BAD'}  oracle={res.get('oracle')} nop={res.get('nop')}  {res['task']}"
+                f"{status} oracle={res.get('oracle')} nop={res.get('nop')}  {res['task']}"
                 + (f"  nop_reply={res.get('nop_reply')}" if "nop_reply" in res else "")
+                + (f"  {res['skipped']}" if res.get("skipped") else "")
                 + (
                     f"  {res.get('oracle_error') or res.get('nop_error') or res.get('nop_reply_error') or ''}"
-                    if not res["valid"]
+                    if res["valid"] is False
                     else ""
                 )
             )
-        print(f"{sum(x['valid'] for x in results)}/{len(results)} valid")
-    return 0 if all(x["valid"] for x in results) else 1
+        skipped = sum(bool(x.get("skipped")) for x in results)
+        print(f"{sum(x['valid'] is True for x in results)}/{len(results) - skipped} valid" +
+              (f", {skipped} skipped" if skipped else ""))  # fmt: skip
+    return 0 if all(x["valid"] is not False for x in results) else 1
 
 
 if __name__ == "__main__":
