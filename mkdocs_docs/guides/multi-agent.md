@@ -81,6 +81,7 @@ A pattern is a scenario with no generator and no verifier of its own. It reads a
 | `handoff` | `writer`, `reader` | The writer sees a text and writes a note without knowing the question. Readers answer from the note alone. | a text (`context`), a question, a gold answer |
 | `lead_workers` | `lead`, `worker` | The lead splits the task into `SUBTASK:` lines, workers answer them, the lead merges into the final answer. | a prompt, a gold answer |
 | `plan_execute` | `planner`, `executor` | The planner reads a [Harbor](harbor.md) task and writes a plan. The executor works in the task's container; the task's tests are the reward. | `task_dir`, `messages` (`pgs harbor rows`) |
+| `harbor_steps` | `agent` | A [Harbor](harbor.md#multi-step-tasks) task as Harbor runs it: one session per step of a multi-step task in one container (fresh or continued), every session paid the task's trial reward. | `task_dir`, `messages` (`pgs harbor rows`) |
 
 `pgs scenario patterns` prints this list with every option, and the row fields under the names the options use.
 
@@ -511,7 +512,7 @@ Multi-agent training has a poor record against simple controls. Before trusting 
 - No GPU run has been made: the vLLM paths (a server per adapter, folded pushes, replicated ranks) are untested.
 - Roles with their own adapter: not with DoRA, LoRA+, FSDP or `kl_ref_reset`. Several GPUs need `rollout.backend: remote` (with `train.replicate_base` for several trainer ranks); with `vllm_server` they stay on one.
 - `set_adapter` (what the trainer selects a micro-batch's adapter with) is process-wide, so that a forward recomputed under gradient checkpointing uses the right adapter; rollout threads select theirs with `use_adapter`, which wins inside its block.
-- Scenario sessions have no sandbox of their own: tools are Python functions of the scenario. `plan_execute` gives each executor session a Harbor container through `HarborEnv`; a container shared between roles is not implemented, and harness profiles (`env_args.profile` / `profiles`) are refused, because a session's conversation and text protocol are the scenario's. `plan_execute` is tested with a stand-in environment and has not been run against Docker.
+- Scenario sessions have no sandbox of their own: tools are Python functions of the scenario, or an environment object the scenario keeps alive across sessions (`tools=SessionEnv(env)`: the environment's schemas, text protocol and harness notes reach the session as in single-agent RL). `harbor_steps` runs the sessions of one Harbor task, one per step, in one container that way, harness profiles included. `plan_execute` gives each executor session a Harbor container through `HarborEnv`; a container shared between roles is not implemented, and harness profiles are refused there, because its executor's conversation is the scenario's. `plan_execute` is tested with a stand-in environment and has not been run against Docker.
 - Patterns read rows whose prompt ends with a user message of text: no images, and a row's `tools` column is not passed on. Their prompts exist in English and Italian only.
 - In `lead_workers`, a sub-answer is not checked by itself: workers share their team's reward.
 - `loss.overlong_buffer`, `loss.group_shaping`, `loss.observation_weight`, `rollout.think_skip` and `model.multimodal` are refused with a scenario.

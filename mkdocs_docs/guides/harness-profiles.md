@@ -133,6 +133,29 @@ env:
 
 mini-swe-agent, SWE-agent and terminus-2 have no channel for a final reply. Tasks graded on the reply (*how many ERROR lines are there?*) cannot be solved under them. Keep those task families out of their groups (a row's `harness_profile`, or separate data with separate weights), or accept a 0. Under `palingenesis-default@1`, a model that calls `submit` before writing its answer also gives an empty reply. Profiles that end on a reply without tool calls avoid that by construction.
 
+### MCP servers, skills and multi-step sessions
+
+A Harbor task's MCP servers and skills reach the policy the way Harbor's integration of each harness presents them
+(harbor's `AgentCapabilities` per agent, and the prompt code of terminus-2, mini-swe-agent and SWE-agent). The table is
+`HARBOR_INTEGRATION` in `palingenesis.rl.envs.harness.profile`:
+
+| Profile | MCP servers | Skills | `step_sessions: continue` |
+|---|---|---|---|
+| palingenesis-default (no profile too) | function tools `mcp__<server>__<tool>` | listed in the instruction | yes |
+| opencode | function tools `<server>_<tool>` (opencode's names) | listed | yes |
+| goose | function tools `<server>__<tool>` (an extension's names) | listed | yes |
+| pi, qwen-code, kimi-cli, hermes | function tools `mcp__<server>__<tool>` | listed | yes |
+| openhands-sdk | function tools `mcp__<server>__<tool>` | listed | refused (Harbor cannot resume it) |
+| terminus-2 | listed in the instruction (Harbor's text) | terminus-2's own `<available_skills>` block | refused |
+| mini-swe-agent, mini-swe-agent-text | listed in the instruction | not listed (Harbor's integration has none) | refused |
+| swe-agent | listed in the instruction (shell-quoted commands) | not listed | refused |
+
+Function tools run through the bridge described in the [Harbor guide](harbor.md#mcp-servers); a listed server is
+reached by the policy itself through the shell (`curl`, a client in the image), as under Harbor. For harnesses that
+register skills natively (they copy them into their own skills directory and list them in their own way),
+terminus-2's block stands in for that listing: an approximation, the same text for each. `HarborEnv(mcp="tools" |
+"prompt" | "off")` overrides the presentation; `skills=False` leaves the listing out.
+
 ## Thinking per profile
 
 `HarnessProfile.chat_template_kwargs` sets the chat-template kwargs of that profile's episodes. It is None for the built-ins, which means the model's default: that is what a harness gets when it sends no `chat_template_kwargs` to vLLM. Override per profile with `profile_chat_kwargs`:

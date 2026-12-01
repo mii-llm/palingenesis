@@ -123,8 +123,15 @@ pgs harbor check data/harbor_tasks [--workers 8] [--json] [--workdir /app]   # o
           [--max-image-gb 8] [--cleanup-images] [--agent-network no-network] [--shared-verifier isolated] [--allow-gpus]
 pgs harbor rows  data/harbor_tasks data/harbor_rows.jsonl [--no-system] [--agent-network no-network]   # rows {task_dir, messages}
 pgs harbor inspect data/harbor_tasks/<task>                                  # reading, network per phase, users, verifier (no Docker)
-pgs harbor fetch harness-hub/UltraTerminal --out data/ut [--pool P] [--per-pool N] [--filter K=V] [--include-restricted]
+pgs harbor fetch hub:ORG/NAME[@REF] --out DIR                               # Harbor Hub dataset or task (tag, revision, sha256:digest)
+pgs harbor fetch path/to/dataset.toml --out DIR                             # tasks pinned by digest, from the Hub
+pgs harbor fetch registry:NAME[@VERSION] --out DIR [--registry-path F | --registry-url U]   # a registry.json dataset
+pgs harbor fetch git:URL[@REF] --out DIR [--path tasks | --name DATASET[@V] [--registry-path P]]   # a Git repository
+pgs harbor fetch harness-hub/UltraTerminal --out data/ut [--pool P] [--per-pool N] [--filter K=V]   # a Hub inventory
+          [--include-restricted] [--require-pinned] [--id ID] [--limit N] [--workers 4] [--json]
 ```
+
+Tasks whose source or files say they are not for training (`training_admissible = false`, a restricted `usage`, a benchmark canary in an instruction) are left out unless `--include-restricted`; `OUT/fetch.json` lists the exact versions fetched (Hub digests, Git commits) and what each rule excluded. `HARBOR_API_KEY` (read from the environment only) opens private Hub packages.
 
 ### harness
 
