@@ -67,44 +67,55 @@ def calibrate(opt, model, ids):
 
 
 def check_grads(model_id):
-    """The hooks' accumulated projected gradient against the dense gradient times the basis, two micro-batches,
-    fp32 (tight) and bf16 weights, three checkpointing modes; every projected layer must receive its gradient."""
+    """The hooks' accumulated projected gradient against the dense gradient times the basis, two micro-batches, fp32
+    and bf16 weights (bf16 autocast forward either way), three checkpointing modes; every projected layer must
+    receive its gradient. The bar is the floor: a second dense model's projected gradient against the first's (the
+    Gated DeltaNet backward is not deterministic, so two identical runs differ). PASS: no layer missing and the
+    median and the worst relative error at most 1.5x the floor's (+ 1e-3)."""
     from palingenesis.actgra import ActGRA
 
-    for dtype, tolerance in ((torch.float32, 2e-3), (torch.bfloat16, 4e-2)):
+    for dtype in (torch.float32, torch.bfloat16):
         for mode in ("none", "selective", "full"):
             torch.manual_seed(0)
             model = load(model_id, dtype, mode)
             dense = load(model_id, dtype, mode)
+            twin = load(model_id, dtype, mode)
             vocab = model.config.get_text_config().vocab_size
             opt = ActGRA(model, lr=1e-6, rank=128, sketch_tokens=4096)
             calibrate(opt, model, batch(vocab, 4, 1024, seed=9))
             for seed in (1, 2):
                 ids = batch(vocab, 2, 1024, seed)
-                loss_of(model, ids).backward()
-                loss_of(dense, ids).backward()
-            modules = {n.replace("_checkpoint_wrapped_module.", ""): m for n, m in dense.named_modules()}
-            worst, missing, errors = 0.0, [], []
+                for m in (model, dense, twin):
+                    loss_of(m, ids).backward()
+
+            def named(m):
+                return {n.replace("_checkpoint_wrapped_module.", ""): x for n, x in m.named_modules()}
+
+            first, second = named(dense), named(twin)
+            missing, errors, floors = [], [], []
             for name, layer in opt.layers.items():
+                expected = first[name].weight.grad.float() @ layer.basis.T
+                again = second[name].weight.grad.float() @ layer.basis.T
+                floors.append(float((again - expected).norm() / expected.norm().clamp_min(1e-30)))
                 if layer.gradient is None:
                     missing.append(name)
                     continue
-                expected = modules[name].weight.grad.float() @ layer.basis.T
-                rel = float((layer.gradient - expected).norm() / expected.norm().clamp_min(1e-30))
-                errors.append(rel)
-                worst = max(worst, rel)
-            ok = not missing and worst <= tolerance
+                errors.append(float((layer.gradient - expected).norm() / expected.norm().clamp_min(1e-30)))
+            med, worst = statistics.median(errors) if errors else 1.0, max(errors, default=1.0)
+            floor_med, floor_worst = statistics.median(floors), max(floors)
+            ok = not missing and med <= 1.5 * floor_med + 1e-3 and worst <= 1.5 * floor_worst + 1e-3
             emit(
                 f"grads_{str(dtype).split('.')[-1]}_{mode}",
                 "PASS" if ok else "FAIL",
                 model=model_id,
                 layers=len(opt.layers),
                 missing=missing[:5],
+                median_rel_err=med,
                 max_rel_err=worst,
-                median_rel_err=statistics.median(errors) if errors else None,
-                tolerance=tolerance,
+                floor_median=floor_med,
+                floor_max=floor_worst,
             )
-            del model, dense, opt
+            del model, dense, twin, opt
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -167,7 +178,7 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
             "persistent_gib": persistent / 2**30,
             "bytes_per_param": persistent / numel,
             "peak_gib": peak / 2**30,
-            "step_s": statistics.median(times[2:]) if arm != "actgra" else statistics.median(times[2:]),
+            "step_s": statistics.median(times[2:]),  # after the first steps (the refit, allocator warm-up)
         }
         if arm == "actgra":
             results[arm].update(refit_s=refit, state_gib=state_bytes(opt) / 2**30, projected=len(opt.layers))
