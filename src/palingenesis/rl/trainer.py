@@ -1003,22 +1003,26 @@ class RLTrainer:
         return batches
 
     def _refit_projection(self, groups: list[list[Trajectory]]) -> dict[str, float]:
-        """train.optimizer actgra: refit the projection bases from the activations of this batch's sequences (one
-        forward each, no gradient, until actgra_sketch_tokens tokens), sequences of different groups first."""
+        """train.optimizer actgra: refit the projection bases to this batch's activations: whole sequences, one per
+        group in turn (different prompts first), forwarded without gradient until actgra_sketch_tokens tokens."""
         t0 = time.perf_counter()
         order = [g[i] for i in range(max((len(g) for g in groups), default=0)) for g in groups if i < len(g)]
+        order = [t for t in order if not t.images]  # the pixels are not processed here: text sequences fit the bases
         cuda = self.device.startswith("cuda")
-        self.model.eval()
-        with self.opt.calibrate():
+
+        def forward() -> None:
             for trajectory in order:
                 if self.opt.sketch_done():
                     break
-                if trajectory.images:  # the pixels are not processed here: text-only sequences fit the bases
-                    continue
                 ids = torch.tensor([trajectory.prompt_ids + trajectory.tokens[:-1]], device=self.device)
                 with torch.autocast(self.device.split(":")[0], dtype=torch.bfloat16, enabled=cuda):
                     final_hidden_states(self.model, ids, None)
-        self.model.train()
+
+        self.model.eval()
+        try:
+            self.opt.refit(forward)
+        finally:
+            self.model.train()
         return {"time/actgra_refit": time.perf_counter() - t0}
 
     def _train_step(self, groups: list[list[Trajectory]]) -> dict[str, float]:
@@ -1542,6 +1546,9 @@ class RLTrainer:
                         )
                     elif t.optimizer == "actgra":  # the projected gradients and the dense ones, together
                         grad_norm = self.opt.clip_grad_norm_(t.max_grad_norm)
+                        projected_norm, dense_norm = self.opt.last_norms
+                        metrics["actgra/projected_grad_norm"] = float(projected_norm)
+                        metrics["actgra/dense_grad_norm"] = float(dense_norm)
                     else:
                         grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
                     grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm

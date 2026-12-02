@@ -56,14 +56,16 @@ def loss_of(model, ids):
 
 
 def calibrate(opt, model, ids):
-    with opt.calibrate():
+    from palingenesis.logits import final_hidden_states
+
+    def forward():
         for row in ids:
             if opt.sketch_done():
                 break
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                from palingenesis.logits import final_hidden_states
-
                 final_hidden_states(model, row[None], None)
+
+    opt.refit(forward)
 
 
 def check_grads(model_id, dtypes=("float32", "bfloat16")):

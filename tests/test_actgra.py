@@ -42,9 +42,13 @@ def _loss(model, ids):
 
 
 def _calibrate(opt, model, ids):
-    with opt.calibrate():
+    def forward():
         for row in ids:
+            if opt.sketch_done():
+                break
             model(input_ids=row[None])
+
+    opt.refit(forward)
 
 
 def test_selects_decoder_linears_larger_than_the_rank():
@@ -351,3 +355,41 @@ def test_warns_when_a_layer_is_bypassed(caplog):
     with caplog.at_level("WARNING", logger="palingenesis.actgra"):
         opt.step()
     assert "3 of 14 projected layers received no gradient" in caplog.text
+
+
+def test_refit_basis_is_close_to_the_activations_top_directions():
+    """With activations whose spectrum decays (as real ones do), the two-pass randomized PCA keeps nearly as much of
+    them as their exact top-r eigenvectors (the best any rank-r basis can); the inputs reach each layer through its
+    module call, as in a forward."""
+    model = _model()
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=600)
+    g = torch.Generator().manual_seed(0)
+    inputs = {}
+    for name, layer in opt.layers.items():
+        width = layer.width
+        scales = torch.arange(1, width + 1, dtype=torch.float32) ** -1.0  # a power-law spectrum
+        rotation, _ = torch.linalg.qr(torch.randn(width, width, generator=g))
+        inputs[name] = (torch.randn(600, width, generator=g) * scales) @ rotation.T
+
+    def forward():
+        with torch.no_grad():
+            for name, layer in opt.layers.items():
+                for chunk in inputs[name].split(200):
+                    layer.module(chunk[None])
+
+    opt.refit(forward)
+    for name, layer in opt.layers.items():
+        x = inputs[name].double()
+        best = torch.linalg.eigvalsh(x.T @ x)[-8:].sum()
+        kept = (x @ layer.basis.double().T).square().sum()
+        assert float(kept / best) > 0.95, (name, float(kept / best))
+
+
+def test_raises_when_every_projected_layer_is_bypassed():
+    model = _model()
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40)
+    _calibrate(opt, model, _batch(seed=5))
+    opt.remove_hooks()  # as a forward that never calls the projected modules
+    _loss(model, _batch()).backward()
+    with pytest.raises(RuntimeError, match="no projected layer received a gradient"):
+        opt.step()

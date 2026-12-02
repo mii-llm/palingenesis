@@ -18,16 +18,25 @@ the lifted update the per-weight size of AdamW's (a unit-RMS update in r coordin
 Every other trainable parameter (embeddings, an untied head, norms, biases, convolutions, small matrices) is stepped
 by BF16AdamW with Kahan compensation.
 
-Memory per projected weight: 2 B (bf16) + 2 B (Kahan buffer), against 12 B for bf16 weights + fp32 masters + 8-bit
-moments + fp32 gradients and 18 B for fp32 AdamW; the projected state adds about 5 r / in bytes per weight. Compute:
-the weight-gradient GEMMs of the projected layers are skipped (about a third of the backward) and replaced by two
-rank-r products per layer.
+Memory, during the step (weights, gradients, optimizer state; bytes per parameter):
 
-The basis is fitted from a randomized range sketch (Gaussian Omega (r x tokens) @ X, then QR) of the activations of
-`sketch_tokens` tokens of the current batch, every `refresh` optimizer steps (`calibrate`). A basis fitted on one
-short trajectory (the original method's default of 32 tokens) kept 0.50 of the squared gradient norm of a 0.8B
-Qwen3.5 model at rank 128 in RL; the top-128 directions of a whole batch's activations kept 0.77, and the gradient's
-own best rank-128 subspace 0.96, so the basis quality, not the rank, limits what is kept.
+    projected weight        2 (bf16) + 2 (Kahan buffer) + about 5 r / in of projected state; no gradient
+    dense parameters        BF16AdamW: 2 + 2 (bf16 gradient) + 4 (moments) + 2 (Kahan) = 10
+    adamw_bf16 (Kahan)      10 for every parameter; adamw8bit on fp32 masters: 2 + 4 + 4 (fp32 gradient) + 2 = 12
+
+The whole model's share depends on the dense part, mostly the embedding: measured on Qwen3.5 (one A100, 16k tokens
+per step), persistent memory was 5.8 B/param at 0.8B and 5.4 at 2B (a 248k-token vocabulary is a third and a fifth
+of those models) against 8.0 for adamw8bit and adamw_bf16, and the step's peak 42.3 GiB against 56.5 (adamw8bit) and
+52.9 (adamw_bf16) at 2B. Compute: the weight-gradient GEMMs of the projected layers are skipped (about a third of the
+backward) and replaced by two rank-r products per layer; the 2B step was 10% faster.
+
+The basis is a randomized PCA of the activations of `sketch_tokens` tokens of the current batch (whole sequences),
+refitted every `refresh` optimizer steps: a Gaussian sketch of 2r directions and its QR, then the activations'
+covariance inside that range and its top r eigenvectors (two no-gradient passes over the same sequences, `refit`).
+On a 0.8B Qwen3.5 model in RL at rank 128, a basis fitted on one short trajectory (the original method's default of
+32 tokens and a sketch of r directions) kept 0.50 of the squared gradient norm, the top-128 directions of a whole
+batch's activations 0.77, and the gradient's own best rank-128 subspace 0.96: the basis, not the rank, limits what
+is kept.
 
 What is kept is not what dense AdamW would do: the rest of each gradient is discarded. Use it where the memory matters
 (a policy whose fp32 masters and moments do not fit next to the rollout engine), and check it against dense AdamW at
@@ -35,17 +44,17 @@ a scale where both fit.
 
 After: PocketRL (Chung & Du, arXiv:2611.37942, Apache-2.0): activation-fitted gradient projection with row-wise Adam
 and momentum transport; re-implemented here (Kahan-compensated bf16 weights instead of the original stochastically
-rounded 4-bit remainder, a sketch over many tokens, the trainer's gradient clipping and checkpointing); no code shared.
+rounded 4-bit remainder, an oversampled two-pass sketch over many tokens, the trainer's gradient clipping and
+checkpointing); no code shared. Randomized range finding and PCA: Halko, Martinsson & Tropp 2011 (arXiv:0909.4061).
 GaLore (Zhao et al. 2024, arXiv:2403.03507) projects with the gradient's own SVD; Flora (Hao et al. 2024,
 arXiv:2402.03293) carries momentum across random projections.
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import math
-from collections.abc import Iterator
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -104,14 +113,15 @@ class _Layer:
         self.step = 0
         self.sketch: torch.Tensor | None = None
         self.sketch_tokens = 0
+        self.range: torch.Tensor | None = None  # (2r x width) during a refit
 
 
 class ActGRA(torch.optim.Optimizer):
     """ActGRA over a model's decoder Linear layers, BF16AdamW (Kahan) over its other trainable parameters.
 
     The projected weights are stepped in place: bf16 (with a Kahan buffer) or fp32. Construction turns off the
-    gradient of the projected weights and installs the hooks; `calibrate` fits the bases (call it when
-    `needs_refit`, around forwards of the current batch, before its training forwards); `clip_grad_norm_` clips the
+    gradient of the projected weights and installs the hooks; `refit` fits the bases (call it when `needs_refit`,
+    with forwards of the current batch, before its training forwards); `clip_grad_norm_` clips the
     projected gradients and the dense ones together; `step` / `zero_grad` as usual. The trainer sets the learning
     rate through param_groups[0]["lr"]."""
 
@@ -163,9 +173,10 @@ class ActGRA(torch.optim.Optimizer):
         self.seed = seed
         self.updates = 0  # optimizer steps taken
         self.refitted_at = -1
-        self._calibrating = False
+        self._calibrating: str | None = None  # the calibration pass running: "range", "pca"
         self._rng: torch.Generator | None = None
         self._warned = False
+        self.last_norms: tuple[torch.Tensor, torch.Tensor] | None = None
         self._clip = 1.0
         self._hooks = [layer.module.register_forward_hook(self._capture(layer)) for layer in self.layers.values()]
         self._hooks += [layer.module.register_forward_pre_hook(self._sketch(layer)) for layer in self.layers.values()]
@@ -183,7 +194,7 @@ class ActGRA(torch.optim.Optimizer):
 
     def _capture(self, layer: _Layer):
         def hook(_module, inputs, output):
-            if self._calibrating or layer.basis is None or not torch.is_grad_enabled():
+            if self._calibrating is not None or layer.basis is None or not torch.is_grad_enabled():
                 return
             if not isinstance(output, torch.Tensor) or not output.requires_grad:
                 return
@@ -210,16 +221,24 @@ class ActGRA(torch.optim.Optimizer):
         return hook
 
     def _sketch(self, layer: _Layer):
+        """Calibration forwards: pass "range" adds Omega X (a Gaussian sketch of 2r rows) of every token, pass "pca"
+        the covariance of X in the range found by the first pass. Whole sequences are taken until sketch_tokens."""
+
         def hook(_module, inputs):
-            if not self._calibrating or layer.sketch_tokens >= self.sketch_tokens:
+            if self._calibrating is None or layer.sketch_tokens >= self.sketch_tokens:
                 return
             with torch.no_grad():
                 x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).float()
-                x = x[x.abs().amax(dim=-1) > 0][: self.sketch_tokens - layer.sketch_tokens]
+                x = x[x.abs().amax(dim=-1) > 0]
                 if not len(x):
                     return
-                omega = torch.randn(self.rank, x.shape[0], device=x.device, dtype=torch.float32, generator=self._rng)
-                part = omega @ x
+                if self._calibrating == "range":
+                    width = layer.range.shape[0] if layer.range is not None else min(2 * self.rank, x.shape[1])
+                    omega = torch.randn(width, x.shape[0], device=x.device, generator=self._rng)
+                    part = omega @ x
+                else:
+                    y = x @ layer.range.T
+                    part = y.T @ y
                 layer.sketch = part if layer.sketch is None else layer.sketch.add_(part)
                 layer.sketch_tokens += x.shape[0]
 
@@ -235,38 +254,52 @@ class ActGRA(torch.optim.Optimizer):
         """Every layer has seen sketch_tokens tokens in the running calibration."""
         return all(layer.sketch_tokens >= self.sketch_tokens for layer in self.layers.values())
 
-    @contextlib.contextmanager
-    def calibrate(self) -> Iterator[None]:
-        """Run forwards of the current batch's sequences inside this context (no gradient needed; stop when
-        sketch_done()); on exit every layer's basis is refitted from their activations and its momentum carried
-        into the new basis."""
+    @torch.no_grad()
+    def refit(self, forward: Callable[[], None]) -> None:
+        """Refit every layer's basis to the activations of the current batch: `forward` runs no-gradient forwards of
+        the batch's sequences, the same ones in the same order each time it is called, stopping once sketch_done().
+        It is called twice: a randomized range of 2r directions (a Gaussian sketch of the activations, QR), then the
+        activations' covariance inside that range, whose top r eigenvectors are the basis (randomized PCA with
+        oversampling: close to the top-r directions of all the tokens seen). Each layer's momentum is carried into
+        its new basis."""
         # the sketches' draws come from their own generator, seeded by (seed, step): a resumed run fits the same bases,
         # and the global random state (sampling, dropout) is untouched
         device = next(iter(self.layers.values())).module.weight.device
         self._rng = torch.Generator(device=device).manual_seed((self.seed * 1_000_003 + self.updates) & (2**63 - 1))
-        self._calibrating = True
-        try:
-            with torch.no_grad():
-                yield
-        finally:
-            self._calibrating = False
-        missing = [layer.name for layer in self.layers.values() if layer.sketch is None]
-        if missing:
-            raise RuntimeError(f"ActGRA calibration saw no activations for {len(missing)} layers ({missing[0]}, ...)")
+        for phase in ("range", "pca"):
+            for layer in self.layers.values():
+                layer.sketch, layer.sketch_tokens = None, 0
+            self._calibrating = phase
+            try:
+                forward()
+            finally:
+                self._calibrating = None
+            missing = [layer.name for layer in self.layers.values() if layer.sketch is None]
+            if missing:
+                raise RuntimeError(f"ActGRA calibration saw no activations for {len(missing)} layers ({missing[0]}, ...)")
+            for layer in self.layers.values():
+                if phase == "range":
+                    layer.range = self._orthonormal_rows(layer.sketch)
+                else:
+                    self._refit(layer, layer.sketch)
+                layer.sketch, layer.sketch_tokens = None, 0
         for layer in self.layers.values():
-            self._refit(layer, layer.sketch)
-            layer.sketch, layer.sketch_tokens = None, 0
+            layer.range = None
         self.refitted_at = self.updates
 
-    @torch.no_grad()
-    def _refit(self, layer: _Layer, sketch: torch.Tensor) -> None:
-        # a tiny isotropic perturbation keeps the QR well conditioned when the tokens span fewer than r directions
+    def _orthonormal_rows(self, sketch: torch.Tensor) -> torch.Tensor:
+        # a tiny isotropic perturbation keeps the QR well conditioned when the tokens span fewer directions
         scale = 1e-3 * float(sketch.norm(dim=1).mean().clamp_min(1e-30)) / math.sqrt(sketch.shape[1])
         sketch = sketch + scale * torch.randn(sketch.shape, device=sketch.device, generator=self._rng)
-        q, r = torch.linalg.qr(sketch.T, mode="reduced")  # (width x rank)
+        q, r = torch.linalg.qr(sketch.T, mode="reduced")  # (width x 2r)
         signs = torch.sign(torch.diagonal(r))
         signs[signs == 0] = 1
-        basis = (q * signs).T.contiguous()
+        return (q * signs).T.contiguous()
+
+    def _refit(self, layer: _Layer, covariance: torch.Tensor) -> None:
+        _, vectors = torch.linalg.eigh(covariance.double())  # ascending
+        top = vectors[:, -self.rank :].flip(1).float()  # (2r x r), the leading directions first
+        basis = (top.T @ layer.range).contiguous()
         if layer.basis is not None:
             layer.momentum.copy_(layer.momentum @ (layer.basis @ basis.T))
         layer.basis = basis
@@ -280,10 +313,14 @@ class ActGRA(torch.optim.Optimizer):
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
         """The total norm of the projected gradients and the dense parameters' gradients; scales them all so it is
         at most max_norm (applied in `step`). Returns the norm before clipping."""
-        squares = [g.square().sum() for g in self._projected_gradients()]
-        squares += [p.grad.float().square().sum() for p in self._dense_params() if p.grad is not None]
         device = next(iter(self.layers.values())).module.weight.device
-        total = torch.stack(squares).sum().sqrt() if squares else torch.zeros((), device=device)
+        zero = torch.zeros((), device=device)
+        projected = [g.square().sum() for g in self._projected_gradients()]
+        dense = [p.grad.float().square().sum() for p in self._dense_params() if p.grad is not None]
+        projected_sq = torch.stack(projected).sum() if projected else zero
+        dense_sq = torch.stack(dense).sum() if dense else zero
+        self.last_norms = (projected_sq.sqrt(), dense_sq.sqrt())
+        total = (projected_sq + dense_sq).sqrt()
         self._clip = float((max_norm / (total + 1e-6)).clamp(max=1.0)) if max_norm and max_norm > 0 else 1.0
         if self._clip < 1.0:
             for p in self._dense_params():
@@ -306,7 +343,12 @@ class ActGRA(torch.optim.Optimizer):
             self.dense.step()
         clip = self._clip
         silent = [layer.name for layer in self.layers.values() if layer.gradient is None and layer.basis is not None]
-        if silent and len(silent) < len(self.layers) and not self._warned:
+        if silent and len(silent) == len(self.layers):
+            raise RuntimeError(
+                "ActGRA: no projected layer received a gradient this step: the forward bypassed every hook "
+                "(reentrant checkpointing, a compiled or fused forward?), so only the dense parameters would train"
+            )
+        if silent and not self._warned:
             # a forward that uses the weight without calling the module (a fused kernel) bypasses the hooks
             logger.warning(
                 "ActGRA: %d of %d projected layers received no gradient this step (%s, ...); a forward that reads "
