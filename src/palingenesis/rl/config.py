@@ -479,6 +479,15 @@ class RLTrainConfig:
     # kahan by default here: at RL learning rates an update is ~1/100 of a bf16 ulp, where stochastic rounding's
     # random walk outgrows the update itself.
     bf16_rounding: str = "kahan"
+    # "actgra" (palingenesis.actgra): the decoder's Linear weights are trained through a rank-actgra_rank basis fitted
+    # to their input activations, refitted every actgra_refresh steps from actgra_sketch_tokens tokens of the batch;
+    # Adam state lives in the projected space and the bf16 weights take Kahan-compensated updates: about 4 bytes per
+    # projected weight against 12 for adamw8bit (fp32 masters and gradients), no dense weight gradient. The other
+    # parameters (embeddings, norms, biases) use adamw_bf16. One GPU, no FSDP or adapters. It keeps part of each
+    # gradient (about half at rank 128 on a 0.8B model), so it needs its own learning rate (try 2-4x adamw's).
+    actgra_rank: int = 128
+    actgra_refresh: int = 8
+    actgra_sketch_tokens: int = 4096
     # Muon (optimizer: muon; palingenesis.muon). muon_ns: "gram" (Gram Newton-Schulz with a restart, ~half the FLOPs
     # on rectangular matrices) or "standard"; muon_scale: "moonlight" (update RMS matched to AdamW: the same learning
     # rate and weight decay apply) or "spectral" (needs a larger LR); muon_min_dim: thinner matrices stay on AdamW;
@@ -1231,10 +1240,23 @@ class RLConfig:
             errors.append("rollout.backend hf generates with the sharded trainer model: max_staleness must be 0.")
         if t.bf16_rounding not in ("stochastic", "kahan"):
             errors.append(f"train.bf16_rounding must be stochastic or kahan, got {t.bf16_rounding!r}.")
-        if t.optimizer not in ("adamw", "adamw_bf16", "muon", "adamw8bit", "paged_adamw8bit"):
+        if t.optimizer not in ("adamw", "adamw_bf16", "actgra", "muon", "adamw8bit", "paged_adamw8bit"):
             errors.append(
-                f"train.optimizer must be adamw, adamw_bf16, muon, adamw8bit or paged_adamw8bit, got {t.optimizer!r}."
+                "train.optimizer must be adamw, adamw_bf16, actgra, muon, adamw8bit or paged_adamw8bit, got "
+                f"{t.optimizer!r}."
             )
+        elif t.optimizer == "actgra":
+            if t.fsdp or t.cpu_offload or in_world:
+                errors.append("train.optimizer actgra steps the bf16 weights of one GPU: not with FSDP, cpu_offload "
+                              "or several ranks yet.")  # fmt: skip
+            if self.lora.rank:
+                errors.append("train.optimizer actgra trains full weights: not with lora.rank (adapters are small).")
+            if self.cmr.enabled:
+                errors.append("train.optimizer actgra: cmr corrects dense gradients, which actgra never forms.")
+            if t.prompt_sharing == "on":
+                errors.append("train.optimizer actgra: prompt_sharing on is not supported (use off or auto).")
+            if t.actgra_rank < 1 or t.actgra_refresh < 1 or t.actgra_sketch_tokens < t.actgra_rank:
+                errors.append("train.actgra_rank and actgra_refresh must be >= 1 and actgra_sketch_tokens >= the rank.")
         elif t.optimizer == "adamw_bf16":
             if t.fsdp or t.cpu_offload or in_world:
                 errors.append(

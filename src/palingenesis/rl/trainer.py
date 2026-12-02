@@ -448,11 +448,11 @@ class RLTrainer:
         # with adapters there are no masters: the adapters stay float32 parameters (megabytes), so nothing trained
         # is rounded in the module (a bf16 DoRA magnitude would make the starting policy differ from the base)
         cuda = not fsdp and self.device.startswith("cuda")
-        bf16_optimizer = t.optimizer == "adamw_bf16"
+        bf16_optimizer = t.optimizer in ("adamw_bf16", "actgra")
         self.master = MasterWeights(self.model) if cuda and self.adapters is None and not bf16_optimizer else None
         if cuda and bf16_optimizer:
-            # train.optimizer adamw_bf16: the bf16 parameters are what the optimizer steps (stochastic rounding or
-            # Kahan compensation keeps the updates below a bf16 ulp): no fp32 masters, no fp32 gradients
+            # train.optimizer adamw_bf16 / actgra: the bf16 parameters are what the optimizer steps (stochastic rounding
+            # or Kahan compensation keeps the updates below a bf16 ulp): no fp32 masters, no fp32 gradients
             for p in self.model.parameters():
                 if p.requires_grad:
                     p.data = p.data.to(torch.bfloat16)
@@ -643,6 +643,20 @@ class RLTrainer:
             groups, scales = self.adapters.param_groups(self._trainable(), self._trainable_names())
             self.lr_scales = tuple(scales)
             self.opt = _optimizer(groups, t, self.device)
+        elif t.optimizer == "actgra":  # needs the module: it hooks the decoder's Linear layers
+            from palingenesis.actgra import ActGRA
+
+            self.opt = ActGRA(
+                self.model,
+                lr=t.learning_rate,
+                rank=t.actgra_rank,
+                refresh=t.actgra_refresh,
+                sketch_tokens=t.actgra_sketch_tokens,
+                betas=(t.adam_beta1, t.adam_beta2),
+                eps=t.adam_eps or 1e-15,
+                weight_decay=t.weight_decay,
+                seed=t.seed,
+            )
         else:
             self.opt = _optimizer(self._trainable(), t, self.device, self._trainable_names())
         self.plugins.param_groups(self.model, self.opt)  # refused here (see above): a clear error at startup
@@ -988,6 +1002,25 @@ class RLTrainer:
             i += rows
         return batches
 
+    def _refit_projection(self, groups: list[list[Trajectory]]) -> dict[str, float]:
+        """train.optimizer actgra: refit the projection bases from the activations of this batch's sequences (one
+        forward each, no gradient, until actgra_sketch_tokens tokens), sequences of different groups first."""
+        t0 = time.perf_counter()
+        order = [g[i] for i in range(max((len(g) for g in groups), default=0)) for g in groups if i < len(g)]
+        cuda = self.device.startswith("cuda")
+        self.model.eval()
+        with self.opt.calibrate():
+            for trajectory in order:
+                if self.opt.sketch_done():
+                    break
+                if trajectory.images:  # the pixels are not processed here: text-only sequences fit the bases
+                    continue
+                ids = torch.tensor([trajectory.prompt_ids + trajectory.tokens[:-1]], device=self.device)
+                with torch.autocast(self.device.split(":")[0], dtype=torch.bfloat16, enabled=cuda):
+                    final_hidden_states(self.model, ids, None)
+        self.model.train()
+        return {"time/actgra_refit": time.perf_counter() - t0}
+
     def _train_step(self, groups: list[list[Trajectory]]) -> dict[str, float]:
         """Accumulate the batch's gradient; returns the step's statistics ({} when this rank had
         nothing to train on)."""
@@ -1283,6 +1316,7 @@ class RLTrainer:
         # train.packing tree: the packed trie already forwards every shared prefix once
         if (
             mode == "off"
+            or self.config.train.optimizer == "actgra"  # its hooks are not checked against the tree's backward
             or self.config.train.packing == "tree"
             or self.parallel.fsdp
             or getattr(self, "routing_replay", False)
@@ -1484,7 +1518,12 @@ class RLTrainer:
                 if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
                     self.cmr.pre_step()
                 self.plugins.on_step_start(self.model, step)
+                if getattr(self.opt, "needs_refit", False):  # actgra: bases fitted to this batch's activations
+                    metrics_refit = self._refit_projection(groups)
+                else:
+                    metrics_refit = {}
                 metrics = self._train_step(groups)
+                metrics.update(metrics_refit)
                 if self.dumps is not None and batch.dump is not None:  # advantages assigned: written off-thread
                     self.dumps.submit(step + 1, batch.dump, batch.timeline)
                 trained = self.parallel.sum([metrics.get("trained_sequences", 0.0)])[0]
@@ -1501,6 +1540,8 @@ class RLTrainer:
                         metrics.update(
                             {f"grad_norm/{name}": float(n) for name, n in zip(self.adapters.group_names, norms)}
                         )
+                    elif t.optimizer == "actgra":  # the projected gradients and the dense ones, together
+                        grad_norm = self.opt.clip_grad_norm_(t.max_grad_norm)
                     else:
                         grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
                     grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
