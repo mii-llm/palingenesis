@@ -11,16 +11,20 @@ master. The optimizer state lives in the projected space:
     variance   one value per output row (RowAdam): invariant to the rotation inside the subspace, so it survives a
                refit without transport
     weight     bf16, updated with Kahan compensation (a bf16 buffer keeps what nearest rounding dropped): an RL update
-               is ~1/100 of a bf16 ulp, where stochastic rounding's noise outgrows it
+               is ~1/100 of a bf16 ulp, where plain stochastic rounding's noise outgrows it. rounding "remainder4" /
+               "remainder8" keep that dropped part instead as a 4- or 8-bit fraction of the weight's half-ulp, written
+               with stochastic rounding (0.5 or 1 byte per weight instead of 2)
 
 The update of a row is lr * sqrt(in / r) * m_hat / (sqrt(v_hat) + eps) lifted back by Q: the sqrt(in / r) factor gives
 the lifted update the per-weight size of AdamW's (a unit-RMS update in r coordinates spreads over in coordinates).
 Every other trainable parameter (embeddings, an untied head, norms, biases, convolutions, small matrices) is stepped
-by BF16AdamW with Kahan compensation.
+by BF16AdamW with Kahan compensation; train_embeddings=False freezes the input embedding and the output head (at RL
+learning rates they barely move, and with a large vocabulary they are most of the dense part's memory).
 
 Memory, during the step (weights, gradients, optimizer state; bytes per parameter):
 
-    projected weight        2 (bf16) + 2 (Kahan buffer) + about 5 r / in of projected state; no gradient
+    projected weight        2 (bf16) + 2 (Kahan buffer; 0.5 / 1 with remainder4 / remainder8) + about 5 r / in of
+                            projected state; no gradient
     dense parameters        BF16AdamW: 2 + 2 (bf16 gradient) + 4 (moments) + 2 (Kahan) = 10
     adamw_bf16 (Kahan)      10 for every parameter; adamw8bit on fp32 masters: 2 + 4 + 4 (fp32 gradient) + 2 = 12
 
@@ -43,9 +47,9 @@ What is kept is not what dense AdamW would do: the rest of each gradient is disc
 a scale where both fit.
 
 After: PocketRL (Chung & Du, arXiv:2611.37942, Apache-2.0): activation-fitted gradient projection with row-wise Adam
-and momentum transport; re-implemented here (Kahan-compensated bf16 weights instead of the original stochastically
-rounded 4-bit remainder, an oversampled two-pass sketch over many tokens, the trainer's gradient clipping and
-checkpointing); no code shared. Randomized range finding and PCA: Halko, Martinsson & Tropp 2011 (arXiv:0909.4061).
+and momentum transport, the stochastically rounded low-bit remainder and the frozen embeddings; re-implemented here
+(Kahan compensation by default, a symmetric remainder without carries, an oversampled two-pass sketch over many
+tokens, the trainer's gradient clipping and checkpointing); no code shared. Randomized range finding and PCA: Halko, Martinsson & Tropp 2011 (arXiv:0909.4061).
 GaLore (Zhao et al. 2024, arXiv:2403.03507) projects with the gradient's own SVD; Flora (Hao et al. 2024,
 arXiv:2402.03293) carries momentum across random projections.
 """
@@ -64,6 +68,26 @@ from palingenesis.bf16_adamw import BF16AdamW
 logger = logging.getLogger(__name__)
 
 ROW_CHUNK_ELEMENTS = 1 << 24  # fp32 temporaries of the dense update: 64 MB per chunk
+ROUNDINGS = {"kahan": None, "remainder4": 7, "remainder8": 127}  # remainder levels per half-ulp (symmetric: -L..L)
+
+
+def _half_ulp(x: torch.Tensor) -> torch.Tensor:
+    """Half the spacing of bf16 values above |x| (fp32 in, fp32 out): bf16 keeps 8 significant bits, so for
+    x = m 2^e with m in [0.5, 1) a unit in the last place is 2^(e - 8)."""
+    _, exponent = torch.frexp(x)
+    return torch.ldexp(torch.ones_like(x), exponent - 9)
+
+
+def _pack4(codes: torch.Tensor) -> torch.Tensor:
+    """Signed 4-bit codes (-7..7, any shape) packed two per byte, the first in the low nibble."""
+    flat = codes.flatten().add(8).to(torch.uint8)
+    if flat.numel() % 2:
+        flat = torch.cat([flat, flat.new_full((1,), 8)])
+    return flat[0::2] | (flat[1::2] << 4)
+
+
+def _unpack4(packed: torch.Tensor, numel: int) -> torch.Tensor:
+    return torch.stack((packed & 0x0F, packed >> 4), dim=1).flatten()[:numel].float().sub_(8)
 
 
 def projected_linears(model: nn.Module, rank: int) -> dict[str, nn.Linear]:
@@ -97,7 +121,7 @@ def _in_backward() -> bool:
 class _Layer:
     """One projected Linear: its basis, accumulated projected gradient and optimizer state."""
 
-    def __init__(self, name: str, module: nn.Linear, rank: int):
+    def __init__(self, name: str, module: nn.Linear, rank: int, rounding: str = "kahan"):
         self.name = name
         self.module = module
         rows, width = module.weight.shape
@@ -108,8 +132,16 @@ class _Layer:
         self.gradient: torch.Tensor | None = None  # (rows x rank) fp32, the step's projected gradient
         self.momentum = torch.zeros(rows, rank, dtype=torch.float32, device=device)
         self.variance = torch.zeros(rows, 1, dtype=torch.float32, device=device)
-        # bf16 weights: what nearest rounding dropped (Kahan); fp32 weights hold the exact sum themselves
-        self.compensation = torch.zeros_like(module.weight) if module.weight.dtype == torch.bfloat16 else None
+        # bf16 weights keep what nearest rounding dropped: a bf16 buffer (Kahan) or a low-bit remainder (codes of
+        # the weight's half-ulp: 4-bit packed two per byte, or int8); fp32 weights hold the exact sum themselves
+        bf16 = module.weight.dtype == torch.bfloat16
+        self.compensation = torch.zeros_like(module.weight) if bf16 and rounding == "kahan" else None
+        self.remainder: torch.Tensor | None = None
+        if bf16 and rounding == "remainder4":
+            self.remainder = torch.full(((module.weight.numel() + 1) // 2,), 0x88, dtype=torch.uint8, device=device)
+        elif bf16 and rounding == "remainder8":
+            self.remainder = torch.zeros_like(module.weight, dtype=torch.int8)
+        self.levels = ROUNDINGS[rounding]
         self.step = 0
         self.sketch: torch.Tensor | None = None
         self.sketch_tokens = 0
@@ -136,9 +168,22 @@ class ActGRA(torch.optim.Optimizer):
         eps: float = 1e-15,
         weight_decay: float = 0.0,
         seed: int = 0,
+        rounding: str = "kahan",
+        train_embeddings: bool = True,
     ):
         if rank < 1 or refresh < 1 or sketch_tokens < 1:
             raise ValueError("ActGRA rank, refresh and sketch_tokens must be positive")
+        if rounding not in ROUNDINGS:
+            raise ValueError(f"ActGRA rounding must be one of {', '.join(ROUNDINGS)}, got {rounding!r}")
+        self._hooks = []
+        if not train_embeddings:
+            embeddings = [m for m in (model.get_input_embeddings(), model.get_output_embeddings()) if m is not None]
+            for module in embeddings:
+                module.weight.requires_grad_(False)
+            if model.get_input_embeddings() is not None:
+                # nothing upstream of the decoder then needs a gradient: mark the embedding's output so the backward
+                # still reaches the first layers (and their hooks) whatever else is frozen
+                self._hooks.append(model.get_input_embeddings().register_forward_hook(self._anchor))
         linears = projected_linears(model, rank)
         if not linears:
             raise ValueError(f"ActGRA found no Linear layer larger than rank {rank} inside the decoder layers")
@@ -146,7 +191,8 @@ class ActGRA(torch.optim.Optimizer):
             if module.weight.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError(f"ActGRA steps bf16 or fp32 weights in place; {name} is {module.weight.dtype}")
         self.rank, self.refresh, self.sketch_tokens = rank, refresh, sketch_tokens
-        self.layers = {_clean(name): _Layer(_clean(name), module, rank) for name, module in linears.items()}
+        self.rounding, self.train_embeddings = rounding, train_embeddings
+        self.layers = {_clean(name): _Layer(_clean(name), module, rank, rounding) for name, module in linears.items()}
         projected = {id(layer.module.weight) for layer in self.layers.values()}
         dense = [(_clean(n), p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in projected]
         weights = [layer.module.weight for layer in self.layers.values()]
@@ -178,17 +224,29 @@ class ActGRA(torch.optim.Optimizer):
         self._warned = False
         self.last_norms: tuple[torch.Tensor, torch.Tensor] | None = None
         self._clip = 1.0
-        self._hooks = [layer.module.register_forward_hook(self._capture(layer)) for layer in self.layers.values()]
+        device = weights[0].device
+        # the remainder's stochastic rounding draws from its own generator (saved with the state: a resumed run
+        # rounds the same way)
+        self._round_rng = torch.Generator(device=device).manual_seed((seed * 7_919 + 17) & (2**63 - 1))
+        self._hooks += [layer.module.register_forward_hook(self._capture(layer)) for layer in self.layers.values()]
         self._hooks += [layer.module.register_forward_pre_hook(self._sketch(layer)) for layer in self.layers.values()]
         numel = sum(w.numel() for w in weights)
         logger.info(
-            "ActGRA: %d Linear layers projected at rank %d (%.2fB weights), %d other tensors on BF16AdamW (%.2fM)",
+            "ActGRA: %d Linear layers projected at rank %d (%.2fB weights, rounding %s), %d other tensors on "
+            "BF16AdamW (%.2fM)%s",
             len(self.layers),
             rank,
             numel / 1e9,
+            rounding,
             len(dense),
             sum(p.numel() for _, p in dense) / 1e6,
+            "" if train_embeddings else "; embeddings and output head frozen",
         )
+
+    @staticmethod
+    def _anchor(_module, _inputs, output):
+        if torch.is_grad_enabled() and isinstance(output, torch.Tensor) and not output.requires_grad:
+            output.requires_grad_(True)
 
     # ------------------------------------------------------------------ hooks
 
@@ -369,30 +427,70 @@ class ActGRA(torch.optim.Optimizer):
             bias2 = 1.0 - beta2**layer.step
             denominator = (layer.variance / bias2).sqrt_().add_(eps)
             size = lr * math.sqrt(layer.width / layer.rank) / bias1
-            self._apply(layer, layer.momentum / denominator, size, 1.0 - lr * decay)
+            self._apply(layer, layer.momentum / denominator, size, 1.0 - lr * decay, self._round_rng)
             layer.gradient = None
         self._clip = 1.0
         self.updates += 1
 
     @staticmethod
-    def _apply(layer: _Layer, normalized: torch.Tensor, size: float, decay: float) -> None:
-        """weight + compensation <- (weight + compensation) * decay - size * normalized @ basis, in row chunks, the
-        result rounded to nearest bf16 and the rounding error kept in the compensation buffer."""
-        weight, compensation, basis = layer.module.weight, layer.compensation, layer.basis
-        rows = max(1, ROW_CHUNK_ELEMENTS // weight.shape[1])
+    def _rows_per_chunk(layer: _Layer) -> int:
+        rows = max(2, ROW_CHUNK_ELEMENTS // layer.width)
+        return rows - rows % 2  # an even row count: a chunk of a 4-bit remainder starts on a byte
+
+    @staticmethod
+    def _exact(layer: _Layer, start: int, stop: int) -> torch.Tensor:
+        """Rows start:stop of the weight with what rounding dropped added back, in fp32."""
+        exact = layer.module.weight[start:stop].float()
+        if layer.compensation is not None:
+            exact.add_(layer.compensation[start:stop].float())
+        elif layer.remainder is not None:
+            if layer.levels == 7:
+                width = layer.width
+                part = layer.remainder[start * width // 2 : (stop * width + 1) // 2]
+                codes = _unpack4(part, (stop - start) * width).reshape_as(exact)
+            else:
+                codes = layer.remainder[start:stop].float()
+            exact.add_(codes.mul_(_half_ulp(exact) / layer.levels))
+        return exact
+
+    def effective_weight(self, name: str) -> torch.Tensor:
+        """A projected layer's weight as the optimizer holds it (fp32): the stored weight plus what rounding dropped."""
+        layer = self.layers[name]
+        rows = self._rows_per_chunk(layer)
+        return torch.cat([self._exact(layer, s, min(s + rows, layer.module.weight.shape[0]))
+                          for s in range(0, layer.module.weight.shape[0], rows)])  # fmt: skip
+
+    @classmethod
+    def _apply(cls, layer: _Layer, normalized: torch.Tensor, size: float, decay: float, rng=None) -> None:
+        """weight (+ what rounding dropped) <- that * decay - size * normalized @ basis, in row chunks; the result is
+        rounded to nearest bf16 and the rounding error kept in the compensation buffer (Kahan) or, as a stochastically
+        rounded fraction of the new weight's half-ulp, in the remainder."""
+        weight, compensation, remainder, basis = layer.module.weight, layer.compensation, layer.remainder, layer.basis
+        rows = cls._rows_per_chunk(layer)
         for start in range(0, weight.shape[0], rows):
             stop = min(start + rows, weight.shape[0])
-            exact = weight[start:stop].float()
-            if compensation is not None:
-                exact.add_(compensation[start:stop].float())
+            exact = cls._exact(layer, start, stop)
             if decay != 1.0:
                 exact.mul_(decay)
             exact.addmm_(normalized[start:stop], basis, alpha=-size)
-            if compensation is None:
+            if compensation is None and remainder is None:
                 weight[start:stop].copy_(exact)
                 continue
             stored = exact.to(torch.bfloat16)
-            compensation[start:stop].copy_(exact.sub_(stored.float()).to(torch.bfloat16))
+            if compensation is not None:
+                compensation[start:stop].copy_(exact.sub_(stored.float()).to(torch.bfloat16))
+            else:
+                high = stored.float()
+                # |exact - stored| <= half an ulp of stored, so the scaled error lies in [-levels, levels]: stochastic
+                # rounding to an integer keeps it there (no carry) and is unbiased
+                scaled = exact.sub_(high).div_(_half_ulp(high)).mul_(layer.levels)
+                noise = torch.rand(scaled.shape, device=scaled.device, generator=rng)
+                codes = scaled.add_(noise).floor_().clamp_(-layer.levels, layer.levels)
+                if layer.levels == 7:
+                    width = layer.width
+                    remainder[start * width // 2 : (stop * width + 1) // 2].copy_(_pack4(codes))
+                else:
+                    remainder[start:stop].copy_(codes.to(torch.int8))
             weight[start:stop].copy_(stored)
 
     def zero_grad(self, set_to_none: bool = True):
@@ -407,7 +505,13 @@ class ActGRA(torch.optim.Optimizer):
         return {
             "updates": self.updates,
             "refitted_at": self.refitted_at,
-            "settings": {"rank": self.rank, "refresh": self.refresh, "sketch_tokens": self.sketch_tokens},
+            "settings": {
+                "rank": self.rank,
+                "refresh": self.refresh,
+                "sketch_tokens": self.sketch_tokens,
+                "rounding": self.rounding,
+            },
+            "round_rng": self._round_rng.get_state(),
             "param_groups": [{k: v for k, v in g.items() if k != "params"} for g in self.param_groups],
             "layers": {
                 name: {
@@ -415,6 +519,7 @@ class ActGRA(torch.optim.Optimizer):
                     "momentum": layer.momentum,
                     "variance": layer.variance,
                     "compensation": layer.compensation,
+                    "remainder": layer.remainder,
                     "step": layer.step,
                 }
                 for name, layer in self.layers.items()
@@ -426,6 +531,8 @@ class ActGRA(torch.optim.Optimizer):
         settings = state_dict["settings"]
         if settings["rank"] != self.rank:
             raise ValueError(f"ActGRA state has rank {settings['rank']}, this optimizer {self.rank}")
+        if settings.get("rounding", "kahan") != self.rounding:
+            raise ValueError(f"ActGRA state has rounding {settings.get('rounding', 'kahan')}, this optimizer {self.rounding}")
         missing = set(self.layers) ^ set(state_dict["layers"])
         if missing:
             raise ValueError(f"ActGRA state and model disagree on {len(missing)} layers ({sorted(missing)[0]}, ...)")
@@ -437,10 +544,14 @@ class ActGRA(torch.optim.Optimizer):
             layer.variance.copy_(saved["variance"])
             if layer.compensation is not None and saved["compensation"] is not None:
                 layer.compensation.copy_(saved["compensation"])
+            if layer.remainder is not None and saved.get("remainder") is not None:
+                layer.remainder.copy_(saved["remainder"])
             layer.step = int(saved["step"])
         for group, saved in zip(self.param_groups, state_dict["param_groups"]):
             group.update(saved)
         self.updates, self.refitted_at = int(state_dict["updates"]), int(state_dict["refitted_at"])
+        if state_dict.get("round_rng") is not None:
+            self._round_rng.set_state(state_dict["round_rng"].cpu())
         if self.dense is not None and state_dict["dense"] is not None:
             self.dense.load_state_dict(state_dict["dense"])
 
@@ -451,10 +562,10 @@ class ActGRA(torch.optim.Optimizer):
 
 
 def state_bytes(optimizer: ActGRA) -> int:
-    """Bytes of optimizer state (bases, projected moments, Kahan buffers; the dense part's state too)."""
+    """Bytes of optimizer state (bases, projected moments, Kahan buffers or remainders; the dense part's state too)."""
     total = 0
     for layer in optimizer.layers.values():
-        for t in (layer.basis, layer.momentum, layer.variance, layer.compensation):
+        for t in (layer.basis, layer.momentum, layer.variance, layer.compensation, layer.remainder):
             if t is not None:
                 total += t.numel() * t.element_size()
     if optimizer.dense is not None:

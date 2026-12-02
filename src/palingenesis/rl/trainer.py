@@ -656,6 +656,8 @@ class RLTrainer:
                 eps=t.adam_eps or 1e-15,
                 weight_decay=t.weight_decay,
                 seed=t.seed,
+                rounding=t.actgra_rounding,
+                train_embeddings=t.actgra_train_embeddings,
             )
         else:
             self.opt = _optimizer(self._trainable(), t, self.device, self._trainable_names())

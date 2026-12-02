@@ -1,7 +1,7 @@
 """ActGRA (palingenesis.actgra): the hooks accumulate exactly the projected gradient (with and without activation
 checkpointing), the bases are orthonormal and refits carry the momentum, the update is the projected row-wise Adam
-step with Kahan-compensated bf16 weights, clipping covers both parts, the state round-trips, and the RL trainer runs
-and resumes with it."""
+step with Kahan-compensated (or low-bit remainder) bf16 weights, clipping covers both parts, frozen embeddings still
+let the gradient reach the first layers, the state round-trips, and the RL trainer runs and resumes with it."""
 
 import io
 import json
@@ -11,7 +11,7 @@ import pytest
 import torch
 import transformers
 
-from palingenesis.actgra import ActGRA, projected_linears, state_bytes
+from palingenesis.actgra import ActGRA, _half_ulp, _pack4, _unpack4, projected_linears, state_bytes
 
 
 def _model(dtype=torch.float32, layers=2, seed=0):
@@ -200,6 +200,62 @@ def test_kahan_keeps_updates_far_below_a_bf16_ulp():
     assert (weight.float() != start).any()  # the compensation carried into the stored weight
 
 
+def test_half_ulp_and_four_bit_packing():
+    values = torch.tensor([1.0, 1.5, 3.0, 0.75, 1e-3, 123.0, 2.0**-100]).to(torch.bfloat16)
+    above = (values.view(torch.int16) + 1).view(torch.bfloat16)  # the next bf16 value up (positive normals)
+    assert torch.equal(_half_ulp(values.float()), (above.float() - values.float()) / 2)
+    assert torch.equal(_half_ulp(-values.float()), _half_ulp(values.float()))
+    codes = torch.randint(-7, 8, (7, 3)).float()
+    assert torch.equal(_unpack4(_pack4(codes), codes.numel()).reshape(7, 3), codes)  # odd count: one padding nibble
+
+
+@pytest.mark.parametrize("rounding,bound", [("remainder8", 0.02), ("remainder4", 0.15)])
+def test_remainder_keeps_updates_far_below_a_bf16_ulp(rounding, bound):
+    """As the Kahan test, with a stochastically rounded low-bit remainder: the effective weight (bf16 + remainder)
+    follows the fp32 sum, unbiased (the mean error is far smaller than the noise), with 4-bit noise below 15%."""
+    model = _model(torch.bfloat16)
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40, rounding=rounding)
+    _calibrate(opt, model, _batch(seed=5))
+    name = "model.layers.0.mlp.up_proj"
+    layer = opt.layers[name]
+    assert layer.compensation is None and layer.remainder is not None
+    start = layer.module.weight.detach().float().clone()
+    torch.manual_seed(3)
+    direction = torch.randn(start.shape[0], 8)
+    lifted = direction @ layer.basis
+    ulp = start.abs().clamp_min(1e-3) * 2.0**-8
+    size = float((ulp / 50).mean() / lifted.abs().mean())
+    for _ in range(500):
+        ActGRA._apply(layer, direction, size, 1.0, opt._round_rng)
+    moved = opt.effective_weight(name) - start
+    expected = -500 * size * lifted
+    error = moved - expected
+    assert float(error.norm() / expected.norm()) < bound
+    assert abs(float(error.mean())) < 0.1 * float(error.std()) + 1e-12  # unbiased
+    assert (layer.module.weight.float() != start).any()
+
+
+def test_frozen_embeddings_still_train_the_first_layers():
+    """train_embeddings=False: the tied embedding / head stays fixed and is not in the dense part, and the first
+    layer's projections still receive gradients, even with every other dense parameter frozen too."""
+    model = _model()
+    for n, p in model.named_parameters():
+        if "norm" in n:
+            p.requires_grad_(False)  # nothing upstream of the decoder needs a gradient but the anchor
+    embedding = model.get_input_embeddings().weight
+    before = embedding.detach().clone()
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40, train_embeddings=False)
+    assert not embedding.requires_grad and all(p is not embedding for p in opt._dense_params())
+    _calibrate(opt, model, _batch(seed=5))
+    _loss(model, _batch()).backward()
+    assert opt.layers["model.layers.0.self_attn.q_proj"].gradient is not None
+    opt.clip_grad_norm_(1.0)
+    q = opt.layers["model.layers.0.self_attn.q_proj"].module.weight.detach().clone()
+    opt.step()
+    assert torch.equal(embedding, before)
+    assert not torch.equal(opt.layers["model.layers.0.self_attn.q_proj"].module.weight, q)
+
+
 def test_clipping_covers_projected_and_dense_gradients():
     model = _model()
     opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40)
@@ -214,7 +270,8 @@ def test_clipping_covers_projected_and_dense_gradients():
     assert opt._clip == pytest.approx(0.5 / float(total), rel=1e-4)
 
 
-def test_state_round_trip_continues_identically():
+@pytest.mark.parametrize("rounding", ["kahan", "remainder4", "remainder8"])
+def test_state_round_trip_continues_identically(rounding):
     def run(opt, model, seeds):
         for s in seeds:
             if opt.needs_refit:
@@ -225,7 +282,7 @@ def test_state_round_trip_continues_identically():
             opt.zero_grad()
 
     model_a = _model(torch.bfloat16)
-    opt_a = ActGRA(model_a, lr=1e-3, rank=8, refresh=2, sketch_tokens=40)
+    opt_a = ActGRA(model_a, lr=1e-3, rank=8, refresh=2, sketch_tokens=40, rounding=rounding)
     run(opt_a, model_a, [0, 1, 2])
     saved = io.BytesIO()
     torch.save(opt_a.state_dict(), saved)  # as a checkpoint does (the live state dict holds the optimizer's tensors)
@@ -236,7 +293,7 @@ def test_state_round_trip_continues_identically():
 
     model_b = _model(torch.bfloat16, seed=7)
     model_b.load_state_dict(weights)
-    opt_b = ActGRA(model_b, lr=1e-3, rank=8, refresh=2, sketch_tokens=40)
+    opt_b = ActGRA(model_b, lr=1e-3, rank=8, refresh=2, sketch_tokens=40, rounding=rounding)
     opt_b.load_state_dict(state)
     run(opt_b, model_b, [3, 4])
     for (name, a), b in zip(model_a.state_dict().items(), model_b.state_dict().values()):
@@ -277,12 +334,14 @@ def test_rl_config_validation():
         ("lora.rank", 16, "actgra"),
         ("train.prompt_sharing", "on", "prompt_sharing"),
         ("train.actgra_sketch_tokens", 4, "actgra_sketch_tokens"),
+        ("train.actgra_rounding", "stochastic", "actgra_rounding"),
     ]:
         with pytest.raises(RLConfigError, match=match):
             config(**{key: value}).validate()
 
 
-def test_rl_trainer_end_to_end_and_resume(tmp_path):
+@pytest.mark.parametrize("lean", [False, True], ids=["default", "remainder4_frozen_embeddings"])
+def test_rl_trainer_end_to_end_and_resume(tmp_path, lean):
     from palingenesis.rl.config import RLConfig
     from palingenesis.rl.trainer import TRAINER_STATE_FILE, RLTrainer
     from tests.test_rl import tiny_policy
@@ -316,6 +375,8 @@ def test_rl_trainer_end_to_end_and_resume(tmp_path):
             "train.actgra_rank": 4,
             "train.actgra_refresh": 2,
             "train.actgra_sketch_tokens": 64,
+            "train.actgra_rounding": "remainder4" if lean else "kahan",
+            "train.actgra_train_embeddings": not lean,
             "loss.overlong_buffer": 2,
         }.items():
             config.set(key, value)
@@ -329,6 +390,8 @@ def test_rl_trainer_end_to_end_and_resume(tmp_path):
     moved = [n for n, p in trainer.model.named_parameters() if not torch.equal(p, before[n])]
     assert any(id(dict(trainer.model.named_parameters())[n]) in projected for n in moved)
     assert trainer.opt.updates == 3 and trainer.opt.refitted_at == 2
+    embedding = trainer.model.get_input_embeddings().weight
+    assert torch.equal(embedding, before[next(n for n, p in trainer.model.named_parameters() if p is embedding)]) == lean
     assert (tmp_path / "run" / "step_2" / TRAINER_STATE_FILE).exists()
 
     resumed = make(4, resume="auto")
