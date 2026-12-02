@@ -66,7 +66,7 @@ def calibrate(opt, model, ids):
                 final_hidden_states(model, row[None], None)
 
 
-def check_grads(model_id):
+def check_grads(model_id, dtypes=("float32", "bfloat16")):
     """The hooks' accumulated projected gradient against the dense gradient times the basis, two micro-batches, fp32
     and bf16 weights (bf16 autocast forward either way), three checkpointing modes; every projected layer must
     receive its gradient. The bar is the floor: a second dense model's projected gradient against the first's (the
@@ -74,7 +74,7 @@ def check_grads(model_id):
     median and the worst relative error at most 1.5x the floor's (+ 1e-3)."""
     from palingenesis.actgra import ActGRA
 
-    for dtype in (torch.float32, torch.bfloat16):
+    for dtype in [getattr(torch, d) for d in dtypes]:
         for mode in ("none", "selective", "full"):
             torch.manual_seed(0)
             model = load(model_id, dtype, mode)
@@ -242,5 +242,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("check", choices=("grads", "memory", "learn"))
     ap.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
+    ap.add_argument("--dtypes", default="float32,bfloat16", help="grads: weight dtypes (three models are loaded)")
     a = ap.parse_args()
-    {"grads": check_grads, "memory": check_memory, "learn": check_learn}[a.check](a.model)
+    if a.check == "grads":
+        check_grads(a.model, tuple(a.dtypes.split(",")))
+    else:
+        {"memory": check_memory, "learn": check_learn}[a.check](a.model)
