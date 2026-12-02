@@ -51,6 +51,30 @@ The update reads $m$ and $v$ before they are rounded. Parameters that are not bf
 
 **Stochastic or compensated (`train.bf16_rounding`).** Stochastic rounding (`stochastic`, the default) is unbiased, but each weight's rounding error is a random walk: after $N$ steps of an update $u$ much smaller than an ulp its spread is about $\text{ulp}\sqrt{N u / \text{ulp}}$, while the update itself only adds up to $N u$ when its sign is steady. With `kahan` a bf16 compensation buffer (+2 B/param) keeps what nearest rounding dropped from the weight, so weight + compensation carry about 16 significant bits and no noise, and the stored weight is the exact trajectory rounded to nearest, as a bf16 forward of fp32 masters sees it. Measured on CPU at an RL-sized learning rate (1e-6, gradients of random sign, 300 steps): stochastic rounding ends 4.2x the distance the fp32 weights moved away from them, `kahan` within 2% (`tests/test_bf16_adamw.py`). Use `kahan` for small learning rates (RL, DPO, late low-LR phases); `stochastic` when every byte counts and steps are a sizeable fraction of an ulp.
 
+#### Measured at RL learning rates
+
+On a GPU, 78 RL optimizer steps (Qwen3.5-0.8B, lr 1e-6, warmup 10, betas 0.9 / 0.95, clipping at 1.0, the RL
+trainer's own optimizer construction and loss weights) were replayed from recorded rollouts, with the same batches for
+every optimizer, and compared with fp32 AdamW on fp32 masters. A GPU backward pass is not deterministic, so the
+reference is the noise floor: two identical fp32 runs, and fp32 runs with the micro-batches in another order or of
+another size. The relative error is $\lVert\Delta_\text{opt} - \Delta_\text{fp32}\rVert / \lVert\Delta_\text{fp32}\rVert$ over
+the weight updates (embedding excluded); the KL is the per-token KL to the fp32 run on 128 held-out completions, with an
+fp32 forward (a bf16 forward's KL is mostly its own rounding), divided by the largest floor run's.
+
+| Optimizer | Relative error | KL / floor [95% CI] | Persistent B/param | Peak (0.8B) |
+|---|:-:|:-:|:-:|:-:|
+| fp32 masters, `adamw` (noise floor: largest of three runs) | 0.039 | 1 | 14 | 35.8 GiB |
+| fp32 masters, `adamw8bit` | 0.049 | 0.95 [0.85, 1.06] | 8 | 31.6 GiB |
+| `adamw_bf16`, `bf16_rounding: kahan` | 0.041 | 0.87 [0.75, 0.97] | 8 | 30.1 GiB |
+| `adamw_bf16`, `bf16_rounding: stochastic` | 2.56 | 3130 [2665, 3641] | 6 | 28.7 GiB |
+
+Kahan-compensated `adamw_bf16` and 8-bit AdamW are as close to fp32 AdamW as fp32 AdamW is to itself, all along the run;
+stochastic rounding's noise is larger than the whole update. Against `adamw8bit`, `adamw_bf16` saves no persistent
+memory and about 2 bytes per parameter at the peak (bf16 gradients). One difference is visible per tensor: with
+`adamw8bit`'s eps of 1e-8 the embedding and tied head moved about 6x less than with fp32 AdamW's 1e-15 (rows with tiny
+gradients take almost no step), with no measurable effect on the held-out KL over these steps. The replay has no
+sampling: how the drift would change what the policy samples over a full run is not covered.
+
 ```yaml
 train:
   optimizer: adamw_bf16
