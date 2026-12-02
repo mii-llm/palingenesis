@@ -114,7 +114,7 @@ A first recipe, 300 steps at 1e-5 on 2400 rows of which half were answers to one
 |---|---|---|---|---|---|---|
 | `nvfp4` | E2M1 (FP4) | E4M3 per block + fp32 per tensor | 16 | Blackwell (W4A4) | weight-only (W4A16, Marlin) | compressed-tensors `nvfp4-pack-quantized` |
 | `mxfp4` | E2M1 (FP4) | E8M0 (power of two) | 32 | Blackwell (W4A4) | weight-only (W4A16, Marlin) | compressed-tensors `mxfp4-pack-quantized` |
-| `fp8` | E4M3 | fp32 per output row | row | Hopper, Ada, Blackwell | weight-only (W8A16: Humming, else Marlin) below CC 8.9; W8A8 from CC 8.9 when trained with `activations: fp8` | compressed-tensors `float-quantized` (channel) |
+| `fp8` | E4M3 | fp32 per output row | row | Hopper, Ada, Blackwell | weight-only (W8A16, Marlin) below CC 8.9; W8A8 from CC 8.9 when trained with `activations: fp8` | compressed-tensors `float-quantized` (channel) |
 | `fp8_block` | E4M3 | fp32 per 128 × 128 tile | 128 × 128 | Hopper, Blackwell | weight-only below CC 8.9; W8A8 from CC 8.9 (always: see below) | compressed-tensors `float-quantized` (block + dynamic inputs) |
 
 Definitions (palingenesis.qat.formats; the conventions of compressed-tensors, vLLM and torchao):
@@ -178,11 +178,41 @@ Layers whose shape the block does not divide stay in full precision (logged at s
 ## Hardware notes
 
 - **Training** needs no low-precision hardware: the forward fake-quantises in float32 and computes in bf16.
-- **A100 / Ampere** (compute capability 7.5 to 8.8): vLLM serves NVFP4 and MXFP4 weights (Marlin, 4-bit weights and bf16 activations: memory and bandwidth savings; measured loading on an A100 with vLLM 0.26) and FP8 weights (W8A16). No FP4 / FP8 matmuls. For FP8 weights vLLM 0.26 picks its Humming kernel first, which it compiles at the first forward with NVRTC, then Marlin. If the engine dies there (`humming.jit.compiler.NVRTCCompiler ... run failed`, seen on an A100 box), serve through Marlin: `VLLM_DISABLED_KERNELS=HummingFP8ScaledMMLinearKernel vllm serve final-fp8` (or `--linear-backend marlin`). The GPU check retries that way and reports which kernels served.
-- **H100 / Ada**: FP8 W8A8 natively; FP4 weights through Marlin.
+- **Turing / Ampere** (compute capability 7.5 to 8.7: T4 is 7.5, A100 is 8.0; measured on an A100): no FP4 / FP8 matmuls. vLLM serves NVFP4 and MXFP4 weights (Marlin: 4-bit weights, bf16 activations; memory and bandwidth savings) and FP8 weights (W8A16, Marlin, which needs compute capability 7.5 or newer and takes the E4M3 weights `pgs quantize` writes). Weight-only formats leave activations, attention and the KV cache in bf16. FlashAttention 2 needs compute capability 8.0 or newer. For FP8 weights, use Marlin: vLLM 0.26's default FP8 weight kernel (Humming, compiled with NVRTC at the first forward) failed to compile on an A100 (`__nv_fp8_e8m0` is undefined), with or without an FP8 KV cache. Start the engine with `--linear-backend marlin` or `VLLM_DISABLED_KERNELS=HummingFP8ScaledMMLinearKernel`. The GPU check retries that way and reports which kernels served. An FP8 KV cache on these GPUs: [below](#fp8-kv-cache-on-ampere).
+- **Ada / Hopper** (compute capability 8.9 / 9.0; L40S, H100): FP8 W8A8 natively; FP4 weights through Marlin.
 - **Blackwell (B200, RTX 50)**: NVFP4 and MXFP4 W4A4 natively (CUTLASS).
 
 Rotations before quantisation (Hadamard transforms as in HALO, QuaRot or Quartet) spread outliers and help FP4 further, but the inference engine must apply the same rotation online; the checkpoints written here do not carry one, so the plugin does not rotate. Block scales of 16 / 32 values already isolate most outliers.
+
+### FP8 KV cache on Ampere
+
+`--kv-cache-dtype fp8` (E4M3 by default) stores the KV cache in FP8 independently of the weight format. On an A100 with vLLM 0.26, the attention backend decides whether it starts:
+
+| Attention backend | FP8 KV cache on an A100 |
+|---|---|
+| FlashAttention | refused at startup (`kv_cache_dtype not supported`) |
+| Triton | refused (native FP8 needs compute capability 8.9 or newer) |
+| FlashInfer | works; vLLM picks it automatically. It compiles kernels at startup, so `ninja` must be on `PATH`: activate the virtual environment rather than calling its `python` directly |
+
+vLLM 0.26 ignores the `VLLM_ATTENTION_BACKEND` environment variable (it logs "Unknown vLLM environment variable"); set the backend with `--attention-backend` (the `attention_backend` engine argument).
+
+```bash
+source .venv/bin/activate         # puts ninja on PATH for FlashInfer's startup compilation
+vllm serve final-fp8 --linear-backend marlin --kv-cache-dtype fp8
+```
+
+What it buys and costs, measured on an A100 with vLLM 0.26 on Qwen3.5-0.8B checkpoints from `pgs quantize` (KV-cache capacity at the same memory setting; drift over 8 Italian and English prompts, greedy, 256 tokens; uncalibrated FP8 scales, which vLLM warns may cost accuracy):
+
+| Weights | KV cache | KV-cache capacity (tokens) |
+|---|---|---|
+| bf16 | bf16 | 793k |
+| FP8 | bf16 | 820k (+3%) |
+| FP8 | FP8 | 1,307k (+65%) |
+
+- **Capacity.** FP8 weights free only about 0.8 GB on a 0.8B model. The FP8 cache gives +65%, not 2×, because only Qwen3.5's full-attention layers (about 1 in 4) keep a KV cache; the recurrent state of the linear-attention layers stays bf16.
+- **Drift.** Greedy outputs split early (1 of 8 identical). Before the first differing token, the median log-probability gap was about 0.001 in each comparison: FP8 weights against bf16, the FP8 cache against a bf16 cache on FP8 weights, and both together against bf16 (largest single gaps 0.2 to 0.5). On bf16 weights, in a separate run, the FP8 cache moved token probabilities about 5× more than switching the attention backend did (median gap 0.006 against 0.001). The one checkable arithmetic answer was unchanged. Eight prompts measure drift, not quality.
+
+Use an FP8 KV cache for long-context or high-concurrency serving, where +65% capacity matters, after checking it on a real evaluation with calibrated scales. For ordinary serving keep a bf16 cache.
 
 ## References
 
