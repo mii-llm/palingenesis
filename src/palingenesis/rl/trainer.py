@@ -1008,6 +1008,8 @@ class RLTrainer:
         t0 = time.perf_counter()
         order = [g[i] for i in range(max((len(g) for g in groups), default=0)) for g in groups if i < len(g)]
         order = [t for t in order if not t.images]  # the pixels are not processed here: text sequences fit the bases
+        if not order:  # nothing to train on this step (every group had one reward): refit at the next one with data
+            return {}
         cuda = self.device.startswith("cuda")
 
         def forward() -> None:

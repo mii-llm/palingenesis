@@ -393,3 +393,19 @@ def test_raises_when_every_projected_layer_is_bypassed():
     _loss(model, _batch()).backward()
     with pytest.raises(RuntimeError, match="no projected layer received a gradient"):
         opt.step()
+
+
+def test_trainer_refit_waits_for_a_batch_with_sequences():
+    """A step whose batch has nothing to train on (every group had one reward, the task learned) keeps the bases and
+    refits at the next step with sequences, instead of failing on an empty calibration."""
+    from types import SimpleNamespace
+
+    from palingenesis.rl.trainer import RLTrainer
+
+    model = _model()
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40)
+    trainer = SimpleNamespace(opt=opt, model=model, device="cpu")
+    assert RLTrainer._refit_projection(trainer, []) == {} and opt.needs_refit
+    trajectory = SimpleNamespace(images=None, prompt_ids=list(range(5, 25)), tokens=list(range(30, 50)))
+    metrics = RLTrainer._refit_projection(trainer, [[trajectory, trajectory]])
+    assert "time/actgra_refit" in metrics and not opt.needs_refit and model.training
