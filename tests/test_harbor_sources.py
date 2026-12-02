@@ -173,10 +173,18 @@ def test_hub_dataset_tasks_are_verified_pinned_and_filtered_for_training(tmp_pat
     assert storage and all("Authorization" not in h and h.get("X-Signature") == "sig" for h in storage)
     code, summary = _fetch("hub:org/suite", out)  # pinned by digest: nothing downloaded again
     assert summary["cached"] == 1 and summary["fetched"] == 0
-    code, summary = _fetch("hub:org/suite", tmp_path / "all", "--include-restricted")
-    assert summary["fetched"] == 3
+    assert summary["purpose"] == "train"
+    code, summary = _fetch("hub:org/suite", tmp_path / "all", "--for", "eval")
+    assert summary["fetched"] == 3 and summary["purpose"] == "eval"
     restricted = json.loads((tmp_path / "all" / "org__bench" / harbor_fetch.RECORD).read_text())
     assert restricted["restricted"] == "canary (benchmark data)"
+    eval_only = json.loads((tmp_path / "all" / "org__evalonly" / harbor_fetch.RECORD).read_text())
+    assert eval_only["restricted"] == "usage=eval_only"  # the row's own verdict is recorded too
+    assert json.loads((tmp_path / "all" / "org__alpha" / harbor_fetch.RECORD).read_text()).get("restricted") is None
+    # kept for evaluation, refused for training
+    assert [r["task_dir"] for r in harbor.harbor_rows(tmp_path / "all")] == [str(tmp_path / "all" / "org__alpha")]
+    code, summary = _fetch("hub:org/suite", tmp_path / "alias", "--include-restricted")  # the older spelling
+    assert summary["fetched"] == 3 and summary["purpose"] == "eval"
 
 
 def test_hub_downloads_that_fail_their_checks_are_refused(tmp_path, hub):

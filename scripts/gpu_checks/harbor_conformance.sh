@@ -199,7 +199,7 @@ fi
 
 # ---------------------------------------------------------------- fetch a sample per pool
 FETCH=(-m palingenesis.rl.envs.harbor fetch "$DATASET" --out "$WORK/tasks" --per-pool "$PER_POOL" --seed "$SEED"
-       --include-restricted --workers 4)
+       --for eval --workers 4)
 for p in $POOLS; do FETCH+=(--pool "$p"); done
 if "$PGS_PY" "${FETCH[@]}" >"$WORK/fetch.log" 2>&1; then
   emit fetch PASS "\"tasks\": $(ls -d "$WORK"/tasks/*/ 2>/dev/null | grep -vc '/licenses/$')"

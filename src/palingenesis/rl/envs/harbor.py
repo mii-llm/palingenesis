@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -92,6 +93,7 @@ from palingenesis.rl.envs.harbor_spec import (
     TaskFormatError,
     TaskSpec,
     aggregate_steps,
+    content_restriction,
     ignored_files,
     load_toml,
     min_reward_failure,
@@ -99,6 +101,7 @@ from palingenesis.rl.envs.harbor_spec import (
     parse_network_override,
     parse_task,
     resolve_env,
+    restriction,
     step_timeout,
     step_user,
     strip_canary,
@@ -198,6 +201,15 @@ class HarborTask:
         if value is None:
             return None if self.harbor else 900.0
         return float(value)
+
+    def training_restriction(self) -> str | None:
+        """Why this task is not for training (None: nothing says so): its fetch record (the reason `pgs harbor fetch
+        --for eval` kept it, the row's training_admissible / usage), else its own files (task.toml [metadata], a
+        benchmark canary in any file). A record's training_admissible = true admits it (its publisher decided)."""
+        if self.fetched.get("restricted"):
+            return str(self.fetched["restricted"])
+        return restriction(self.fetched) or _content_restriction(str(self.root.resolve()), self.fetched.get(
+            "training_admissible") is True)  # fmt: skip
 
     def step_instruction(self, index: int) -> str:
         step = self.spec.steps[index]
@@ -301,20 +313,40 @@ def task_dirs(tasks_dir: str | Path) -> list[Path]:
     return sorted(d for d in root.iterdir() if (d / "instruction.md").exists() or (d / "task.toml").exists())
 
 
+@functools.lru_cache(maxsize=65536)
+def _content_restriction(root: str, admitted: bool) -> str | None:
+    return content_restriction(Path(root), {"training_admissible": True} if admitted else {})
+
+
 def harbor_rows(
-    tasks_dir: str | Path, system: str | None = SYSTEM, semantics: str = "auto", agent_network: str | None = None
+    tasks_dir: str | Path,
+    system: str | None = SYSTEM,
+    semantics: str = "auto",
+    agent_network: str | None = None,
+    include_restricted: bool = False,
 ) -> list[dict]:
     """Training rows for a directory of task directories: {"task_dir", "messages": [system, instruction as the user
     turn]}; system=None leaves the system prompt out. The default SYSTEM is replaced per task by system_prompt (it
     states only what holds for the task); another string is used as it is. A multi-step task's user turn is its first
-    step's instruction (the next ones arrive when the agent submits a step)."""
+    step's instruction (the next ones arrive when the agent submits a step). Tasks that are not for training
+    (HarborTask.training_restriction: kept by `pgs harbor fetch --for eval`, a benchmark canary, eval_only metadata)
+    are left out with a warning; include_restricted keeps them, for evaluation."""
     rows = []
     override = parse_network_override(agent_network)
+    left_out: dict[str, int] = {}
     for d in task_dirs(tasks_dir):
         t = HarborTask.load(d, semantics)
+        why = None if include_restricted else t.training_restriction()
+        if why:
+            left_out[why] = left_out.get(why, 0) + 1
+            continue
         text = system_prompt(t, override) if system == SYSTEM else system
         head = [{"role": "system", "content": text}] if text else []
         rows.append({"task_dir": str(d), "messages": head + [{"role": "user", "content": t.instruction}]})
+    if left_out:
+        logger.warning("%d Harbor task(s) left out as not for training (%s); to evaluate on them: `pgs harbor rows "
+                       "--for eval` and HarborEnv(allow_restricted=True)", sum(left_out.values()),
+                       ", ".join(f"{k}: {v}" for k, v in sorted(left_out.items())))  # fmt: skip
     return rows
 
 # ------------------------------------------------------------------ docker
@@ -1732,7 +1764,11 @@ class HarborEnv:
     mcp_startup_timeout: seconds to connect every server at the start of an episode (a server that cannot be used
     fails the episode start); mcp_call_timeout: the longest one call may take; mcp_images: image content reaches a
     multimodal policy as images (else a placeholder). skills: list the skills of [environment] skills_dir in the
-    instruction, as Harbor's skill-capable harnesses do (the directory stays in the sandbox)."""
+    instruction, as Harbor's skill-capable harnesses do (the directory stays in the sandbox).
+
+    Tasks that are not for training (HarborTask.training_restriction: a benchmark canary in their files, eval_only or
+    training_admissible = false metadata, kept by `pgs harbor fetch --for eval`) are refused at reset unless
+    allow_restricted: set it to evaluate on them, never to train."""
 
     episode_group = None  # the trainer sets the GRPO group id here before reset (harness profiles: one per group)
     tool_deadline = None  # time.monotonic() at which the trainer stops waiting for the tool call it is issuing
@@ -1764,6 +1800,7 @@ class HarborEnv:
         mcp_call_timeout: float = 120.0,
         mcp_images: bool = False,
         skills: bool = True,
+        allow_restricted: bool = False,
     ):
         if shared_verifier not in ("task", "isolated"):
             raise ValueError(f"shared_verifier must be 'task' or 'isolated', not {shared_verifier!r}")
@@ -1792,6 +1829,7 @@ class HarborEnv:
         self.mcp_call_timeout = float(mcp_call_timeout)
         self.mcp_images = mcp_images
         self.skills = skills
+        self.allow_restricted = allow_restricted
         self._deadline: float | None = None
         self.tool_names = list(tools or TOOL_SCHEMAS)
         self.reward_key = reward_key
@@ -1849,6 +1887,12 @@ class HarborEnv:
         self.close()
         self.task = HarborTask.load(task_dir, self.semantics)
         self.task.options = self.options
+        why = None if self.allow_restricted else self.task.training_restriction()
+        if why:
+            raise TaskFormatError(
+                f"{self.task.name}: not for training ({why}); to evaluate on it, set allow_restricted: true in the "
+                "environment's arguments"
+            )
         if self.task.spec.steps and not self.step_driver and self.step_sessions != "one_trajectory":
             raise TaskFormatError(self._sessions_message(self.task.name))
         drawn = self.harness.draw({**row, "task_dir": task_dir}, self.episode_group) if self.harness else None
@@ -2498,6 +2542,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("tasks_dir")
     r.add_argument("out")
     r.add_argument("--no-system", action="store_true", help="leave the default system prompt out")
+    r.add_argument("--for", dest="purpose", choices=("train", "eval"), default="train",
+                   help="train (default): leave out tasks that are not for training (a benchmark canary, eval_only "
+                        "metadata, fetched with --for eval); eval: keep them")  # fmt: skip
     task_options(r, docker=False)
     i = sub.add_parser("inspect", help="how a task is read: semantics, network per phase, users, verifier, images")
     i.add_argument("task_dir")
@@ -2512,7 +2559,8 @@ def main(argv: list[str] | None = None) -> int:
 
         return run(a)
     if a.cmd == "rows":
-        rows = harbor_rows(a.tasks_dir, None if a.no_system else SYSTEM, a.semantics, a.agent_network)
+        rows = harbor_rows(a.tasks_dir, None if a.no_system else SYSTEM, a.semantics, a.agent_network,
+                           include_restricted=a.purpose == "eval")  # fmt: skip
         with open(a.out, "w") as fh:
             fh.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
         print(f"{len(rows)} rows -> {a.out}")

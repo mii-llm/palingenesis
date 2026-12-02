@@ -142,7 +142,8 @@ Training issue?
 │       [--max-image-gb 8 --cleanup-images]; Harbor tasks default to public network: train offline with
 │       env.args.agent_network: no-network; shared-verifier tasks: shared_verifier: isolated (see the Harbor guide)
 │       Other sources: pgs harbor fetch hub:ORG/NAME@REF | dataset.toml | registry:NAME@VER | git:URL@REF; tasks
-│       with a benchmark canary are left out. Multi-step tasks ([[steps]]): scenario.type harbor_steps (one session
+│       with a benchmark canary are left out (--for eval keeps them; training refuses them: HarborEnv
+│       allow_restricted only to evaluate). Multi-step tasks ([[steps]]): scenario.type harbor_steps (one session
 │       per step, Harbor's fresh / continue; every session paid the trial reward); task MCP servers become tools,
 │       skills are listed in the instruction
 ├── Multi-role RL (pgs rl with a scenario: section; CPU-tested only, GPU validation pending)
