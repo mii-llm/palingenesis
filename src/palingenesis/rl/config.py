@@ -1265,7 +1265,9 @@ class RLConfig:
             if t.actgra_rank < 1 or t.actgra_refresh < 1 or t.actgra_sketch_tokens < t.actgra_rank:
                 errors.append("train.actgra_rank and actgra_refresh must be >= 1 and actgra_sketch_tokens >= the rank.")
             if t.actgra_rounding not in ("kahan", "remainder8", "remainder4"):
-                errors.append(f"train.actgra_rounding must be kahan, remainder8 or remainder4, got {t.actgra_rounding!r}.")
+                errors.append(
+                    f"train.actgra_rounding must be kahan, remainder8 or remainder4, got {t.actgra_rounding!r}."
+                )
         elif t.optimizer == "adamw_bf16":
             if t.fsdp or t.cpu_offload or in_world:
                 errors.append(

@@ -391,7 +391,8 @@ def test_rl_trainer_end_to_end_and_resume(tmp_path, lean):
     assert any(id(dict(trainer.model.named_parameters())[n]) in projected for n in moved)
     assert trainer.opt.updates == 3 and trainer.opt.refitted_at == 2
     embedding = trainer.model.get_input_embeddings().weight
-    assert torch.equal(embedding, before[next(n for n, p in trainer.model.named_parameters() if p is embedding)]) == lean
+    embedding_name = next(n for n, p in trainer.model.named_parameters() if p is embedding)
+    assert torch.equal(embedding, before[embedding_name]) == lean
     assert (tmp_path / "run" / "step_2" / TRAINER_STATE_FILE).exists()
 
     resumed = make(4, resume="auto")

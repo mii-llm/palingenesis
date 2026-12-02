@@ -49,7 +49,8 @@ a scale where both fit.
 After: PocketRL (Chung & Du, arXiv:2611.37942, Apache-2.0): activation-fitted gradient projection with row-wise Adam
 and momentum transport, the stochastically rounded low-bit remainder and the frozen embeddings; re-implemented here
 (Kahan compensation by default, a symmetric remainder without carries, an oversampled two-pass sketch over many
-tokens, the trainer's gradient clipping and checkpointing); no code shared. Randomized range finding and PCA: Halko, Martinsson & Tropp 2011 (arXiv:0909.4061).
+tokens, the trainer's gradient clipping and checkpointing); no code shared. Randomized range finding and PCA: Halko,
+Martinsson & Tropp 2011 (arXiv:0909.4061).
 GaLore (Zhao et al. 2024, arXiv:2403.03507) projects with the gradient's own SVD; Flora (Hao et al. 2024,
 arXiv:2402.03293) carries momentum across random projections.
 """
@@ -334,7 +335,9 @@ class ActGRA(torch.optim.Optimizer):
                 self._calibrating = None
             missing = [layer.name for layer in self.layers.values() if layer.sketch is None]
             if missing:
-                raise RuntimeError(f"ActGRA calibration saw no activations for {len(missing)} layers ({missing[0]}, ...)")
+                raise RuntimeError(
+                    f"ActGRA calibration saw no activations for {len(missing)} layers ({missing[0]}, ...)"
+                )
             for layer in self.layers.values():
                 if phase == "range":
                     layer.range = self._orthonormal_rows(layer.sketch)
@@ -531,8 +534,9 @@ class ActGRA(torch.optim.Optimizer):
         settings = state_dict["settings"]
         if settings["rank"] != self.rank:
             raise ValueError(f"ActGRA state has rank {settings['rank']}, this optimizer {self.rank}")
-        if settings.get("rounding", "kahan") != self.rounding:
-            raise ValueError(f"ActGRA state has rounding {settings.get('rounding', 'kahan')}, this optimizer {self.rounding}")
+        saved_rounding = settings.get("rounding", "kahan")
+        if saved_rounding != self.rounding:
+            raise ValueError(f"ActGRA state has rounding {saved_rounding}, this optimizer {self.rounding}")
         missing = set(self.layers) ^ set(state_dict["layers"])
         if missing:
             raise ValueError(f"ActGRA state and model disagree on {len(missing)} layers ({sorted(missing)[0]}, ...)")
