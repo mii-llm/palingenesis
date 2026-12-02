@@ -124,7 +124,8 @@ def check_grads(model_id, dtypes=("float32", "bfloat16")):
 
 def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
     """One RL-sized step (micro x rows x length tokens) with adamw8bit on fp32 masters (the trainer's default
-    construction), adamw_bf16 (Kahan) and actgra: persistent memory after the step, peak, median step time."""
+    construction), adamw_bf16 (Kahan) and actgra, the latter also with a 4-bit remainder, with frozen embeddings and
+    with both: persistent memory after the step, peak, median step time."""
     from types import SimpleNamespace
 
     from palingenesis.actgra import ActGRA, state_bytes
@@ -132,7 +133,10 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
     from palingenesis.rl.trainer import _optimizer
 
     results = {}
-    for arm in ("adamw8bit", "adamw_bf16", "actgra"):
+    variants = {"actgra": {}, "actgra_remainder4": {"rounding": "remainder4"},
+                "actgra_frozen_embeddings": {"train_embeddings": False},
+                "actgra_remainder4_frozen_embeddings": {"rounding": "remainder4", "train_embeddings": False}}  # fmt: skip
+    for arm in ("adamw8bit", "adamw_bf16", *variants):
         gc.collect()
         torch.cuda.empty_cache()
         base = torch.cuda.memory_allocated()
@@ -143,8 +147,8 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
         t = SimpleNamespace(optimizer=arm, adam_eps=0.0, learning_rate=1e-6, adam_beta1=0.9, adam_beta2=0.95,
                             weight_decay=0.0, seed=0, bf16_rounding="kahan", cpu_offload=False)  # fmt: skip
         master = None
-        if arm == "actgra":
-            opt = ActGRA(model, lr=1e-6)
+        if arm in variants:
+            opt = ActGRA(model, lr=1e-6, **variants[arm])
             stepped = None
         else:
             master = MasterWeights(model) if arm == "adamw8bit" else None
@@ -156,14 +160,14 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
         for step in range(steps):
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            if arm == "actgra" and opt.needs_refit:
+            if arm in variants and opt.needs_refit:
                 r0 = time.perf_counter()
                 calibrate(opt, model, batch(vocab, rows, length, 50 + step))
                 torch.cuda.synchronize()
                 refit = time.perf_counter() - r0
             for m in range(micro):
                 loss_of(model, batch(vocab, rows, length, 100 * step + m)).backward()
-            if arm == "actgra":
+            if arm in variants:
                 opt.clip_grad_norm_(1.0)
             else:
                 torch.nn.utils.clip_grad_norm_(stepped, 1.0)
@@ -182,7 +186,7 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
             "peak_gib": peak / 2**30,
             "step_s": statistics.median(times[2:]),  # after the first steps (the refit, allocator warm-up)
         }
-        if arm == "actgra":
+        if arm in variants:
             results[arm].update(refit_s=refit, state_gib=state_bytes(opt) / 2**30, projected=len(opt.layers))
         del model, opt, master, stepped
     ok = results["actgra"]["persistent_gib"] < results["adamw8bit"]["persistent_gib"] and results["actgra"][
