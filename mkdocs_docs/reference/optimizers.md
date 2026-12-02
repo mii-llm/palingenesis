@@ -14,6 +14,7 @@ All of these are set under `train:` (`optimizer`, `hyperball`, `mona`, `lr_sched
 | Memory tight (single GPU, ≤40 GB) | `lion8bit` + `memory.gradient_release` | 4 bytes/param, 0 gradient memory |
 | Memory abundant (multi-GPU FSDP) | `adamw`, or `muon` (+ `hyperball`) to experiment | Muon/Hyperball speedups are reported for pretraining, not measured here for fine-tuning |
 | Maximum simplicity | `adamw` | reliable baseline, 16 bytes/param |
+| RL (`pgs rl`), policy and optimizer too large for one GPU next to the rollout engine | `actgra` | Adam on activation-fitted rank-128 projections of each layer's gradient: no dense gradient, no fp32 master, about 4 bytes per projected weight ([below](#actgra-rl)) |
 
 ---
 
@@ -90,6 +91,56 @@ train:
 Composes with: LLRD, gradient clipping, `memory.gradient_release` (per-parameter step), Hyperball, FSDP2 (each rank steps its shard; the noise is keyed by the element's offset in the local shard, so a resume must keep the sharding layout to be bit-exact), checkpoints and resume. Not with: Schedule-Free (it replaces the optimizer). `pgs rl` and `pgs distill` keep their fp32-master optimizers.
 
 After: stochastic rounding for low-precision training (Gupta et al., [arXiv:1502.02551](https://arxiv.org/abs/1502.02551); Zamirai et al., [arXiv:2010.06192](https://arxiv.org/abs/2010.06192), which also evaluates Kahan summation); Kahan-compensated bf16 optimizers as in [optimi](https://github.com/warner-benjamin/optimi) (MIT); rounding only the second moment stochastically follows the design notes of the [Halo](https://github.com/whitecircle/halo) framework's AdamWBF16 (re-implemented, no code shared).
+
+---
+
+## ActGRA (RL)
+
+`pgs rl` only, one GPU (no FSDP, no adapters). Each Linear layer inside the decoder is trained through a rank-128 basis
+fitted to its input activations (a randomized PCA of 4,096 tokens of the batch, refitted every 8 steps). Hooks on the
+layer project its inputs and accumulate the projected gradient, so the dense weight gradient is never formed; Adam's
+momentum lives in the projected space and is carried across refits, with one second moment per output row. The bf16
+weights take Kahan-compensated updates (no fp32 master). Embeddings, norms and biases use `adamw_bf16`.
+
+```yaml
+train:
+  optimizer: actgra
+  learning_rate: 1.0e-6            # adamw's learning rate: do not raise it
+  actgra_rank: 128
+  actgra_refresh: 8
+  actgra_sketch_tokens: 4096
+  actgra_rounding: kahan           # or remainder8 (experimental)
+  actgra_train_embeddings: true    # false freezes the input embedding and the output head
+```
+
+**Measured** in RL on Qwen3.5 (one GPU, 16k tokens per step):
+
+| | 0.8B: B/param | 0.8B: peak | 2B: B/param | 2B: peak |
+|---|:-:|:-:|:-:|:-:|
+| `adamw8bit` (fp32 masters) | 8.1 | 36.3 GiB | 8.0 | 56.5 GiB |
+| `actgra` | 5.9 | 30.4 GiB | 5.4 | 42.4 GiB |
+| `actgra`, `actgra_train_embeddings: false` | 3.8 | 28.5 GiB | 3.75 | 38.6 GiB |
+
+Against `adamw8bit` at the same learning rate (1e-6) and eps (1e-8) on a 0.8B model, held-out accuracy matched or
+exceeded it: on json extraction (two seeds, 20 steps) equal without thinking, where both saturate, and +0.15 with
+thinking, where ActGRA learned faster; on text-to-SQL with a tool (60 steps) +0.01 and +0.04. After the json runs,
+IFEval and GSM8K were within 0.015 of the `adamw8bit` runs in both thinking modes. At three times the learning rate
+ActGRA overshot and lost held-out accuracy: its per-row step, lr x sqrt(in / r), is already as large as AdamW's.
+Freezing the embeddings changed nothing measurable (json, IFEval and GSM8K within 0.01, two seeds) at eps 1e-8, where
+the embedding barely moves anyway; with a smaller eps it moves more, so check before freezing.
+
+In a replay of 78 recorded RL steps, the Kahan buffer kept the bf16 weights about as close to ActGRA on fp32 weights as
+two fp32 runs are to each other. `actgra_rounding: remainder8` stores what rounding drops as a stochastically rounded
+8-bit fraction of the weight's half-ulp (1 byte per weight instead of 2): it moved the weights 0.11 of the update away
+from the Kahan run, with no measurable change of the policy's KL; it has not been compared in training. A 4-bit
+remainder moved them 0.63 of the update away (22 times the KL) and is not offered.
+
+Limits: one model family, 0.8B for the accuracy comparisons, short runs. What the projection discards is not what dense
+AdamW would do: compare it with dense AdamW on your task at a scale where both fit before relying on it.
+
+After: LoGRA (Zhang et al., [arXiv:2610.06647](https://arxiv.org/abs/2610.06647)): hook projection and RowAdam, with
+random projections; PocketRL (Chung & Du, [arXiv:2611.37942](https://arxiv.org/abs/2611.37942)): activation-fitted
+projections, the low-bit remainder and frozen embeddings. Re-implemented, no code shared.
 
 ---
 

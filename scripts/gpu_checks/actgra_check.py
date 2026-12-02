@@ -124,7 +124,7 @@ def check_grads(model_id, dtypes=("float32", "bfloat16")):
 
 def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
     """One RL-sized step (micro x rows x length tokens) with adamw8bit on fp32 masters (the trainer's default
-    construction), adamw_bf16 (Kahan) and actgra, the latter also with a 4-bit remainder, with frozen embeddings and
+    construction), adamw_bf16 (Kahan) and actgra, the latter also with an 8-bit remainder, with frozen embeddings and
     with both: persistent memory after the step, peak, median step time."""
     from types import SimpleNamespace
 
@@ -133,9 +133,9 @@ def check_memory(model_id, rows=4, length=2048, micro=2, steps=5):
     from palingenesis.rl.trainer import _optimizer
 
     results = {}
-    variants = {"actgra": {}, "actgra_remainder4": {"rounding": "remainder4"},
+    variants = {"actgra": {}, "actgra_remainder8": {"rounding": "remainder8"},
                 "actgra_frozen_embeddings": {"train_embeddings": False},
-                "actgra_remainder4_frozen_embeddings": {"rounding": "remainder4", "train_embeddings": False}}  # fmt: skip
+                "actgra_remainder8_frozen_embeddings": {"rounding": "remainder8", "train_embeddings": False}}  # fmt: skip
     for arm in ("adamw8bit", "adamw_bf16", *variants):
         gc.collect()
         torch.cuda.empty_cache()

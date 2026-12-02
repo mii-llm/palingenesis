@@ -486,10 +486,10 @@ class RLTrainConfig:
     # parameters (embeddings, norms, biases) use adamw_bf16. One GPU, no FSDP or adapters. Use adamw's learning rate:
     # its per-row step is already larger than adamw's (measured on a 0.8B model in RL: at adamw's 1e-6 it matched
     # adamw8bit; at 3e-6 it overshot and lost held-out accuracy and tool use).
-    # actgra_rounding: "kahan" (a bf16 buffer, 2 bytes per projected weight), "remainder8" / "remainder4" (a
-    # stochastically rounded 8- / 4-bit remainder: 1 / 0.5 bytes). actgra_train_embeddings: false freezes the input
-    # embedding and the output head (10 bytes per parameter of BF16AdamW saved: with a large vocabulary, most of the
-    # dense part).
+    # actgra_rounding: "kahan" (a bf16 buffer, 2 bytes per projected weight) or "remainder8" (experimental: a
+    # stochastically rounded 8-bit remainder, 1 byte; not validated in training). actgra_train_embeddings: false
+    # freezes the input embedding and the output head (10 bytes per parameter of BF16AdamW saved: with a large
+    # vocabulary, most of the dense part; measured on a 0.8B model in RL at eps 1e-8: no loss).
     actgra_rank: int = 128
     actgra_refresh: int = 8
     actgra_sketch_tokens: int = 4096
@@ -1264,10 +1264,8 @@ class RLConfig:
                 errors.append("train.optimizer actgra: prompt_sharing on is not supported (use off or auto).")
             if t.actgra_rank < 1 or t.actgra_refresh < 1 or t.actgra_sketch_tokens < t.actgra_rank:
                 errors.append("train.actgra_rank and actgra_refresh must be >= 1 and actgra_sketch_tokens >= the rank.")
-            if t.actgra_rounding not in ("kahan", "remainder8", "remainder4"):
-                errors.append(
-                    f"train.actgra_rounding must be kahan, remainder8 or remainder4, got {t.actgra_rounding!r}."
-                )
+            if t.actgra_rounding not in ("kahan", "remainder8"):
+                errors.append(f"train.actgra_rounding must be kahan or remainder8, got {t.actgra_rounding!r}.")
         elif t.optimizer == "adamw_bf16":
             if t.fsdp or t.cpu_offload or in_world:
                 errors.append(

@@ -11,48 +11,62 @@ master. The optimizer state lives in the projected space:
     variance   one value per output row (RowAdam): invariant to the rotation inside the subspace, so it survives a
                refit without transport
     weight     bf16, updated with Kahan compensation (a bf16 buffer keeps what nearest rounding dropped): an RL update
-               is ~1/100 of a bf16 ulp, where plain stochastic rounding's noise outgrows it. rounding "remainder4" /
-               "remainder8" keep that dropped part instead as a 4- or 8-bit fraction of the weight's half-ulp, written
-               with stochastic rounding (0.5 or 1 byte per weight instead of 2)
+               is ~1/100 of a bf16 ulp, where plain stochastic rounding's noise outgrows it. rounding "remainder8"
+               (experimental) keeps that dropped part instead as an 8-bit fraction of the weight's half-ulp, written
+               with stochastic rounding (1 byte per weight instead of 2)
 
 The update of a row is lr * sqrt(in / r) * m_hat / (sqrt(v_hat) + eps) lifted back by Q: the sqrt(in / r) factor gives
 the lifted update the per-weight size of AdamW's (a unit-RMS update in r coordinates spreads over in coordinates).
-Every other trainable parameter (embeddings, an untied head, norms, biases, convolutions, small matrices) is stepped
-by BF16AdamW with Kahan compensation; train_embeddings=False freezes the input embedding and the output head (at RL
-learning rates they barely move, and with a large vocabulary they are most of the dense part's memory).
+Use AdamW's learning rate, not a larger one. Every other trainable parameter (embeddings, an untied head, norms, biases,
+convolutions, small matrices) is stepped by BF16AdamW with Kahan compensation; train_embeddings=False freezes the
+input embedding and the output head (at RL learning rates they barely move, and with a large vocabulary they are most
+of the dense part's memory).
 
 Memory, during the step (weights, gradients, optimizer state; bytes per parameter):
 
-    projected weight        2 (bf16) + 2 (Kahan buffer; 0.5 / 1 with remainder4 / remainder8) + about 5 r / in of
-                            projected state; no gradient
+    projected weight        2 (bf16) + 2 (Kahan buffer; 1 with remainder8) + about 5 r / in of projected state; no
+                            gradient
     dense parameters        BF16AdamW: 2 + 2 (bf16 gradient) + 4 (moments) + 2 (Kahan) = 10
     adamw_bf16 (Kahan)      10 for every parameter; adamw8bit on fp32 masters: 2 + 4 + 4 (fp32 gradient) + 2 = 12
 
-The whole model's share depends on the dense part, mostly the embedding: measured on Qwen3.5 (one A100, 16k tokens
-per step), persistent memory was 5.8 B/param at 0.8B and 5.4 at 2B (a 248k-token vocabulary is a third and a fifth
-of those models) against 8.0 for adamw8bit and adamw_bf16, and the step's peak 42.3 GiB against 56.5 (adamw8bit) and
-52.9 (adamw_bf16) at 2B. Compute: the weight-gradient GEMMs of the projected layers are skipped (about a third of the
-backward) and replaced by two rank-r products per layer; the 2B step was 10% faster.
+The whole model's share depends on the dense part, mostly the embedding. Measured on Qwen3.5 (one A100, 16k tokens
+per step; persistent bytes per parameter, the step's peak):
+
+                            0.8B              2B
+    adamw8bit               8.1   36.3 GiB    8.0   56.5 GiB
+    actgra                  5.9   30.4 GiB    5.4   42.4 GiB
+    actgra, frozen embed.   3.8   28.5 GiB    3.75  38.6 GiB
+
+(adamw_bf16 peaked at 52.9 GiB at 2B.) Compute: the weight-gradient GEMMs of the projected layers are skipped (about
+a third of the backward) and replaced by two rank-r products per layer; the 2B step was 10% faster.
 
 The basis is a randomized PCA of the activations of `sketch_tokens` tokens of the current batch (whole sequences),
 refitted every `refresh` optimizer steps: a Gaussian sketch of 2r directions and its QR, then the activations'
 covariance inside that range and its top r eigenvectors (two no-gradient passes over the same sequences, `refit`).
-On a 0.8B Qwen3.5 model in RL at rank 128, a basis fitted on one short trajectory (the original method's default of
-32 tokens and a sketch of r directions) kept 0.50 of the squared gradient norm, the top-128 directions of a whole
-batch's activations 0.77, and the gradient's own best rank-128 subspace 0.96: the basis, not the rank, limits what
-is kept.
+On a 0.8B Qwen3.5 model in RL at rank 128, a basis fitted on one short trajectory (32 tokens and a sketch of r
+directions) kept 0.50 of the squared gradient norm, the top-128 directions of a whole batch's activations 0.77, and
+the gradient's own best rank-128 subspace 0.96: the basis, not the rank, limits what is kept.
 
-What is kept is not what dense AdamW would do: the rest of each gradient is discarded. Use it where the memory matters
-(a policy whose fp32 masters and moments do not fit next to the rollout engine), and check it against dense AdamW at
-a scale where both fit.
+What is kept is not what dense AdamW would do: the rest of each gradient is discarded. Measured against adamw8bit in
+RL on Qwen3.5-0.8B (lr 1e-6, eps 1e-8; json extraction, two seeds, 20 steps; text-to-SQL with a tool, 60 steps):
+held-out accuracy matched or exceeded it (json: equal without thinking, where both saturate, +0.15 with thinking,
+learning faster; SQL: +0.01 without thinking, +0.04 with it), and after the json runs IFEval and GSM8K were within
+0.015 in both thinking modes. At three times AdamW's learning rate it overshot and lost held-out accuracy. Frozen
+embeddings changed nothing measurable (json, IFEval and GSM8K within 0.01). In a replay of 78 recorded RL steps, the
+Kahan buffer kept the bf16 weights about as close to ActGRA on fp32 weights as two fp32 runs are to each other (1.2
+times their KL); remainder8 moved them 0.11 of the update away from the Kahan run, with no measurable change of the
+policy's KL, so it is not validated in training; a 4-bit remainder moved them 0.63 of the update away (22 times the
+Kahan run's KL) and is not offered. Use ActGRA where the memory matters (a policy whose fp32 masters and moments do
+not fit next to the rollout engine), and check it against dense AdamW at a scale where both fit.
 
-After: PocketRL (Chung & Du, arXiv:2611.37942, Apache-2.0): activation-fitted gradient projection with row-wise Adam
-and momentum transport, the stochastically rounded low-bit remainder and the frozen embeddings; re-implemented here
-(Kahan compensation by default, a symmetric remainder without carries, an oversampled two-pass sketch over many
-tokens, the trainer's gradient clipping and checkpointing); no code shared. Randomized range finding and PCA: Halko,
-Martinsson & Tropp 2011 (arXiv:0909.4061).
-GaLore (Zhao et al. 2024, arXiv:2403.03507) projects with the gradient's own SVD; Flora (Hao et al. 2024,
-arXiv:2402.03293) carries momentum across random projections.
+After: LoGRA (Zhang et al., arXiv:2610.06647): the gradient projected through hooks on each layer's inputs, never
+formed densely, and RowAdam (one second moment per output row), with random projections. PocketRL (Chung & Du,
+arXiv:2611.37942, Apache-2.0): projections fitted to the activations, momentum carried across refits, the
+stochastically rounded low-bit remainder and the frozen embeddings. Re-implemented here (Kahan compensation by
+default, a symmetric remainder without carries, an oversampled two-pass sketch over many tokens, the trainer's
+gradient clipping and checkpointing); no code shared. Randomized range finding and PCA: Halko, Martinsson & Tropp
+2011 (arXiv:0909.4061). GaLore (Zhao et al. 2024, arXiv:2403.03507) projects with the gradient's own SVD; Flora (Hao
+et al. 2024, arXiv:2402.03293) carries momentum across random projections.
 """
 
 from __future__ import annotations
@@ -69,7 +83,7 @@ from palingenesis.bf16_adamw import BF16AdamW
 logger = logging.getLogger(__name__)
 
 ROW_CHUNK_ELEMENTS = 1 << 24  # fp32 temporaries of the dense update: 64 MB per chunk
-ROUNDINGS = {"kahan": None, "remainder4": 7, "remainder8": 127}  # remainder levels per half-ulp (symmetric: -L..L)
+ROUNDINGS = {"kahan": None, "remainder8": 127}  # remainder levels per half-ulp (symmetric: -L..L)
 
 
 def _half_ulp(x: torch.Tensor) -> torch.Tensor:
@@ -79,18 +93,6 @@ def _half_ulp(x: torch.Tensor) -> torch.Tensor:
     _, exponent = torch.frexp(x)
     exponent = torch.where(x == 0, -125, exponent.clamp(min=-125))  # frexp(0) has exponent 0
     return torch.ldexp(torch.ones_like(x), exponent - 9)
-
-
-def _pack4(codes: torch.Tensor) -> torch.Tensor:
-    """Signed 4-bit codes (-7..7, any shape) packed two per byte, the first in the low nibble."""
-    flat = codes.flatten().add(8).to(torch.uint8)
-    if flat.numel() % 2:
-        flat = torch.cat([flat, flat.new_full((1,), 8)])
-    return flat[0::2] | (flat[1::2] << 4)
-
-
-def _unpack4(packed: torch.Tensor, numel: int) -> torch.Tensor:
-    return torch.stack((packed & 0x0F, packed >> 4), dim=1).flatten()[:numel].float().sub_(8)
 
 
 def projected_linears(model: nn.Module, rank: int) -> dict[str, nn.Linear]:
@@ -135,15 +137,12 @@ class _Layer:
         self.gradient: torch.Tensor | None = None  # (rows x rank) fp32, the step's projected gradient
         self.momentum = torch.zeros(rows, rank, dtype=torch.float32, device=device)
         self.variance = torch.zeros(rows, 1, dtype=torch.float32, device=device)
-        # bf16 weights keep what nearest rounding dropped: a bf16 buffer (Kahan) or a low-bit remainder (codes of
-        # the weight's half-ulp: 4-bit packed two per byte, or int8); fp32 weights hold the exact sum themselves
+        # bf16 weights keep what nearest rounding dropped: a bf16 buffer (Kahan) or an int8 remainder (codes of the
+        # weight's half-ulp); fp32 weights hold the exact sum themselves
         bf16 = module.weight.dtype == torch.bfloat16
         self.compensation = torch.zeros_like(module.weight) if bf16 and rounding == "kahan" else None
-        self.remainder: torch.Tensor | None = None
-        if bf16 and rounding == "remainder4":
-            self.remainder = torch.full(((module.weight.numel() + 1) // 2,), 0x88, dtype=torch.uint8, device=device)
-        elif bf16 and rounding == "remainder8":
-            self.remainder = torch.zeros_like(module.weight, dtype=torch.int8)
+        remainder = bf16 and rounding == "remainder8"
+        self.remainder = torch.zeros_like(module.weight, dtype=torch.int8) if remainder else None
         self.levels = ROUNDINGS[rounding]
         self.step = 0
         self.sketch: torch.Tensor | None = None
@@ -439,8 +438,7 @@ class ActGRA(torch.optim.Optimizer):
 
     @staticmethod
     def _rows_per_chunk(layer: _Layer) -> int:
-        rows = max(2, ROW_CHUNK_ELEMENTS // layer.width)
-        return rows - rows % 2  # an even row count: a chunk of a 4-bit remainder starts on a byte
+        return max(1, ROW_CHUNK_ELEMENTS // layer.width)
 
     @staticmethod
     def _exact(layer: _Layer, start: int, stop: int) -> torch.Tensor:
@@ -449,13 +447,7 @@ class ActGRA(torch.optim.Optimizer):
         if layer.compensation is not None:
             exact.add_(layer.compensation[start:stop].float())
         elif layer.remainder is not None:
-            if layer.levels == 7:
-                width = layer.width
-                part = layer.remainder[start * width // 2 : (stop * width + 1) // 2]
-                codes = _unpack4(part, (stop - start) * width).reshape_as(exact)
-            else:
-                codes = layer.remainder[start:stop].float()
-            exact.add_(codes.mul_(_half_ulp(exact) / layer.levels))
+            exact.add_(layer.remainder[start:stop].float().mul_(_half_ulp(exact) / layer.levels))
         return exact
 
     def effective_weight(self, name: str) -> torch.Tensor:
@@ -491,11 +483,7 @@ class ActGRA(torch.optim.Optimizer):
                 scaled = exact.sub_(high).div_(_half_ulp(high)).mul_(layer.levels)
                 noise = torch.rand(scaled.shape, device=scaled.device, generator=rng)
                 codes = scaled.add_(noise).floor_().clamp_(-layer.levels, layer.levels)
-                if layer.levels == 7:
-                    width = layer.width
-                    remainder[start * width // 2 : (stop * width + 1) // 2].copy_(_pack4(codes))
-                else:
-                    remainder[start:stop].copy_(codes.to(torch.int8))
+                remainder[start:stop].copy_(codes.to(torch.int8))
             weight[start:stop].copy_(stored)
 
     def zero_grad(self, set_to_none: bool = True):
