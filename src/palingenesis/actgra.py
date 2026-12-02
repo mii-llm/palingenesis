@@ -165,6 +165,7 @@ class ActGRA(torch.optim.Optimizer):
         self.refitted_at = -1
         self._calibrating = False
         self._rng: torch.Generator | None = None
+        self._warned = False
         self._clip = 1.0
         self._hooks = [layer.module.register_forward_hook(self._capture(layer)) for layer in self.layers.values()]
         self._hooks += [layer.module.register_forward_pre_hook(self._sketch(layer)) for layer in self.layers.values()]
@@ -304,6 +305,17 @@ class ActGRA(torch.optim.Optimizer):
                 dense_group["lr"] = lr
             self.dense.step()
         clip = self._clip
+        silent = [layer.name for layer in self.layers.values() if layer.gradient is None and layer.basis is not None]
+        if silent and len(silent) < len(self.layers) and not self._warned:
+            # a forward that uses the weight without calling the module (a fused kernel) bypasses the hooks
+            logger.warning(
+                "ActGRA: %d of %d projected layers received no gradient this step (%s, ...); a forward that reads "
+                "their weight without calling the module bypasses the hooks, so they do not train",
+                len(silent),
+                len(self.layers),
+                silent[0],
+            )
+            self._warned = True
         for layer in self.layers.values():
             if layer.gradient is None:
                 continue

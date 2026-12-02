@@ -333,3 +333,21 @@ def test_rl_trainer_end_to_end_and_resume(tmp_path):
     assert resumed.opt.needs_refit
     resumed.train()
     assert resumed.opt.updates == 4 and resumed.opt.refitted_at == 2
+
+
+def test_warns_when_a_layer_is_bypassed(caplog):
+    """A forward that uses a projected weight without calling its module (a fused kernel) leaves that layer without
+    gradient: the step says so."""
+    model = _model()
+    opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40)
+    _calibrate(opt, model, _batch(seed=5))
+    mlp = model.model.layers[0].mlp
+    mlp.forward = lambda x: torch.nn.functional.linear(  # gate / up / down read directly
+        torch.nn.functional.silu(torch.nn.functional.linear(x, mlp.gate_proj.weight))
+        * torch.nn.functional.linear(x, mlp.up_proj.weight),
+        mlp.down_proj.weight,
+    )
+    _loss(model, _batch()).backward()
+    with caplog.at_level("WARNING", logger="palingenesis.actgra"):
+        opt.step()
+    assert "3 of 14 projected layers received no gradient" in caplog.text
