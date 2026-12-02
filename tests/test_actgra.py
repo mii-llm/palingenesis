@@ -205,6 +205,8 @@ def test_half_ulp_and_four_bit_packing():
     above = (values.view(torch.int16) + 1).view(torch.bfloat16)  # the next bf16 value up (positive normals)
     assert torch.equal(_half_ulp(values.float()), (above.float() - values.float()) / 2)
     assert torch.equal(_half_ulp(-values.float()), _half_ulp(values.float()))
+    tiny = torch.tensor([0.0, 2.0**-130, 2.0**-126])  # zero, a subnormal, the smallest normal: spacing 2^-133
+    assert torch.equal(_half_ulp(tiny), torch.full((3,), 2.0**-134))
     codes = torch.randint(-7, 8, (7, 3)).float()
     assert torch.equal(_unpack4(_pack4(codes), codes.numel()).reshape(7, 3), codes)  # odd count: one padding nibble
 
@@ -233,6 +235,34 @@ def test_remainder_keeps_updates_far_below_a_bf16_ulp(rounding, bound):
     assert float(error.norm() / expected.norm()) < bound
     assert abs(float(error.mean())) < 0.1 * float(error.std()) + 1e-12  # unbiased
     assert (layer.module.weight.float() != start).any()
+
+
+def test_remainder_noise_at_rl_step_sizes():
+    """An RL-like sequence: a fresh update direction every step, each update 1/100 of an ulp, 78 steps. Kahan follows
+    the exact sum; the 8-bit remainder adds small noise; the 4-bit remainder's stochastic rounding noise (variance
+    about update x code step per step) is larger than the summed update itself: it is not faithful at RL learning
+    rates."""
+    errors = {}
+    for rounding in ("kahan", "remainder8", "remainder4"):
+        model = _model(torch.bfloat16)
+        opt = ActGRA(model, lr=1e-3, rank=8, sketch_tokens=40, rounding=rounding)
+        _calibrate(opt, model, _batch(seed=5))
+        name = "model.layers.0.mlp.up_proj"
+        layer = opt.layers[name]
+        start = layer.module.weight.detach().float().clone()
+        ulp = 2 * _half_ulp(start).mean()
+        expected = torch.zeros_like(start)
+        g = torch.Generator().manual_seed(11)
+        for _ in range(78):
+            direction = torch.randn(start.shape[0], 8, generator=g)
+            lifted = direction @ layer.basis
+            size = float(ulp / 100 / lifted.abs().mean())
+            ActGRA._apply(layer, direction, size, 1.0, opt._round_rng)
+            expected -= size * lifted
+        errors[rounding] = float((opt.effective_weight(name) - start - expected).norm() / expected.norm())
+    assert errors["kahan"] < 0.05
+    assert errors["remainder8"] < 0.3
+    assert errors["remainder4"] > 3 * errors["remainder8"] and errors["remainder4"] > 0.5
 
 
 def test_frozen_embeddings_still_train_the_first_layers():

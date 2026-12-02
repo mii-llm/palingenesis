@@ -74,9 +74,10 @@ ROUNDINGS = {"kahan": None, "remainder4": 7, "remainder8": 127}  # remainder lev
 
 def _half_ulp(x: torch.Tensor) -> torch.Tensor:
     """Half the spacing of bf16 values above |x| (fp32 in, fp32 out): bf16 keeps 8 significant bits, so for
-    x = m 2^e with m in [0.5, 1) a unit in the last place is 2^(e - 8)."""
+    x = m 2^e with m in [0.5, 1) a unit in the last place is 2^(e - 8); below the smallest normal (2^-126, e = -125)
+    and at zero the spacing is the subnormals' fixed 2^-133."""
     _, exponent = torch.frexp(x)
-    return torch.ldexp(torch.ones_like(x), exponent - 9)
+    return torch.ldexp(torch.ones_like(x), exponent.clamp(min=-125) - 9)
 
 
 def _pack4(codes: torch.Tensor) -> torch.Tensor:
