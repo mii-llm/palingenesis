@@ -50,14 +50,15 @@ the gradient's own best rank-128 subspace 0.96: the basis, not the rank, limits 
 What is kept is not what dense AdamW would do: the rest of each gradient is discarded. Measured against adamw8bit in
 RL on Qwen3.5-0.8B (lr 1e-6, eps 1e-8; json extraction, two seeds, 20 steps; text-to-SQL with a tool, 60 steps):
 held-out accuracy matched or exceeded it (json: equal without thinking, where both saturate, +0.15 with thinking,
-learning faster; SQL: +0.01 without thinking, +0.04 with it), and after the json runs IFEval and GSM8K were within
-0.015 in both thinking modes. At three times AdamW's learning rate it overshot and lost held-out accuracy. Frozen
-embeddings changed nothing measurable (json, IFEval and GSM8K within 0.01). In a replay of 78 recorded RL steps, the
-Kahan buffer kept the bf16 weights about as close to ActGRA on fp32 weights as two fp32 runs are to each other (1.2
-times their KL); remainder8 moved them 0.11 of the update away from the Kahan run, with no measurable change of the
-policy's KL, so it is not validated in training; a 4-bit remainder moved them 0.63 of the update away (22 times the
-Kahan run's KL) and is not offered. Use ActGRA where the memory matters (a policy whose fp32 masters and moments do
-not fit next to the rollout engine), and check it against dense AdamW at a scale where both fit.
+learning faster; SQL: +0.01 without thinking; with thinking +0.04 on one seed, 0.00 on the other), and after the
+json runs IFEval and GSM8K were within 0.015 in both thinking modes. At three times AdamW's learning rate it
+overshot and lost held-out accuracy. Frozen embeddings changed nothing measurable (json, IFEval and GSM8K within
+0.01). In a replay of 78 recorded RL steps, the Kahan buffer kept the bf16 weights about as close to ActGRA on fp32
+weights as two fp32 runs are to each other (1.2 times their KL); remainder8 moved them 0.11 of the update away from
+the Kahan run, with no measurable change of the policy's KL, so it is not validated in training; a 4-bit remainder
+moved them 0.63 of the update away (22 times the Kahan run's KL) and is not offered. Use ActGRA where the memory
+matters (a policy whose fp32 masters and moments do not fit next to the rollout engine), and check it against dense
+AdamW at a scale where both fit.
 
 After: LoGRA (Zhang et al., arXiv:2610.06647): the gradient projected through hooks on each layer's inputs, never
 formed densely, and RowAdam (one second moment per output row), with random projections. PocketRL (Chung & Du,

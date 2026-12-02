@@ -123,7 +123,8 @@ train:
 
 Against `adamw8bit` at the same learning rate (1e-6) and eps (1e-8) on a 0.8B model, held-out accuracy matched or
 exceeded it: on json extraction (two seeds, 20 steps) equal without thinking, where both saturate, and +0.15 with
-thinking, where ActGRA learned faster; on text-to-SQL with a tool (60 steps) +0.01 and +0.04. After the json runs,
+thinking, where ActGRA learned faster; on text-to-SQL with a tool (60 steps) +0.01 without thinking, and with thinking +0.04 on one seed and
+0.00 on the other. After the json runs,
 IFEval and GSM8K were within 0.015 of the `adamw8bit` runs in both thinking modes. At three times the learning rate
 ActGRA overshot and lost held-out accuracy: its per-row step, lr x sqrt(in / r), is already as large as AdamW's.
 Freezing the embeddings changed nothing measurable (json, IFEval and GSM8K within 0.01, two seeds) at eps 1e-8, where
