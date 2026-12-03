@@ -1,0 +1,185 @@
+"""The audit: measure every trajectory, follow the signals over steps, pick what to read, say what it may mean.
+
+    result = run_audit(discover(["outputs/rl"]))
+    write_packet(result, "outputs/rl/audit")
+
+Two passes over the sources, so a dump of any size fits: the first keeps one small Row per trajectory (its outcome
+and its signals' values, with the evidence of what is flagged); the second (render) reads back only the
+trajectories chosen for reading.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+from palingenesis.audit import registry
+from palingenesis.audit.signals import measure_all
+from palingenesis.audit.sources import Source
+from palingenesis.audit.view import Trajectory
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class Row:
+    """What the audit keeps of one trajectory."""
+
+    id: str
+    source: str  # the Source's label
+    kind: str  # rl | opd | eval | ...
+    controlled: bool
+    step: int | None
+    checkpoint: str | None
+    task: str | None
+    family: str | None
+    group: Any
+    reward: float | None
+    scored: bool
+    finish: str
+    tokens: int
+    turns: int
+    tool_calls: int
+    kept: bool | None
+    has_content: bool
+    values: dict[str, float] = field(default_factory=dict)  # signal -> value
+    flags: tuple[str, ...] = ()  # the signals that flagged it
+    evidence: dict[str, list[dict]] = field(default_factory=dict)  # flagged signal -> its evidence
+    text: str = ""  # the tail of its last answer, for listings
+
+    def flagged(self, *names: str) -> bool:
+        return any(name in self.flags for name in names)
+
+
+@dataclass
+class Options:
+    seed: int = 0
+    per_kind: int = 5  # cases per selector
+    since: int | None = None  # only steps >= since
+    until: int | None = None  # only steps <= until
+
+
+@dataclass
+class AuditResult:
+    sources: list[Source]
+    rows: list[Row]
+    options: Options
+    trends: list = field(default_factory=list)  # palingenesis.audit.trends.Trend
+    series: dict = field(default_factory=dict)  # kind -> [StepPoint]
+    cases: list = field(default_factory=list)  # palingenesis.audit.selectors.Case
+    hypotheses: list = field(default_factory=list)  # palingenesis.audit.hypotheses.Hypothesis
+    notes: list[str] = field(default_factory=list)
+    shown: set[str] = field(default_factory=set)  # trajectory ids the cases show (set by the selection)
+
+    def by_id(self) -> dict[str, Row]:
+        return {row.id: row for row in self.rows}
+
+    def kinds(self) -> list[str]:
+        return list(dict.fromkeys(row.kind for row in self.rows))
+
+    def flag_shares(self, kind: str | None = None) -> dict[str, float]:
+        """Per signal: the share of the trajectories (that the signal applies to) it flagged."""
+        rows = [r for r in self.rows if kind is None or r.kind == kind]
+        applied: Counter = Counter()
+        flagged: Counter = Counter()
+        for row in rows:
+            applied.update(row.values.keys())
+            flagged.update(row.flags)
+        return {name: flagged[name] / applied[name] for name in applied}
+
+
+def _last_text(t: Trajectory) -> str:
+    from palingenesis.audit.signals import excerpt
+
+    for turn in reversed(t.turns):
+        if turn.content.strip():
+            return excerpt(turn.content, 200)
+    return ""
+
+
+def row_of(t: Trajectory, source: Source) -> Row:
+    measures = measure_all(t)
+    flags = tuple(name for name, m in measures.items() if m.flagged)
+    return Row(
+        id=t.id,
+        source=source.label,
+        kind=source.kind,
+        controlled=source.controlled,
+        step=t.step,
+        checkpoint=t.checkpoint,
+        task=t.task,
+        family=t.family,
+        group=t.group,
+        reward=t.reward,
+        scored=t.scored,
+        finish=t.finish,
+        tokens=t.output_tokens,
+        turns=len(t.turns),
+        tool_calls=t.tool_calls,
+        kept=t.kept,
+        has_content=t.has_content,
+        values={name: m.value for name, m in measures.items()},
+        flags=flags,
+        evidence={name: [e.to_dict() for e in measures[name].evidence] for name in flags},
+        text=_last_text(t),
+    )
+
+
+def _in_range(t: Trajectory, options: Options) -> bool:
+    if t.step is None:
+        return True
+    return (options.since is None or t.step >= options.since) and (options.until is None or t.step <= options.until)
+
+
+def run_audit(sources: list[Source], options: Options | None = None) -> AuditResult:
+    """Measure, follow over steps, select and explain (the parts registered in palingenesis.audit.registry)."""
+    from palingenesis.audit.hypotheses import explain
+    from palingenesis.audit.selectors import select
+    from palingenesis.audit.trends import follow
+
+    registry.load_builtins()
+    options = options or Options()
+    rows: list[Row] = []
+    seen: set[str] = set()
+    for source in sources:
+        count = 0
+        for t in source.trajectories():
+            if not _in_range(t, options):
+                continue
+            if t.id in seen:  # an id must be unique: qualify a repeat with its source
+                t.id = f"{t.id}@{source.label}"
+            seen.add(t.id)
+            rows.append(row_of(t, source))
+            count += 1
+        logger.info("audit: %d trajectories from %s", count, source.label)
+    result = AuditResult(sources=sources, rows=rows, options=options)
+    if rows and not any(r.has_content for r in rows):
+        result.notes.append(
+            "no texts in the dumps (logging.dump_content false): loops, tool arguments and results were not judged"
+        )
+    result.series, result.trends = follow(rows)
+    result.cases = select(result)
+    result.hypotheses = explain(result)
+    return result
+
+
+def load(sources: list[Source], ids: set[str], options: Options | None = None) -> dict[str, Trajectory]:
+    """The trajectories with these ids, read again from their sources (the second pass; ids are qualified as in
+    run_audit, so pass the same options)."""
+    options = options or Options()
+    out: dict[str, Trajectory] = {}
+    seen: set[str] = set()
+    for source in sources:
+        for t in source.trajectories():
+            if not _in_range(t, options):
+                continue
+            if t.id in seen:
+                t.id = f"{t.id}@{source.label}"
+            seen.add(t.id)
+            if t.id in ids:
+                out[t.id] = t
+                if len(out) == len(ids):
+                    return out
+    return out

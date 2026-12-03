@@ -682,7 +682,9 @@ class RLTrainer:
             self.dumps = RolloutSink(
                 Path(t.output_dir) / "rollouts",
                 "rl",
-                functools.partial(rl_record, content=config.logging.dump_content),
+                functools.partial(
+                    rl_record, content=config.logging.dump_content, family_keys=tuple(config.data.metrics_key)
+                ),
                 self.parallel.rank,
                 self.parallel.world,
             )

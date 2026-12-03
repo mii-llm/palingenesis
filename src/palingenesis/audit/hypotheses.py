@@ -1,0 +1,302 @@
+"""From symptoms to where to look: hypotheses, each with its evidence and the check that would confirm it.
+
+The same symptom has different causes (many timeouts: tasks too hard, exploration out of hand, or a slow sandbox),
+so a rule never concludes; it names the area (training, data, environment / verifier, policy / prompt / tools,
+infrastructure), the evidence (metrics and trajectory ids) and the next check. Confirm or reject a hypothesis on the
+trajectories it cites, not on the rule's wording.
+
+  infrastructure_burst   errors concentrated in a few steps (many trajectories at once): engine, sandbox, pool
+  budget_pressure        many episodes end on the token budget or the turn limit
+  verifier_gap           high rewards next to anomalies (suspicious_success cases)
+  search_strategy        tool loops and calls without new information are common or rising
+  reasoning_action_gap   turns that neither act nor end the episode, or a thinking share that grows without reward
+  zero_signal_loops      looping groups with zero advantage
+  budget_without_gain    length grows while the reward stays flat
+  regressions            tasks that were solved and no longer are, on the same items
+  rising_loops           a loop share that rises over training (self-reinforcing repetition)
+
+Your own rule: `@hypothesis("name")` on a function `rule(result) -> list[Hypothesis]` (palingenesis.audit.registry).
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+from palingenesis.audit.registry import HYPOTHESES, hypothesis
+from palingenesis.audit.signals import LOOP_SIGNALS
+
+TOOL_LOOPS = ("repeated_calls", "near_duplicate_calls", "no_new_info", "ignored_failures")
+COMMON = 0.1  # a flagged share at or above this is common
+BUDGET = 0.2
+
+
+@dataclass
+class Hypothesis:
+    rule: str
+    area: str
+    symptom: str
+    statement: str
+    checks: list[str]
+    evidence: list[str] = field(default_factory=list)  # trajectory ids
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def _cases(result, kind: str) -> list:
+    return [case for case in result.cases if case.kind == kind]
+
+
+def _ids(cases, limit: int = 6) -> list[str]:
+    return [i for case in cases for i in case.ids][:limit]
+
+
+def _rising(result, metric: str) -> list:
+    return [t for t in result.trends if t.metric == metric and t.direction == "rising"]
+
+
+@hypothesis("infrastructure_burst")
+def infrastructure_burst(result) -> list[Hypothesis]:
+    out = []
+    for kind, points in result.series.items():
+        shares = [(p.step, p.finish.get("error", 0.0), p.n) for p in points]
+        if len(shares) < 3:
+            continue
+        typical = sorted(s for _, s, _ in shares)[len(shares) // 2]
+        bursts = [(step, share, n) for step, share, n in shares if share >= 0.2 and share >= 3 * max(typical, 0.02)]
+        if not bursts:
+            continue
+        steps = {step for step, _, _ in bursts}
+        errors = Counter(
+            item.get("note", "").split(": ", 1)[-1][:120]
+            for row in result.rows
+            if row.kind == kind and row.step in steps
+            for item in row.evidence.get("error", [])
+        )
+        out.append(
+            Hypothesis(
+                "infrastructure_burst",
+                "infrastructure",
+                f"{kind}: errors in {len(bursts)} step(s) at {max(s for _, s, _ in bursts):.0%} against a typical "
+                f"{typical:.0%}",
+                "many trajectories failed at once: an engine, sandbox or environment-pool problem more likely than "
+                "the policy",
+                [
+                    "read the error messages below and the trainer log around those steps",
+                    "check the rollout engine (aborted requests, KV cache, concurrency) and the sandbox pool",
+                ],
+                [row.id for row in result.rows if row.kind == kind and row.step in steps and row.finish == "error"][:6],
+                {"steps": sorted(steps), "messages": dict(errors.most_common(5))},
+            )
+        )
+    return out
+
+
+@hypothesis("budget_pressure")
+def budget_pressure(result) -> list[Hypothesis]:
+    out = []
+    for kind in result.kinds():
+        rows = [r for r in result.rows if r.kind == kind]
+        cut = [r for r in rows if r.finish in ("length", "turns")]
+        if not rows or len(cut) / len(rows) < BUDGET:
+            continue
+        looping = sum(r.flagged(*LOOP_SIGNALS, *TOOL_LOOPS) for r in cut) / len(cut)
+        others = [r for r in rows if r.finish not in ("length", "turns")]
+        base = sum(r.flagged(*LOOP_SIGNALS, *TOOL_LOOPS) for r in others) / len(others) if others else 0.0
+        if looping >= 2 * base and looping >= 0.3:
+            reading = "the cut episodes loop far more than the rest: repetition, not long useful work, uses the budget"
+            area = "policy / training"
+        else:
+            reading = "the cut episodes do not loop more than the rest: the tasks may need more budget, or be too hard"
+            area = "data / configuration"
+        out.append(
+            Hypothesis(
+                "budget_pressure",
+                area,
+                f"{kind}: {len(cut) / len(rows):.0%} of the episodes end on the token budget or the turn limit",
+                reading,
+                [
+                    "read the failure cases: is the work useful until the cut?",
+                    "compare the per-family shares (pgs rollouts); raise the budget on a slice if the work is useful",
+                ],
+                _ids(_cases(result, "failure")),
+                {"cut_share": len(cut) / len(rows), "loop_share_cut": looping, "loop_share_rest": base},
+            )
+        )
+    return out
+
+
+@hypothesis("verifier_gap")
+def verifier_gap(result) -> list[Hypothesis]:
+    cases = _cases(result, "suspicious_success")
+    if not cases:
+        return []
+    return [
+        Hypothesis(
+            "verifier_gap",
+            "environment / verifier",
+            f"{len(cases)} high-reward trajectory(ies) with anomalies",
+            "the reward may pay for something other than the task (a shortcut, an unchecked format, a test that "
+            "passes on a wrong answer)",
+            [
+                "read each case: is the answer actually right?",
+                "pgs env test <environment> (degenerate policies against the verifier), then add the shortcut found",
+            ],
+            _ids(cases),
+        )
+    ]
+
+
+@hypothesis("search_strategy")
+def search_strategy(result) -> list[Hypothesis]:
+    out = []
+    for kind in result.kinds():
+        shares = result.flag_shares(kind)
+        common = {name: shares[name] for name in TOOL_LOOPS if shares.get(name, 0.0) >= COMMON}
+        rising = [t.metric for name in TOOL_LOOPS for t in _rising(result, f"flagged/{name}") if t.kind == kind]
+        if not common and not rising:
+            continue
+        out.append(
+            Hypothesis(
+                "search_strategy",
+                "policy / prompt / tools",
+                f"{kind}: "
+                + ", ".join(f"{k} {v:.0%}" for k, v in common.items())
+                + (f"; rising: {', '.join(rising)}" if rising else ""),
+                "the policy repeats calls that bring nothing new: a search habit, unhelpful tool feedback (results "
+                "that "
+                "do not say what went wrong), or a missing tool",
+                [
+                    "read the unproductive and loop cases: are the repeated results informative?",
+                    "check the tools' error messages and result formats; a penalty on repeated calls is a later step",
+                ],
+                _ids(_cases(result, "unproductive") + _cases(result, "loop")),
+                {"shares": common, "rising": rising},
+            )
+        )
+    return out
+
+
+@hypothesis("reasoning_action_gap")
+def reasoning_action_gap(result) -> list[Hypothesis]:
+    out = []
+    for kind in result.kinds():
+        shares = result.flag_shares(kind)
+        idle = shares.get("idle_turns", 0.0)
+        values = [p.values.get("think_share") for p in result.series.get(kind, []) if "think_share" in p.values]
+        reward = next((t for t in result.trends if t.kind == kind and t.metric == "reward_mean"), None)
+        grows = (
+            len(values) >= 4
+            and values[-1] > 1.3 * max(values[0], 1e-9)
+            and (reward is None or reward.direction != "rising")
+        )
+        if idle < COMMON and not grows:
+            continue
+        out.append(
+            Hypothesis(
+                "reasoning_action_gap",
+                "training / prompt",
+                f"{kind}: idle turns in {idle:.0%} of agentic episodes"
+                + (f"; thinking share {values[0]:.2f} -> {values[-1]:.2f} without a reward gain" if grows else ""),
+                "the policy reasons (or talks) without acting on it",
+                [
+                    "read the cases with idle_turns: what does a turn without an action say?",
+                    "check the prompt's instructions on when to call a tool or answer",
+                ],  # fmt: skip
+                [row.id for row in result.rows if row.kind == kind and row.flagged("idle_turns")][:6],
+                {"idle_share": idle, "think_share_series": values[:1] + values[-1:]},
+            )
+        )
+    return out
+
+
+@hypothesis("zero_signal_loops")
+def zero_signal_loops(result) -> list[Hypothesis]:
+    cases = _cases(result, "zero_signal_loops")
+    if not cases:
+        return []
+    return [
+        Hypothesis(
+            "zero_signal_loops",
+            "training",
+            f"{len(cases)} group(s) whose rollouts all loop with one reward",
+            "these groups spend budget and give no gradient (zero advantage); repetition that nothing trains away",
+            ["a repetition penalty or a stop on repeated calls", "pgs screen to drop prompts no rollout solves"],
+            _ids(cases),
+        )
+    ]
+
+
+@hypothesis("budget_without_gain")
+def budget_without_gain(result) -> list[Hypothesis]:
+    return [
+        Hypothesis(
+            "budget_without_gain",
+            "training / data",
+            f"{t.kind}: {t.note}",
+            "the policy uses more tokens and solves no more: exploration that does not pay, or a capability limit",
+            [
+                "read long_tail and loop cases from the late steps",
+                "a curriculum or harder-row screening; a length term",
+            ],
+            _ids(_cases(result, "long_tail") + _cases(result, "loop")),
+            {"steps": t.steps},
+        )
+        for t in result.trends
+        if t.metric == "budget_without_gain"
+    ]
+
+
+@hypothesis("regressions")
+def regressions(result) -> list[Hypothesis]:
+    cases = [c for c in _cases(result, "regression") if "evaluation" in c.why]
+    if not cases:
+        return []
+    return [
+        Hypothesis(
+            "regressions",
+            "training",
+            f"{len(cases)} evaluation item(s) solved earlier and failed later",
+            "a behaviour the policy had is gone: a reward or data change, or forgetting",
+            ["read each pair side by side", "pgs compare the two steps' evaluation files for the whole task"],
+            _ids(cases),
+        )
+    ]
+
+
+@hypothesis("rising_loops")
+def rising_loops(result) -> list[Hypothesis]:
+    trends = [t for name in LOOP_SIGNALS for t in _rising(result, f"flagged/{name}")]
+    by_kind = defaultdict(list)
+    for t in trends:
+        by_kind[t.kind].append(t)
+    return [
+        Hypothesis(
+            "rising_loops",
+            "training",
+            f"{kind}: " + ", ".join(f"{t.metric.split('/', 1)[1]} {t.early:.0%} -> {t.late:.0%}" for t in found),
+            "repetition grows with training: it may be reinforcing itself",
+            [
+                "check the entropy (policy/entropy, surprisal in the trainer log) over the same steps",
+                "read loop cases from the late steps",
+            ],  # fmt: skip
+            _ids(_cases(result, "loop")),
+            {"trends": [t.to_dict() for t in found]},
+        )
+        for kind, found in by_kind.items()
+    ]
+
+
+def explain(result) -> list[Hypothesis]:
+    out: list[Hypothesis] = []
+    for name, rule in HYPOTHESES.items():
+        try:
+            out.extend(rule(result))
+        except Exception as e:  # noqa: BLE001 — a broken (plugin) rule must not stop the audit
+            import logging
+
+            logging.getLogger(__name__).warning("audit: hypothesis rule %s failed (%s: %s)", name, type(e).__name__, e)
+    return out

@@ -34,7 +34,9 @@ field carries that name (gen_ai.*), so an exporter is a mapping; everything else
   scenarios (multi-role RL): role, model, adapter, episode, session, comparison (the sessions its baseline
            was computed over); info.tools (the session's tool schemas) and, on the first record of an episode,
            info.episode_record (its partners' sessions and the channel messages)
-  RL only: group, kept (False: a zero-variance group), scored, trained, reward, rewards (components),
+  RL only: task (the dataset row: its "id" column, else a hash of the row; the same at every step it is
+           drawn), family (data.metrics_key, when set), group, kept (False: a zero-variance group), scored, trained,
+           reward, rewards (components),
            advantage, turn_count, tool_calls, tool_errors, context_tokens, version, start_s, duration_s, info;
            with loss.observation_weight: observation_tokens (the tool results' tokens) and observation_targets
            (those that are the environment's output, the loss's targets)
@@ -295,8 +297,21 @@ def _turn_logprobs(trajectory) -> list[float | None]:
     return out
 
 
-def rl_record(item: tuple[bool, Any], content: bool = True) -> dict:
-    """An RL trajectory (palingenesis.rl.trajectory.Trajectory) and whether its group was kept."""
+def row_task(row: dict) -> str:
+    """A dataset row's stable key: its "id" column when it has a plain one, else a hash of its JSON-like fields (an
+    image or another object counts by its type only, so the key does not depend on memory addresses)."""
+    ident = row.get("id")
+    if isinstance(ident, str | int) and not isinstance(ident, bool):
+        return f"id:{ident}"
+    import hashlib
+
+    blob = json.dumps(row, sort_keys=True, ensure_ascii=False, default=lambda o: type(o).__name__)
+    return "row:" + hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def rl_record(item: tuple[bool, Any], content: bool = True, family_keys: list[str] | tuple = ()) -> dict:
+    """An RL trajectory (palingenesis.rl.trajectory.Trajectory) and whether its group was kept. `family_keys`:
+    data.metrics_key, whose value is recorded as the trajectory's family."""
     kept, t = item
     info = t.info
     timing = info.get("timing") or {}
@@ -318,6 +333,7 @@ def rl_record(item: tuple[bool, Any], content: bool = True) -> dict:
     if not content:
         extras = {k: v for k, v in extras.items() if isinstance(v, bool | int | float)}
     record = {
+        "task": row_task(t.row) if isinstance(t.row, dict) else None,
         "group": t.group,
         "kept": kept,
         "scored": t.scored,
@@ -355,6 +371,10 @@ def rl_record(item: tuple[bool, Any], content: bool = True) -> dict:
     if getattr(t, "observation_tokens", 0):  # loss.observation_weight: the loss's length |O|, its targets
         record["observation_tokens"] = t.observation_tokens
         record["observation_targets"] = t.observation_target_count
+    if family_keys and isinstance(t.row, dict):
+        from palingenesis.rl.pipeline import row_family
+
+        record["family"] = row_family(t.row, list(family_keys))
     if content:
         record["prompt"] = prompt
     return record

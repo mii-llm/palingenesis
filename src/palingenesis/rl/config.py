@@ -630,6 +630,9 @@ class RLLoggingConfig:
     dump_trajectories: int = 0
     dump_groups: int = 0  # groups per dumped batch, drawn at random (0 = all of them)
     dump_content: bool = True  # false: counts, timings and rewards only (no prompts, texts, arguments or results)
+    # behavior/* metrics every step, over every finished group (zero-variance ones too): loops in the text, the
+    # reasoning and the tool calls, calls without new information, the thinking share (palingenesis.audit.live)
+    behavior_metrics: bool = True
     use_wandb: bool = False
     use_trackio: bool = False
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)

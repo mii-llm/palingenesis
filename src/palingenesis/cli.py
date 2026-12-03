@@ -54,6 +54,8 @@ Commands:
   monitor     Check status of a running training
   loss        Analyze loss curve from log file
   rollouts    Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst
+  audit       Audit RL / distillation trajectories: behaviour signals over steps, what to read (flips, suspicious
+              successes, loops, failures), hypotheses; Markdown packet for people and agents, wandb export
   eval        Evaluate a checkpoint on tasks (gsm8k, math500, mmlu_pro, ifeval, bfcl_simple, your YAML) through the
               training stack: k samples, thinking modes, results in the pgs compare format
   compare     Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k
@@ -203,6 +205,11 @@ def main():
 
         case "rollouts":
             _run_agent_tool("palingenesis.agent_tooling.rollouts")
+
+        case "audit":
+            from palingenesis.agent_tooling.audit import main as audit_main
+
+            sys.exit(audit_main())
 
         case "eval":
             from palingenesis.eval.cli import main as eval_main

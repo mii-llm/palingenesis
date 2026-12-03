@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from palingenesis.accelerator import on_current_device
+from palingenesis.audit.live import step_metrics
 from palingenesis.evalstats import pass_at_k
 from palingenesis.multimodal import MultimodalError, has_image_parts, load_image, split_images, vision_of
 from palingenesis.opd.orchestrator import PublishedWeights
@@ -274,6 +275,8 @@ class RLPipeline:
             self.drop_rate = 0.5 * self.drop_rate + 0.5 * counts["zero_variance"] / counts["groups"]
         stats = self._group_stats([t for g in kept for t in g])
         stats.update(self._outcome_stats(finished))
+        if self.config.logging.behavior_metrics:
+            stats.update(step_metrics([t for g in finished for t in g]))
         stats.update(
             {
                 "groups/launched": launched,
@@ -924,6 +927,8 @@ class RLPipeline:
             self.engine.sleep()
         trajectories = [t for g in groups for t in g]
         stats = self._group_stats(trajectories)
+        if self.config.logging.behavior_metrics:
+            stats.update(step_metrics(trajectories))
         d = self.config.data
         if d.metrics_key:
             by: dict[str, list[Trajectory]] = defaultdict(list)
