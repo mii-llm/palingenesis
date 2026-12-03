@@ -185,14 +185,17 @@ def unpenalized_waste(result) -> list[Hypothesis]:
             Hypothesis(
                 "unpenalized_waste",
                 "environment / reward",
-                f"{kind}: {len(wasteful)} success(es) ({len(wasteful) / len(found):.1%} of the successes) loop or waste "
+                f"{kind}: {len(wasteful)} success(es) ({len(wasteful) / len(found):.1%} of the successes) loop or "
+                "waste "
                 f"calls{comparison}",
-                "the reward pays the outcome, not the process: a wasteful success gets the advantage of a clean one, so "
+                "the reward pays the outcome, not the process: a wasteful success gets the advantage of a clean one, "
+                "so "
                 "the policy is not pushed away from the waste",
                 [
                     "read the wasteful_success cases: is the waste harmless, or does it change state (a write or an "
                     "action repeated)?",
-                    "if it matters: a process term (repeated calls, repeated actions) in the reward, measured on a slice",
+                    "if it matters: a process term (repeated calls, repeated actions) in the reward, measured on a "
+                    "slice",
                 ],
                 _ids(_cases(result, "wasteful_success")),
                 metrics,
@@ -365,7 +368,8 @@ def reward_decline(result) -> list[Hypothesis]:
                 [
                     "compare the same items over the same steps (eval_tasks, or pgs eval of two checkpoints)",
                     "read the failure and long_tail cases of the late steps, and the regressions",
-                    "check what changed around the first falling step (data mix, reward, learning rate, an environment)",
+                    "check what changed around the first falling step (data mix, reward, learning rate, an "
+                    "environment)",
                 ],
                 _ids(_cases(result, "regression") + _cases(result, "failure")),
                 {"moved": [m.to_dict() for m in moved]},
