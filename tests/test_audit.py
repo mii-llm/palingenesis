@@ -417,8 +417,8 @@ def test_eval_directories_given_in_order_are_checkpoints(tmp_path):
     assert [(s.step, s.checkpoint) for s in sources if isinstance(s, EvalSource)] == [(0, "ckpt_a"), (1, "ckpt_b")]
     result = run_audit(sources)
     regression = next(c for c in result.cases if c.kind == "regression")
-    assert regression.ids == ["eval:ckpt_a:toy.plain:x:0", "eval:ckpt_b:toy.plain:x:0"]
-    assert any(h.rule == "regressions" for h in result.hypotheses)
+    assert regression.ids == ["eval:ckpt_a:toy.plain:x:0", "eval:ckpt_b:toy.plain:x:0"]  # a case to read
+    assert not any(h.rule == "regressions" for h in result.hypotheses)  # one item of two: no evidence of a loss
 
 
 def test_a_broken_plugin_part_is_skipped(caplog):
@@ -512,7 +512,7 @@ def test_suspicious_success_compares_with_the_same_task_not_with_other_families(
     result.shown = set()
     picked = {c.ids[0]: c.why for c in SuspiciousSuccess().select(result)}
     assert set(picked) == {"short", "lazy"}
-    assert "for the task's other successes" in picked["short"] and "no tool call" in picked["lazy"]
+    assert "for the task's other clean successes" in picked["short"] and "no tool call" in picked["lazy"]
 
 
 def test_flips_on_shaped_rewards():
@@ -524,7 +524,8 @@ def test_flips_on_shaped_rewards():
     result = _result(rows)
     result.shown = set()
     (case,) = Flips().select(result)
-    assert case.ids == ["0-0", "9-0"] and "-1.20 at step 0 -> 1.00 at step 9" in case.title
+    # 0.1 is the median of the rewards below the top: a failure on this family's scale, so the change is 5 -> 9
+    assert case.ids == ["5-0", "9-0"] and "0.10 at step 5 -> 1.00 at step 9" in case.title
 
 
 def test_rerunning_a_check_after_an_edit_is_not_a_loop():
@@ -1195,3 +1196,106 @@ def test_longer_answers_with_a_reward_gain_are_not_a_finding():
     assert by["reward_mean"].direction == "rising" and by["tokens_mean"].direction == "rising"
     assert not by["tokens_mean"].flagged and "reward rises" in by["tokens_mean"].note
     assert not any(t.flagged for t in trends)
+
+
+def _eval_rows(seed, items=100, steps=8, fall=0.0):
+    """Evaluation rows: each item has its own success rate, one sample a step; `fall` lowers every rate at the last
+    step."""
+    import random
+
+    rng = random.Random(seed)
+    rates = [rng.random() for _ in range(items)]
+    source = SimpleNamespace(label="e", kind="eval_tasks", controlled=True)
+    rows = []
+    for step in range(steps):
+        for i, rate in enumerate(rates):
+            rate = max(0.0, rate - fall) if step == steps - 1 else rate
+            t = traj([("answer", "")], id=f"{step}-{i}", step=step * 10, task=f"t:{i}", family="t",
+                     reward=float(rng.random() < rate))  # fmt: skip
+            rows.append(row_of(t, source))
+    return rows
+
+
+def test_sampling_noise_is_neither_a_regression_nor_many_flips():
+    from palingenesis.audit.hypotheses import regressions
+    from palingenesis.audit.selectors import Flips, Regressions
+
+    alarms = 0
+    for seed in range(200):  # nothing changes: items succeed at their own rate, sampled once a step
+        result = AuditResult(sources=[], rows=_eval_rows(seed), options=Options())
+        alarms += bool(regressions(result))
+        if seed < 20:  # an item flips only when the change holds: a few by chance, ~76 a kind without that rule
+            assert len(Flips().select(result)) <= 15 and len(Regressions().select(result)) <= 15
+    assert alarms <= 4  # the sign test at p < 0.01 (measured: 4 in 1,000)
+    result = AuditResult(sources=[], rows=_eval_rows(0, fall=0.6), options=Options())
+    (h,) = regressions(result)  # every item 0.6 less likely to succeed at the last step
+    assert h.metrics["worse"] > 3 * h.metrics["better"] and h.metrics["p"] < 0.01
+    assert h.evidence and all(i in result.by_id() for i in h.evidence)
+
+
+def test_a_clean_success_among_looping_ones_is_not_suspicious():
+    from palingenesis.audit.selectors import SuspiciousSuccess
+
+    loop = [("The bug must be in the parser. " * 20, "")]
+    rows = [traj(loop, id=f"l{i}", task="T", reward=1.0, finish="length", output_tokens=4000) for i in range(4)]
+    rows.append(traj([("Fixed: the parser skipped a line.", "")], id="clean", task="T", output_tokens=300))
+    result = _result(rows)
+    assert SuspiciousSuccess().select(result) == []  # its task's other successes are no measure: all cut off
+
+
+def test_one_prompts_long_rollouts_are_not_a_longer_tail():
+    from palingenesis.audit.trends import _tests
+
+    def rows(spread_groups):
+        source = SimpleNamespace(label="s", kind="rl", controlled=False)
+        out = []
+        for step in range(9):
+            for g in range(12):
+                long = step == 8 and g < spread_groups
+                for k in range(8):
+                    t = traj([("x", "")], id=f"{step}-{g}-{k}", step=step, reward=float(k % 2),
+                             output_tokens=6000 if long else 500 + k)  # fmt: skip
+                    t.group = (step, g)
+                    out.append(row_of(t, source))
+        return out
+
+    tail = next(t for t in _tests("rl", rows(1)) if t.metric == "tokens_p95")
+    assert not tail.flagged  # one prompt's 8 long rollouts
+    tail = next(t for t in _tests("rl", rows(6)) if t.metric == "tokens_p95")
+    assert tail.flagged  # six prompts' long rollouts: the policy's tail grew
+
+
+def test_a_turn_a_user_answers_is_not_idle_and_text_protocol_results_reach_their_call():
+    from palingenesis.audit.view import from_messages
+
+    dialogue = from_messages([
+        {"role": "assistant", "content": "Which file do you mean?"},
+        {"role": "user", "content": "config.yaml"},
+        {"role": "assistant", "content": "Did you save it?"},
+        {"role": "user", "content": "yes"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "content": "a: 1"},
+        {"role": "assistant", "content": "It sets a to 1."},
+    ])  # fmt: skip
+    assert measure("idle_turns", dialogue).value == 0.0
+    text = from_messages([
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "ls", "arguments": "{}"}}]},
+        {"role": "user", "content": "<tool_response>a.py</tool_response>"},
+        {"role": "assistant", "content": "done"},
+    ])  # fmt: skip
+    (call,) = text.turns[0].calls
+    assert call.result == "<tool_response>a.py</tool_response>" and not text.turns[0].observations
+
+
+def test_hypotheses_of_two_runs_stay_apart_and_dropped_looping_groups_count(tmp_path):
+    from palingenesis.audit.selectors import ZeroSignalLoops
+
+    loop = "The bug must be in the parser. " * 10
+    rows = [traj([(loop, "")], id=f"g{i}", reward=0.1 * i, output_tokens=400) for i in range(4)]
+    for t in rows:
+        t.group, t.meta = 0, {"kept": False}
+    result = _result(rows)
+    for row in result.rows:
+        row.kept = False
+    (case,) = ZeroSignalLoops().select(result)  # shaped rewards that differ, but the trainer dropped the group
+    assert "dropped" in case.title

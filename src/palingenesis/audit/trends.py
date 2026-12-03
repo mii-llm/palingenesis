@@ -164,6 +164,15 @@ def cluster_values(rows: list, value) -> list[float]:
     return out
 
 
+def sign_test_p(a: int, b: int) -> float:
+    """Two-sided exact sign test of a against b (items that changed one way or the other)."""
+    n = a + b
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(a, b) + 1))
+    return min(1.0, 2 * tail / 2**n)
+
+
 def _series(rows: list) -> list[StepPoint]:
     by_step: dict[int, list] = defaultdict(list)
     for row in rows:
@@ -259,7 +268,10 @@ def _tests(kind: str, rows: list) -> list[Trend]:
     y = [float(r.tokens) for r in late]
     enough = min(len(clusters(early)), len(clusters(late))) >= 2 * MIN_CLUSTERS
     tail_x, tail_y = _percentile(x, 0.95), _percentile(y, 0.95)
-    tail = enough and tail_x > 0 and tail_y >= TAIL_GROWTH * tail_x
+    # the late window's rollouts above the early 95th percentile must come from several groups: one prompt's long
+    # rollouts move a percentile of rows, not the policy
+    spread = len({key for key, members in clusters(late).items() if any(r.tokens > tail_x for r in members)})
+    tail = enough and tail_x > 0 and tail_y >= TAIL_GROWTH * tail_x and spread >= MIN_CLUSTERS
     tail_trend = Trend(
         kind,
         "tokens_p95",

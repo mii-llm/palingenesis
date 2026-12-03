@@ -102,6 +102,7 @@ class Turn:
     calls: list[Call] = field(default_factory=list)
     observations: list[str] = field(default_factory=list)  # results that answer no call (a malformed call's error)
     output_tokens: int | None = None
+    user_reply: bool = False  # a user message answered this turn (a dialogue, a user simulator, another role)
 
 
 @dataclass(slots=True)
@@ -302,7 +303,9 @@ def from_messages(
     messages: list[dict], *, id: str = "", source: str = "messages", content_complete: bool = True, **fields: Any
 ) -> Trajectory:
     """Chat messages after the prompt: assistant turns, their tool results and other observations. A tool result is
-    matched to its call by tool_call_id, else to the turn's first call still without a result."""
+    matched to its call by tool_call_id, else to the turn's first call still without a result. A user message after a
+    turn with a single call still without a result is that call's result (text-protocol environments send results
+    as one user message); after a turn without calls it is a reply (Turn.user_reply)."""
     turns: list[Turn] = []
     call_ids: list[list[Any]] = []  # per turn: its calls' ids, in order
     for message in _dicts(messages):
@@ -335,8 +338,12 @@ def from_messages(
                 call: Call | None = turn.calls[ids.index(call_id)]
             elif role == "tool":
                 call = next((c for c in turn.calls if c.result is None), None)
+            elif role == "user" and len(turn.calls) == 1 and turn.calls[0].result is None:
+                call = turn.calls[0]
             else:
                 call = None
+            if role == "user" and not turn.calls:
+                turn.user_reply = True
             if call is None:
                 turn.observations.append(text)
                 if _has_media(message.get("content")):  # an image sent after the results (env.image_results user)

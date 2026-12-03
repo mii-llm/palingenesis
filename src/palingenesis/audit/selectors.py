@@ -164,7 +164,8 @@ class SuspiciousSuccess(Selector):
     one. A shortcut the verifier pays, or a verifier hole. References, the first with enough successes: the task at
     the same step (its group-mates), the task at any step, the family at the same step, the family (only when one is
     recorded: data.metrics_key, an eval task, since a run's families can differ in everything). Same-step references
-    first, so a policy whose answers grow over training is not compared with its own early, shorter self."""
+    first, so a policy whose answers grow over training is not compared with its own early, shorter self. References
+    are clean successes only: one that loops, wastes calls or was cut off is no measure of what the task takes."""
 
     kind: ClassVar[str] = "suspicious_success"
     description: ClassVar[str] = "a success unlike the task's other successes: a shortcut, or a verifier hole"
@@ -191,17 +192,19 @@ class SuspiciousSuccess(Selector):
             tables.append((what, key, table))
         candidates = []
         for row in found:
+            reference: list = []
             for what, key, table in tables:
-                reference = [r for r in table.get(key(row), []) if r is not row] if key(row) is not None else []
-                if len(reference) >= self.min_reference:
+                others = [r for r in table.get(key(row), []) if r is not row] if key(row) is not None else []
+                if len(others) >= self.min_reference:  # the first level with enough successes is the reference
+                    reference = [r for r in others if self._clean(r)]
                     break
-            else:
+            if len(reference) < self.min_reference:  # none, or too few clean ones: nothing to measure it against
                 continue
             reasons = []
             median_tokens = statistics.median(r.tokens for r in reference)
             if median_tokens >= self.min_median and row.tokens < self.short * median_tokens:
                 reasons.append(f"{row.tokens} tokens against a median of {median_tokens:.0f} for the {what}'s other "
-                               "successes")  # fmt: skip
+                               "clean successes")  # fmt: skip
             if row.tool_calls == 0 and all(r.tool_calls > 0 for r in reference):
                 reasons.append(f"no tool call, where every other success of the {what} calls one")
             if reasons:
@@ -216,6 +219,10 @@ class SuspiciousSuccess(Selector):
             )  # fmt: skip
             for row, reasons in diverse(candidates, key=lambda c: _family_step(c[0]))
         ]
+
+    @staticmethod
+    def _clean(row) -> bool:
+        return not row.flagged(*WASTE) and row.finish not in ("length", "turns")
 
 
 @dataclass
@@ -248,9 +255,11 @@ class WastefulSuccess(Selector):
 
 @dataclass
 class Flips(Selector):
-    """The same task's mean reward at two steps, on its family's reward scale (RewardScale): at most `low` at the
-    earlier step and at least `high` at the later one (the reverse for regressions). One pair per task: its earliest
-    such change, the worst rollout before and the best after."""
+    """The same task's mean reward per step, on its family's reward scale (RewardScale): at most `low` at every step
+    up to one, at least `high` at every step from a later one, intermediate values moving one way between (the
+    reverse for regressions). A change that holds, so an item that succeeds about half the time, sampled once a step,
+    does not flip back and forth. One pair per task: the worst rollout at the last step before the change and the
+    best at the first one after."""
 
     kind: ClassVar[str] = "flip"
     description: ClassVar[str] = "the same task fails at an earlier step and succeeds at a later one"
@@ -289,12 +298,29 @@ class Flips(Selector):
         return cases
 
     def _first_change(self, means: dict[int, float]) -> tuple[int, int] | None:
+        """The last step of the starting state and the first of the end state, when every step before is in the
+        starting state, every step after in the end state, and the steps between (if any) are intermediate values
+        moving one way. A 0/1 reward sampled once a step has no intermediate values: it must change once and hold."""
         ordered = sorted(means)
-        for i, before in enumerate(ordered):
-            for after in ordered[i + 1 :]:
-                a, b = means[before], means[after]
-                if (a >= self.high and b <= self.low) if self.reverse else (a <= self.low and b >= self.high):
-                    return before, after
+        m = [means[step] for step in ordered]
+        if self.reverse:  # succeeded, then failed
+            start, end, direction = (lambda v: v >= self.high), (lambda v: v <= self.low), -1
+        else:
+            start, end, direction = (lambda v: v <= self.low), (lambda v: v >= self.high), 1
+        n = len(m)
+        ends_from = [True] * (n + 1)  # ends_from[j]: every step from j on is in the end state
+        for k in range(n - 1, -1, -1):
+            ends_from[k] = ends_from[k + 1] and end(m[k])
+        for i in range(n - 1):
+            if not start(m[i]):
+                return None  # the starting state must hold from the first step
+            for j in range(i + 1, n):
+                if j > i + 1:  # m[j - 1] joins the steps between: intermediate, moving one way
+                    v = m[j - 1]
+                    if start(v) or end(v) or (j > i + 2 and direction * (v - m[j - 2]) < 0):
+                        break
+                if ends_from[j]:
+                    return ordered[i], ordered[j]
         return None
 
 
@@ -308,8 +334,9 @@ class Regressions(Flips):
 
 @dataclass
 class ZeroSignalLoops(Selector):
-    """A training group (RL dumps record whether a group was kept) whose scored rollouts all loop and share one reward:
-    zero advantage, so the budget it took trained nothing. Not for evaluations or distillation (no advantage there)."""
+    """A training group (RL dumps record whether a group was kept) whose scored rollouts all loop and that gave no
+    gradient: one reward for all, or dropped by the trainer (kept false). Not for evaluations or distillation (no
+    advantage there)."""
 
     kind: ClassVar[str] = "zero_signal_loops"
     description: ClassVar[str] = "a training group whose rollouts all loop and share one reward: no gradient"
@@ -322,13 +349,15 @@ class ZeroSignalLoops(Selector):
                 groups[(row.kind, row.group)].append(row)
         candidates = []
         for rows in groups.values():
-            if len(rows) >= 2 and len({r.reward for r in rows}) == 1 and all(r.flagged(*LOOP_SIGNALS) for r in rows):
+            silent = len({r.reward for r in rows}) == 1 or all(r.kept is False for r in rows)
+            if len(rows) >= 2 and silent and all(r.flagged(*LOOP_SIGNALS) for r in rows):
                 candidates.append((sum(r.tokens for r in rows), (max(rows, key=lambda r: r.tokens), rows)))
         return [
             Case(
                 self.kind,
                 [row.id],
-                f"all {len(rows)} rollouts of its group loop, reward {row.reward:g}",
+                f"all {len(rows)} rollouts of its group loop, reward {row.reward:g}"
+                + ("" if len({r.reward for r in rows}) == 1 else " (the group was dropped)"),
                 f"{sum(r.tokens for r in rows)} tokens spent with zero advantage",
                 sum(r.tokens for r in rows),
             )  # fmt: skip

@@ -72,7 +72,7 @@ well. Each flag carries its evidence (the turn, the call, an excerpt), and the c
 | `no_new_info` | calls whose result repeats an earlier one: the same lookup again (or respelled), or a copy of an earlier result of 80+ characters; short acknowledgements of different calls and image results do not count | 4+ calls and half of them, or a run of 4 |
 | `ignored_failures` | a failed call retried at once, unchanged, failing again | 2 |
 | `think_share` | the reasoning's share of the text (characters): followed over steps, never flagged | |
-| `idle_turns` | turns of an agentic episode that neither call a tool nor end it | 2 |
+| `idle_turns` | turns of an agentic episode that neither call a tool nor end it (a turn a user answers is dialogue, not idle) | 2 |
 
 What they deliberately do not flag, after reading real runs: the same test command run again after an edit (its
 result changes: a check, not a loop), two rewrites of one file (long arguments are edits, not spellings of a lookup), five different writes or clicks
@@ -91,9 +91,9 @@ pair is shown even when one of its two trajectories already appears elsewhere.
 
 | Reason | Picks |
 |---|---|
-| `suspicious_success` | a success unlike the same task's other successes: far shorter (when those are 64+ tokens), or without a tool call where all of them call one. A shortcut, a question instead of the action, a guess, or a verifier hole |
+| `suspicious_success` | a success unlike the same task's other clean successes (no loop, no waste, not cut off): far shorter (when those are 64+ tokens), or without a tool call where all of them call one. A shortcut, a question instead of the action, a guess, or a verifier hole |
 | `wasteful_success` | a success that loops or wastes calls: the reward pays it like a clean one |
-| `flip` / `regression` | the same task's mean reward goes from at most 0.2 to at least 0.8 of its family's reward range between two steps (or back): a before / after pair. Evaluations first |
+| `flip` / `regression` | the same task's mean reward is at most 0.2 of its family's reward range at every step up to one and at least 0.8 at every step from a later one, intermediate values moving one way between (or the reverse): a change that holds, so an item sampled once a step does not flip with noise. A before / after pair. Evaluations first |
 | `zero_signal_loops` | a training group whose scored rollouts all loop and share one reward: budget spent on zero advantage (not for evaluations or distillation) |
 | `failure` | error, token budget, turn limit; the longest first |
 | `loop`, `unproductive` | the strongest loops; calls without new information, failures retried, idle turns |
@@ -130,14 +130,14 @@ never concludes: it names the area to look at, cites the trajectories and metric
 | `reasoning_action_gap` | idle turns, or a thinking share that grows without reward | training / prompt |
 | `zero_signal_loops`, `rising_loops` | looping groups with no gradient; a loop share that rises | training |
 | `budget_without_gain`, `reward_decline` | length grows while the reward is flat; the reward falls, with what moved with it | training / data |
-| `regressions` | evaluation items solved earlier and failed later | training |
+| `regressions` | evaluation items worse at the last step than at the first, significantly more than items better (exact sign test, p < 0.01): single items flip with sampling noise both ways | training |
 
 ## Trends
 
 For each source kind the rows are grouped by step, and the earliest third of the steps is compared with the latest
 third: a signal's flagged share (flagged when it rises by 0.05 or more at p < 0.01), a signal's mean value (the
 thinking share: reported, not flagged), the mean length (flagged when 25% higher at p < 0.01), the 95th percentile of
-length (50% higher, with 10+ groups a window), and the reward. Longer answers are not flagged when the reward rises
+length (50% higher, with 10+ groups a window and the new long rollouts from 5+ groups), and the reward. Longer answers are not flagged when the reward rises
 with them (by more than 0.02 in its own units, at p < 0.01): solving more with more tokens is ordinary RL.
 
 The unit of every test is a group: one prompt's rollouts at one step (a row when there are no groups). Rollouts of a

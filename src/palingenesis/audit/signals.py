@@ -399,14 +399,14 @@ class ThinkShare(Signal):
 @dataclass
 class IdleTurns(Signal):
     name: ClassVar[str] = "idle_turns"
-    description: ClassVar[str] = "turns of an agentic episode that neither act nor end it"
+    description: ClassVar[str] = "turns of an agentic episode that neither act nor end it (a user's reply excepted)"
     needs_content: ClassVar[bool] = False
     min_count: int = 2
 
     def measure(self, t: Trajectory) -> Measure | None:
         if len(t.turns) < 2 or not t.tool_calls:
             return None
-        idle = [turn for turn in t.turns[:-1] if not turn.calls]
+        idle = [turn for turn in t.turns[:-1] if not turn.calls and not turn.user_reply]
         flagged = len(idle) >= self.min_count
         evidence = [
             Evidence(

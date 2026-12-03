@@ -13,7 +13,7 @@ trajectories it cites, not on the rule's wording.
   reasoning_action_gap   turns that neither act nor end the episode, or a thinking share that grows without reward
   zero_signal_loops      looping groups with zero advantage
   budget_without_gain    length grows while the reward stays flat
-  regressions            tasks that were solved and no longer are, on the same items
+  regressions            evaluation items worse at the last step, more than sampling noise explains (sign test)
   rising_loops           a loop share that rises over training (self-reinforcing repetition)
   reward_decline         the reward falls over training: what moved with it (length, endings, loops)
 
@@ -155,24 +155,28 @@ def budget_pressure(result) -> list[Hypothesis]:
 
 @hypothesis("verifier_gap")
 def verifier_gap(result) -> list[Hypothesis]:
-    cases = _cases(result, "suspicious_success")
-    if not cases:
-        return []
-    return [
-        Hypothesis(
-            "verifier_gap",
-            "environment / verifier",
-            f"{result.found.get('suspicious_success', len(cases))} success(es) unlike the other successes of their "
-            "task (far shorter, or no tool call where the others call one)",
-            "the reward may pay for something other than the task: a shortcut (an answer without the work, a "
-            "question instead of the action), a lucky guess, or a verifier that cannot tell right from wrong",
-            [
-                "read each case: is the answer actually right?",
-                "pgs env test <environment> (degenerate policies against the verifier), then add the shortcut found",
-            ],
-            _ids(cases),
-        )
-    ]
+    out = []
+    for kind in result.kinds():
+        cases = _cases(result, "suspicious_success", kind)
+        if cases:
+            out.append(_verifier_gap(kind, cases))
+    return out
+
+
+def _verifier_gap(kind: str, cases: list) -> Hypothesis:
+    return Hypothesis(
+        "verifier_gap",
+        "environment / verifier",
+        f"{kind}: {len(cases)} success(es) shown unlike the other successes of their task (far shorter, or no "
+        "tool call where the others call one)",
+        "the reward may pay for something other than the task: a shortcut (an answer without the work, a "
+        "question instead of the action), a lucky guess, or a verifier that cannot tell right from wrong",
+        [
+            "read each case: is the answer actually right?",
+            "pgs env test <environment> (degenerate policies against the verifier), then add the shortcut found",
+        ],
+        _ids(cases),
+    )
 
 
 PENALIZED = 0.05  # wasteful successes that earn this much less than clean ones (on the 0-1 scale) are penalized
@@ -312,19 +316,18 @@ def reasoning_action_gap(result) -> list[Hypothesis]:
 
 @hypothesis("zero_signal_loops")
 def zero_signal_loops(result) -> list[Hypothesis]:
-    cases = _cases(result, "zero_signal_loops")
-    if not cases:
-        return []
     return [
         Hypothesis(
             "zero_signal_loops",
             "training",
-            f"{result.found.get('zero_signal_loops', len(cases))} training group(s) whose scored rollouts all loop "
-            "with one reward",
+            f"{kind}: {len(cases)} training group(s) shown whose scored rollouts all loop and give no gradient (one "
+            "reward for all, or dropped by the trainer)",
             "these groups spend budget and give no gradient (zero advantage); repetition that nothing trains away",
             ["a repetition penalty or a stop on repeated calls", "pgs screen to drop prompts no rollout solves"],
             _ids(cases),
         )
+        for kind in result.kinds()
+        if (cases := _cases(result, "zero_signal_loops", kind))
     ]
 
 
@@ -350,21 +353,54 @@ def budget_without_gain(result) -> list[Hypothesis]:
 
 @hypothesis("regressions")
 def regressions(result) -> list[Hypothesis]:
-    cases = [c for c in _cases(result, "regression") if "evaluation" in c.why]
-    if not cases:
-        return []
-    found = result.found.get("regression", len(cases))
-    return [
-        Hypothesis(
-            "regressions",
-            "training",
-            f"{len(cases)} evaluation item(s) solved earlier and failed later, on the same items each step "
-            f"({found} regression(s) found in all)",
-            "a behaviour the policy had is gone: a reward or data change, or forgetting",
-            ["read each pair side by side", "pgs compare the two steps' evaluation files for the whole task"],
-            _ids(cases),
+    """Evaluations (the same items at every step): items whose mean reward fell from the first step to the last
+    against items whose reward rose, by an exact sign test. Single items flip with sampling noise both ways; only a
+    significant excess of losses says the policy lost something."""
+    from palingenesis.audit.trends import ALPHA, sign_test_p
+
+    out = []
+    for kind in result.kinds():
+        rows = [
+            r
+            for r in result.rows
+            if r.kind == kind and r.controlled and r.task is not None and r.step is not None and r.reward is not None
+            and r.scored
+        ]  # fmt: skip
+        steps = sorted({r.step for r in rows})
+        if len(steps) < 2:
+            continue
+        first, last = steps[0], steps[-1]
+        by_task: dict = defaultdict(lambda: defaultdict(list))
+        for r in rows:
+            if r.step in (first, last):
+                by_task[r.task][r.step].append(r)
+        worse = better = 0
+        lost: list[str] = []  # a failed rollout at the last step of each item that got worse
+        for by_step in by_task.values():
+            if first in by_step and last in by_step:
+                a = sum(r.reward for r in by_step[first]) / len(by_step[first])
+                b = sum(r.reward for r in by_step[last]) / len(by_step[last])
+                worse += b < a
+                better += b > a
+                if b < a:
+                    lost.append(min(by_step[last], key=lambda r: r.reward).id)
+        p = sign_test_p(worse, better)
+        if worse <= better or p >= ALPHA:
+            continue
+        labels = {r.step: r.checkpoint or f"step {r.step}" for r in rows if r.step in (first, last)}
+        out.append(
+            Hypothesis(
+                "regressions",
+                "training",
+                f"{kind}: {worse} item(s) worse and {better} better from {labels[first]} to {labels[last]} "
+                f"(sign test p={p:.2g})",
+                "a behaviour the policy had is gone: a reward or data change, or forgetting",
+                ["read each regression pair side by side", "pgs compare the two steps' evaluation files"],
+                _ids(_cases(result, "regression", kind)) or lost[:6],
+                {"worse": worse, "better": better, "p": p, "steps": [first, last]},
+            )
         )
-    ]
+    return out
 
 
 @hypothesis("rising_loops")
