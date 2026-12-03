@@ -287,8 +287,10 @@ def test_the_audit_runs_on_your_rows_and_catches_a_degenerate_checker():
     report = lenient.audit(rows=rows)
     assert any(failure.startswith("oracle checker") for failure in report["failures"])
 
-    # a gold column that holds a worked solution is not what the math reward compares with: the oracle is unpaid
-    worked = [{**row, "answer": f"We multiply. The result is {row['answer']}."} for row in rows]
+    # a gold column that holds a worked description instead of the answer is not what the math reward compares with:
+    # the oracle is unpaid (no number in it, so this holds with and without math-verify, which would read "The result
+    # is 42." as 42)
+    worked = [{**row, "answer": "We multiply the two numbers, then add the third."} for row in rows]
     report = pattern("solve_check").audit(rows=worked)
     assert any(failure.startswith("oracle solver") for failure in report["failures"])
 
