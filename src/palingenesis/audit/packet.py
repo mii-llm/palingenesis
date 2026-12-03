@@ -69,6 +69,7 @@ def _slug(text: str) -> str:
 def write_series(result, path: Path) -> None:
     rows = [{"kind": kind, **point.to_dict()} for kind, points in result.series.items() for point in points]
     if not rows:
+        path.unlink(missing_ok=True)  # no series: none from an earlier packet either
         return
     columns = list(dict.fromkeys(key for row in rows for key in row))
     with open(path, "w", newline="", encoding="utf-8") as f:

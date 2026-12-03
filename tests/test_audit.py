@@ -1172,3 +1172,14 @@ def test_budget_without_gain_judges_the_ceiling_in_the_rewards_own_units():
 
     _, trends = follow(_rows(never, range(0, 90, 10)))
     assert any(t.metric == "budget_without_gain" for t in trends)
+
+
+def test_cli_packet_folder_that_cannot_be_written(tmp_path, capsys):
+    from palingenesis.agent_tooling.audit import main
+
+    run = tmp_path / "eval"
+    _eval_dir(run, 0, {"a": (1.0, "fine")})
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder")
+    assert main([str(run), "--out", str(blocker / "audit")]) == 2
+    assert "cannot write the packet" in capsys.readouterr().err

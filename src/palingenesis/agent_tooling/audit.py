@@ -91,6 +91,8 @@ def main(argv=None):
         parser.error("give a run's output_dir, a rollouts/ directory or a `pgs eval` output (or --list)")
     if args.per_kind < 1:
         parser.error(f"--per-kind must be 1 or more, got {args.per_kind}")
+    if args.failure_reward is not None and (args.success_reward is None or args.failure_reward >= args.success_reward):
+        parser.error("--failure-reward needs --success-reward, and must be below it")
     try:
         configure(_settings(args.set))
     except ValueError as e:
@@ -108,12 +110,14 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         print(f"pgs audit: {e}", file=sys.stderr)
         return 2
-    if args.failure_reward is not None and (args.success_reward is None or args.failure_reward >= args.success_reward):
-        parser.error("--failure-reward needs --success-reward, and must be below it")
     options = Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until,
                       success_reward=args.success_reward, failure_reward=args.failure_reward)  # fmt: skip
     result = run_audit(sources, options)
-    packet = write_packet(result, args.out) if args.out else None
+    try:
+        packet = write_packet(result, args.out) if args.out else None
+    except OSError as e:  # a folder that cannot be written is a usage error, not a finding
+        print(f"pgs audit: cannot write the packet to {args.out}: {e}", file=sys.stderr)
+        return 2
     report = to_dict(result)
     if packet is not None:
         report["packet"] = str(packet)

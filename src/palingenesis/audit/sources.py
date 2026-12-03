@@ -168,7 +168,7 @@ def _names(paths: list[Path]) -> list[str]:
         if len(set(names)) == len(names):
             return names
         depth += 1
-    return ["/".join(x) for x in parts]
+    return [str(Path(*x)) for x in parts]  # full paths (distinct paths always differ somewhere)
 
 
 def discover(paths: list[str | Path]) -> list[Source]:
