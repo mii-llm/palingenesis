@@ -30,7 +30,8 @@ def load_rows(spec: EnvSpec, dataset: str = "", n: int = 0, seed: int = 0, **opt
 
     dataset: a key of spec.datasets (default: the first), or a path to a file of rows in the environment's own
     format. Hub datasets are downloaded by `datasets` when first used and converted row by row; rows the
-    environment cannot verify are dropped. Every row gets an "id" when it has none."""
+    environment cannot verify are dropped. Every row gets an "id" when it has none: a Harbor task its directory's
+    name (unique in a task folder, and the name a `harbor run` job gives it), any other row <env>/<dataset>/<index>."""
     name = dataset or spec.default_dataset
     source = spec.datasets.get(name)
     if source is None:
@@ -83,6 +84,8 @@ def load_rows(spec: EnvSpec, dataset: str = "", n: int = 0, seed: int = 0, **opt
         if n:
             rows = rows[:n]
     for i, row in enumerate(rows):
+        if isinstance(row.get("task_dir"), str) and row["task_dir"].strip("/"):  # a Harbor task: its name, as Harbor's
+            row.setdefault("id", row["task_dir"].rstrip("/").rsplit("/", 1)[-1])
         row.setdefault("id", f"{spec.name}/{name}/{i}")
     return rows
 

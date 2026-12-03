@@ -1279,6 +1279,7 @@ def test_zero_variance_groups_are_kept_only_for_batches_that_dump():
     config.set("rollout.max_refill", 4.0)
     pipe = RLPipeline.__new__(RLPipeline)
     pipe.config, pipe.env_pool, pipe.carry, pipe.continuing, pipe.drop_rate = config, None, [], set(), 0.0
+    pipe._metrics_executor = None  # as __init__ sets it (the behaviour metrics' thread, started on first use)
     pipe.weights = SimpleNamespace(version=0)
     pipe.sampler = SimpleNamespace(draw=lambda version: (0, {}))
     pipe._group_stats = pipe._outcome_stats = lambda trajectories: {}

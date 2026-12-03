@@ -372,3 +372,19 @@ def test_an_agent_whose_actions_never_reach_the_harness(tmp_path):
     result = run_audit(discover([job_of("rejected", "I will count the lines now.", None)]))
     (h,) = [h for h in result.hypotheses if h.rule == "no_valid_action"]
     assert "rejects the turns" in h.statement and h.metrics["reply"].startswith("Previous response had parsing")
+
+
+def test_harbor_rows_of_the_catalogue_are_named_by_their_task(tmp_path):
+    """pgs env run harbor --dataset <folder>: each row's id is its task's name (what `pgs compare` pairs and the audit
+    follows across checkpoints), not a path and a position."""
+    from palingenesis.rl.catalog import get
+    from palingenesis.rl.catalog.runner import load_rows
+
+    for name in ("write-hello", "count-lines"):
+        task = tmp_path / "tasks" / name
+        hf.write(task / "task.toml", f'schema_version = "1.4"\n\n[task]\nname = "toy/{name}"\n')
+        hf.write(task / "instruction.md", "Do it.\n")
+        hf.write(task / "environment" / "Dockerfile", "FROM python:3.12-slim\n")
+        hf.write(task / "tests" / "test.sh", "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n")
+    rows = load_rows(get("harbor"), str(tmp_path / "tasks"))
+    assert sorted(row["id"] for row in rows) == ["count-lines", "write-hello"]
