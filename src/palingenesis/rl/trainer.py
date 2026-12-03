@@ -1333,6 +1333,17 @@ class RLTrainer:
             return False
         if mode == "on":
             return True
+        from palingenesis.compat import untested_transformers
+
+        if untested_transformers() is not None:  # the tree forward/backward is only checked on the tested release
+            if not getattr(self, "_warned_untested_trees", False):
+                self._warned_untested_trees = True
+                logger.warning(
+                    "train.prompt_sharing auto: off on transformers %s (the tree path is tested on the pinned "
+                    "release; palingenesis.compat)",
+                    untested_transformers(),
+                )
+            return False
         lengths = [len(g[0].prompt_ids) for g in groups if g]
         return bool(lengths) and sum(lengths) / len(lengths) >= 1024 and self.config.rollout.group_size >= 4
 

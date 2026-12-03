@@ -1505,8 +1505,10 @@ class Config:
         return errors
 
     def _seco_errors(self) -> list[str]:
+        from palingenesis.compat import transformers_error
+
         m = self.memory
-        errors: list[str] = []
+        errors: list[str] = [e for e in [transformers_error("memory.seco")] if e]
         if m.seco_chunk_size < 1:
             errors.append(f"memory.seco_chunk_size must be >= 1 (got {m.seco_chunk_size}).")
         if m.spaco_budget < 0:

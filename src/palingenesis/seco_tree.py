@@ -159,6 +159,9 @@ def tree_forward_backward(
     branch in between re-reads the gap in its batched forward (the same computation:
     exact). Cuts make per-pass overhead, re-read tokens are nearly free in a batch.
     """
+    from palingenesis.compat import require_tested_transformers
+
+    require_tested_transformers("SeCO trees (tree packing with SeCO)")
     _check(trunk_ids, branches)
     bounds = _bounds(trunk_ids.shape[1], [b.start for b in branches], chunk_size, min_gap)
     moved, skip = _rebase(branches, trunk_ids, bounds)

@@ -20,11 +20,14 @@ classifiers = [
 
 # Lower bounds, not exact pins: exact pins clash with whatever torch/CUDA build a
 # machine already has. torch >= 2.11 is the tested lower bound (and what torchao, in
-# the float8 extra, needs). transformers 5.x for the cache classes SeCO/DPO use and
-# for Qwen3.5.
+# the float8 extra, needs). transformers 5.12.x only: the cache classes SeCO and DPO use,
+# Qwen3.5, and the layer internals that packing, SeCO and context parallelism patch.
+# transformers 5.13-5.14 break SeCO on some hybrids and pipeline parallelism; 5.15 moved the
+# Gated DeltaNet kernels to module-level hub functions, where SeCO's gradients are wrong
+# (palingenesis.compat refuses SeCO outside the tested range).
 dependencies = [
     "torch>=2.11",
-    "transformers>=5.12,<6",
+    "transformers>=5.12,<5.13",
     "datasets>=4.0",
     "accelerate>=1.10",  # transformers device_map="auto" (pgs s0-tune)
     "numpy>=1.26",

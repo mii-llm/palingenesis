@@ -1193,6 +1193,11 @@ class RLConfig:
             errors.append(f"train.lr_scheduler must be 'constant' or 'cosine', got {t.lr_scheduler!r}.")
         if t.prompt_sharing not in ("auto", "on", "off"):
             errors.append(f"train.prompt_sharing must be auto, on or off, got {t.prompt_sharing!r}.")
+        if t.prompt_sharing == "on":
+            from palingenesis.compat import transformers_error
+
+            if message := transformers_error("train.prompt_sharing on (SeCO trees)"):
+                errors.append(message)
         if t.packing not in PACKING_MODES:
             errors.append(f"train.packing must be one of {PACKING_MODES}, got {t.packing!r}.")
         elif t.packing != "padded":

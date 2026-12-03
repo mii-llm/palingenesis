@@ -43,6 +43,34 @@ import time
 
 _STDERR_KEEP = 4096
 _SLOT_UID = 20000  # slot i runs as uid/gid 20000 + i (under a root worker)
+_EXEC_FAILED = 126  # the launcher's exit code when the program could not be started (a sandbox failure)
+_EXEC_MARK = "pgs-sandbox: cannot start the program:"
+
+# Applies the limits, drops privileges, then becomes the program (exec). It runs as its own fresh, single-threaded
+# interpreter (-I -S: no site, no environment), because Python code run between fork and exec in the worker
+# (subprocess's preexec_fn) is not safe in a process with threads: measured, the child sometimes crashed when the
+# worker ran inside a training process with torch loaded, and a correct program was scored as a runtime error.
+_LAUNCHER = """
+import json, os, resource, sys
+spec = json.loads(sys.argv[1])
+for name, value in spec["limits"]:
+    try:
+        resource.setrlimit(getattr(resource, name), (value, value))
+    except (ValueError, OSError):
+        pass
+if spec["nproc"]:
+    resource.setrlimit(resource.RLIMIT_NPROC, (spec["nproc"], spec["nproc"]))
+if spec["uid"] is not None:
+    os.setgroups([])
+    os.setgid(spec["uid"])
+    os.setuid(spec["uid"])
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as e:
+    sys.stderr.write("%s %s: %s\\n" % (spec["mark"], sys.argv[2], e))
+    sys.stderr.flush()
+    os._exit(spec["failed"])
+"""
 
 
 def _processes_of(uid: int) -> list[int]:
@@ -115,27 +143,22 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
             f.write(job.get("stdin") or "")
         argv = [python if a == "{python}" else a for a in (job.get("argv") or ["{python}", "-I", "-B", "main.py"])]
 
-        def limits():
-            import resource
-
-            os.setsid()
-            for kind, value in (
-                (resource.RLIMIT_AS, memory),
-                (resource.RLIMIT_CPU, int(timeout) + 1),
-                (resource.RLIMIT_FSIZE, max(max_output, 1 << 20) * 4),
-                (resource.RLIMIT_NOFILE, 64),
-                (resource.RLIMIT_CORE, 0),
-            ):
-                try:
-                    resource.setrlimit(kind, (value, value))
-                except (ValueError, OSError):  # e.g. RLIMIT_AS on macOS
-                    pass
-            if nproc:
-                resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            if uid is not None:  # last: from here on no privilege remains
-                os.setgroups([])
-                os.setgid(uid)
-                os.setuid(uid)
+        # limits a launcher applies before it becomes the program (its own session: start_new_session below);
+        # a limit the platform refuses (RLIMIT_AS on macOS) is skipped, privileges are dropped last
+        spec = {
+            "limits": [
+                ("RLIMIT_AS", memory),
+                ("RLIMIT_CPU", int(timeout) + 1),
+                ("RLIMIT_FSIZE", max(max_output, 1 << 20) * 4),
+                ("RLIMIT_NOFILE", 64),
+                ("RLIMIT_CORE", 0),
+            ],
+            "nproc": nproc,
+            "uid": uid,
+            "mark": _EXEC_MARK,
+            "failed": _EXEC_FAILED,
+        }
+        launch = [sys.executable, "-I", "-S", "-c", _LAUNCHER, json.dumps(spec), *argv]
 
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -162,13 +185,13 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
         ):
             start = time.monotonic()
             proc = subprocess.Popen(
-                argv,
+                launch,
                 cwd=workdir,
                 stdin=fin,
                 stdout=fout,
                 stderr=ferr,
                 env=env,
-                preexec_fn=limits,
+                start_new_session=True,
                 close_fds=True,
             )
             timed_out = False
@@ -198,7 +221,9 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
         result["stderr"] = stderr.decode(errors="replace")
         result["exit_code"] = code
         result["signal"] = -code if code is not None and code < 0 else None
-        if timed_out or result["signal"] == signal.SIGXCPU:
+        if code == _EXEC_FAILED and _EXEC_MARK in result["stderr"]:  # the program never started: not its failure
+            result["status"] = "sandbox_error"
+        elif timed_out or result["signal"] == signal.SIGXCPU:
             result["status"] = "timeout"
         elif len(stdout) > max_output or result["signal"] == signal.SIGXFSZ:
             result["status"] = "output_limit"
