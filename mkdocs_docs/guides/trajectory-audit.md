@@ -137,7 +137,8 @@ never concludes: it names the area to look at, cites the trajectories and metric
 For each source kind the rows are grouped by step, and the earliest third of the steps is compared with the latest
 third: a signal's flagged share (flagged when it rises by 0.05 or more at p < 0.01), a signal's mean value (the
 thinking share: reported, not flagged), the mean length (flagged when 25% higher at p < 0.01), the 95th percentile of
-length (50% higher, with 10+ groups a window), and the reward.
+length (50% higher, with 10+ groups a window), and the reward. Longer answers are not flagged when the reward rises
+with them (by more than 0.02 in its own units, at p < 0.01): solving more with more tokens is ordinary RL.
 
 The unit of every test is a group: one prompt's rollouts at one step (a row when there are no groups). Rollouts of a
 prompt share its difficulty, its length and often its loops; counted as independent, simulated runs where nothing

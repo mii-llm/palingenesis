@@ -1183,3 +1183,15 @@ def test_cli_packet_folder_that_cannot_be_written(tmp_path, capsys):
     blocker.write_text("not a folder")
     assert main([str(run), "--out", str(blocker / "audit")]) == 2
     assert "cannot write the packet" in capsys.readouterr().err
+
+
+def test_longer_answers_with_a_reward_gain_are_not_a_finding():
+    def batch(step):  # lengths and rewards both grow
+        solved = 0.2 + 0.07 * (step // 10)
+        return [traj([("x", "")], reward=float(i < 30 * solved), output_tokens=100 + 20 * step + i) for i in range(30)]
+
+    _, trends = follow(_rows(batch, range(0, 90, 10)))
+    by = {t.metric: t for t in trends}
+    assert by["reward_mean"].direction == "rising" and by["tokens_mean"].direction == "rising"
+    assert not by["tokens_mean"].flagged and "reward rises" in by["tokens_mean"].note
+    assert not any(t.flagged for t in trends)

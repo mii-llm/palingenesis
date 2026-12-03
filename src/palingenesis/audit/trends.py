@@ -260,23 +260,28 @@ def _tests(kind: str, rows: list) -> list[Trend]:
     enough = min(len(clusters(early)), len(clusters(late))) >= 2 * MIN_CLUSTERS
     tail_x, tail_y = _percentile(x, 0.95), _percentile(y, 0.95)
     tail = enough and tail_x > 0 and tail_y >= TAIL_GROWTH * tail_x
-    trends.append(
-        Trend(
-            kind,
-            "tokens_p95",
-            tail_x,
-            tail_y,
-            None,
-            tail,
-            "rising" if tail else "flat",
-            span,
-            (len(clusters(early)), len(clusters(late))),
-            "" if enough else "fewer than 10 groups a window: not judged",
-        )
+    tail_trend = Trend(
+        kind,
+        "tokens_p95",
+        tail_x,
+        tail_y,
+        None,
+        tail,
+        "rising" if tail else "flat",
+        span,
+        (len(clusters(early)), len(clusters(late))),
+        "" if enough else "fewer than 10 groups a window: not judged",
     )
+    trends.append(tail_trend)
     reward = _compare(
         kind, "reward_mean", early, late, lambda r: r.reward if r.reward is not None and r.scored else None, span
     )
+    gain = reward is not None and reward.direction == "rising" and reward.late - reward.early > PLATEAU
+    if gain:  # longer answers that solve more: ordinary RL, not a finding (budget_without_gain's complement)
+        for grown in (length, tail_trend):
+            if grown is not None and grown.flagged:
+                grown.flagged = False
+                grown.note = (grown.note + "; " if grown.note else "") + "the reward rises with it"
     if reward is not None:
         trends.append(reward)
         flat = abs(reward.late - reward.early) <= PLATEAU or reward.p >= ALPHA
