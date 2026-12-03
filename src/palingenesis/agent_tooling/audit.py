@@ -95,10 +95,16 @@ def main(argv=None):
         print(f"pgs audit: {e}", file=sys.stderr)
         return 2
 
+    if args.wandb:
+        try:
+            import wandb  # noqa: F401  (checked before the audit runs: a missing wandb is a usage error)
+        except ImportError:
+            print("pgs audit: --wandb needs wandb: pip install wandb", file=sys.stderr)
+            return 2
     try:
         sources = discover(args.paths)
-    except (FileNotFoundError, ValueError) as e:
-        print(e, file=sys.stderr)
+    except (OSError, ValueError) as e:
+        print(f"pgs audit: {e}", file=sys.stderr)
         return 2
     result = run_audit(sources, Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until))
     packet = write_packet(result, args.out) if args.out else None
@@ -111,15 +117,17 @@ def main(argv=None):
         group = args.wandb_group or Path(args.paths[0]).resolve().name
         try:
             report["wandb"] = export(result, packet, project=args.wandb, group=group, entity=args.wandb_entity)
-        except RuntimeError as e:  # wandb missing: the report still prints, the export is the usage error
-            print(f"pgs audit: {e}", file=sys.stderr)
-            return 2
+        except Exception as e:  # noqa: BLE001 — auth, network: the report still prints, then exit 2
+            report["wandb_error"] = f"{type(e).__name__}: {e}"
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
         print_report(report, str(packet) if packet else None)
         if report.get("wandb"):
             print(f"  wandb: {report['wandb']}\n")
+    if report.get("wandb_error"):
+        print(f"pgs audit: the wandb export failed: {report['wandb_error']}", file=sys.stderr)
+        return 2
     return 0 if report["status"] == "HEALTHY" else 1
 
 

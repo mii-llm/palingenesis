@@ -30,7 +30,7 @@ with a hundred, a loop costs nothing until it eats the budget, and a verifier ca
 pgs audit outputs/rl                                  # report; exit 1 when it has findings
 pgs audit outputs/rl --out outputs/rl/audit           # + the packet
 pgs audit outputs/rl --since 200 --per-kind 8 --json  # steps >= 200, 8 cases per reason, as JSON
-pgs audit eval/step_100 eval/step_400 --out audit/    # two `pgs eval` outputs: checkpoints 0 and 1, in this order
+pgs audit eval/step_100 eval/step_400 --out audit/    # two `pgs eval` outputs: checkpoints at steps 100 and 400
 pgs audit --list                                      # the signals, selectors, rules and sources it has
 ```
 
@@ -69,14 +69,15 @@ well. Each flag carries its evidence (the turn, the call, an excerpt), and the c
 | `reasoning_loop` | the same, in the reasoning (the dumps' own `loop` flag does not look at thinking) | as above |
 | `repeated_calls` | one call (same tool, same arguments) with the same result, several times | 3 |
 | `near_duplicate_calls` | short calls to one tool whose argument values differ only in case, punctuation, flags or word order (`grep "Parse"`, `grep -i parse`, `grep -rn parse`); argument names and short words do not count, numbers do | 3 calls, 2+ spellings, arguments up to 200 characters |
-| `no_new_info` | lookups (arguments up to 200 characters) whose result repeats an earlier result; the share and the longest run without new information | 4+ lookups and half of them, or a run of 4 |
+| `no_new_info` | calls whose result repeats an earlier one: the same lookup again (or respelled), or a copy of an earlier result of 80+ characters; short acknowledgements of different calls and image results do not count | 4+ calls and half of them, or a run of 4 |
 | `ignored_failures` | a failed call retried at once, unchanged, failing again | 2 |
 | `think_share` | the reasoning's share of the text (characters): followed over steps, never flagged | |
 | `idle_turns` | turns of an agentic episode that neither call a tool nor end it | 2 |
 
 What they deliberately do not flag, after reading real runs: the same test command run again after an edit (its
-result changes: a check, not a loop), two rewrites of one file and five writes that each answer "File written." (long
-arguments are actions, not lookups), searches for different dates (numbers make calls different), a retry that
+result changes: a check, not a loop), two rewrites of one file (long arguments are edits, not spellings of a lookup), five different writes or clicks
+that each answer "File written." or "ok" (distinct actions), screenshots (image results are never compared by their
+text), searches for different dates (numbers make calls different), a retry that
 succeeds (a transient failure handled), and a short correct answer where every answer is short.
 Change a threshold with `--set no_new_info.streak=6` (any signal or selector field).
 
@@ -98,8 +99,9 @@ pair is shown even when one of its two trajectories already appears elsewhere.
 | `control` | ordinary trajectories at random: read some without a hypothesis |
 
 Successes are rewards in the top tenth of the family's range, so shaped rewards (−1.2 to 1) work like 0/1 ones. The
-range is the 5th to 95th percentile of the family's rewards (with 20 or more), so a rare −10 penalty does not turn
-every 0 into a success; a family whose rewards are all equal takes the run's range, and if the whole run pays one
+range runs from the median of the rewards below the family's best to its best: a hard family with partial credit
+keeps its few full successes apart from its best partial answers, and −10 penalties, rare or frequent, do not turn a
+0 into a success; a family whose rewards are all equal takes the run's range, and if the whole run pays one
 value, a positive reward counts as a success (a verifier that pays everything still has successes to inspect).
 Comparisons stay within a task (its group-mates at the same step, then the same prompt at other steps) and fall back
 to a family only when one is recorded (`data.metrics_key` in `pgs rl`, the task of an evaluation): the tasks of a
@@ -116,7 +118,7 @@ never concludes: it names the area to look at, cites the trajectories and metric
 | `infrastructure_burst` | errors concentrated in a few steps, many trajectories at once | infrastructure |
 | `budget_pressure` | 20%+ of episodes end on the budget or the turn limit; whether those loop more than the rest decides between rambling and tasks that need more | policy / training, or data / configuration |
 | `verifier_gap` | `suspicious_success` cases | environment / verifier |
-| `unpenalized_waste` | wasteful successes that earn about what clean successes of the same groups earn (less than 0.05 apart on the family's 0-1 scale); with their token cost | environment / reward |
+| `unpenalized_waste` | wasteful successes that earn about what clean successes of the same groups earn (less than 0.05 apart on the family's 0-1 scale, over 3+ groups that hold both); with their token cost | environment / reward |
 | `search_strategy` | tool loops and calls without new information common (10%+) or rising | policy / prompt / tools |
 | `reasoning_action_gap` | idle turns, or a thinking share that grows without reward | training / prompt |
 | `zero_signal_loops`, `rising_loops` | looping groups with no gradient; a loop share that rises | training |
@@ -173,8 +175,10 @@ there, and they are the groups the loss never sees), and logs them with its othe
 
 `logging.behavior_metrics: false` turns them off. The evaluation pass logs them too (`eval/behavior/*`). They run off
 the rollout event loop, and their work is bounded per turn (the repetition check reads the last 1,500 characters of a
-text, fingerprints the ends of long results): measured on a laptop CPU, trajectories of 20 turns with
-40,000-character reasoning and 8,000-character tool results took 0.13 s for 64 of them and 0.54 s for 256. A trajectory that cannot be measured is left out
+text, fingerprints the ends of long results): measured on one laptop CPU, trajectories of 20 turns
+with 40,000-character reasoning and 8,000-character tool results took 0.13 s for 64 of them and 0.54 s for 256
+(a slower machine measured 1.2 s for 256). They run on a thread of their own, not on the loop's default executor
+(which sync tools, rewards and judge calls share). A trajectory that cannot be measured is left out
 and counted, never stops the metrics. A rising `behavior/*` curve is the moment to run `pgs audit`.
 
 ## wandb
@@ -187,7 +191,8 @@ A new run with `job_type: trajectory-audit` in the group `--wandb-group` (by def
 the per-step series as `audit/<kind>/<metric>` against `train/global_step` (the training charts' axis), tables
 `audit/cases`, `audit/hypotheses` and `audit/trends`, the packet as an artifact (type `trajectory-audit`, named
 `audit-<group>-<run id>`), and `audit/status` with the case counts in the summary. Training runs set no wandb group:
-filter by the group name to see the audit next to its run, or give the training run the same group. It needs
+filter by the group name to see the audit next to its run, or start the training run with `WANDB_RUN_GROUP` set to
+the same name. It needs
 `pip install wandb`.
 
 ## Your own checks

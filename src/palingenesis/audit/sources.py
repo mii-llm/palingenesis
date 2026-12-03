@@ -35,8 +35,9 @@ class Source:
     label: str
     kind: str  # rl | opd | eval_tasks | eval | ... (qualified with the run's name when an audit reads several runs)
     controlled: bool  # the same tasks at every step (evaluations), so changes across steps are the policy's
-    ordinal: bool = False  # the step is a checkpoint's position on the command line, not a training step
-    skipped: int = field(default=0, init=False)  # records whose adapter failed (malformed), left out
+    # keyword-only, so a plugin's Source subclass can add fields without defaults
+    ordinal: bool = field(default=False, kw_only=True)  # the step is a checkpoint's position, not a training step
+    skipped: int = field(default=0, init=False)  # records whose adapter failed (malformed), left out (per run_audit)
     first_error: str = field(default="", init=False)
 
     def trajectories(self) -> Iterator[Trajectory]:
@@ -181,6 +182,9 @@ def discover(paths: list[str | Path]) -> list[Source]:
       each run's kinds are qualified with its name (rl@run_a, rl@run_b), so their steps, trends and tasks never mix.
     """
     per_path: list[tuple[Path, list[Source]]] = []
+    resolved = [Path(raw).resolve() for raw in paths]
+    if len(set(resolved)) < len(resolved):
+        raise ValueError("audit: a path is given twice (it would be compared with itself)")
     for raw in paths:
         path = Path(raw)
         if not path.exists():

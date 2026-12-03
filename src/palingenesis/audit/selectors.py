@@ -86,19 +86,16 @@ def _scored(row) -> bool:
     return row.reward is not None and row.scored
 
 
-def _percentile(values: list[float], q: float) -> float:
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, round(q * (len(ordered) - 1))))]
-
-
 class RewardScale:
-    """Rewards mapped to [0, 1] by the range each family reaches, so "failed" (<= 0.2) and "succeeded" (>= 0.8 or
-    0.9) mean the same for 0/1 rewards and for shaped ones (-1.2 .. 1).
+    """Rewards mapped to [0, 1] by the range each family (kind and family) reaches, so "failed" (<= 0.2) and
+    "succeeded" (>= 0.8 or 0.9) mean the same for 0/1 rewards and for shaped ones (-1.2 .. 1).
 
-    The range is the 5th to 95th percentile of the family's rewards with 20 or more of them (a rare -10 format
-    penalty does not squash the rest), else their minimum and maximum. A family whose rewards are all equal takes the
-    range of its kind (every family of the run); if that is constant too, a positive reward counts as a success and
-    any other as a failure: a verifier that pays every rollout 1.0 still has successes to look at."""
+    The top is the family's highest reward: successes are rare in a hard family with partial credit, and a percentile
+    would make the best partial answers "successes". The bottom is the median of the rewards below the top: a rare
+    -10 format penalty does not squash the rest, nor do frequent ones (with 10% at -10, 60% at 0 and 30% at 1, a 0 is
+    still a failure). A family whose rewards are all equal takes the range of its kind (every family of the run); if
+    that is constant too, a positive reward is a success and any other a failure: a verifier that pays every rollout
+    1.0 still has successes to look at."""
 
     def __init__(self, rows):
         self.ranges: dict[Any, tuple[float, float]] = {}
@@ -112,9 +109,9 @@ class RewardScale:
 
     @staticmethod
     def _bounds(rewards: list[float]) -> tuple[float, float]:
-        if len(rewards) >= 20:
-            return _percentile(rewards, 0.05), _percentile(rewards, 0.95)
-        return min(rewards), max(rewards)
+        top = max(rewards)
+        below = [r for r in rewards if r < top]
+        return (statistics.median(below) if below else top), top
 
     def __call__(self, row, value: float | None = None) -> float | None:
         value = row.reward if value is None else value
@@ -471,7 +468,7 @@ def select(result) -> list[Case]:
         taken = 0
         for case in candidates:
             if all(i in shown for i in case.ids):
-                if len(case.ids) == 1 and case.kind != "control":  # a random sample is not a reason
+                if case.kind != "control":  # a random sample is not a reason
                     owner = shown[case.ids[0]]
                     if case.kind != owner.kind and case.kind not in owner.also:
                         owner.also.append(case.kind)

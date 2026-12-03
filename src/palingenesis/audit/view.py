@@ -83,6 +83,7 @@ class Call:
     result: str | None = None
     error: bool = False
     duration_s: float | None = None
+    media: bool = False  # the result holds images or other non-text parts: its text alone does not identify it
 
     @property
     def key(self) -> str:
@@ -148,6 +149,11 @@ def _text(value: Any) -> str:
             for p in value
         )
     return "" if value is None else str(value)
+
+
+def _has_media(value: Any) -> bool:
+    """Content parts other than text (an image, a screenshot, audio)."""
+    return isinstance(value, list) and any(isinstance(p, dict) and p.get("type") not in (None, "text") for p in value)
 
 
 def _number(value: Any) -> float | None:
@@ -231,6 +237,7 @@ def from_dump(record: dict) -> Trajectory:
                 result=_text(c["gen_ai.tool.call.result"]) if c.get("gen_ai.tool.call.result") is not None else None,
                 error=bool(c.get("error")),
                 duration_s=_number(c.get("duration_s")),
+                media=_has_media(c.get("gen_ai.tool.call.result")),
             )
             for c in _dicts(turn.get("tool_calls"))
         ]
@@ -272,7 +279,8 @@ def from_dump(record: dict) -> Trajectory:
                 for k in ("trajectory_id", "rank", "rewards", "info", "version", "role", "k1_mean", "teacher")
                 if k in record
             },
-            "prompt_key": task_key(prompt),
+            # the users' messages only: environments vary the system prompt and the tools per draw (harness profiles)
+            "prompt_key": task_key([m.get("content") for m in _dicts(prompt) if m.get("role") == "user"]),
         },
     )
 
@@ -320,6 +328,7 @@ def from_messages(
                 turn.observations.append(text)
             else:
                 call.result = text
+                call.media = _has_media(message.get("content"))
                 call.error = call.error or _looks_failed(text)
     return Trajectory(id=id, source=source, turns=turns, has_content=content_complete, **fields)
 

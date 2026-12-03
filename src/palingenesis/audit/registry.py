@@ -94,8 +94,8 @@ def load_plugin(spec: str) -> None:
         if not path.is_file():
             raise ImportError(f"audit plugin {spec}: no such file")
         folder = str(path.resolve().parent)
-        if folder not in sys.path:  # its sibling modules import as they would next to a script
-            sys.path.insert(0, folder)
+        if folder not in sys.path:  # its sibling modules import (last on the path: it shadows nothing)
+            sys.path.append(folder)
         name = f"_pgs_audit_plugin_{path.stem}"
         module_spec = importlib.util.spec_from_file_location(name, path)
         if module_spec is None or module_spec.loader is None:

@@ -275,8 +275,16 @@ class RLPipeline:
             self.drop_rate = 0.5 * self.drop_rate + 0.5 * counts["zero_variance"] / counts["groups"]
         stats = self._group_stats([t for g in kept for t in g])
         stats.update(self._outcome_stats(finished))
-        if self.config.logging.behavior_metrics:  # off the event loop: partial rollouts keep going meanwhile
-            stats.update(await asyncio.to_thread(step_metrics, [t for g in finished for t in g]))
+        if self.config.logging.behavior_metrics:
+            # off the event loop (partial rollouts keep going meanwhile), on a thread of its own: the loop's default
+            # executor also runs sync tools, rewards and judge calls, which could make it wait for a free worker
+            if getattr(self, "_metrics_executor", None) is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self._metrics_executor = ThreadPoolExecutor(1, thread_name_prefix="pgs-behavior-metrics")
+            batch = [t for g in finished for t in g]
+            loop = asyncio.get_running_loop()
+            stats.update(await loop.run_in_executor(self._metrics_executor, step_metrics, batch))
         stats.update(
             {
                 "groups/launched": launched,
@@ -967,6 +975,9 @@ class RLPipeline:
                 logger.warning("sandbox close failed", exc_info=True)
         if self.owns_client:
             self.client.close()
+        if getattr(self, "_metrics_executor", None) is not None:
+            self._metrics_executor.shutdown(wait=False)
+            self._metrics_executor = None
         # Release the threads (a notebook runs many trainings in one process): the loop's default executor
         # (to_thread / run_in_executor calls), then the loop and its thread.
         if self.loop.is_running():

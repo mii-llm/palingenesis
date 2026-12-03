@@ -56,6 +56,18 @@ def _ids(cases, limit: int = 6) -> list[str]:
     return [i for case in cases for i in case.ids][:limit]
 
 
+def _flagged(result, kind: str | None, names, limit: int = 6, late_only: bool = False) -> list[str]:
+    """Trajectory ids flagged by any of `names` (of `kind`): the ones a case shows first, then others. Evidence must not
+    depend on which reason happened to show a trajectory first."""
+    rows = [r for r in result.rows if (kind is None or r.kind == kind) and r.flagged(*names)]
+    if late_only:
+        steps = sorted({r.step for r in rows if r.step is not None})
+        rows = [r for r in rows if r.step is not None and steps and r.step >= steps[len(steps) * 2 // 3]] or rows
+    shown = getattr(result, "shown", set())
+    rows.sort(key=lambda r: r.id not in shown)
+    return [r.id for r in rows[:limit]]
+
+
 def _rising(result, metric: str) -> list:
     return [t for t in result.trends if t.metric == metric and t.direction == "rising"]
 
@@ -177,6 +189,8 @@ def unpenalized_waste(result) -> list[Hypothesis]:
             if row.group is not None:
                 groups[row.group][0 if row.flagged(*WASTE) else 1].append(row)
         pairs = [(w, c) for w, c in groups.values() if w and c]
+        if len(pairs) < 3:  # no groups to compare within: nothing says the reward ignores the waste
+            continue
         metrics: dict[str, Any] = {
             "wasteful_successes": len(wasteful),
             "share_of_successes": len(wasteful) / len(found),
@@ -241,7 +255,7 @@ def search_strategy(result) -> list[Hypothesis]:
                     "read the unproductive and loop cases: are the repeated results informative?",
                     "check the tools' error messages and result formats; a penalty on repeated calls is a later step",
                 ],
-                _ids(_cases(result, "unproductive") + _cases(result, "loop")),
+                _flagged(result, kind, TOOL_LOOPS),
                 {"shares": common, "rising": rising},
             )
         )
@@ -255,7 +269,13 @@ def reasoning_action_gap(result) -> list[Hypothesis]:
         idle = result.flag_shares(kind).get("idle_turns", 0.0)
         think = next((t for t in result.trends if t.kind == kind and t.metric == "value/think_share"), None)
         reward = next((t for t in result.trends if t.kind == kind and t.metric == "reward_mean"), None)
-        grows = think is not None and think.direction == "rising" and (reward is None or reward.direction != "rising")
+        grows = (
+            think is not None
+            and think.direction == "rising"
+            and think.late >= 1.2 * think.early
+            and think.late - think.early >= 0.05
+            and (reward is None or reward.direction != "rising")
+        )
         if idle < COMMON and not grows:
             continue
         parts = []
@@ -310,7 +330,7 @@ def budget_without_gain(result) -> list[Hypothesis]:
                 "read long_tail and loop cases from the late steps",
                 "a curriculum or harder-row screening; a length term",
             ],
-            _ids(_cases(result, "long_tail") + _cases(result, "loop")),
+            _ids(_cases(result, "long_tail")) or _flagged(result, t.kind, LOOP_SIGNALS, late_only=True),
             {"steps": t.steps},
         )
         for t in result.trends
@@ -328,8 +348,8 @@ def regressions(result) -> list[Hypothesis]:
         Hypothesis(
             "regressions",
             "training",
-            f"{found} task(s) solved earlier and failed later ({len(cases)} shown from evaluations, the same items "
-            "each step)",
+            f"{len(cases)} evaluation item(s) solved earlier and failed later, on the same items each step "
+            f"({found} regression(s) found in all)",
             "a behaviour the policy had is gone: a reward or data change, or forgetting",
             ["read each pair side by side", "pgs compare the two steps' evaluation files for the whole task"],
             _ids(cases),
@@ -353,7 +373,7 @@ def rising_loops(result) -> list[Hypothesis]:
                 "check the entropy (policy/entropy, surprisal in the trainer log) over the same steps",
                 "read loop cases from the late steps",
             ],  # fmt: skip
-            _ids(_cases(result, "loop")),
+            _flagged(result, kind, LOOP_SIGNALS, late_only=True),
             {"trends": [t.to_dict() for t in found]},
         )
         for kind, found in by_kind.items()
@@ -387,7 +407,8 @@ def reward_decline(result) -> list[Hypothesis]:
                     "check what changed around the first falling step (data mix, reward, learning rate, an "
                     "environment)",
                 ],
-                _ids(_cases(result, "regression") + _cases(result, "failure")),
+                _ids(_cases(result, "regression"))
+                + _flagged(result, t.kind, ("budget", "turn_limit", "error"), late_only=True),
                 {"moved": [m.to_dict() for m in moved]},
             )
         )

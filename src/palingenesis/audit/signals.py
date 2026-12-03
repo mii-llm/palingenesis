@@ -15,9 +15,9 @@ an agent that greps four times may be exploring well, which is why every flag ca
                               whose argument values differ only in case, punctuation, flags or word order (grep
                               "Parse", then grep -i parse, then grep -rn parse ...), 2+ spellings; keys and short
                               words do not count, numbers do
-  no_new_info                 lookups (arguments up to 200 characters) whose result repeats an earlier result: the
-                              share, and the longest run without new information (4+ lookups and half of them, or a
-                              run of 4, flag it)
+  no_new_info                 calls whose result repeats an earlier result: the same lookup again (or respelled),
+                              or a copy of an earlier result of 80+ characters; short acknowledgements of different
+                              calls and image results do not count (4+ calls and half of them, or a run of 4)
   ignored_failures            a failed call retried at once, unchanged, failing again, twice or more: nothing was
                               done about the failure (a re-run after an edit is a check, not a retry)
   think_share                 the reasoning's share of the text (characters): a trend, not a flag
@@ -239,6 +239,8 @@ class RepeatedCalls(Signal):
             return None
 
         def key(call) -> tuple[str, str]:
+            if call.media:  # an image result: its text does not say whether it changed (two screenshots)
+                return call.key, f"media:{id(call)}"
             return call.key, "" if call.result is None else f"{call.error}:{content_hash(call.result)}"
 
         counts = Counter(key(call) for _, _, call in calls)
@@ -287,32 +289,35 @@ class NearDuplicateCalls(Signal):
 
 @dataclass
 class NoNewInformation(Signal):
-    """Lookups whose result repeats an earlier result. Calls with long arguments (a file written, a patch, a script)
-    are actions, not lookups: five different writes that each answer "File written." changed five things, so they
-    are left out."""
+    """Calls whose result repeats an earlier result and so taught the policy nothing: the same lookup made again (or
+    spelled differently: the same tool and the same argument words), or any call whose result is long enough to carry
+    information (80+ characters) and is a copy of an earlier one. Short acknowledgements of different calls ("ok",
+    "File written." after five different writes or clicks) are distinct actions, not repetition, and results with
+    images (screenshots) are never compared by their text."""
 
     name: ClassVar[str] = "no_new_info"
-    description: ClassVar[str] = "lookups whose results repeat earlier ones: calls that taught the policy nothing"
+    description: ClassVar[str] = "calls whose results repeat earlier ones: calls that taught the policy nothing"
     live: ClassVar[bool] = True
     min_calls: int = 4
     share: float = 0.5
     streak: int = 4
-    max_length: int = 200  # arguments longer than this are actions, not lookups
+    min_result: int = 80  # a result this long that repeats an earlier one is redundant whatever asked for it
 
     def measure(self, t: Trajectory) -> Measure | None:
-        calls = [
-            (turn, k, call)
-            for turn, k, call in t.calls
-            if call.result is not None and len(call.arguments) <= self.max_length
-        ]
+        calls = [(turn, k, call) for turn, k, call in t.calls if call.result is not None and not call.media]
         if not calls:
             return None
         seen: set[str] = set()
+        asked: set[tuple] = set()
         stale = run = longest = 0
         run_start = longest_start = 0
         for n, (_, _, call) in enumerate(calls):
             fingerprint = f"{call.error}:{content_hash(call.result)}"
-            if fingerprint in seen:
+            loose = (call.name, loose_words(call.arguments) or call.arguments)
+            repeated = fingerprint in seen and (loose in asked or len(call.result.strip()) >= self.min_result)
+            seen.add(fingerprint)
+            asked.add(loose)
+            if repeated:
                 stale += 1
                 if run == 0:
                     run_start = n
@@ -320,7 +325,6 @@ class NoNewInformation(Signal):
                 if run > longest:
                     longest, longest_start = run, run_start
             else:
-                seen.add(fingerprint)
                 run = 0
         share = stale / len(calls)
         flagged = len(calls) >= self.min_calls and (share >= self.share or longest >= self.streak)

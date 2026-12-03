@@ -140,19 +140,19 @@ def _in_range(t: Trajectory, options: Options, source: Source) -> bool:
 
 
 def _task_collisions(rows: list[Row]) -> list[str]:
-    """Task ids that name several different prompts (an "id" column repeated across the datasets of a mix): flips and
-    comparisons within a task would mix them."""
+    """Task ids (a row's "id" column) whose users' messages differ between draws: flips and comparisons within such a
+    task may mix different prompts. Keys made from the row's own content (row:, prompt:) cannot collide."""
     prompts: dict[tuple, set] = {}
     for row in rows:
-        if row.task is not None and row.prompt_key is not None and not row.task.startswith("prompt:"):
+        if row.task is not None and row.prompt_key is not None and row.task.startswith("id:"):
             prompts.setdefault((row.kind, row.task), set()).add(row.prompt_key)
     mixed = [task for (_, task), keys in prompts.items() if len(keys) > 1]
     if not mixed:
         return []
     return [
-        f'{len(mixed)} task id(s) name several different prompts (e.g. {mixed[0]}): the rows\' "id" column repeats '
-        "across datasets, so flips and comparisons within those tasks may mix different prompts; give the rows "
-        "unique ids"
+        f'{len(mixed)} task id(s) come with different user messages (e.g. {mixed[0]}): the rows\' "id" column repeats '
+        "across the datasets of a mix, or the environment writes the task into the prompt per draw. Flips and "
+        "comparisons within those tasks may compare different prompts; with a mix, give the rows unique ids"
     ]
 
 
@@ -167,6 +167,7 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
     rows: list[Row] = []
     seen: set[str] = set()
     for source in sources:
+        source.skipped, source.first_error = 0, ""  # counts of this audit (sources can be audited again)
         count = 0
         for t in source.trajectories():
             if not _in_range(t, options, source):

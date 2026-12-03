@@ -160,10 +160,18 @@ def test_repeated_and_near_duplicate_calls():
 
 
 def test_no_new_information_counts_repeated_results_and_the_longest_streak():
-    calls = [call("grep", {"q": q}, "no match") for q in ("a", "b", "c", "d", "e")]
+    spellings = ("parse_config", "Parse_Config", "PARSE_CONFIG", "parse_config ", "parse_Config")  # one lookup
+    calls = [call("grep", {"q": q}, "no match") for q in spellings]
     t = traj([("", "", [c]) for c in calls])
     m = measure("no_new_info", t)
     assert m.flagged and m.value == pytest.approx(0.8) and m.detail["longest_streak"] == 4
+    listing = "src/\n" + "\n".join(f"module_{i}.py" for i in range(20))  # long: a copy carries nothing new
+    copies = traj(
+        [("", "", [call("bash", {"cmd": c}, listing)]) for c in ("ls src", "ls -1 src", "find src", "ls src/")]
+    )
+    assert measure("no_new_info", copies).flagged
+    different = traj([("", "", [call("grep", {"q": q}, "no match")]) for q in ("alpha", "beta", "gamma", "delta")])
+    assert not measure("no_new_info", different).flagged  # four questions, four (short) answers
     fresh = traj([("", "", [call("read", {"p": i}, f"content {i}")]) for i in range(5)])
     assert not measure("no_new_info", fresh).flagged and measure("no_new_info", fresh).value == 0
     few = traj([("", "", [call("grep", {"q": q}, "same")]) for q in ("a", "b")])
@@ -324,7 +332,8 @@ def test_audit_of_a_run_finds_the_flip_the_suspicious_success_and_the_looping_gr
     shown = [i for c in result.cases for i in c.ids]
     assert len(shown) == len(set(shown))  # each trajectory once
     rules = {h.rule for h in result.hypotheses}
-    assert {"verifier_gap", "unpenalized_waste", "zero_signal_loops"} <= rules
+    assert {"verifier_gap", "zero_signal_loops"} <= rules
+    assert "unpenalized_waste" not in rules  # its wasteful successes have no clean group-mates to compare with
     assert "rising_loops" not in rules  # one looping group of five per step: too few groups to call it a trend
     gap = next(h for h in result.hypotheses if h.rule == "verifier_gap")
     assert gap.evidence and all(i in result.by_id() for i in gap.evidence)
@@ -678,7 +687,7 @@ def test_multimodal_tool_results_and_malformed_records_do_not_stop_the_audit(tmp
     run = _dump(tmp_path, {0: [good] + malformed})
     result = run_audit(discover([run]))
     by_tool = next(r for r in result.rows if r.task == "id:1")
-    assert by_tool.flagged("no_new_info") and by_tool.values["no_new_info"] == pytest.approx(0.8)
+    assert not by_tool.flagged("no_new_info") and not by_tool.flagged("repeated_calls")  # images: never "the same"
     assert len(result.rows) == 6 and not any("left out" in n for n in result.notes)  # all read, none fatal
     assert from_dump({"step": "5", "turns": []}).step == 5 and from_dump({"step": "x", "turns": []}).step is None
     from palingenesis.audit import write_packet
@@ -729,7 +738,12 @@ def test_value_words_and_lookups_only():
     assert not measure("near_duplicate_calls", keys).flagged  # only the key names were shared
     writes = traj([("", "", [call("write", {"path": f"f{i}.py", "content": "x = 1\n" * 60}, "File written.")])
                    for i in range(5)])  # fmt: skip
-    assert measure("no_new_info", writes) is None  # five writes are five actions, not lookups
+    clicks = traj([("", "", [call("click", {"x": 10 * i, "y": 20}, "ok")]) for i in range(5)])
+    short = traj(
+        [("", "", [call("write_file", {"path": f"f{i}.py", "text": f"x{i}"}, "File written.")]) for i in range(5)]
+    )
+    for actions in (writes, clicks, short):  # distinct actions answered by a short acknowledgement
+        assert not measure("no_new_info", actions).flagged
 
 
 def test_zero_signal_loops_and_unpenalized_waste_are_for_training_groups():
@@ -882,7 +896,7 @@ def test_live_metrics_never_raise_and_stay_cheap():
     metrics = step_metrics([bad] + [big] * 64)
     elapsed = time.perf_counter() - start
     assert metrics["behavior/unmeasured"] == 1.0 and "behavior/think_share" in metrics
-    assert elapsed < 5.0, elapsed  # 64 trajectories of 20 long turns: bounded work per turn
+    assert elapsed < 30.0, elapsed  # a generous bound (shared CI runners): about 0.1 s on a laptop
 
 
 def test_row_task():
@@ -912,4 +926,116 @@ def test_roles_split_tasks_and_repeated_ids_are_reported(tmp_path):
         for p in ("one prompt", "another prompt")
     ]
     result = run_audit(discover([_dump(tmp_path, {0: records})]))
-    assert any("1 task id(s) name several different prompts (e.g. id:7)" in n for n in result.notes)
+    assert any("1 task id(s) come with different user messages (e.g. id:7)" in n for n in result.notes)
+    varied = [
+        {"group": g, "task": "id:8", "reward": 1.0, "turns": [],
+         "prompt": [{"role": "system", "content": f"harness {g}"}, {"role": "user", "content": "same task"}]}
+        for g in range(3)
+    ]  # fmt: skip
+    result = run_audit(discover([_dump(tmp_path / "varied", {0: varied})]))
+    assert not any("different user messages" in n for n in result.notes)  # the system prompt varies per draw
+
+
+# ------------------------------------------------------------------ second review
+
+
+def test_a_computer_use_session_is_not_a_loop():
+    shot = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]
+    record = {"group": 0, "reward": 1.0, "finish": "stop", "turns": [
+        {"content": "", "tool_calls": [{"gen_ai.tool.name": name, "gen_ai.tool.call.arguments": args,
+                                        "gen_ai.tool.call.result": shot}]}
+        for name, args in (("screenshot", {}), ("click", {"x": 1, "y": 2}), ("screenshot", {}),
+                           ("click", {"x": 5, "y": 9}), ("screenshot", {}))]}  # fmt: skip
+    t = from_dump(record)
+    assert all(c.media for _, _, c in t.calls)
+    assert not measure("repeated_calls", t).flagged and measure("no_new_info", t) is None
+    from palingenesis.audit.live import step_metrics
+
+    prompt = [{"role": "user", "content": "q"}]
+    messages = []
+    for k in range(3):
+        messages += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(k), "function": {"name": "screenshot", "arguments": "{}"}}]},
+                     {"role": "tool", "tool_call_id": str(k), "content": shot}]  # fmt: skip
+    live = SimpleNamespace(info={"prompt": prompt}, messages=prompt + messages, finish="stop", sampled_tokens=1)
+    assert step_metrics([live])["behavior/repeated_calls"] == 0.0
+
+
+def test_reward_scale_on_partial_credit_and_frequent_penalties():
+    import random
+
+    from palingenesis.audit.selectors import successes
+
+    rng = random.Random(0)
+    hard = [traj([("x", "")], id=f"h{i}", reward=rng.uniform(0, 0.3)) for i in range(97)]
+    hard += [traj([("x", "")], id=f"s{i}", reward=1.0) for i in range(3)]
+    assert sorted(r.id for r in successes(_result(hard))) == ["s0", "s1", "s2"]  # not the best partial answers
+    mixed = [traj([("x", "")], id=f"m{i}", reward=r) for i, r in enumerate([-10.0] * 4 + [0.0] * 24 + [1.0] * 12)]
+    found = successes(_result(mixed))
+    assert len(found) == 12 and all(r.reward == 1.0 for r in found)  # a 0 is a failure, penalties or not
+
+
+def test_paths_sources_and_repeated_audits(tmp_path, capsys):
+    from dataclasses import dataclass
+
+    from palingenesis.agent_tooling.audit import main
+    from palingenesis.audit.sources import Source
+
+    run = tmp_path / "eval"
+    _eval_dir(run, 0, {"a": (1.0, "fine")})
+    with pytest.raises(ValueError, match="given twice"):
+        discover([run, tmp_path / "eval"])
+    assert main([str(run), str(run)]) == 2
+
+    @dataclass
+    class MySource(Source):  # a plugin's source with a required field of its own
+        directory: Path
+
+        def trajectories(self):
+            yield from self._guarded(["not json", '{"turns": []}'], lambda line: from_dump(json.loads(line)))
+
+    source = MySource(label="mine", kind="custom", controlled=False, directory=tmp_path)
+    assert len(run_audit([source]).rows) == 1 and source.skipped == 1
+    assert len(run_audit([source]).rows) == 1 and source.skipped == 1  # counts are per audit, not cumulative
+    capsys.readouterr()
+
+
+def test_wandb_failures_exit_2(tmp_path, monkeypatch, capsys):
+    import types
+
+    from palingenesis.agent_tooling.audit import main
+
+    run = tmp_path / "eval"
+    _eval_dir(run, 0, {"a": (1.0, "fine")})
+    monkeypatch.setitem(sys.modules, "wandb", None)  # not installed: refused before the audit runs
+    assert main([str(run), "--wandb", "p"]) == 2
+    assert "pip install wandb" in capsys.readouterr().err
+
+    def down(**kwargs):
+        raise ConnectionError("wandb is unreachable")
+
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=down))
+    assert main([str(run), "--wandb", "p"]) == 2
+    out = capsys.readouterr()
+    assert "TRAJECTORY AUDIT" in out.out and "wandb is unreachable" in out.err  # the report still printed
+
+
+def test_a_pair_already_shown_is_listed_as_also():
+    from palingenesis.audit.selectors import select
+
+    rows = [
+        traj([("x", "")], id="before", task="T", step=0, reward=0.0, finish="length", output_tokens=900),
+        traj([("ok", "")], id="after", task="T", step=5, reward=1.0, finish="turns", output_tokens=900),
+    ]
+    result = _result(rows)
+    result.options.per_kind = 5
+    from palingenesis.audit.registry import SELECTORS
+
+    flips = SELECTORS["flip"]
+    order = type(flips).order
+    type(flips).order = 99  # flips after failures: both trajectories are already shown when the pair comes
+    try:
+        result.cases = select(result)
+    finally:
+        type(flips).order = order
+    assert not any(c.kind == "flip" for c in result.cases)
+    assert any("flip" in c.also for c in result.cases)

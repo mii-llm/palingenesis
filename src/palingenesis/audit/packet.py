@@ -87,6 +87,8 @@ def _remove_previous_cases(out: Path) -> None:
             relative = json.loads(line).get("file", "")
         except (ValueError, AttributeError):
             continue
+        if not isinstance(relative, str):
+            continue
         path = (out / relative).resolve()
         if relative.startswith("cases/") and path.suffix == ".md" and (out / "cases").resolve() in path.parents:
             path.unlink(missing_ok=True)
