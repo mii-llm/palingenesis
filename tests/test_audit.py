@@ -1091,7 +1091,8 @@ def test_screenshots_sent_after_the_results_are_media():
     for k in range(4):
         request = {"id": str(k), "function": {"name": "screenshot", "arguments": "{}"}}
         messages += [{"role": "assistant", "content": "", "tool_calls": [request]},
-                     {"role": "tool", "tool_call_id": str(k), "content": note}, {"role": "user", "content": shot}]  # fmt: skip
+                     {"role": "tool", "tool_call_id": str(k), "content": note},
+                     {"role": "user", "content": shot}]  # fmt: skip
     live = from_messages(messages)
     assert all(c.media for _, _, c in live.calls) and not measure("repeated_calls", live).flagged
 
