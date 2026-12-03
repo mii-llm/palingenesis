@@ -346,6 +346,9 @@ def chunkwise_forward_backward(
 ) -> ChunkwiseResult:
     """Accumulate d(loss)/d(params) into `.grad`, chunk by chunk; the caller must
     NOT call `.backward()` afterwards. See `_chunkwise` for the arguments."""
+    from palingenesis.compat import require_tested_transformers
+
+    require_tested_transformers("SeCO (memory.seco)")  # before the model's attention is patched
     with _chunk_attention(model), differentiable_decode(model):
         return _chunkwise(model, input_ids, labels, **kwargs)
 
@@ -422,9 +425,6 @@ def _chunkwise(
                 shifted here like them; they scale each token's cross-entropy (not a loss_fn's: distillation
                 weighs its own targets).
     """
-    from palingenesis.compat import require_tested_transformers
-
-    require_tested_transformers("SeCO (memory.seco)")
     backbone, lm_head = _backbone(model), _lm_head(model)
     if getattr(backbone, "gradient_checkpointing", False) and backbone.training:
         raise RuntimeError(
