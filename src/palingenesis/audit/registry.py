@@ -83,7 +83,7 @@ def set_setting(part: Any, key: str, value: str) -> None:
 
 
 def load_builtins() -> None:
-    from palingenesis.audit import hypotheses, selectors, signals, sources  # noqa: F401  (they register themselves)
+    from palingenesis.audit import harbor, hypotheses, selectors, signals, sources  # noqa: F401  (they register)
 
 
 def load_plugin(spec: str) -> None:

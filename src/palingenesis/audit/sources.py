@@ -6,6 +6,11 @@
                    <output_dir>/eval_tasks/step_<n> is one, at step n; directories of `pgs eval` runs given in order
                    are checkpoints 0, 1, 2, ... The same items at every step: a controlled comparison, which is what
                    a 0 -> 1 flip needs to mean a learned strategy and not an easier draw.
+  HarborJobSource  a Harbor job (`harbor run`): its trials, their ATIF trajectories and verifier results
+                   (palingenesis.audit.harbor). Jobs given in order are checkpoints, like `pgs eval` directories.
+
+A CheckpointSource stands for one checkpoint evaluated on a fixed set of tasks; discover numbers the ones given on the
+command line.
 
 `discover(paths)` turns the paths given to `pgs audit` into sources; registered factories
 (palingenesis.audit.registry.register_source) are asked first, so a plugin can read another format.
@@ -43,6 +48,10 @@ class Source:
     def trajectories(self) -> Iterator[Trajectory]:
         raise NotImplementedError
 
+    def notes(self) -> list[str]:
+        """What the last reading left out or could not tell, for the report (unfinished trials, say)."""
+        return []
+
     def _guarded(self, records: Iterable, adapt: Callable[[Any], Trajectory]) -> Iterator[Trajectory]:
         """Adapt each record; one that fails is skipped and counted (the audit says how many), never fatal."""
         for record in records:
@@ -75,11 +84,17 @@ class DumpSource(Source):
 
 
 @dataclass
-class EvalSource(Source):
+class CheckpointSource(Source):
+    """One checkpoint on a fixed task set (a `pgs eval` output, a Harbor job). `step` and `checkpoint` are set by the
+    factory when the data says them (eval_tasks/step_<n>); else by discover, from the order of the paths."""
+
     directory: Path = Path()
     step: int | None = None
     checkpoint: str | None = None
 
+
+@dataclass
+class EvalSource(CheckpointSource):
     def files(self) -> list[tuple[str, str, Path]]:
         """(task, mode, file) of every samples file."""
         out = []
@@ -174,13 +189,16 @@ def _names(paths: list[Path]) -> list[str]:
 def discover(paths: list[str | Path]) -> list[Source]:
     """The sources of the paths given to `pgs audit`, in order.
 
-    - Standalone `pgs eval` directories are checkpoints compared on one axis (kind "eval"): a directory named
-      step_<n> (or ending so) is at step n when all of them are; otherwise they are 0, 1, 2, ... in the order given
-      (ordinal: --since / --until do not apply to them). Each is labelled by a name that tells it apart from the
-      others (two directories named "eval" stay two checkpoints).
+    - Standalone checkpoints (`pgs eval` directories, kind "eval"; Harbor jobs, kind "harbor") are compared on one
+      axis: a directory named step_<n> (or ending so) is at step n when all of them are; otherwise they are 0, 1,
+      2, ... in the order given (ordinal: --since / --until do not apply to them). Each is labelled by a name that
+      tells it apart from the others (two directories named "eval" stay two checkpoints).
     - A training run's dumps and eval_tasks keep their kinds (rl, opd, eval_tasks); with several runs in one audit,
       each run's kinds are qualified with its name (rl@run_a, rl@run_b), so their steps, trends and tasks never mix.
     """
+    from palingenesis.audit.registry import load_builtins
+
+    load_builtins()  # the built-in factories (Harbor jobs among them) register themselves on import
     per_path: list[tuple[Path, list[Source]]] = []
     resolved = [Path(raw).resolve() for raw in paths]
     if len(set(resolved)) < len(resolved):
@@ -197,25 +215,31 @@ def discover(paths: list[str | Path]) -> list[Source]:
         else:
             raise ValueError(
                 f"audit: nothing to read in {path} (expected a run's output_dir with rollouts/ or eval_tasks/, a "
-                f"rollouts/ directory, or a `pgs eval` output with *{_SAMPLES} files)"
+                f"rollouts/ directory, a `pgs eval` output with *{_SAMPLES} files, or a Harbor job: a folder of "
+                "trials with result.json)"
             )
     names = dict(zip([p for p, _ in per_path], _names([p for p, _ in per_path])))
-    checkpoints = [(path, s) for path, found in per_path for s in found if isinstance(s, EvalSource) and s.step is None]
-    steps = [_step_of(path) for path, _ in checkpoints]
-    numbered = all(step is not None for step in steps) and len(set(steps)) == len(steps)
-    for n, (path, source) in enumerate(checkpoints):
-        source.checkpoint = names[path]
-        source.label = f"eval {names[path]}"
-        if numbered:
-            source.step = steps[n]
-        else:
+    checkpoints = [s for _, found in per_path for s in found if isinstance(s, CheckpointSource) and s.step is None]
+    directories = list(dict.fromkeys(s.directory for s in checkpoints))  # a job split by agent: one directory
+    short = dict(zip(directories, _names(directories)))
+    for source in checkpoints:
+        label = short[source.directory]
+        if source.checkpoint:  # the factory's own part of the name (a Harbor job's agent and model)
+            label = f"{label} {source.checkpoint}"
+        source.checkpoint = label
+        source.label = f"{source.kind} {label}"
+    steps = [_step_of(source.directory) for source in checkpoints]
+    if all(step is not None for step in steps) and len(set(steps)) == len(steps):
+        for source, step in zip(checkpoints, steps):
+            source.step = step
+    else:
+        for n, source in enumerate(checkpoints):
             source.step, source.ordinal = n, True
-    runs = [
-        path for path, found in per_path if any(not (isinstance(s, EvalSource) and s.kind == "eval") for s in found)
-    ]
+    standalone = {id(s) for s in checkpoints}
+    runs = [path for path, found in per_path if any(id(s) not in standalone for s in found)]
     if len(runs) > 1:
         for path, found in per_path:
             for source in found:
-                if path in runs and source.kind != "eval":
+                if path in runs and id(source) not in standalone:
                     source.kind = f"{source.kind}@{names[path]}"
     return [source for _, found in per_path for source in found]

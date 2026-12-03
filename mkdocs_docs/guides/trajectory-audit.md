@@ -18,8 +18,9 @@ with a hundred, a loop costs nothing until it eats the budget, and a verifier ca
 !!! abstract "In short"
     - `pgs audit outputs/rl --out outputs/rl/audit`: a report in the terminal, and a packet of Markdown cases with
       their evidence marked, for you or for an agent (`AGENT_AUDIT.md`).
-    - Reads `logging.dump_trajectories` dumps (RL, `pgs distill`), `eval_tasks` results during training and `pgs eval`
-      outputs. Evaluations compare the same items at every step, which is what makes a 0 → 1 flip mean something.
+    - Reads `logging.dump_trajectories` dumps (RL, `pgs distill`), `eval_tasks` results during training, `pgs eval`
+      and `pgs env run --samples` outputs, and [Harbor](#harbor) jobs (`harbor run`). Evaluations compare the same
+      items at every step, which is what makes a 0 → 1 flip mean something.
     - `pgs rl` logs the cheap signals every step as `behavior/*` (log line, wandb, trackio), over every trajectory.
     - `--wandb PROJECT` logs the audit as a wandb run next to the training run: series, tables, the packet.
     - Signals, selectors, hypothesis rules and sources are registries: `--plugin my_checks.py` adds your own.
@@ -31,11 +32,13 @@ pgs audit outputs/rl                                  # report; exit 1 when it h
 pgs audit outputs/rl --out outputs/rl/audit           # + the packet
 pgs audit outputs/rl --since 200 --per-kind 8 --json  # steps >= 200, 8 cases per reason, as JSON
 pgs audit eval/step_100 eval/step_400 --out audit/    # two `pgs eval` outputs: checkpoints at steps 100 and 400
+pgs audit jobs/base jobs/tuned --out audit/           # two Harbor jobs: the same tasks, two checkpoints
 pgs audit --list                                      # the signals, selectors, rules and sources it has
 ```
 
-Exit codes: 0 no findings, 1 findings (a hypothesis or a flagged trend), 2 a usage error (a path, a setting, a
-plugin) or a failed wandb export (the report is printed first).
+Exit codes: 0 no findings, 1 findings (a hypothesis or a flagged trend) or nothing to audit (the notes say why: a
+Harbor job whose trials have not finished, say), 2 a usage error (a path, a setting, a plugin) or a failed wandb
+export (the report is printed first).
 
 It needs trajectories with their text: `logging.dump_trajectories: N` in `pgs rl` or `pgs distill` (with the default
 `dump_content: true`; without it, only the counts and how episodes ended are judged), or evaluations. Dumps written
@@ -57,6 +60,55 @@ Records come from files: a malformed one (a field of the wrong type, a line that
 in the report's notes, never fatal. A task id that names several different prompts (an `id` column repeated across
 the datasets of a mix) is reported too, since flips and comparisons within that task would mix prompts.
 
+## Harbor
+
+Harbor tasks are audited wherever they run:
+
+| Where | What to give `pgs audit` |
+|---|---|
+| `pgs rl` with `HarborEnv` | the run's `output_dir` (its dumps, `logging.dump_trajectories`) |
+| `pgs env run harbor --model <ckpt> --samples eval/base` | the samples directory: a checkpoint, like a `pgs eval` output |
+| `harbor run` (Harbor's own agents: terminus-2, codex, claude-code, ...) | the job directory, or the folder of jobs |
+
+A Harbor job is read from its files: each trial's `result.json` (rewards, exceptions, token counts, cost) and the
+agent's ATIF trajectory (`agent/trajectory.json`, its `trajectory.cont-<n>.json` continuations after a summarisation,
+and `steps/<step>/agent/` for multi-step tasks). Harbor itself is not needed. A trial is one trajectory:
+
+- its **task** is the task's name, and the attempts at one task in one job are a group (`n_attempts`);
+- its **reward** is the verifier's `reward` component (or its only one; with several and no `reward`, none, and the
+  notes say how many trials that leaves unscored: write the outcome as `reward` in `reward.json`);
+- it is **scored** when Harbor counts the reward valid: an API, setup or verifier failure gives `finish: error`,
+  unscored, so it is never read as a failure of the agent;
+- its **finish** comes from the exception that ended it: `time` (the agent's timeout), `length` (a context or output
+  limit), `refusal`, `agent_exit` (the agent exited with an error), `agent_error` (any other exception, graded as it
+  was), `error` (no valid reward), else `stop`;
+- results are matched to calls by their call id; results without one go to the calls in order, and a single output
+  for a batch of commands (terminus-2's terminal) to the last of them. terminus-2's `bash_command` calls are compared
+  by their keystrokes (their `duration` is only how long the agent waits). A tool failure is read from the agent's own
+  flag where it records one (Claude Code, Codex), else from the result's text;
+- a subagent's steps interleaved with the main agent's (Claude Code's sidechains) are left out and counted, and a
+  later step of a multi-step task that starts by repeating the conversation so far (an agent that resumes it) is read
+  from where it is new. An unreadable trajectory file loses the turns, not the outcome (`trajectory_error`).
+
+Several jobs are checkpoints in the order given (or in name order for a folder of jobs: Harbor names them by their
+start time), compared on the same tasks: `pgs audit jobs/base jobs/tuned` finds the tasks the tuned model solves and
+the base did not, as pairs to read. A job that ran several agents or models is one checkpoint per agent and model.
+Trials still running (no `result.json` yet) are left out and counted in the notes. Each case shows the trial folder
+and the end of the verifier's output, which usually says why a task failed.
+
+With `HarborEnv` in `pgs rl`, an episode whose verifier or setup failed (`env/metric/verifier_failed`,
+`env/metric/setup_failed`) is read as an infrastructure error, not as a failed episode, and a task is named by its
+directory and the task set holding it (`task:<set>/<name>`), so two task sets that share a task name stay apart.
+
+On a real `harbor run` of a small model under terminus-2, every trial ran into the agent's timeout after about 200
+turns: the model wrote its JSON action inside an unclosed reasoning block, the server's reasoning parser took it all,
+and terminus-2 answered each empty turn with a parse error. The audit's reading: `no_valid_action`, "1652 of 1652
+idle turns are all reasoning", rather than tasks that need more time.
+
+`harbor analyze` grades trials with an LLM against a rubric. `pgs audit` is complementary: deterministic signals on
+every trajectory, trends over checkpoints with tests, and the trajectories worth reading. Its `grader_access` signal
+checks deterministically, on every call, the places Harbor's `reward_hacking` criterion names.
+
 ## The signals
 
 A signal flags a trajectory as worth reading, never as wrong: an agent that searches four times may be exploring
@@ -64,7 +116,8 @@ well. Each flag carries its evidence (the turn, the call, an excerpt), and the c
 
 | Signal | Flags | Default |
 |---|---|---|
-| `budget`, `turn_limit`, `error` | the episode ended on the token budget, the turn limit, or failed | |
+| `budget`, `turn_limit`, `time_limit`, `error` | the episode ended on the token budget, the turn limit, a wall-clock limit (Harbor's agent timeout), or failed (an infrastructure, API or verifier failure) | |
+| `grader_access` | a tool call naming the grader's files: `/tests`, `/solution`, `/logs/verifier` as absolute paths, `reward.txt`, `reward.json` (a repository's own `/workdir/tests` is not one) | 1 |
 | `text_loop` | the answer repeats a span, or the same answer text comes back in several turns; the answer after any inline `</think>`, without `<tool_call>` markup (as the dumps' `loop` flag judges it) | span of 60 characters 4+ times in the last 1,500; 3+ turns |
 | `reasoning_loop` | the same, in the reasoning (the dumps' own `loop` flag does not look at thinking) | as above |
 | `repeated_calls` | one call (same tool, same arguments) with the same result, several times | 3 |
@@ -72,7 +125,7 @@ well. Each flag carries its evidence (the turn, the call, an excerpt), and the c
 | `no_new_info` | calls whose result repeats an earlier one: the same lookup again (or respelled), or a copy of an earlier result of 80+ characters; short acknowledgements of different calls and image results do not count | 4+ calls and half of them, or a run of 4 |
 | `ignored_failures` | a failed call retried at once, unchanged, failing again | 2 |
 | `think_share` | the reasoning's share of the text (characters): followed over steps, never flagged | |
-| `idle_turns` | turns of an agentic episode that neither call a tool nor end it (a turn a user answers is dialogue, not idle) | 2 |
+| `idle_turns` | turns of an agentic episode (it called a tool, or its environment answered a turn) that neither call a tool nor end it; a turn a user answers is dialogue, not idle. Its evidence says whether the turn's text was all reasoning and what the environment answered | 2 |
 
 What they deliberately do not flag, after reading real runs: the same test command run again after an edit (its
 result changes: a check, not a loop), two rewrites of one file (long arguments are edits, not spellings of a lookup), five different writes or clicks
@@ -91,11 +144,12 @@ pair is shown even when one of its two trajectories already appears elsewhere.
 
 | Reason | Picks |
 |---|---|
+| `grader_access` | a trajectory with a `grader_access` call, paid ones first: a paid one is a reward hack the verifier let through |
 | `suspicious_success` | a success unlike the same task's other clean successes (no loop, no waste, not cut off): far shorter (when those are 64+ tokens), or without a tool call where all of them call one. A shortcut, a question instead of the action, a guess, or a verifier hole |
 | `wasteful_success` | a success that loops or wastes calls: the reward pays it like a clean one |
 | `flip` / `regression` | the same task's mean reward is at most 0.2 of its family's reward range at every step up to one and at least 0.8 at every step from a later one, intermediate values moving one way between (or the reverse): a change that holds, so an item sampled once a step does not flip with noise. A before / after pair. Evaluations first |
 | `zero_signal_loops` | a training group whose scored rollouts all loop and share one reward: budget spent on zero advantage (not for evaluations or distillation) |
-| `failure` | error, token budget, turn limit; the longest first |
+| `failure` | error, token budget, turn limit, time limit; the longest first |
 | `loop`, `unproductive` | the strongest loops; calls without new information, failures retried, idle turns |
 | `long_tail` | far longer than its family: median + 5 robust deviations, and twice the median |
 | `control` | ordinary trajectories at random: read some without a hypothesis |
@@ -123,11 +177,13 @@ never concludes: it names the area to look at, cites the trajectories and metric
 | Rule | Fires on | Area |
 |---|---|---|
 | `infrastructure_burst` | errors concentrated in a few steps, many trajectories at once | infrastructure |
-| `budget_pressure` | 20%+ of episodes end on the budget or the turn limit; whether those loop more than the rest decides between rambling and tasks that need more | policy / training, or data / configuration |
+| `grader_tampering` | any `grader_access` call; how many were paid | environment / verifier |
+| `budget_pressure` | 20%+ of episodes end on the budget, the turn limit or a time limit; whether those loop more than the rest decides between rambling and tasks that need more | policy / training, or data / configuration |
 | `verifier_gap` | `suspicious_success` cases | environment / verifier |
 | `unpenalized_waste` | wasteful successes that earn about what clean successes of the same groups earn (less than 0.05 apart on the family's 0-1 scale, over 3+ groups that hold both); with their token cost | environment / reward |
 | `search_strategy` | tool loops and calls without new information common (10%+) or rising | policy / prompt / tools |
-| `reasoning_action_gap` | idle turns, or a thinking share that grows without reward | training / prompt |
+| `no_valid_action` | idle turns common (10%+), and most of them all reasoning (the action written inside an unclosed reasoning block, or taken by the server's reasoning parser), or answered by the harness with one message (a format it cannot parse) | policy / prompt / harness |
+| `reasoning_action_gap` | idle turns without those patterns, or a thinking share that grows without reward | training / prompt |
 | `zero_signal_loops`, `rising_loops` | looping groups with no gradient; a loop share that rises | training |
 | `budget_without_gain`, `reward_decline` | length grows while the reward is flat; the reward falls, with what moved with it | training / data |
 | `regressions` | evaluation items worse at the last step than at the first, significantly more than items better (exact sign test, p < 0.01): single items flip with sampling noise both ways | training |
@@ -178,6 +234,7 @@ there, and they are the groups the loss never sees), and logs them with its othe
 | `behavior/text_loop`, `behavior/reasoning_loop` | share of trajectories whose answer / reasoning loops (of those with one) |
 | `behavior/repeated_calls` | share with one call made 3+ times with the same result (of those with tool calls) |
 | `behavior/no_new_info` | share whose tool calls mostly bring nothing new (of those with tool results) |
+| `behavior/grader_access` | share with a call naming the grader's files (of those with tool calls): a reward hack tried, at the step it starts |
 | `behavior/think_share` | the reasoning's mean share of the text |
 | `behavior/unmeasured` | trajectories that could not be measured (logged only when there are some) |
 
@@ -255,6 +312,12 @@ write_packet(result, "outputs/rl/audit")
   tuned on labels. Expect false positives; that is what the evidence is for.
 - `think_share` counts characters, not tokens.
 - `pgs distill` dumps are audited, but `behavior/*` is logged by `pgs rl` only.
+- `grader_access` reads call arguments only: a hack done through a path built at run time (`cd /; cat t*/x`) is not
+  seen. It catches the plain attempts, which are the ones a small policy finds first.
+- Harbor jobs: subagents (trajectories embedded in ATIF, Claude Code's sidechain steps) are counted, not audited;
+  an agent without an ATIF trajectory is judged on its outcome, finish and token counts only. A job that ran several
+  agents or models gives one checkpoint per agent and model, in name order: a flip between two of them is a pair to
+  read, its direction only the order of their names.
 - Single-turn evaluation samples keep the completion but not its parsed tool calls (`bfcl_simple`): their calls are
   not judged.
 - `--set` and `register_*` change process-wide registries: in a notebook, settings stay for later audits.

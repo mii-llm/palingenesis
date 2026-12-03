@@ -59,6 +59,14 @@ def loose_words(arguments: str, min_length: int = 3) -> frozenset[str]:
 
 HASHED = 4096  # characters hashed from each end of a long text (and its length): bounded cost on huge results
 
+# finishes that cut an episode off before it ended by itself: the token budget, the turn limit, a wall-clock limit
+CUT = ("length", "turns", "time")
+# reward components an environment sets when its own machinery failed (palingenesis.rl.envs.harbor): no reward
+INFRASTRUCTURE = {
+    "env/metric/verifier_failed": "the verifier gave no reward",
+    "env/metric/setup_failed": "a step's setup failed",
+}
+
 
 def content_hash(text: str | None) -> str:
     """A whitespace-insensitive fingerprint of a tool result (or of any text). A text longer than 2 * HASHED
@@ -268,6 +276,13 @@ def from_dump(record: dict) -> Trajectory:
     step = _step(record.get("step"))
     prompt = record.get("prompt") if isinstance(record.get("prompt"), list) else None
     role = record.get("role")
+    finish = str(record.get("finish") or "unknown")
+    rewards = record.get("rewards") if isinstance(record.get("rewards"), dict) else {}
+    broken = [why for key, why in INFRASTRUCTURE.items() if rewards.get(key)]
+    failure = None
+    if broken:  # the environment failed, not the policy: an infrastructure error, not scored
+        failure = f"{'; '.join(broken)} (finish was {finish})"
+        finish = "error"
     return Trajectory(
         id=f"{trainer}:{record.get('trajectory_id') or step}",
         source=trainer,
@@ -279,8 +294,8 @@ def from_dump(record: dict) -> Trajectory:
         if record.get("group") is None
         else (step, _key(record.get("rank")) or 0, _key(record.get("group")), role or ""),
         reward=_number(record.get("reward")),
-        scored=bool(record.get("scored", True)) and record.get("finish") != "error",
-        finish=str(record.get("finish") or "unknown"),
+        scored=bool(record.get("scored", True)) and finish != "error",
+        finish=finish,
         output_tokens=_count(record.get("gen_ai.usage.output_tokens")),
         turns=turns,
         has_content=has_content,
@@ -295,6 +310,7 @@ def from_dump(record: dict) -> Trajectory:
             },
             # the users' messages only: environments vary the system prompt and the tools per draw (harness profiles)
             "prompt_key": task_key([m.get("content") for m in _dicts(prompt) if m.get("role") == "user"]),
+            **({"failure": failure} if failure else {}),
         },
     )
 

@@ -74,6 +74,16 @@ def header(t: Trajectory, row=None) -> list[str]:
     rewards = t.meta.get("rewards")
     if isinstance(rewards, dict) and rewards:
         facts.append(("reward components", ", ".join(f"{k}={_value(v)}" for k, v in rewards.items())))
+    info = t.meta.get("info") if isinstance(t.meta.get("info"), dict) else {}
+    for label, key in (("agent", "agent"), ("harness profile", "harness_profile"), ("cost (USD)", "cost_usd")):
+        if info.get(key) not in (None, ""):
+            facts.append((label, info[key]))
+    if t.meta.get("failure"):
+        facts.append(("failure", t.meta["failure"]))
+    elif info.get("error"):
+        facts.append(("error", info["error"]))
+    if t.meta.get("trial_dir"):
+        facts.append(("trial folder", f"`{t.meta['trial_dir']}`"))
     lines += ["| | |", "|---|---|", *(f"| {k} | {_value(v)} |" for k, v in facts if v not in (None, "")), ""]
     if row is not None and row.flags:
         lines.append("**Flags** (reasons to read, not verdicts):")
@@ -132,6 +142,9 @@ def render_trajectory(t: Trajectory, row=None, level: int = 2) -> str:
                 lines += ["Result:", "", fence(clip(call.result, LIMITS["result"])), ""]
         for observation in turn.observations:
             lines += ["**Observation**", "", fence(clip(observation, LIMITS["observation"])), ""]
+    output = t.meta.get("verifier_output")
+    if isinstance(output, str) and output.strip():
+        lines += [f"{h} Verifier output (its end)", "", fence(clip(output, LIMITS["observation"])), ""]
     return "\n".join(lines)
 
 

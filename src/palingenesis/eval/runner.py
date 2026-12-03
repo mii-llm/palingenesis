@@ -156,16 +156,42 @@ def build_engine(config, model: str, tokenizer, stop_ids):
 # -------------------------------------------------------------------- records
 
 
-def sample_record(trajectory) -> dict[str, Any]:
-    """One rollout as a plain record: its score (None when it could not be scored), how it ended, its texts."""
-    from palingenesis.rollouts import loop_flags
-
-    t = trajectory
+def _prompt_and_turns(t) -> tuple[list[dict], list[dict]]:
+    """A rollout's messages split into its prompt and what followed it."""
     prompt = t.info.get("prompt")
     if prompt is None:  # failed before the prompt was rendered
         first = next((i for i, m in enumerate(t.messages) if m.get("role") == "assistant"), len(t.messages))
         prompt = t.messages[:first]
-    turns = t.messages[len(prompt) :]
+    return prompt, t.messages[len(prompt) :]
+
+
+def sample_record(trajectory) -> dict[str, Any]:
+    """One rollout as a plain record: its score (None when it could not be scored), how it ended, its texts."""
+    t = trajectory
+    prompt, turns = _prompt_and_turns(t)
+    return _record(t, prompt, turns)
+
+
+def episode_sample_record(episode) -> dict[str, Any]:
+    """A scenario's episode (palingenesis.rl.episodes.EpisodeResult: a Harbor multi-step task, say) as one sample:
+    the first session's prompt, then every session's turns in order, each later session after the user message that
+    opened it (a step's instruction); the episode's outcome as the score."""
+    sessions = list(episode.sessions)
+    prompt: list[dict] = []
+    turns: list[dict] = []
+    for n, session in enumerate(sessions):
+        opening, followed = _prompt_and_turns(session)
+        if n == 0:
+            prompt = opening
+        else:
+            turns += [m for m in opening if m.get("role") == "user"][-1:]
+        turns += followed
+    return _record(episode, prompt, turns)
+
+
+def _record(t, prompt: list[dict], turns: list[dict]) -> dict[str, Any]:
+    from palingenesis.rollouts import loop_flags
+
     answers = [m for m in turns if m.get("role") == "assistant"]
     calls = [
         json.dumps(c.get("function"), sort_keys=True, default=str) for m in answers for c in m.get("tool_calls") or []

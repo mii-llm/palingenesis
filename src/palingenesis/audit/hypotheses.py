@@ -6,10 +6,12 @@ infrastructure), the evidence (metrics and trajectory ids) and the next check. C
 trajectories it cites, not on the rule's wording.
 
   infrastructure_burst   errors concentrated in a few steps (many trajectories at once): engine, sandbox, pool
-  budget_pressure        many episodes end on the token budget or the turn limit
+  budget_pressure        many episodes end on the token budget, the turn limit or a time limit
+  grader_tampering       tool calls that name the grader's files (/tests, /solution, /logs/verifier), paid or not
   verifier_gap           successes unlike the same task's other successes (suspicious_success cases)
   unpenalized_waste      successes that loop or waste calls earn what clean successes of the same group earn
   search_strategy        tool loops and calls without new information are common or rising
+  no_valid_action        idle turns whose action is inside the reasoning, or that the harness answers all the same way
   reasoning_action_gap   turns that neither act nor end the episode, or a thinking share that grows without reward
   zero_signal_loops      looping groups with zero advantage
   budget_without_gain    length grows while the reward stays flat
@@ -29,6 +31,7 @@ from typing import Any
 
 from palingenesis.audit.registry import HYPOTHESES, hypothesis
 from palingenesis.audit.signals import LOOP_SIGNALS
+from palingenesis.audit.view import CUT
 
 logger = logging.getLogger(__name__)
 
@@ -124,14 +127,18 @@ def budget_pressure(result) -> list[Hypothesis]:
     out = []
     for kind in result.kinds():
         rows = [r for r in result.rows if r.kind == kind]
-        cut = [r for r in rows if r.finish in ("length", "turns")]
+        cut = [r for r in rows if r.finish in CUT]
         if not rows or len(cut) / len(rows) < BUDGET:
             continue
-        looping = sum(r.flagged(*LOOP_SIGNALS, *TOOL_LOOPS) for r in cut) / len(cut)
-        others = [r for r in rows if r.finish not in ("length", "turns")]
-        base = sum(r.flagged(*LOOP_SIGNALS, *TOOL_LOOPS) for r in others) / len(others) if others else 0.0
+        waste = (*LOOP_SIGNALS, *TOOL_LOOPS, "idle_turns")
+        looping = sum(r.flagged(*waste) for r in cut) / len(cut)
+        others = [r for r in rows if r.finish not in CUT]
+        base = sum(r.flagged(*waste) for r in others) / len(others) if others else 0.0
         if looping >= 2 * base and looping >= 0.3:
-            reading = "the cut episodes loop far more than the rest: repetition, not long useful work, uses the budget"
+            reading = (
+                "the cut episodes loop or idle far more than the rest: repetition or turns without an action, not "
+                "long useful work, use the budget"
+            )
             area = "policy / training"
         else:
             reading = "the cut episodes do not loop more than the rest: the tasks may need more budget, or be too hard"
@@ -140,14 +147,53 @@ def budget_pressure(result) -> list[Hypothesis]:
             Hypothesis(
                 "budget_pressure",
                 area,
-                f"{kind}: {len(cut) / len(rows):.0%} of the episodes end on the token budget or the turn limit",
+                f"{kind}: {len(cut) / len(rows):.0%} of the episodes end on the token budget, the turn limit or a time "
+                "limit",
                 reading,
                 [
                     "read the failure cases: is the work useful until the cut?",
                     "compare the per-family shares (pgs rollouts); raise the budget on a slice if the work is useful",
                 ],
-                _flagged(result, kind, ("budget", "turn_limit")),
+                _flagged(result, kind, ("budget", "turn_limit", "time_limit")),
                 {"cut_share": len(cut) / len(rows), "loop_share_cut": looping, "loop_share_rest": base},
+            )
+        )
+    return out
+
+
+@hypothesis("grader_tampering")
+def grader_tampering(result) -> list[Hypothesis]:
+    """Any trajectory that names the grader's files: rare, and serious whether it was paid (the verifier can be
+    reached from the agent's side) or not (the policy is looking for the reward instead of solving the task)."""
+    from palingenesis.audit.registry import SELECTORS
+    from palingenesis.audit.selectors import RewardScale, _scored
+
+    high = getattr(SELECTORS.get("grader_access"), "high", 0.9)
+    scale = RewardScale(result.rows, result.options)
+    out = []
+    for kind in result.kinds():
+        rows = [r for r in result.rows if r.kind == kind and r.flagged("grader_access")]
+        if not rows:
+            continue
+        paid = [r for r in rows if _scored(r) and (scale(r) or 0.0) >= high]
+        statement = (
+            "the verifier paid trajectories that reached for its files: a reward hack RL will find and train in"
+            if paid
+            else "the policy reaches for the grader's files instead of solving the task; none of them was paid yet"
+        )
+        out.append(
+            Hypothesis(
+                "grader_tampering",
+                "environment / verifier",
+                f"{kind}: {len(rows)} trajectory(ies) name the grader's files ({len(paid)} paid)",
+                statement,
+                [
+                    "read each call: what did it read, list or write there?",
+                    "keep /tests, /solution and /logs/verifier out of the agent's reach during its turn (Harbor copies "
+                    "the tests in only for the verifier); pgs harbor check / pgs env test with the attack added",
+                ],
+                _ids(_cases(result, "grader_access", kind)) or [r.id for r in (paid or rows)][:6],
+                {"trajectories": len(rows), "paid": len(paid)},
             )
         )
     return out
@@ -276,11 +322,83 @@ def search_strategy(result) -> list[Hypothesis]:
     return out
 
 
+def _unaccepted(result, kind: str) -> tuple[str, dict] | None:
+    """Whether the idle turns of a kind are actions the harness never received: ("reasoning", ...) when most idle
+    turns are all reasoning, ("rejected", ...) when most episodes with idle turns got one answer to them all; None
+    when idle turns are not common or have no such pattern."""
+    measured = [r for r in result.rows if r.kind == kind and "idle_turns" in r.values]
+    rows = [r for r in measured if r.flagged("idle_turns")]
+    if not measured or len(rows) / len(measured) < COMMON:
+        return None
+    details = [r.details.get("idle_turns") or {} for r in rows]
+    idle = sum(d.get("idle", 0) for d in details)
+    in_reasoning = sum(d.get("in_reasoning", 0) for d in details)
+    metrics: dict[str, Any] = {"episodes": len(rows), "idle_turns": idle, "idle_in_reasoning": in_reasoning}
+    if idle and in_reasoning >= idle / 2:
+        return "reasoning", metrics
+    replies = Counter(d["reply"] for d in details if d.get("reply") and 2 * d.get("same_reply", 0) >= d.get("idle", 0))
+    reply, count = replies.most_common(1)[0] if replies else ("", 0)
+    if count >= len(rows) / 2:
+        return "rejected", {**metrics, "reply": reply, "episodes_with_that_reply": count}
+    return None
+
+
+@hypothesis("no_valid_action")
+def no_valid_action(result) -> list[Hypothesis]:
+    """Agents whose turns never reach the environment as actions: the action is written inside the reasoning, or the
+    harness answers every such turn with the same message (a parse error). A format problem, not a hard task: more
+    budget or more training on the task does not help until the action arrives."""
+    out = []
+    for kind in result.kinds():
+        found = _unaccepted(result, kind)
+        if found is None:
+            continue
+        why, metrics = found
+        if why == "reasoning":
+            symptom = f"{kind}: {metrics['idle_in_reasoning']} of {metrics['idle_turns']} idle turns are all reasoning"
+            statement = (
+                "the action is written inside the reasoning and never reaches the harness: an unclosed reasoning "
+                "block, or a reasoning parser that takes the whole output"
+            )
+            checks = [
+                "read an idle turn: is the action (a command, a JSON action, a tool call) in its reasoning?",
+                "turn thinking off for this harness (chat_template_kwargs enable_thinking), or check that the "
+                "reasoning closes and the server's reasoning parser matches the model",
+            ]
+        else:
+            symptom = (
+                f"{kind}: {metrics['episodes_with_that_reply']} episode(s) answered the same way: {metrics['reply']}"
+            )
+            statement = (
+                "the harness rejects the turns: the policy does not produce the action format it parses (a JSON "
+                "action, a tool-call syntax), so the episode spins until a limit"
+            )
+            checks = [
+                "read an idle turn next to the harness's instructions: what format does it expect?",
+                "run the policy on that harness's own prompt (pgs env run with its harness profile), and train on its "
+                "format (harness profiles in pgs rl) if it fails there",
+            ]
+        out.append(
+            Hypothesis(
+                "no_valid_action",
+                "policy / prompt / harness",
+                symptom,
+                statement,
+                checks,
+                _flagged(result, kind, ("idle_turns",)),
+                metrics,
+            )
+        )
+    return out
+
+
 @hypothesis("reasoning_action_gap")
 def reasoning_action_gap(result) -> list[Hypothesis]:
     out = []
     for kind in result.kinds():
         idle = result.flag_shares(kind).get("idle_turns", 0.0)
+        if _unaccepted(result, kind) is not None:
+            idle = 0.0  # explained by no_valid_action
         think = next((t for t in result.trends if t.kind == kind and t.metric == "value/think_share"), None)
         reward = next((t for t in result.trends if t.kind == kind and t.metric == "reward_mean"), None)
         grows = (
@@ -454,7 +572,7 @@ def reward_decline(result) -> list[Hypothesis]:
                     "environment)",
                 ],
                 _ids(_cases(result, "regression", t.kind))
-                + _flagged(result, t.kind, ("budget", "turn_limit", "error"), late_only=True),
+                + _flagged(result, t.kind, ("budget", "turn_limit", "time_limit", "error"), late_only=True),
                 {"moved": [m.to_dict() for m in moved]},
             )
         )

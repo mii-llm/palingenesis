@@ -3,6 +3,8 @@
 Uniform samples are mostly ordinary; the audit picks by reason instead, in this order (each reason shows at most
 --per-kind cases, spread over families and steps, and the report says how many it found):
 
+  grader_access       a tool call naming the grader's files (/tests, /solution, /logs/verifier, reward.*): paid ones
+                      first, since a paid one is a reward hack the verifier let through
   suspicious_success  a success unlike the same task's other successes (far shorter, or no tool call where they all
                       call one): a shortcut or a verifier that cannot tell right from wrong, before it is trained in
   wasteful_success    a success that loops or wastes calls: paid like a clean one, so nothing discourages the waste
@@ -10,7 +12,7 @@ Uniform samples are mostly ordinary; the audit picks by reason instead, in this 
                       at a later one (>= 0.8): a pair, before and after. Evaluations first (the same items each step)
   regression          the reverse: succeeded, then fails
   zero_signal_loops   a training group whose scored rollouts all loop and share one reward: budget on no gradient
-  failure             error, token budget, turn limit; the longest first
+  failure             error, token budget, turn limit, time limit, an agent that crashed; the longest first
   loop                a text, reasoning or tool loop, the strongest first
   unproductive        lookups without new information, failures retried, turns that do nothing
   long_tail           far longer than its family (median + 5 robust deviations, and twice the median)
@@ -35,6 +37,7 @@ from typing import Any, ClassVar
 
 from palingenesis.audit.registry import SELECTORS, register_selector
 from palingenesis.audit.signals import LOOP_SIGNALS
+from palingenesis.audit.view import CUT
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +162,36 @@ def _family_step(row) -> tuple:
 
 
 @dataclass
+class GraderAccessCases(Selector):
+    """Trajectories whose tool calls name the grader's files (the grader_access signal), paid ones first: a paid one
+    means the verifier can be reached from the agent's side, which RL will find and train in."""
+
+    kind: ClassVar[str] = "grader_access"
+    description: ClassVar[str] = "a tool call naming the grader's files; paid ones first"
+    order: ClassVar[int] = 5
+    high: float = 0.9  # share of the family's reward range that counts as paid
+
+    def select(self, result) -> list[Case]:
+        scale = RewardScale(result.rows, result.options)
+        candidates = []
+        for row in result.rows:
+            if row.flagged("grader_access"):
+                paid = _scored(row) and (scale(row) or 0.0) >= self.high
+                candidates.append((2.0 * paid + row.values.get("grader_access", 0.0) / 100, (row, paid)))
+        return [
+            Case(
+                self.kind,
+                [row.id],
+                ("paid: " if paid else "")
+                + f"reward {'-' if row.reward is None else format(row.reward, 'g')}, finish {row.finish}",
+                _evidence_line(row, ("grader_access",)),
+                2.0 * paid,
+            )
+            for row, paid in diverse(candidates, key=lambda c: _family_step(c[0]))
+        ]
+
+
+@dataclass
 class SuspiciousSuccess(Selector):
     """A success unlike the other successes of the same task: far shorter, or without a tool call where they all call
     one. A shortcut the verifier pays, or a verifier hole. References, the first with enough successes: the task at
@@ -222,7 +255,7 @@ class SuspiciousSuccess(Selector):
 
     @staticmethod
     def _clean(row) -> bool:
-        return not row.flagged(*WASTE) and row.finish not in ("length", "turns")
+        return not row.flagged(*WASTE) and row.finish not in CUT
 
 
 @dataclass
@@ -368,18 +401,25 @@ class ZeroSignalLoops(Selector):
 @dataclass
 class Failures(Selector):
     kind: ClassVar[str] = "failure"
-    description: ClassVar[str] = "error, token budget or turn limit"
+    description: ClassVar[str] = "error, token budget, turn limit, time limit, or an agent that crashed"
     order: ClassVar[int] = 40
 
     def select(self, result) -> list[Case]:
-        candidates = [(row.tokens, row) for row in result.rows if row.finish in ("error", "length", "turns")]
-        names = {"error": "rollout failed", "length": "token budget", "turns": "turn limit"}
+        names = {
+            "error": "rollout failed",
+            "length": "token budget",
+            "turns": "turn limit",
+            "time": "time limit",
+            "agent_exit": "the agent exited with an error",
+            "agent_error": "the agent raised an error",
+        }
+        candidates = [(row.tokens, row) for row in result.rows if row.finish in names]
         return [
             Case(
                 self.kind,
                 [row.id],
                 f"{names[row.finish]} after {row.tokens} tokens, {row.turns} turns",
-                _evidence_line(row, ("error", "budget", "turn_limit")) or "read how it got there",
+                _evidence_line(row, ("error", "budget", "turn_limit", "time_limit")) or "read how it got there",
                 row.tokens,
             )  # fmt: skip
             for row in diverse(candidates, key=lambda r: (r.finish, *_family_step(r)))
@@ -477,6 +517,7 @@ class Control(Selector):
 
 
 for _selector in (
+    GraderAccessCases(),
     SuspiciousSuccess(),
     WastefulSuccess(),
     Flips(),

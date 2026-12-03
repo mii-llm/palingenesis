@@ -49,7 +49,10 @@ def print_report(report: dict[str, Any], packet: str | None = None) -> None:
     print("TRAJECTORY AUDIT")
     print("=" * 70)
     if report["status"] == "NO_DATA":
-        print("  no trajectories found\n")
+        print("  no trajectories found")
+        for note in report.get("notes") or []:
+            print(f"  note: {note}")
+        print()
         return
     for kind, o in report["overview"].items():
         span = f"steps {o['steps'][0]}..{o['steps'][1]} ({o['dumped_steps']} with data)" if o["steps"] else "no steps"

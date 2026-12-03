@@ -30,6 +30,7 @@ import json
 import sys
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 
@@ -292,9 +293,39 @@ def summarize(spec, rows: list[dict], groups: list[list], seconds: float, k: int
     return summary, records
 
 
-def evaluate(spec, engine, tokenizer, rows: list[dict], k: int = 4, env_args: dict | None = None, **episode_args):
+def write_samples(directory, name: str, mode: str, rows: list[dict], groups: list[list]) -> Path:
+    """Every episode as a `pgs eval` sample (<directory>/<name>.<mode>.samples.jsonl: id, sample index, score,
+    finish, tokens, prompt, messages), which `pgs audit` reads as a checkpoint on these rows. The id is the row's "id",
+    else its stable key (a Harbor task's name)."""
+    from palingenesis.eval.runner import episode_sample_record, sample_record
+    from palingenesis.rollouts import row_task
+
+    path = Path(directory) / f"{name.replace('/', '__')}.{mode}.samples.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for row, group in zip(rows, groups):
+            ident = row.get("id")
+            item = ident if isinstance(ident, str | int) and not isinstance(ident, bool) else row_task(row)
+            for index, t in enumerate(group):
+                record = episode_sample_record(t) if hasattr(t, "sessions") else sample_record(t)
+                f.write(json.dumps({"id": item, "sample": index, **record}, ensure_ascii=False, default=str) + "\n")
+    return path
+
+
+def evaluate(
+    spec,
+    engine,
+    tokenizer,
+    rows: list[dict],
+    k: int = 4,
+    env_args: dict | None = None,
+    samples: str | Path | None = None,
+    mode: str = "default",
+    **episode_args,
+):
     """k episodes per row with a rollout engine: (summary, per-row records). episode_args go to run_episodes
-    (temperature, chat_template_kwargs, model, max_turns, max_new_tokens, max_model_len, max_concurrent, ...)."""
+    (temperature, chat_template_kwargs, model, max_turns, max_new_tokens, max_model_len, max_concurrent, ...).
+    samples: a directory for every episode as a `pgs eval` sample (write_samples; `mode` names the file)."""
     from palingenesis.rl.episodes import run_episodes
 
     episode_args.setdefault("max_turns", spec.max_turns)
@@ -306,7 +337,10 @@ def evaluate(spec, engine, tokenizer, rows: list[dict], k: int = 4, env_args: di
         groups = run_episodes(engine, tokenizer, rows, None, None, k=k, scenario=scenario, **episode_args)
     else:
         groups = run_episodes(engine, tokenizer, rows, spec.env_class(), args, k=k, **episode_args)
-    return summarize(spec, rows, groups, time.perf_counter() - start, k)
+    seconds = time.perf_counter() - start
+    if samples:
+        write_samples(samples, spec.name, mode, rows, groups)
+    return summarize(spec, rows, groups, seconds, k)
 
 
 def _sandbox(spec, choice: str):
@@ -383,6 +417,8 @@ def cmd_run(args) -> int:
             rows,
             args.k,
             env_args,
+            samples=args.samples or None,
+            mode={"on": "think", "off": "plain"}.get(args.thinking, "default"),
             temperature=temperature,
             chat_template_kwargs=kwargs,
             model=args.model,
@@ -407,6 +443,8 @@ def cmd_run(args) -> int:
             for record in records:
                 f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
         summary["output"] = args.output
+    if args.samples:
+        summary["samples"] = args.samples
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, default=str))
     else:
@@ -513,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--env_args", default="", help="JSON arguments for the environment class, over the entry's")
     p.add_argument("--output", "-o", default="", help="per-row results (JSONL), readable by pgs compare")
+    p.add_argument(
+        "--samples", default="", help="a directory for every episode as a `pgs eval` sample, readable by pgs audit"
+    )
     p.add_argument("--json", action="store_true", help="print the summary as one JSON line")
     p.set_defaults(run=cmd_run)
 

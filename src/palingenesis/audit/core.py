@@ -47,6 +47,7 @@ class Row:
     values: dict[str, float] = field(default_factory=dict)  # signal -> value
     flags: tuple[str, ...] = ()  # the signals that flagged it
     evidence: dict[str, list[dict]] = field(default_factory=dict)  # flagged signal -> its evidence
+    details: dict[str, dict] = field(default_factory=dict)  # flagged signal -> its measure's detail (for the rules)
     prompt_key: str | None = None  # a fingerprint of its prompt (dumps with texts): checks that a task id is one task
 
     def flagged(self, *names: str) -> bool:
@@ -120,6 +121,7 @@ def row_of(t: Trajectory, source: Source) -> Row:
         values={name: m.value for name, m in measures.items()},
         flags=flags,
         evidence={name: [e.to_dict() for e in measures[name].evidence] for name in flags},
+        details={name: dict(measures[name].detail) for name in flags if measures[name].detail},
         prompt_key=t.meta.get("prompt_key") if isinstance(t.meta, dict) else None,
     )
 
@@ -144,9 +146,28 @@ def _in_range(t: Trajectory, options: Options, source: Source) -> bool:
     return (options.since is None or t.step >= options.since) and (options.until is None or t.step <= options.until)
 
 
+def _missing_texts(rows: list[Row]) -> list[str]:
+    """A note per source kind whose trajectories carry no text at all, with the likely reason."""
+    kinds = list(dict.fromkeys(r.kind for r in rows))
+    blind = [k for k in kinds if not any(r.has_content for r in rows if r.kind == k)]
+    notes = []
+    for kind in blind:
+        if kind.split("@")[0] == "harbor":
+            why = (
+                "the agent wrote no ATIF trajectory (agent/trajectory.json; Harbor's oracle and nop agents write none)"
+            )
+        elif kind.split("@")[0] in ("eval", "eval_tasks"):
+            why = "the samples carry no texts"
+        else:
+            why = "the dumps were written with logging.dump_content false"
+        notes.append(f"{kind}: no texts ({why}): loops, tool arguments and results were not judged")
+    return notes
+
+
 def _task_collisions(rows: list[Row]) -> list[str]:
     """Task ids (a row's "id" column) whose users' messages differ between draws: flips and comparisons within such a
-    task may mix different prompts. Keys made from the row's own content (row:, prompt:) cannot collide."""
+    task may mix different prompts. Keys made from the row's own content (row:, prompt:) cannot collide, and a Harbor
+    task (task:) is one task whatever wording a harness profile gives its instruction."""
     prompts: dict[tuple, set] = {}
     for row in rows:
         if row.task is not None and row.prompt_key is not None and row.task.startswith("id:"):
@@ -182,15 +203,13 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
             count += 1
         logger.info("audit: %d trajectories from %s", count, source.label)
     result = AuditResult(sources=sources, rows=rows, options=options)
-    if rows and not any(r.has_content for r in rows):
-        result.notes.append(
-            "no texts in the dumps (logging.dump_content false): loops, tool arguments and results were not judged"
-        )
+    result.notes.extend(_missing_texts(rows))
     for source in sources:
         if source.skipped:
             result.notes.append(
                 f"{source.label}: {source.skipped} malformed record(s) left out (first: {source.first_error[:200]})"
             )
+        result.notes.extend(source.notes())
     result.notes.extend(_task_collisions(rows))
     result.series, result.trends = follow(rows)
     result.cases = select(result)

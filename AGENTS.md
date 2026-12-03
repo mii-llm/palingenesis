@@ -115,7 +115,8 @@ Training issue?
 │   │   tool_error_rate > 0.3 (schemas / arguments / timeouts), loop_share > 0.1, zero_variance_share > 0.5
 │   ├── What the policy does beyond its reward: pgs audit <output_dir> --out <output_dir>/audit (signals over steps,
 │   │   suspicious / wasteful successes, flips between steps, loops; hypotheses with evidence; AGENT_AUDIT.md);
-│   │   live: behavior/* metrics in the step log (loops, repeated calls, calls without new information)
+│   │   live: behavior/* metrics in the step log (loops, repeated calls, calls without new information, grader access);
+│   │   Harbor: pgs audit jobs/<base> jobs/<tuned> reads `harbor run` jobs (trials, ATIF, test output) as checkpoints
 │   ├── zero_variance_share high before the run: pgs screen --config <rl.yaml> --k 8 --output screened.jsonl
 │   │   (keeps 0 < pass rate < 1 rows in screened.kept.jsonl)
 │   ├── pass@1 up, pass@G down (sharpening): loss.pass_k (2 <= k < group_size), then a pass_k 1 stage
@@ -134,7 +135,8 @@ Training issue?
 │   │   policies (empty, refusal, prompt repeated, tool spam, the entry's own attacks) must not; exit 1, holes listed
 │   │   with the policy and the first row it passes. Your own: pgs env test path/to/env.py:SPEC
 │   ├── Measure a checkpoint: pgs env run <name> --model <ckpt> --k 4 --output r.jsonl (pass@1, pass@4, finish
-│   │   reasons, episodes/s; then pgs compare base.jsonl r.jsonl)
+│   │   reasons, episodes/s; then pgs compare base.jsonl r.jsonl); --samples eval/<ckpt> keeps every episode for
+│   │   pgs audit eval/<base> eval/<ckpt> (what changed, grader access, loops)
 │   ├── Train: pgs env rows <name> --n 2000 -o rows.jsonl prints env.type / data.dataset; eval-only entries
 │   │   (instruction-following: form checks, no content check) are refused: pair them with a content reward
 │   ├── A policy found a shortcut the audit missed: add it to the entry's degenerate policies, fix the verifier

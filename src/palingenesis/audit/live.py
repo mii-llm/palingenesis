@@ -7,6 +7,8 @@ runs on every step and every trajectory, not only on the dumped ones:
   behavior/reasoning_loop   share whose reasoning loops (of those with reasoning)
   behavior/repeated_calls   share with one call made 3+ times with the same result (of those with tool calls)
   behavior/no_new_info      share with tool calls that mostly bring nothing new (of those with tool results)
+  behavior/grader_access    share with a call naming the grader's files (/tests, /solution, /logs/verifier; of those
+                            with tool calls): a reward hack being tried, seen at the step it starts
   behavior/think_share      the reasoning's mean share of the text (characters)
   behavior/unmeasured       trajectories that could not be measured (only when some could not; a count)
 
@@ -19,13 +21,28 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from palingenesis.audit.signals import NoNewInformation, ReasoningLoop, RepeatedCalls, Signal, TextLoop, ThinkShare
+from palingenesis.audit.signals import (
+    GraderAccess,
+    NoNewInformation,
+    ReasoningLoop,
+    RepeatedCalls,
+    Signal,
+    TextLoop,
+    ThinkShare,
+)
 from palingenesis.audit.view import Trajectory, from_messages
 
 logger = logging.getLogger(__name__)
 
 PREFIX = "behavior/"
-LIVE: tuple[Signal, ...] = (TextLoop(), ReasoningLoop(), RepeatedCalls(), NoNewInformation(), ThinkShare())
+LIVE: tuple[Signal, ...] = (
+    TextLoop(),
+    ReasoningLoop(),
+    RepeatedCalls(),
+    NoNewInformation(),
+    GraderAccess(),
+    ThinkShare(),
+)
 _SHARES = {"think_share"}  # logged as the mean value, not a flagged share
 _warned = False
 

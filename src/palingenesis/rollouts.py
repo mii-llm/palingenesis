@@ -299,11 +299,16 @@ def _turn_logprobs(trajectory) -> list[float | None]:
 
 
 def row_task(row: dict) -> str:
-    """A dataset row's stable key: its "id" column when it has a plain one, else a hash of its JSON-like fields (an
-    image or another object counts by its type only, so the key does not depend on memory addresses)."""
+    """A dataset row's stable key: its "id" column when it has a plain one; a Harbor task's directory with its parent
+    (task:<task set>/<task>: readable, and two task sets that share a task name stay apart); else a hash of its
+    JSON-like fields (an image or another object counts by its type only, so the key does not depend on memory
+    addresses)."""
     ident = row.get("id")
     if isinstance(ident, str | int) and not isinstance(ident, bool):
         return f"id:{ident}"
+    task_dir = row.get("task_dir")
+    if isinstance(task_dir, str) and task_dir.strip("/"):
+        return "task:" + "/".join(task_dir.rstrip("/").split("/")[-2:])
 
     def blob(sort_keys: bool) -> str:
         return json.dumps(row, sort_keys=sort_keys, ensure_ascii=False, default=lambda o: type(o).__name__)
