@@ -414,7 +414,8 @@ class LongTail(Selector):
             Case(
                 self.kind,
                 [row.id],
-                f"{row.tokens} tokens against a family median of {median:.0f}",
+                f"{row.tokens} tokens against a median of {median:.0f} "
+                + ("for its family" if row.family is not None else "for the run (no family recorded)"),
                 f"{z:.1f} robust deviations; useful exploration or repetition?",
                 z,
             )  # fmt: skip
