@@ -291,6 +291,21 @@ def test_rl_record_of_a_real_multi_turn_rollout():
     bare = rl_record((False, t), content=False)
     assert "prompt" not in bare and "content" not in bare["turns"][0] and not bare["kept"]
     assert all(isinstance(v, bool | int | float) for v in bare["info"].values())
+    # a stable task key (the same row at another step gets the same one) and, with data.metrics_key, the family
+    assert record["task"] == rl_record((True, t))["task"] and record["task"].startswith("row:")
+    assert "family" not in record and rl_record((True, t), family_keys=("topic", "prompt"))["family"].startswith("What")
+    t.row["id"] = 17
+    assert rl_record((True, t))["task"] == "id:17"
+    # the audit reads the record as the trainer's own trajectory, and the per-step metrics run on it
+    from palingenesis.audit import from_dump
+    from palingenesis.audit.live import step_metrics, view
+
+    audited, live = from_dump(record), view(t)
+    assert [c.key for _, _, c in audited.calls] == [c.key for _, _, c in live.calls] and len(audited.calls) == 2
+    assert [c.error for _, _, c in audited.calls] == [True, False] and "the index is down" in audited.calls[0][2].result
+    assert live.calls[0][2].result == audited.calls[0][2].result
+    metrics = step_metrics([t])
+    assert metrics["behavior/repeated_calls"] == 0.0 and metrics["behavior/no_new_info"] == 0.0
 
 
 def test_completion_record_flags_loops():

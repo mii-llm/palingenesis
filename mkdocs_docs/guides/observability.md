@@ -3,7 +3,7 @@
 What a run does, beyond its loss curve: the trajectories RL and on-policy distillation sample, the metrics every trainer logs, and where to send both. None of it adds a dependency, and all of it costs nothing when it is off.
 
 !!! abstract "In short"
-    - **Trajectory dumps** (`logging.dump_trajectories`, RL and `pgs distill`): sampled rollouts written by a background thread to compressed JSONL. `pgs rollouts` reads them: how episodes end, rewards and their components, tool errors and latency, loops, the slowest turns and the worst trajectories, with alarms.
+    - **Trajectory dumps** (`logging.dump_trajectories`, RL and `pgs distill`): sampled rollouts written by a background thread to compressed JSONL. `pgs rollouts` reads them: how episodes end, rewards and their components, tool errors and latency, loops, the slowest turns and the worst trajectories, with alarms. [`pgs audit`](trajectory-audit.md) goes further: behaviour signals over the steps, the trajectories worth reading (suspicious successes, flips between steps, loops) and hypotheses, as a Markdown packet for you or an agent.
     - **Trackers**: `pgs train`, `pgs rl` and `pgs distill` share one tracker: wandb, trackio, and your own backends through `logging.trackers` (an [MLflow backend](#mlflow) in about 40 lines).
     - **`pgs monitor` / `pgs loss`** read the logs of every trainer (`step=N loss=...` from `pgs train`, `step N | k=v ...` from `pgs rl` and `pgs distill`).
     - **vLLM request tracing** over OTLP, for rollout engines and teacher servers: [below](#vllm-request-tracing-otlp).
@@ -39,7 +39,7 @@ zcat outputs/rl/rollouts/steps_*.jsonl.gz | jq -c 'select(.kind == "trajectory" 
 | `prompt` | the input messages (with `dump_content`) |
 | `turns[]` | per assistant turn: `content`, `reasoning_content`, `gen_ai.usage.*`, `gen_ai.response.finish_reasons`, `duration_s`, `logprob_mean`, `tools_s`, `observations` (results that answer no call: a malformed call's error, a text-protocol reply) |
 | `turns[].tool_calls[]` | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`, `error`, `duration_s` |
-| RL | `group`, `kept`, `scored`, `trained`, `reward`, `rewards` (components), `advantage`, `turn_count`, `tool_calls`, `tool_errors`, `context_tokens`, `version`, `start_s`, `duration_s`, `info` (the environment's and rewards' extras) |
+| RL | `task` (the row: its `id` column, else a hash of the row; the same at every step it is drawn), `family` (with `data.metrics_key`), `group`, `kept`, `scored`, `trained`, `reward`, `rewards` (components), `advantage`, `turn_count`, `tool_calls`, `tool_errors`, `context_tokens`, `version`, `start_s`, `duration_s`, `info` (the environment's and rewards' extras) |
 | `pgs distill` | `group`, `source`, `teacher`, `version`, `teacher_logprob_mean` and `k1_mean` (sampled reverse KL per token; same tokenizer only), `meta` (agent traces: `turn`, `onset`, `error`, `weight`) |
 
 In Python: `palingenesis.rollouts.read_records(directory, steps=None)` yields the records.

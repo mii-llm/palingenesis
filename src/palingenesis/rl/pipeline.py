@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from palingenesis.accelerator import on_current_device
+from palingenesis.audit.live import step_metrics
 from palingenesis.evalstats import pass_at_k
 from palingenesis.multimodal import MultimodalError, has_image_parts, load_image, split_images, vision_of
 from palingenesis.opd.orchestrator import PublishedWeights
@@ -274,6 +275,16 @@ class RLPipeline:
             self.drop_rate = 0.5 * self.drop_rate + 0.5 * counts["zero_variance"] / counts["groups"]
         stats = self._group_stats([t for g in kept for t in g])
         stats.update(self._outcome_stats(finished))
+        if self.config.logging.behavior_metrics:
+            # off the event loop (partial rollouts keep going meanwhile), on a thread of its own: the loop's default
+            # executor also runs sync tools, rewards and judge calls, which could make it wait for a free worker
+            if getattr(self, "_metrics_executor", None) is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self._metrics_executor = ThreadPoolExecutor(1, thread_name_prefix="pgs-behavior-metrics")
+            batch = [t for g in finished for t in g]
+            loop = asyncio.get_running_loop()
+            stats.update(await loop.run_in_executor(self._metrics_executor, step_metrics, batch))
         stats.update(
             {
                 "groups/launched": launched,
@@ -924,6 +935,8 @@ class RLPipeline:
             self.engine.sleep()
         trajectories = [t for g in groups for t in g]
         stats = self._group_stats(trajectories)
+        if self.config.logging.behavior_metrics:
+            stats.update(step_metrics(trajectories))
         d = self.config.data
         if d.metrics_key:
             by: dict[str, list[Trajectory]] = defaultdict(list)
@@ -962,6 +975,9 @@ class RLPipeline:
                 logger.warning("sandbox close failed", exc_info=True)
         if self.owns_client:
             self.client.close()
+        if getattr(self, "_metrics_executor", None) is not None:
+            self._metrics_executor.shutdown(wait=False)
+            self._metrics_executor = None
         # Release the threads (a notebook runs many trainings in one process): the loop's default executor
         # (to_thread / run_in_executor calls), then the loop and its thread.
         if self.loop.is_running():

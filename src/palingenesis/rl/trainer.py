@@ -119,6 +119,7 @@ REPLICA_CHECK_EVERY = 50  # steps between checks that the replicas of a replicat
 
 # Statistics summed over data-parallel ranks (the rest are averaged)
 _SUMMED = {
+    "behavior/unmeasured",  # trajectories the behaviour metrics could not measure (palingenesis.audit.live)
     "rollout_tokens",
     "rollout_tok_s",
     "trained_tokens",
@@ -682,7 +683,9 @@ class RLTrainer:
             self.dumps = RolloutSink(
                 Path(t.output_dir) / "rollouts",
                 "rl",
-                functools.partial(rl_record, content=config.logging.dump_content),
+                functools.partial(
+                    rl_record, content=config.logging.dump_content, family_keys=tuple(config.data.metrics_key)
+                ),
                 self.parallel.rank,
                 self.parallel.world,
             )
