@@ -14,6 +14,7 @@ transformers = pytest.importorskip("transformers")
 from palingenesis.eval import handoff, push  # noqa: E402
 from palingenesis.eval.async_eval import AsyncEval, RunInfo  # noqa: E402
 from palingenesis.eval.config import EvalTasksConfig  # noqa: E402
+from tests.test_async_eval import _no_gpu_listing  # noqa: E402
 from tests.test_eval_training import _task  # noqa: E402
 from tests.test_rl import tiny_policy  # noqa: E402
 
@@ -263,8 +264,9 @@ def test_host_memory_check_at_start(tmp_path, monkeypatch):
     AsyncEval(_spec(tmp_path, transport="checkpoint"), info).start()  # no staging: accepted
 
 
-def test_rl_trainer_with_a_push_evaluator(tmp_path):
+def test_rl_trainer_with_a_push_evaluator(tmp_path, monkeypatch):
     """pgs rl, eval_tasks async with transport push on an evaluator the trainer starts itself."""
+    _no_gpu_listing(tmp_path, monkeypatch)
     from palingenesis.rl.config import RLConfig
     from palingenesis.rl.trainer import RLTrainer
 

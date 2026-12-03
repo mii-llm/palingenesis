@@ -2,6 +2,7 @@
 models, the hf engine)."""
 
 import json
+import os
 import threading
 import time
 
@@ -16,6 +17,17 @@ from palingenesis.eval.config import EvalTasksConfig  # noqa: E402
 from palingenesis.eval.service import Watcher, checkpoint_format, checkpoints, consolidate_dcp  # noqa: E402
 from tests.test_eval_training import _task  # noqa: E402
 from tests.test_rl import tiny_policy  # noqa: E402
+
+
+def _no_gpu_listing(tmp_path, monkeypatch):
+    """The evaluator placement checks read nvidia-smi: on a GPU host whose GPUs are hidden (CUDA_VISIBLE_DEVICES="")
+    they rightly refuse eval_tasks.devices [0]. These tests run on CPU, so nvidia-smi lists nothing here, as on a
+    machine without GPUs (an executable that fails, first on PATH; the evaluator processes inherit it)."""
+    shim = tmp_path / "no-gpu-bin"
+    shim.mkdir()
+    (shim / "nvidia-smi").write_text("#!/bin/sh\nexit 1\n")
+    (shim / "nvidia-smi").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ.get('PATH', '')}")
 
 
 def _section(tmp_path, **options):
@@ -208,6 +220,7 @@ def test_evaluator_out_of_memory(tmp_path, monkeypatch, mode):
 def test_rl_trainer_with_a_checkpoint_evaluator(tmp_path, monkeypatch):
     """pgs rl, eval_tasks async on its own process (started by the trainer): the trainer never runs the tasks
     itself, and the results come back at the steps they belong to."""
+    _no_gpu_listing(tmp_path, monkeypatch)
     from palingenesis.rl.config import RLConfig
     from palingenesis.rl.trainer import RLTrainer
 
@@ -258,7 +271,8 @@ def test_rl_trainer_with_a_checkpoint_evaluator(tmp_path, monkeypatch):
     assert "Traceback" not in log, log
 
 
-def test_opd_trainer_with_a_checkpoint_evaluator(tmp_path):
+def test_opd_trainer_with_a_checkpoint_evaluator(tmp_path, monkeypatch):
+    _no_gpu_listing(tmp_path, monkeypatch)
     from palingenesis.opd.trainer import OPDTrainer
     from tests.test_opd_trainer import make_config, tiny_model
 
