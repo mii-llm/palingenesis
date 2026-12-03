@@ -11,6 +11,7 @@ import). A part registered under a name that exists replaces it, so a plugin can
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.util
 import logging
@@ -64,8 +65,6 @@ def register_source(name: str, factory: Any) -> Any:
 def set_setting(part: Any, key: str, value: str) -> None:
     """Set a signal's or selector's setting from its text: only its dataclass fields (not its class constants),
     converted to the field's type ("true" / "1" / "yes" for booleans). Raises ValueError with what is wrong."""
-    import dataclasses
-
     fields = {f.name: f for f in dataclasses.fields(part)} if dataclasses.is_dataclass(part) else {}
     if key not in fields:
         raise ValueError(f"{getattr(part, 'name', None) or getattr(part, 'kind', part)!s} has no setting {key!r} "

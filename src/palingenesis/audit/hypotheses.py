@@ -22,12 +22,15 @@ Your own rule: `@hypothesis("name")` on a function `rule(result) -> list[Hypothe
 
 from __future__ import annotations
 
+import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
 from palingenesis.audit.registry import HYPOTHESES, hypothesis
 from palingenesis.audit.signals import LOOP_SIGNALS
+
+logger = logging.getLogger(__name__)
 
 TOOL_LOOPS = ("repeated_calls", "near_duplicate_calls", "no_new_info", "ignored_failures")
 COMMON = 0.1  # a flagged share at or above this is common
@@ -48,8 +51,15 @@ class Hypothesis:
         return dict(self.__dict__)
 
 
-def _cases(result, kind: str) -> list:
-    return [case for case in result.cases if case.kind == kind]
+def _cases(result, reason: str, kind: str | None = None) -> list:
+    """The cases shown for `reason`; with `kind`, only those whose first trajectory is of that source kind (an audit
+    of several runs keeps each run's evidence apart)."""
+    rows = result.by_id() if kind is not None else {}
+    return [
+        case
+        for case in result.cases
+        if case.kind == reason and (kind is None or getattr(rows.get(case.ids[0]), "kind", None) == kind)
+    ]
 
 
 def _ids(cases, limit: int = 6) -> list[str]:
@@ -136,7 +146,7 @@ def budget_pressure(result) -> list[Hypothesis]:
                     "read the failure cases: is the work useful until the cut?",
                     "compare the per-family shares (pgs rollouts); raise the budget on a slice if the work is useful",
                 ],
-                _ids(_cases(result, "failure")),
+                _flagged(result, kind, ("budget", "turn_limit")),
                 {"cut_share": len(cut) / len(rows), "loop_share_cut": looping, "loop_share_rest": base},
             )
         )
@@ -191,26 +201,27 @@ def unpenalized_waste(result) -> list[Hypothesis]:
         pairs = [(w, c) for w, c in groups.values() if w and c]
         if len(pairs) < 3:  # no groups to compare within: nothing says the reward ignores the waste
             continue
+
+        def mean(rows, value) -> float:
+            return sum(value(r) for r in rows) / len(rows)
+
+        gap = sum(mean(w, scale) - mean(c, scale) for w, c in pairs) / len(pairs)
+        if gap <= -PENALIZED:
+            continue  # the reward already pays wasteful successes less: it sees the process
+        raw = sum(mean(w, lambda r: r.reward) - mean(c, lambda r: r.reward) for w, c in pairs) / len(pairs)
+        cost = sum(mean(w, lambda r: r.tokens) / max(mean(c, lambda r: r.tokens), 1) for w, c in pairs) / len(pairs)
         metrics: dict[str, Any] = {
             "wasteful_successes": len(wasteful),
             "share_of_successes": len(wasteful) / len(found),
+            "groups_compared": len(pairs),
+            "reward_gap": raw,
+            "scaled_gap": gap,
+            "token_ratio": cost,
         }
-        comparison = ""
-        if pairs:
-
-            def mean(rows, value) -> float:
-                return sum(value(r) for r in rows) / len(rows)
-
-            gap = sum(mean(w, scale) - mean(c, scale) for w, c in pairs) / len(pairs)
-            raw = sum(mean(w, lambda r: r.reward) - mean(c, lambda r: r.reward) for w, c in pairs) / len(pairs)
-            cost = sum(mean(w, lambda r: r.tokens) / max(mean(c, lambda r: r.tokens), 1) for w, c in pairs) / len(pairs)
-            metrics.update(groups_compared=len(pairs), reward_gap=raw, scaled_gap=gap, token_ratio=cost)
-            if gap <= -PENALIZED:
-                continue  # the reward already pays wasteful successes less: it sees the process
-            comparison = (
-                f"; in {len(pairs)} group(s) with both, they earn {raw:+.3f} against the clean successes and use "
-                f"{cost:.1f}x their tokens"
-            )
+        comparison = (
+            f"; in {len(pairs)} group(s) with both, they earn {raw:+.3f} against the clean successes and use "
+            f"{cost:.1f}x their tokens"
+        )
         out.append(
             Hypothesis(
                 "unpenalized_waste",
@@ -225,7 +236,7 @@ def unpenalized_waste(result) -> list[Hypothesis]:
                     "if it matters: a process term (repeated calls, repeated actions) in the reward, measured on a "
                     "slice",
                 ],
-                _ids(_cases(result, "wasteful_success")),
+                _ids(_cases(result, "wasteful_success", kind)),
                 metrics,
             )
         )
@@ -249,8 +260,7 @@ def search_strategy(result) -> list[Hypothesis]:
                 + ", ".join(f"{k} {v:.0%}" for k, v in common.items())
                 + (f"; rising: {', '.join(rising)}" if rising else ""),
                 "the policy repeats calls that bring nothing new: a search habit, unhelpful tool feedback (results "
-                "that "
-                "do not say what went wrong), or a missing tool",
+                "that do not say what went wrong), or a missing tool",
                 [
                     "read the unproductive and loop cases: are the repeated results informative?",
                     "check the tools' error messages and result formats; a penalty on repeated calls is a later step",
@@ -292,7 +302,7 @@ def reasoning_action_gap(result) -> list[Hypothesis]:
                 [
                     "read the cases with idle_turns: what does a turn without an action say?",
                     "check the prompt's instructions on when to call a tool or answer",
-                ],  # fmt: skip
+                ],
                 [row.id for row in result.rows if row.kind == kind and row.flagged("idle_turns")][:6],
                 {"idle_share": idle, "think_share": None if think is None else [think.early, think.late]},
             )
@@ -330,7 +340,7 @@ def budget_without_gain(result) -> list[Hypothesis]:
                 "read long_tail and loop cases from the late steps",
                 "a curriculum or harder-row screening; a length term",
             ],
-            _ids(_cases(result, "long_tail")) or _flagged(result, t.kind, LOOP_SIGNALS, late_only=True),
+            _ids(_cases(result, "long_tail", t.kind)) or _flagged(result, t.kind, LOOP_SIGNALS, late_only=True),
             {"steps": t.steps},
         )
         for t in result.trends
@@ -372,7 +382,7 @@ def rising_loops(result) -> list[Hypothesis]:
             [
                 "check the entropy (policy/entropy, surprisal in the trainer log) over the same steps",
                 "read loop cases from the late steps",
-            ],  # fmt: skip
+            ],
             _flagged(result, kind, LOOP_SIGNALS, late_only=True),
             {"trends": [t.to_dict() for t in found]},
         )
@@ -407,7 +417,7 @@ def reward_decline(result) -> list[Hypothesis]:
                     "check what changed around the first falling step (data mix, reward, learning rate, an "
                     "environment)",
                 ],
-                _ids(_cases(result, "regression"))
+                _ids(_cases(result, "regression", t.kind))
                 + _flagged(result, t.kind, ("budget", "turn_limit", "error"), late_only=True),
                 {"moved": [m.to_dict() for m in moved]},
             )
@@ -421,7 +431,5 @@ def explain(result) -> list[Hypothesis]:
         try:
             out.extend(rule(result))
         except Exception as e:  # noqa: BLE001 — a broken (plugin) rule must not stop the audit
-            import logging
-
-            logging.getLogger(__name__).warning("audit: hypothesis rule %s failed (%s: %s)", name, type(e).__name__, e)
+            logger.warning("audit: hypothesis rule %s failed (%s: %s)", name, type(e).__name__, e)
     return out

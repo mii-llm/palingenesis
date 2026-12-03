@@ -30,6 +30,7 @@ Signal and registers itself (palingenesis.audit.registry).
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ from typing import Any, ClassVar
 
 from palingenesis.audit.registry import SIGNALS, register_signal
 from palingenesis.audit.view import Trajectory, content_hash, loose_words
+
+logger = logging.getLogger(__name__)
 
 EXCERPT = 240  # characters of text kept as evidence
 
@@ -455,8 +458,4 @@ _broken: set[str] = set()
 def _report_broken(name: str, error: Exception) -> None:
     if name not in _broken:
         _broken.add(name)
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "audit: signal %s failed (%s: %s); skipped", name, type(error).__name__, error
-        )
+        logger.warning("audit: signal %s failed (%s: %s); skipped", name, type(error).__name__, error)

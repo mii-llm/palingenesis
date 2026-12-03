@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -159,19 +160,25 @@ def _has_media(value: Any) -> bool:
 
 
 def _number(value: Any) -> float | None:
+    """A finite number from an int, a float or a numeric string; None for anything else (NaN and infinity too: a
+    reward or a length that is not a number would poison every mean and comparison)."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int | float):
-        return float(value)
-    try:
-        return float(value) if isinstance(value, str) else None
-    except ValueError:
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None
+    else:
         return None
+    return number if math.isfinite(number) else None
 
 
 def _count(value: Any) -> int:
     number = _number(value)
-    return int(number) if number is not None and number == number and abs(number) < 1e15 else 0
+    return int(number) if number is not None and 0 <= number < 1e15 else 0
 
 
 def _step(value: Any) -> int | None:
@@ -364,7 +371,7 @@ def from_eval_sample(sample: dict, *, task: str, mode: str, step: int | None, ch
     """A `pgs eval` sample (<task>.<mode>.samples.jsonl): multi-turn samples carry their messages after the prompt,
     single-turn ones their completion and reasoning. `checkpoint` names the evaluated directory (unique within an
     audit, palingenesis.audit.sources), so samples of two checkpoints never share a group."""
-    item = _key(sample.get("id"))
+    item = _key(sample.get("id"))  # None: the sample cannot be followed across checkpoints (no task)
     index = sample.get("sample", 0)
     label = checkpoint if checkpoint is not None else ("" if step is None else f"step {step}")
     meta = {k: sample[k] for k in ("rewards", "tool_calls", "tool_errors") if k in sample}
@@ -374,7 +381,7 @@ def from_eval_sample(sample: dict, *, task: str, mode: str, step: int | None, ch
         source="eval",
         step=step,
         checkpoint=checkpoint if checkpoint is not None else (None if step is None else f"step {step}"),
-        task=f"{task}.{mode}:{item}",
+        task=None if item is None else f"{task}.{mode}:{item}",
         family=f"{task}.{mode}",
         group=(label, task, mode, item),
         reward=_number(sample.get("score")),

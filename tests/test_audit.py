@@ -1129,3 +1129,46 @@ def test_evidence_from_late_steps_and_the_comparison_gate():
     result = _result(pairs)
     result.cases = select(result)
     assert unpenalized_waste(result) == []
+
+
+def test_numbers_that_are_not_finite_and_samples_without_an_id():
+    t = from_dump({"step": "nan", "reward": "inf", "gen_ai.usage.output_tokens": "-5", "turns": []})
+    assert t.step is None and t.reward is None and t.output_tokens == 0
+    t = from_dump({"step": float("inf"), "reward": float("nan"), "turns": []})
+    assert t.step is None and t.reward is None
+    no_id = from_eval_sample({"score": 1.0, "completion": "x"}, task="t", mode="plain", step=0, checkpoint=None)
+    assert no_id.task is None  # not one shared task for every sample without an id
+
+
+def test_evidence_stays_within_its_run(tmp_path):
+    """Two runs in one audit: each run's hypotheses cite only its own trajectories."""
+    cut = {"group": 0, "task": "id:1", "reward": 0.0, "finish": "length", "turns": [{"content": "x"}]}
+    a = _dump(tmp_path / "a", {s: [cut] * 4 for s in range(0, 50, 10)})
+    b = _dump(tmp_path / "b", {s: [cut] * 4 for s in range(0, 50, 10)})
+    result = run_audit(discover([a, b]))
+    rows = result.by_id()
+    pressure = [h for h in result.hypotheses if h.rule == "budget_pressure"]
+    assert len(pressure) == 2
+    for h in pressure:
+        kind = h.symptom.split(":")[0]
+        assert h.evidence and all(rows[i].kind == kind for i in h.evidence)
+
+
+def test_budget_without_gain_judges_the_ceiling_in_the_rewards_own_units():
+    def batch(step):  # shaped rewards around 3 of 0..5, lengths growing: flat and far from the ceiling
+        return [traj([("x", "")], reward=float(i % 7) * 5 / 6, output_tokens=100 + 20 * step + i) for i in range(30)]
+
+    _, trends = follow(_rows(batch, range(0, 90, 10)))
+    assert any(t.metric == "budget_without_gain" for t in trends)
+
+    def solved(step):  # everything at the top reward already: longer answers cost nothing in reward
+        return [traj([("x", "")], reward=5.0, output_tokens=100 + 20 * step + i) for i in range(30)]
+
+    _, trends = follow(_rows(solved, range(0, 90, 10)))
+    assert not any(t.metric == "budget_without_gain" for t in trends)
+
+    def never(step):  # nothing ever solved, lengths growing: that is budget without gain
+        return [traj([("x", "")], reward=0.0, output_tokens=100 + 20 * step + i) for i in range(30)]
+
+    _, trends = follow(_rows(never, range(0, 90, 10)))
+    assert any(t.metric == "budget_without_gain" for t in trends)

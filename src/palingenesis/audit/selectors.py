@@ -25,6 +25,7 @@ them. Your own selector subclasses Selector and registers itself (palingenesis.a
 
 from __future__ import annotations
 
+import logging
 import random
 import statistics
 from collections import defaultdict
@@ -34,6 +35,8 @@ from typing import Any, ClassVar
 
 from palingenesis.audit.registry import SELECTORS, register_selector
 from palingenesis.audit.signals import LOOP_SIGNALS
+
+logger = logging.getLogger(__name__)
 
 UNPRODUCTIVE = ("no_new_info", "ignored_failures", "idle_turns", "near_duplicate_calls")
 WASTE = tuple(dict.fromkeys((*LOOP_SIGNALS, *UNPRODUCTIVE)))  # a trajectory's own anomalies, each once
@@ -463,8 +466,6 @@ def select(result) -> list[Case]:
     """Every registered selector in order. A single-trajectory case whose trajectory is already shown is not shown
     again: its reason is added to the case that shows it (`also`). A pair is shown unless both of its trajectories
     are. Each kind shows at most result.options.per_kind cases; result.found[kind] counts every candidate."""
-    import logging
-
     limit = max(0, result.options.per_kind)
     cases: list[Case] = []
     shown: dict[str, Case] = {}
@@ -473,9 +474,7 @@ def select(result) -> list[Case]:
         try:
             candidates = selector.select(result)
         except Exception as e:  # noqa: BLE001 — a broken (plugin) selector must not stop the audit
-            logging.getLogger(__name__).warning(
-                "audit: selector %s failed (%s: %s)", selector.kind, type(e).__name__, e
-            )
+            logger.warning("audit: selector %s failed (%s: %s)", selector.kind, type(e).__name__, e)
             continue
         result.found[selector.kind] = len(candidates)
         taken = 0

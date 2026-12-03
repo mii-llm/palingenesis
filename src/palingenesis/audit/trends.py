@@ -272,7 +272,7 @@ def _tests(kind: str, rows: list) -> list[Trend]:
             span,
             (len(clusters(early)), len(clusters(late))),
             "" if enough else "fewer than 10 groups a window: not judged",
-        )  # fmt: skip
+        )
     )
     reward = _compare(
         kind, "reward_mean", early, late, lambda r: r.reward if r.reward is not None and r.scored else None, span
@@ -280,7 +280,7 @@ def _tests(kind: str, rows: list) -> list[Trend]:
     if reward is not None:
         trends.append(reward)
         flat = abs(reward.late - reward.early) <= PLATEAU or reward.p >= ALPHA
-        if length is not None and length.flagged and flat and reward.late < 0.98:
+        if length is not None and length.flagged and flat and not _at_ceiling(rows, reward.late):
             trends.append(
                 Trend(
                     kind,
@@ -293,9 +293,19 @@ def _tests(kind: str, rows: list) -> list[Trend]:
                     span,
                     reward.n,
                     f"tokens {length.early:.0f} -> {length.late:.0f}, reward {reward.early:.3f} -> {reward.late:.3f}",
-                )  # fmt: skip
+                )
             )
     return trends
+
+
+def _at_ceiling(rows: list, mean: float) -> bool:
+    """A mean reward within 2% of the range below the highest reward the kind reaches: nothing left to gain, so longer
+    answers are not "budget without gain" (rewards in any units: 0/1, shaped, bonuses)."""
+    rewards = [r.reward for r in rows if r.reward is not None and r.scored]
+    top, bottom = max(rewards), min(rewards)
+    if top == bottom:  # one reward for everything: a ceiling when it pays (as palingenesis.audit.selectors.RewardScale)
+        return top > 0
+    return mean >= top - 0.02 * (top - bottom)
 
 
 def _direction(a: float, b: float, p: float) -> str:
