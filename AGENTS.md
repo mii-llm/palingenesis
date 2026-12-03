@@ -113,6 +113,9 @@ Training issue?
 │   │   zero-variance share, tool error rate and latency per tool, loop share, slowest turns, worst trajectories)
 │   ├── Alarms (exit 1): length_share > 0.2 (budget or rambling), turns_share > 0.2 (never finishes),
 │   │   tool_error_rate > 0.3 (schemas / arguments / timeouts), loop_share > 0.1, zero_variance_share > 0.5
+│   ├── What the policy does beyond its reward: pgs audit <output_dir> --out <output_dir>/audit (signals over steps,
+│   │   suspicious / wasteful successes, flips between steps, loops; hypotheses with evidence; AGENT_AUDIT.md);
+│   │   live: behavior/* metrics in the step log (loops, repeated calls, calls without new information)
 │   ├── zero_variance_share high before the run: pgs screen --config <rl.yaml> --k 8 --output screened.jsonl
 │   │   (keeps 0 < pass rate < 1 rows in screened.kept.jsonl)
 │   ├── pass@1 up, pass@G down (sharpening): loss.pass_k (2 <= k < group_size), then a pass_k 1 stage
