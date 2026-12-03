@@ -141,14 +141,15 @@ SeCO works from the cache classes of the installed transformers, not from per-mo
 | Append-only | full attention | one K/V leaf per layer; each chunk's prefix is a view of it |
 | Bounded state | sliding-window / chunked attention, linear attention (Gated DeltaNet), short convolutions (LFM2), and hybrids | the layer's state at every chunk boundary is a Markov state; the gradient is relayed boundary to boundary |
 
-The test suite builds tiny random models of every architecture below. It checks that, whenever the chunked-forward check passes, SeCO's gradients equal full backpropagation, and that whenever it fails the model is rejected. It does this with eager and SDPA attention, on transformers 5.12 and 5.15.
+The test suite builds tiny random models of every architecture below. It checks that, whenever the chunked-forward check passes, SeCO's gradients equal full backpropagation, and that whenever it fails the model is rejected. It does this with eager and SDPA attention, on the transformers release palingenesis pins (5.12.x).
 
-| Result on transformers 5.15 | Architectures |
+| Result on transformers 5.12 | Architectures |
 |---|---|
-| Exact | Llama, Mistral (with and without sliding window), Qwen2, Qwen3, Qwen3-MoE, **Qwen3.5**, Qwen3-Next, Gemma 2, Gemma 3, **LFM2**, GPT-OSS, Phi-3, OLMo-2, OLMo-3, SmolLM3, Granite, GraniteMoE-hybrid, Cohere2, Mixtral, GLM-4, Starcoder2, EXAONE-4, GPT-NeoX, BLOOM, GPT-2, Falcon-H1, Nemotron-H |
-| Rejected: the model's own cached forward differs from its full forward | Bamba, Jamba, Mamba, RecurrentGemma |
+| Exact | Llama, Mistral (with and without sliding window), Qwen2, Qwen3, Qwen3-MoE, **Qwen3.5**, Qwen3-Next, Gemma 2 (with and without softcapping), Gemma 3, GPT-OSS, Phi-3, OLMo-2, OLMo-3, SmolLM3, Granite, Cohere2, Mixtral, GLM-4, Starcoder2, EXAONE-4, GPT-NeoX, BLOOM, GPT-2 |
+| Rejected: the model's own cached forward differs from its full forward | LFM2, Bamba, Falcon-H1, Jamba, Nemotron-H, GraniteMoE-hybrid |
 
-On transformers 5.12, LFM2, Falcon-H1 and GraniteMoE-hybrid were also rejected, for the same reason; newer versions fixed their cached forward.
+!!! warning "Other transformers releases"
+    SeCO patches transformers' attention, cache and linear-attention internals, and those move between releases. Measured on transformers 5.15 to 5.25, SeCO's gradients differed from full backpropagation on Qwen3.5, Qwen3.5-MoE and GPT-2 without any error. So SeCO (and RL prompt sharing, which uses its tree variant) refuses to run on a transformers outside the pinned range (`palingenesis.compat`; configuration validation says so before a run starts). `PGS_ALLOW_UNTESTED_TRANSFORMERS=1` turns the refusal into a warning: run `tests/test_seco.py` and `tests/test_seco_tree.py` against the new release first.
 
 Dropout and router jitter are replayed: each chunk's RNG state is saved in stage 1 and restored for its recomputation. Gradients therefore stay exact in training mode.
 

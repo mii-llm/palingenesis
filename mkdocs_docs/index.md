@@ -334,7 +334,7 @@ Chunked losses (the full logits are never materialised), selective activation ch
 
 ### Long sequences on one GPU
 
-SeCO: chunk-by-chunk training with a cache gives the exact gradient, verified against full backpropagation on 27 architectures, including the Qwen3.5 and LFM2 hybrids.
+SeCO: chunk-by-chunk training with a cache gives the exact gradient, verified against full backpropagation on 23 architectures, including the Qwen3.5 and Qwen3-Next hybrids.
 
 [Long sequences](guides/long-sequences.md)
 
