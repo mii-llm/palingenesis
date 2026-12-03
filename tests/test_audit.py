@@ -954,7 +954,8 @@ def test_a_computer_use_session_is_not_a_loop():
     prompt = [{"role": "user", "content": "q"}]
     messages = []
     for k in range(3):
-        messages += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(k), "function": {"name": "screenshot", "arguments": "{}"}}]},
+        request = {"id": str(k), "function": {"name": "screenshot", "arguments": "{}"}}
+        messages += [{"role": "assistant", "content": "", "tool_calls": [request]},
                      {"role": "tool", "tool_call_id": str(k), "content": shot}]  # fmt: skip
     live = SimpleNamespace(info={"prompt": prompt}, messages=prompt + messages, finish="stop", sampled_tokens=1)
     assert step_metrics([live])["behavior/repeated_calls"] == 0.0
