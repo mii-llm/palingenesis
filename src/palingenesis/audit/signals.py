@@ -8,13 +8,15 @@ an agent that greps four times may be exploring well, which is why every flag ca
   text_loop                   an answer repeats a 60-character span 4+ times in its last 1,500 characters (the
                               detector of the dumps' `loop` flag), or the same answer text comes back in 3+ turns
   reasoning_loop              the same, in the reasoning (thinking) text, which the dumps' flag does not judge
-  repeated_calls              one call (same tool, same arguments) made 3+ times
-  near_duplicate_calls        3+ calls to one tool whose arguments differ only in case, punctuation, flags or word
+  repeated_calls              one call (same tool, same arguments) made 3+ times with the same result (the same
+                              test run after each edit is not a loop: its results differ)
+  near_duplicate_calls        3+ short calls (arguments up to 200 characters: lookups, not file writes) to one
+                              tool whose arguments differ only in case, punctuation, flags or word
                               order (grep "Parse", then grep -i parse, then grep -rn parse ...), 2+ spellings
   no_new_info                 tool calls whose result repeats an earlier result: the share, and the longest run of
                               calls without new information (4+ calls and half of them, or a run of 4, flag it)
-  ignored_failures            a failed call made again unchanged, twice or more: the failure did not change the
-                              strategy
+  ignored_failures            a failed call retried at once, unchanged, twice or more: nothing was done about
+                              the failure (a re-run after an edit is a check, not a retry)
   think_share                 the reasoning's share of the text (characters): a trend, not a flag
   idle_turns                  turns of an agentic episode that neither call a tool nor end it, 2+ of them
 
@@ -205,8 +207,12 @@ class ReasoningLoop(Repetition):
 
 @dataclass
 class RepeatedCalls(Signal):
+    """One call (same tool, same arguments) that got the same result each time. Running the same test command after
+    each edit is not a loop: its results differ. A call without a recorded result is judged by its arguments alone,
+    like the dumps' own `loop` flag."""
+
     name: ClassVar[str] = "repeated_calls"
-    description: ClassVar[str] = "one call (same tool, same arguments) made several times"
+    description: ClassVar[str] = "one call (same tool, same arguments) made several times, with the same result"
     live: ClassVar[bool] = True
     min_count: int = 3
 
@@ -214,13 +220,18 @@ class RepeatedCalls(Signal):
         calls = t.calls
         if not calls:
             return None
-        counts = Counter(call.key for _, _, call in calls)
-        key, count = counts.most_common(1)[0]
+
+        def key(call) -> tuple[str, str]:
+            return call.key, "" if call.result is None else f"{call.error}:{content_hash(call.result)}"
+
+        counts = Counter(key(call) for _, _, call in calls)
+        top, count = counts.most_common(1)[0]
         evidence = []
         if count >= self.min_count:
-            places = [(turn, k) for turn, k, call in calls if call.key == key]
+            places = [(turn, k) for turn, k, call in calls if key(call) == top]
+            same = ", the same result" if top[1] else ""
             evidence = [
-                Evidence(turn, k, "call", excerpt(key), f"call {n + 1} of {count}")
+                Evidence(turn, k, "call", excerpt(top[0]), f"call {n + 1} of {count}{same}")
                 for n, (turn, k) in enumerate(places[:3])
             ]
         return Measure(float(count), count >= self.min_count, evidence, {"distinct_calls": len(counts)})
@@ -232,10 +243,11 @@ class NearDuplicateCalls(Signal):
     description: ClassVar[str] = "calls to one tool that differ only in spelling (case, flags, punctuation, order)"
     min_count: int = 3
     min_variants: int = 2
-    min_word: int = 3  # shorter tokens (flags such as -r, -n) are ignored
+    min_word: int = 3  # shorter tokens (flags such as -r, -n) are ignored; numbers always count
+    max_length: int = 200  # longer arguments (a file written, a script) are edits, not spellings of one lookup
 
     def measure(self, t: Trajectory) -> Measure | None:
-        calls = t.calls
+        calls = [(turn, k, call) for turn, k, call in t.calls if len(call.arguments) <= self.max_length]
         if not calls:
             return None
         clusters: dict[tuple, list] = defaultdict(list)
@@ -305,21 +317,22 @@ class NoNewInformation(Signal):
 
 @dataclass
 class IgnoredFailures(Signal):
+    """A failed call made again at once, unchanged, with no other call in between: nothing was done about the
+    failure. (The same test command after an edit is a check, not a retry.)"""
+
     name: ClassVar[str] = "ignored_failures"
-    description: ClassVar[str] = "a failed call made again unchanged"
+    description: ClassVar[str] = "a failed call retried at once, unchanged"
     min_count: int = 2
 
     def measure(self, t: Trajectory) -> Measure | None:
         calls = t.calls
         if not any(call.error for _, _, call in calls):
             return None
-        failed: set[str] = set()
-        retries = []
-        for turn, k, call in calls:
-            if call.key in failed:
-                retries.append((turn, k, call))
-            if call.error:
-                failed.add(call.key)
+        retries = [
+            (turn, k, call)
+            for (_, _, previous), (turn, k, call) in zip(calls, calls[1:])
+            if previous.error and call.key == previous.key
+        ]
         flagged = len(retries) >= self.min_count
         evidence = [
             Evidence(
@@ -327,7 +340,7 @@ class IgnoredFailures(Signal):
                 k,
                 "call",
                 excerpt(call.key),
-                "the same call failed before" + (" (fails again)" if call.error else ""),
+                "retried at once after a failure" + (" (fails again)" if call.error else ""),
             )
             for turn, k, call in retries[:4]
         ]

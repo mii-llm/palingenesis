@@ -508,3 +508,42 @@ def test_flips_on_shaped_rewards():
     result.shown = set()
     (case,) = Flips().select(result)
     assert case.ids == ["0-0", "9-0"] and "-1.20 at step 0 -> 1.00 at step 9" in case.title
+
+
+def test_rerunning_a_check_after_an_edit_is_not_a_loop():
+    run = lambda out, err: call("terminal", {"command": "python3 tools/prezzi.py"}, out, err)  # noqa: E731
+    edit = lambda text: call("terminal", {"command": f"cat > tools/prezzi.py << 'EOF'\n{text}\nEOF"}, "")  # noqa: E731
+    t = traj([
+        ("", "", [run("NameError: name 'os' is not defined", True)]),
+        ("", "", [edit("import os\n" + "x = 1\n" * 80)]),
+        ("", "", [run("FileNotFoundError: dati/listino.csv", True)]),
+        ("", "", [edit("import os\n" + "y = 2\n" * 80)]),
+        ("", "", [run("FileNotFoundError: tools/dati/listino.csv", True)]),
+        ("", "", [run("ok", False)]),
+    ])  # fmt: skip
+    assert not measure("ignored_failures", t).flagged  # every re-run follows an edit
+    assert not measure("repeated_calls", t).flagged  # three runs, three different results
+    assert not measure("near_duplicate_calls", t).flagged  # the file writes are edits, not spellings of one lookup
+    blind = traj([("", "", [run("FileNotFoundError", True)])] * 3)
+    m = measure("ignored_failures", blind)
+    assert m.flagged and m.value == 2 and "retried at once" in m.evidence[0].note
+    same = traj([("", "", [run("FileNotFoundError", True)]), ("", "", [edit("z")])] * 3)
+    assert measure(
+        "repeated_calls", same
+    ).flagged  # the same run, the same failure, three times: an edit that does nothing
+
+
+def test_reward_decline_names_what_moved_with_it():
+    def batch(step):
+        late = step >= 50
+        return [traj([("x", "")], reward=float(i % 4 == 0) if late else float(i % 2), finish="turns" if late and i % 3 == 0 else "stop",
+                      output_tokens=300 if late else 100) for i in range(40)]  # fmt: skip
+
+    result = _result([])
+    result.rows = _rows(batch, range(0, 90, 10))
+    result.series, result.trends = follow(result.rows)
+    from palingenesis.audit.hypotheses import reward_decline
+
+    (h,) = reward_decline(result)
+    assert "0.500 -> 0.250" in h.symptom and "flagged/turn_limit" in h.symptom and "tokens_mean" in h.symptom
+    assert "harder rows" in h.statement  # training rollouts: the mix may explain it

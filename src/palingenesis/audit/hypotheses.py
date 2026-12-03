@@ -14,6 +14,7 @@ trajectories it cites, not on the rule's wording.
   budget_without_gain    length grows while the reward stays flat
   regressions            tasks that were solved and no longer are, on the same items
   rising_loops           a loop share that rises over training (self-reinforcing repetition)
+  reward_decline         the reward falls over training: what moved with it (length, endings, loops)
 
 Your own rule: `@hypothesis("name")` on a function `rule(result) -> list[Hypothesis]` (palingenesis.audit.registry).
 """
@@ -288,6 +289,39 @@ def rising_loops(result) -> list[Hypothesis]:
         )
         for kind, found in by_kind.items()
     ]
+
+
+@hypothesis("reward_decline")
+def reward_decline(result) -> list[Hypothesis]:
+    out = []
+    for t in result.trends:
+        if t.metric != "reward_mean" or t.direction != "falling":
+            continue
+        moved = [m for m in result.trends if m.kind == t.kind and m.metric != "reward_mean" and m.direction != "flat"]
+        together = ", ".join(f"{m.metric} {m.early:.3g} -> {m.late:.3g}" for m in moved)
+        controlled = any(s.controlled for s in result.sources if s.kind == t.kind)
+        out.append(
+            Hypothesis(
+                "reward_decline",
+                "training" if controlled else "training / data",
+                f"{t.kind}: mean reward {t.early:.3f} -> {t.late:.3f} (p={t.p:.2g})"
+                + (f"; with it: {together}" if together else ""),
+                "the policy got worse at what it is rewarded for"
+                + (
+                    ""
+                    if controlled
+                    else ", or the later steps drew harder rows (training rollouts: the task mix varies)"
+                ),
+                [
+                    "compare the same items over the same steps (eval_tasks, or pgs eval of two checkpoints)",
+                    "read the failure and long_tail cases of the late steps, and the regressions",
+                    "check what changed around the first falling step (data mix, reward, learning rate, an environment)",
+                ],
+                _ids(_cases(result, "regression") + _cases(result, "failure")),
+                {"moved": [m.to_dict() for m in moved]},
+            )
+        )
+    return out
 
 
 def explain(result) -> list[Hypothesis]:

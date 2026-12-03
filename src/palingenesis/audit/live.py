@@ -5,7 +5,7 @@ runs on every step and every trajectory, not only on the dumped ones:
 
   behavior/text_loop        share of trajectories whose answer text loops
   behavior/reasoning_loop   share whose reasoning loops (of those with reasoning)
-  behavior/repeated_calls   share with one call made 3+ times (of those with tool calls)
+  behavior/repeated_calls   share with one call made 3+ times with the same result (of those with tool calls)
   behavior/no_new_info      share with tool calls that mostly bring nothing new (of those with tool results)
   behavior/think_share      the reasoning's mean share of the text (characters)
 
