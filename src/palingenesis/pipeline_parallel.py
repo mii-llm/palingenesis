@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
+from palingenesis.loss import loss_dtype
+
 logger = logging.getLogger(__name__)
 
 # model_type of the models whose backbone takes `inputs_embeds` unchanged (gemma / gemma2 scale them in the
@@ -282,7 +284,7 @@ class PipelineParallel:
         # on non-first stage"). The per-token fields every stage needs travel as keyword arguments.
         feed = (args,) if self.has_first else ()
         self.schedule.step(*feed, target=target, losses=losses, return_outputs=False, **kwargs)
-        return float(sum(loss.detach().float() for loss in losses)) if losses else 0.0
+        return float(sum(loss.detach().to(loss_dtype(loss.dtype)) for loss in losses)) if losses else 0.0
 
     @torch.no_grad()
     def evaluate_batch(self, input_ids, labels, position_ids=None) -> tuple[float, int]:
@@ -509,7 +511,7 @@ def _stage_forward(pipe: PipelineParallel):
         if not torch.is_grad_enabled() and not pipe.step_state.evaluating:
             # PipelineStage's shape inference: a no-grad forward on zero inputs before the first training
             # micro-batch; the output only has to have the loss's shape
-            return hidden.new_zeros((), dtype=torch.float32)
+            return hidden.new_zeros((), dtype=loss_dtype(hidden.dtype))
         return _stage_loss(pipe, hidden, labels, loss_weights, output_head(self))
 
     return forward
@@ -525,10 +527,10 @@ def _stage_loss(pipe: PipelineParallel, hidden, labels, weights, head):
         rows = hidden[valid]
         total = torch.zeros((), dtype=torch.float64, device=hidden.device)
         if rows.shape[0]:
-            logits = head(rows).float()
+            logits = head(rows).to(loss_dtype(hidden.dtype))
             total += torch.nn.functional.cross_entropy(logits, labels[valid], reduction="sum").double()
         state.eval_sums.append((float(total), int(valid.sum())))
-        return total.float()
+        return total.to(loss_dtype(hidden.dtype))
     if pipe.loss_kind == "cce":
         return cut_cross_entropy_loss(hidden, labels, head, global_valid_tokens=state.loss_denom, weights=weights)
     if pipe.loss_kind == "chunked":

@@ -96,6 +96,13 @@ def _weighted_sum(per_token: torch.Tensor, weights: torch.Tensor | None) -> torc
 # ==============================================================================
 
 
+def loss_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The precision of the loss arithmetic: float32 at least (bf16, fp16 and fp32 logits all compute in float32),
+    float64 for a float64 model (exactness checks compare in float64; a float32 loss would make them depend on the
+    order of its sums)."""
+    return torch.promote_types(dtype, torch.float32)
+
+
 def cross_entropy_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
@@ -113,7 +120,7 @@ def cross_entropy_loss(
         loss = stable_softmax.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1), IGNORE_INDEX)
         return _weighted_sum(loss, weights) / global_valid_tokens
     loss = F.cross_entropy(
-        logits.view(-1, logits.size(-1)).float(),
+        logits.view(-1, logits.size(-1)).to(loss_dtype(logits.dtype)),
         labels.view(-1),
         reduction="none" if weights is not None else "sum",
         ignore_index=IGNORE_INDEX,
@@ -260,9 +267,10 @@ def chunked_cross_entropy_loss(
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))
 
     # Gradient of the hidden states, filled slice by slice (zero at untrained positions)
-    grad_buffer = torch.zeros_like(flat, dtype=torch.float32) if requires_grad else None
+    precision = loss_dtype(hidden_states.dtype)
+    grad_buffer = torch.zeros_like(flat, dtype=precision) if requires_grad else None
 
-    total_loss = torch.zeros((), device=hidden_states.device, dtype=torch.float32)
+    total_loss = torch.zeros((), device=hidden_states.device, dtype=precision)
 
     # === FSDP reshard management (exactly like torchtitan) ===
     # Disable reshard to keep lm_head weight unsharded across all slices
@@ -293,7 +301,7 @@ def chunked_cross_entropy_loss(
             per_token = stable_softmax.cross_entropy(logits, slice_targets)
         else:
             per_token = F.cross_entropy(
-                logits.float(), slice_targets, reduction="none" if row_weights is not None else "sum"
+                logits.to(precision), slice_targets, reduction="none" if row_weights is not None else "sum"
             )
         slice_loss = _weighted_sum(
             per_token,
@@ -305,7 +313,7 @@ def chunked_cross_entropy_loss(
         # Per-slice backward: frees logits immediately
         if requires_grad:
             scaled_loss.backward()
-            grad_buffer.index_copy_(0, idx, h_slice.grad.float())
+            grad_buffer.index_copy_(0, idx, h_slice.grad.to(precision))
 
     # === Restore FSDP state ===
     if fsdp_enabled:
