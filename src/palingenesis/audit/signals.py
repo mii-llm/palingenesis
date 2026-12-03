@@ -85,11 +85,9 @@ class Signal:
 
     def configure(self, key: str, value: str) -> None:
         """Set a threshold from its text (`--set name.key=value`), converted to the field's type."""
-        fields = {f.name: f for f in dataclasses.fields(self)}
-        if key not in fields:
-            raise ValueError(f"signal {self.name} has no setting {key!r} (it has {', '.join(fields) or 'none'})")
-        current = getattr(self, key)
-        setattr(self, key, type(current)(value) if not isinstance(current, bool) else value.lower() in ("1", "true"))
+        from palingenesis.audit.registry import set_setting
+
+        set_setting(self, key, value)
 
 
 # ------------------------------------------------------------------ how it ended

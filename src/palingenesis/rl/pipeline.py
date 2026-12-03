@@ -275,8 +275,8 @@ class RLPipeline:
             self.drop_rate = 0.5 * self.drop_rate + 0.5 * counts["zero_variance"] / counts["groups"]
         stats = self._group_stats([t for g in kept for t in g])
         stats.update(self._outcome_stats(finished))
-        if self.config.logging.behavior_metrics:
-            stats.update(step_metrics([t for g in finished for t in g]))
+        if self.config.logging.behavior_metrics:  # off the event loop: partial rollouts keep going meanwhile
+            stats.update(await asyncio.to_thread(step_metrics, [t for g in finished for t in g]))
         stats.update(
             {
                 "groups/launched": launched,

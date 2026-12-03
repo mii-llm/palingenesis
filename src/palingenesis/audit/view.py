@@ -292,7 +292,10 @@ def from_messages(
             for c in listed:
                 function = c.get("function") if isinstance(c.get("function"), dict) else {}
                 calls.append(
-                    Call(name=str(function.get("name") or "(unnamed)"), arguments=canonical_arguments(function.get("arguments")))
+                    Call(
+                        name=str(function.get("name") or "(unnamed)"),
+                        arguments=canonical_arguments(function.get("arguments")),
+                    )
                 )
             turns.append(
                 Turn(

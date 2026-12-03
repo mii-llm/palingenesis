@@ -8,6 +8,7 @@ runs on every step and every trajectory, not only on the dumped ones:
   behavior/repeated_calls   share with one call made 3+ times with the same result (of those with tool calls)
   behavior/no_new_info      share with tool calls that mostly bring nothing new (of those with tool results)
   behavior/think_share      the reasoning's mean share of the text (characters)
+  behavior/unmeasured       trajectories that could not be measured (only when some could not; a count)
 
 Computed over every finished group of the batch, zero-variance groups included: loops concentrate there, and they
 are the groups the loss never sees.
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 PREFIX = "behavior/"
 LIVE: tuple[Signal, ...] = (TextLoop(), ReasoningLoop(), RepeatedCalls(), NoNewInformation(), ThinkShare())
 _SHARES = {"think_share"}  # logged as the mean value, not a flagged share
-_failed = False
+_warned = False
 
 
 def view(t: Any) -> Trajectory:
@@ -41,25 +42,30 @@ def view(t: Any) -> Trajectory:
 
 
 def step_metrics(trajectories: list) -> dict[str, float]:
-    """The behaviour metrics of a batch (RL Trajectory objects). Never raises: a failure is logged once."""
-    global _failed
-    if not trajectories or _failed:
-        return {}
-    try:
-        applied: dict[str, int] = {}
-        totals: dict[str, float] = {}
-        for t in trajectories:
+    """The behaviour metrics of a batch (RL Trajectory objects). Never raises: a trajectory that cannot be measured
+    is left out (warned about once per process, counted in behavior/unmeasured), the others still count. Its cost is
+    bounded per turn (the repetition check reads the last 1,500 characters of a text, fingerprints read the ends of
+    long texts), so it grows with the batch's turns, not with their lengths."""
+    global _warned
+    applied: dict[str, int] = {}
+    totals: dict[str, float] = {}
+    unmeasured = 0
+    for t in trajectories:
+        try:
             trajectory = view(t)
-            for signal in LIVE:
-                measure = signal(trajectory)
-                if measure is None:
-                    continue
-                applied[signal.name] = applied.get(signal.name, 0) + 1
-                value = measure.value if signal.name in _SHARES else float(measure.flagged)
-                totals[signal.name] = totals.get(signal.name, 0.0) + value
-        return {f"{PREFIX}{name}": totals[name] / count for name, count in applied.items()}
-    except Exception as e:  # noqa: BLE001 — a metric must never stop training
-        if not _failed:
-            _failed = True
-            logger.warning("behaviour metrics failed (%s: %s); not logged from now on", type(e).__name__, e)
-        return {}
+            measures = [(signal.name, signal(trajectory)) for signal in LIVE]
+        except Exception as e:  # noqa: BLE001 — a metric must never stop training
+            unmeasured += 1
+            if not _warned:
+                _warned = True
+                logger.warning("behaviour metrics: a trajectory could not be measured (%s: %s)", type(e).__name__, e)
+            continue
+        for name, measure in measures:
+            if measure is None:
+                continue
+            applied[name] = applied.get(name, 0) + 1
+            totals[name] = totals.get(name, 0.0) + (measure.value if name in _SHARES else float(measure.flagged))
+    out = {f"{PREFIX}{name}": totals[name] / count for name, count in applied.items()}
+    if unmeasured:
+        out[f"{PREFIX}unmeasured"] = float(unmeasured)
+    return out

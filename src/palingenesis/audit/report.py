@@ -82,6 +82,9 @@ def print_report(report: dict[str, Any], packet: str | None = None) -> None:
         print("\n  To read:")
         counts = Counter(c["kind"] for c in report["cases"])
         found = report.get("found", {})
+        for kind, count in found.items():
+            if count and kind not in counts:
+                counts[kind] = 0  # found, but every candidate was shown under an earlier reason
         print(
             "    " + "  ".join(f"{k} {v}" + (f"/{found[k]}" if found.get(k, v) > v else "") for k, v in counts.items())
         )

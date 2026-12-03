@@ -10,6 +10,8 @@ Usage:
     pgs audit outputs/rl --out outputs/rl/audit --wandb my-project
 
 Needs logging.dump_trajectories (RL, pgs distill) or eval_tasks / pgs eval samples. See palingenesis.audit.
+
+Exit codes: 0 no findings, 1 findings (hypotheses or flagged trends), 2 a usage error (a path, a setting, a plugin).
 """
 
 import argparse
@@ -24,7 +26,7 @@ def _settings(items: list[str]) -> list[tuple[str, str, str]]:
         target, _, value = item.partition("=")
         part, _, key = target.partition(".")
         if not (part and key and value):
-            raise SystemExit(f"--set {item!r}: expected <signal or selector>.<setting>=<value>")
+            raise ValueError(f"--set {item!r}: expected <signal or selector>.<setting>=<value>")
         out.append((part, key, value))
     return out
 
@@ -35,21 +37,20 @@ def configure(settings: list[tuple[str, str, str]]) -> None:
     for part, key, value in settings:
         target = SIGNALS.get(part) or SELECTORS.get(part)
         if target is None:
-            raise SystemExit(
+            raise ValueError(
                 f"--set {part}.{key}: no signal or selector named {part!r} ({', '.join([*SIGNALS, *SELECTORS])})"
             )
-        if hasattr(target, "configure"):
-            target.configure(key, value)
-            continue
-        current = getattr(target, key, None)
-        if current is None:
-            raise SystemExit(f"--set {part}.{key}: {part} has no setting {key!r}")
-        setattr(target, key, type(current)(value))
+        from palingenesis.audit.registry import set_setting
+
+        try:
+            set_setting(target, key, value)
+        except ValueError as e:
+            raise ValueError(f"--set {part}.{key}={value}: {e}") from None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Audit RL / distillation trajectories", prog="pgs audit")
-    parser.add_argument("paths", nargs="+", help="run output_dirs, rollouts/ directories or `pgs eval` outputs")
+    parser.add_argument("paths", nargs="*", help="run output_dirs, rollouts/ directories or `pgs eval` outputs")
     parser.add_argument("--out", help="write the audit packet here (Markdown cases, report.json, AGENT_AUDIT.md)")
     parser.add_argument("--since", type=int, help="only steps >= this one")
     parser.add_argument("--until", type=int, help="only steps <= this one")
@@ -71,7 +72,11 @@ def main(argv=None):
     registry.load_builtins()
     registry.load_entry_points()
     for plugin in args.plugin:
-        registry.load_plugin(plugin)
+        try:
+            registry.load_plugin(plugin)
+        except Exception as e:  # noqa: BLE001 — a plugin that cannot load is a usage error (exit 2), not a finding
+            print(f"pgs audit: plugin {plugin}: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
     if args.list:
         for title, table in (("signals", registry.SIGNALS), ("selectors", registry.SELECTORS)):
             print(f"{title}:")
@@ -80,7 +85,15 @@ def main(argv=None):
         print("hypothesis rules: " + ", ".join(registry.HYPOTHESES))
         print("sources: " + ", ".join(registry.SOURCES))
         return 0
-    configure(_settings(args.set))
+    if not args.paths:
+        parser.error("give a run's output_dir, a rollouts/ directory or a `pgs eval` output (or --list)")
+    if args.per_kind < 1:
+        parser.error(f"--per-kind must be 1 or more, got {args.per_kind}")
+    try:
+        configure(_settings(args.set))
+    except ValueError as e:
+        print(f"pgs audit: {e}", file=sys.stderr)
+        return 2
 
     try:
         sources = discover(args.paths)
@@ -96,7 +109,11 @@ def main(argv=None):
         from palingenesis.audit.wandb_export import export
 
         group = args.wandb_group or Path(args.paths[0]).resolve().name
-        report["wandb"] = export(result, packet, project=args.wandb, group=group, entity=args.wandb_entity)
+        try:
+            report["wandb"] = export(result, packet, project=args.wandb, group=group, entity=args.wandb_entity)
+        except RuntimeError as e:  # wandb missing: the report still prints, the export is the usage error
+            print(f"pgs audit: {e}", file=sys.stderr)
+            return 2
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:

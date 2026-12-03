@@ -6,8 +6,10 @@
   artifact    the audit packet (type "trajectory-audit"): its Markdown cases open in the wandb UI
   summary     audit/status and the number of cases per kind
 
-The run is grouped with the training run (`--wandb-group`, by default the audited directory's name), so both show up
-together. wandb is imported only here; `pip install wandb`.
+The run's group is `--wandb-group`, by default the audited directory's name. Training runs set no wandb group, so to
+see the audit next to its training run, filter by that name, or give the training run the same group. The artifact is
+named audit-<group>-<audit run id>, so audits of different runs never overwrite each other. wandb is imported only
+here; `pip install wandb`.
 """
 
 from __future__ import annotations
@@ -87,7 +89,7 @@ def export(
             run.summary[f"audit/cases/{kind}"] = count
         if packet is not None and Path(packet).is_dir():
             artifact = wandb.Artifact(
-                re.sub(r"[^A-Za-z0-9_.-]+", "-", f"audit-{group or name or run.id}")[:120], type="trajectory-audit"
+                re.sub(r"[^A-Za-z0-9_.-]+", "-", f"audit-{group or name or 'run'}")[:100] + f"-{run.id}", type="trajectory-audit"
             )
             artifact.add_dir(str(packet))
             run.log_artifact(artifact)

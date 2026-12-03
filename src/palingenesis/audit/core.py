@@ -150,7 +150,7 @@ def _task_collisions(rows: list[Row]) -> list[str]:
     if not mixed:
         return []
     return [
-        f"{len(mixed)} task id(s) name several different prompts (e.g. {mixed[0]}): the rows' \"id\" column repeats "
+        f'{len(mixed)} task id(s) name several different prompts (e.g. {mixed[0]}): the rows\' "id" column repeats '
         "across datasets, so flips and comparisons within those tasks may mix different prompts; give the rows "
         "unique ids"
     ]

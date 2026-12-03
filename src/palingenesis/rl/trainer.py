@@ -119,6 +119,7 @@ REPLICA_CHECK_EVERY = 50  # steps between checks that the replicas of a replicat
 
 # Statistics summed over data-parallel ranks (the rest are averaged)
 _SUMMED = {
+    "behavior/unmeasured",  # trajectories the behaviour metrics could not measure (palingenesis.audit.live)
     "rollout_tokens",
     "rollout_tok_s",
     "trained_tokens",

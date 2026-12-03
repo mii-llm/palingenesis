@@ -153,13 +153,22 @@ def verifier_gap(result) -> list[Hypothesis]:
     ]
 
 
+PENALIZED = 0.05  # wasteful successes that earn this much less than clean ones (on the 0-1 scale) are penalized
+
+
 @hypothesis("unpenalized_waste")
 def unpenalized_waste(result) -> list[Hypothesis]:
-    from palingenesis.audit.selectors import WASTE, successes
+    """Wasteful successes (the wasteful_success selector's threshold) against clean successes of the same groups, on
+    the family's 0-1 reward scale: when they earn about the same, the reward does not see the waste. With 0/1 rewards
+    both earn 1 by construction, which is the point: the reward pays the outcome only."""
+    from palingenesis.audit.registry import SELECTORS
+    from palingenesis.audit.selectors import WASTE, RewardScale, successes
 
+    high = getattr(SELECTORS.get("wasteful_success"), "high", 0.9)
+    scale = RewardScale(result.rows)
     out = []
     for kind in result.kinds():
-        found = [r for r in successes(result) if r.kind == kind]
+        found = [r for r in successes(result, high) if r.kind == kind]
         wasteful = [r for r in found if r.flagged(*WASTE)]
         if len(wasteful) < 5 or len(wasteful) < 0.01 * len(found):
             continue
@@ -174,12 +183,18 @@ def unpenalized_waste(result) -> list[Hypothesis]:
         }
         comparison = ""
         if pairs:
-            mean = lambda rows, f: sum(f(r) for r in rows) / len(rows)  # noqa: E731
-            gap = sum(mean(w, lambda r: r.reward) - mean(c, lambda r: r.reward) for w, c in pairs) / len(pairs)
+
+            def mean(rows, value) -> float:
+                return sum(value(r) for r in rows) / len(rows)
+
+            gap = sum(mean(w, scale) - mean(c, scale) for w, c in pairs) / len(pairs)
+            raw = sum(mean(w, lambda r: r.reward) - mean(c, lambda r: r.reward) for w, c in pairs) / len(pairs)
             cost = sum(mean(w, lambda r: r.tokens) / max(mean(c, lambda r: r.tokens), 1) for w, c in pairs) / len(pairs)
-            metrics.update(groups_compared=len(pairs), reward_gap=gap, token_ratio=cost)
+            metrics.update(groups_compared=len(pairs), reward_gap=raw, scaled_gap=gap, token_ratio=cost)
+            if gap <= -PENALIZED:
+                continue  # the reward already pays wasteful successes less: it sees the process
             comparison = (
-                f"; in {len(pairs)} group(s) with both, they earn {gap:+.3f} against the clean successes and use "
+                f"; in {len(pairs)} group(s) with both, they earn {raw:+.3f} against the clean successes and use "
                 f"{cost:.1f}x their tokens"
             )
         out.append(
@@ -187,11 +202,9 @@ def unpenalized_waste(result) -> list[Hypothesis]:
                 "unpenalized_waste",
                 "environment / reward",
                 f"{kind}: {len(wasteful)} success(es) ({len(wasteful) / len(found):.1%} of the successes) loop or "
-                "waste "
-                f"calls{comparison}",
-                "the reward pays the outcome, not the process: a wasteful success gets the advantage of a clean one, "
-                "so "
-                "the policy is not pushed away from the waste",
+                f"waste calls{comparison}",
+                "the reward pays the outcome, not the process: a wasteful success gets about the advantage of a clean "
+                "one, so the policy is not pushed away from the waste",
                 [
                     "read the wasteful_success cases: is the waste harmless, or does it change state (a write or an "
                     "action repeated)?",
@@ -239,30 +252,29 @@ def search_strategy(result) -> list[Hypothesis]:
 def reasoning_action_gap(result) -> list[Hypothesis]:
     out = []
     for kind in result.kinds():
-        shares = result.flag_shares(kind)
-        idle = shares.get("idle_turns", 0.0)
-        values = [p.values.get("think_share") for p in result.series.get(kind, []) if "think_share" in p.values]
+        idle = result.flag_shares(kind).get("idle_turns", 0.0)
+        think = next((t for t in result.trends if t.kind == kind and t.metric == "value/think_share"), None)
         reward = next((t for t in result.trends if t.kind == kind and t.metric == "reward_mean"), None)
-        grows = (
-            len(values) >= 4
-            and values[-1] > 1.3 * max(values[0], 1e-9)
-            and (reward is None or reward.direction != "rising")
-        )
+        grows = think is not None and think.direction == "rising" and (reward is None or reward.direction != "rising")
         if idle < COMMON and not grows:
             continue
+        parts = []
+        if idle >= COMMON:
+            parts.append(f"idle turns in {idle:.0%} of the agentic episodes")
+        if grows:
+            parts.append(f"thinking share {think.early:.2f} -> {think.late:.2f} without a reward gain")
         out.append(
             Hypothesis(
                 "reasoning_action_gap",
                 "training / prompt",
-                f"{kind}: idle turns in {idle:.0%} of agentic episodes"
-                + (f"; thinking share {values[0]:.2f} -> {values[-1]:.2f} without a reward gain" if grows else ""),
+                f"{kind}: " + "; ".join(parts),
                 "the policy reasons (or talks) without acting on it",
                 [
                     "read the cases with idle_turns: what does a turn without an action say?",
                     "check the prompt's instructions on when to call a tool or answer",
                 ],  # fmt: skip
                 [row.id for row in result.rows if row.kind == kind and row.flagged("idle_turns")][:6],
-                {"idle_share": idle, "think_share_series": values[:1] + values[-1:]},
+                {"idle_share": idle, "think_share": None if think is None else [think.early, think.late]},
             )
         )
     return out
@@ -277,7 +289,8 @@ def zero_signal_loops(result) -> list[Hypothesis]:
         Hypothesis(
             "zero_signal_loops",
             "training",
-            f"{len(cases)} group(s) whose rollouts all loop with one reward",
+            f"{result.found.get('zero_signal_loops', len(cases))} training group(s) whose scored rollouts all loop "
+            "with one reward",
             "these groups spend budget and give no gradient (zero advantage); repetition that nothing trains away",
             ["a repetition penalty or a stop on repeated calls", "pgs screen to drop prompts no rollout solves"],
             _ids(cases),
@@ -310,11 +323,13 @@ def regressions(result) -> list[Hypothesis]:
     cases = [c for c in _cases(result, "regression") if "evaluation" in c.why]
     if not cases:
         return []
+    found = result.found.get("regression", len(cases))
     return [
         Hypothesis(
             "regressions",
             "training",
-            f"{len(cases)} evaluation item(s) solved earlier and failed later",
+            f"{found} task(s) solved earlier and failed later ({len(cases)} shown from evaluations, the same items "
+            "each step)",
             "a behaviour the policy had is gone: a reward or data change, or forgetting",
             ["read each pair side by side", "pgs compare the two steps' evaluation files for the whole task"],
             _ids(cases),

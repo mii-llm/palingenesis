@@ -61,6 +61,28 @@ def register_source(name: str, factory: Any) -> Any:
     return _register(SOURCES, "source", name, factory)
 
 
+def set_setting(part: Any, key: str, value: str) -> None:
+    """Set a signal's or selector's setting from its text: only its dataclass fields (not its class constants), converted
+    to the field's type ("true" / "1" / "yes" for booleans). Raises ValueError with what is wrong."""
+    import dataclasses
+
+    fields = {f.name: f for f in dataclasses.fields(part)} if dataclasses.is_dataclass(part) else {}
+    if key not in fields:
+        raise ValueError(f"{getattr(part, 'name', None) or getattr(part, 'kind', part)!s} has no setting {key!r} "
+                         f"(it has {', '.join(fields) or 'none'})")  # fmt: skip
+    current = getattr(part, key)
+    if isinstance(current, bool):
+        lowered = value.strip().lower()
+        if lowered not in ("1", "true", "yes", "0", "false", "no"):
+            raise ValueError(f"{key} takes true or false, got {value!r}")
+        setattr(part, key, lowered in ("1", "true", "yes"))
+        return
+    try:
+        setattr(part, key, type(current)(value) if current is not None else value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{key} takes a {type(current).__name__}, got {value!r}") from e
+
+
 def load_builtins() -> None:
     from palingenesis.audit import hypotheses, selectors, signals, sources  # noqa: F401  (they register themselves)
 
@@ -69,6 +91,11 @@ def load_plugin(spec: str) -> None:
     """Import a plugin: a module name, or a path to a .py file."""
     path = Path(spec)
     if spec.endswith(".py") or path.is_file():
+        if not path.is_file():
+            raise ImportError(f"audit plugin {spec}: no such file")
+        folder = str(path.resolve().parent)
+        if folder not in sys.path:  # its sibling modules import as they would next to a script
+            sys.path.insert(0, folder)
         name = f"_pgs_audit_plugin_{path.stem}"
         module_spec = importlib.util.spec_from_file_location(name, path)
         if module_spec is None or module_spec.loader is None:

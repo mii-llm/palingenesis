@@ -49,9 +49,11 @@ def _marks(row) -> dict[tuple, list[str]]:
 
 
 def _value(value: Any) -> str:
+    """A table cell: numbers short, pipes escaped and line breaks flattened (they would break the Markdown table)."""
     if isinstance(value, float):
         return f"{value:.4g}"
-    return "-" if value is None else str(value)
+    text = "-" if value is None else str(value)
+    return " ".join(text.split()).replace("|", "\\|")
 
 
 def header(t: Trajectory, row=None) -> list[str]:
@@ -101,6 +103,8 @@ def render_trajectory(t: Trajectory, row=None, level: int = 2) -> str:
     if isinstance(t.prompt, list) and t.prompt:
         lines += [f"{h} Prompt", ""]
         for message in t.prompt:
+            if not isinstance(message, dict):  # a malformed prompt still renders
+                message = {"role": "?", "content": str(message)}
             content = message.get("content")
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
             lines += [f"**{message.get('role', '?')}**", "", fence(clip(text or "", LIMITS["prompt"])), ""]

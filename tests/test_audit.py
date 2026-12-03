@@ -329,7 +329,11 @@ def test_audit_of_a_run_finds_the_flip_the_suspicious_success_and_the_looping_gr
     gap = next(h for h in result.hypotheses if h.rule == "verifier_gap")
     assert gap.evidence and all(i in result.by_id() for i in gap.evidence)
     sources = result.sources
-    assert [s.kind for s in sources] == ["rl", "eval_tasks", "eval_tasks"] and sources[1].controlled and not sources[0].controlled
+    assert (
+        [s.kind for s in sources] == ["rl", "eval_tasks", "eval_tasks"]
+        and sources[1].controlled
+        and not sources[0].controlled
+    )
 
 
 def test_packet_and_cli(tmp_path, capsys):
@@ -390,8 +394,7 @@ def test_cli_settings_list_and_a_plugin(tmp_path, capsys):
         data = json.loads(capsys.readouterr().out)
         assert data["overview"]["eval"]["flagged"]["says_sorry"] == 0.5
         assert registry.SIGNALS["no_new_info"].streak == 9
-        with pytest.raises(SystemExit):
-            main([str(run), "--set", "nothing.x=1"])
+        assert main([str(run), "--set", "nothing.x=1"]) == 2
     finally:
         registry.SIGNALS.pop("says_sorry", None)
         registry.SIGNALS["no_new_info"].streak = 4
@@ -642,3 +645,267 @@ def test_a_real_rise_over_groups_is_found():
     _, trends = follow([row_of(t, source) for t in rows])
     (loop,) = [t for t in trends if t.metric == "flagged/text_loop"]
     assert loop.flagged and loop.direction == "rising" and loop.n[0] >= 50 and loop.early < 0.3 < 0.6 < loop.late
+
+
+# ------------------------------------------------------------------ robustness (found in review)
+
+
+def _dump(tmp_path, records, name="run"):
+    run = tmp_path / name
+    sink = RolloutSink(run / "rollouts", "rl", queue_size=64)
+    for step, batch in records.items():
+        assert sink.submit(step, batch)
+    sink.close()
+    return run
+
+
+def test_multimodal_tool_results_and_malformed_records_do_not_stop_the_audit(tmp_path):
+    parts = [{"type": "text", "text": "no match"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
+    good = {"group": 0, "reward": 1.0, "finish": "stop", "task": "id:1", "prompt": [{"role": "user", "content": "q"}],
+            "turns": [{"content": "", "tool_calls": [{"gen_ai.tool.name": "grep", "gen_ai.tool.call.arguments": {"q": q},
+                                                       "gen_ai.tool.call.result": parts} for q in "abcde"]}]}  # fmt: skip
+    malformed = [
+        {"turns": [None], "reward": 1.0},
+        {"turns": [{"tool_calls": ["str"], "observations": ["str"], "content": [{"text": None}]}]},
+        {"gen_ai.usage.output_tokens": "12x", "task": ["a", "list"], "turns": []},
+        {"prompt": ["a string"], "turns": [{"content": "x"}]},
+        {"group": [1, 2], "turns": []},
+    ]  # fmt: skip
+    run = _dump(tmp_path, {0: [good] + malformed})
+    result = run_audit(discover([run]))
+    by_tool = next(r for r in result.rows if r.task == "id:1")
+    assert by_tool.flagged("no_new_info") and by_tool.values["no_new_info"] == pytest.approx(0.8)
+    assert len(result.rows) == 6 and not any("left out" in n for n in result.notes)  # all read, none fatal
+    assert from_dump({"step": "5", "turns": []}).step == 5 and from_dump({"step": "x", "turns": []}).step is None
+    from palingenesis.audit import write_packet
+
+    out = write_packet(result, tmp_path / "audit")
+    assert (out / "index.md").is_file()
+    (run / "rollouts" / "steps_00000000-00000099.jsonl.gz").write_bytes(b"not gzip")  # unreadable: reader warns
+    lines = tmp_path / "eval"
+    lines.mkdir()
+    (lines / "t.plain.samples.jsonl").write_text('{"id": 1, "score": 1}\n[1, 2]\nnot json\n')
+    result = run_audit(discover([lines]))
+    assert len(result.rows) == 1 and any("2 malformed record(s) left out" in n for n in result.notes)
+
+
+def test_reward_scale_resists_an_outlier_and_handles_a_constant_family():
+    from palingenesis.audit.selectors import RewardScale, successes
+
+    rows = [traj([("x", "")], id=f"r{i}", reward=float(i % 2)) for i in range(40)]
+    rows.append(traj([("x", "")], id="penalty", reward=-10.0))  # one format penalty
+    result = _result(rows)
+    scale = RewardScale(result.rows)
+    zero = next(r for r in result.rows if r.reward == 0.0)
+    assert scale(zero) == 0.0  # still a failure, not 10/11 of the way to success
+    paid = _result([traj([("x", "")], id=f"p{i}", reward=1.0) for i in range(5)])  # a verifier that pays everything
+    assert len(successes(paid)) == 5
+
+
+def test_also_overlapping_pairs_and_unshown_kinds(tmp_path):
+    from palingenesis.audit.selectors import select
+
+    loop = "The bug must be in the parser. " * 10
+    rows = [
+        traj([(loop, "")], id="a", task="T", step=0, reward=0.0, finish="length", output_tokens=4000),
+        traj([("fine", "")], id="b", task="T", step=5, reward=1.0),
+        traj([("fine", "")], id="c", task="T", step=5, reward=1.0),
+    ]
+    result = _result(rows)
+    result.cases = select(result)
+    kinds = {c.kind: c for c in result.cases}
+    assert kinds["flip"].ids == ["a", "b"]  # shown although "a" is also a failure and a loop
+    assert {"failure", "loop"} <= set(kinds["flip"].also)  # its other reasons, listed with the case that shows it
+    assert "control" not in kinds["flip"].also  # a random sample is not a reason
+    assert result.found["loop"] == 1 and not any(c.kind == "loop" for c in result.cases)
+
+
+def test_value_words_and_lookups_only():
+    keys = traj([("", "", [call("press", {"key": k})]) for k in "abc"])
+    assert not measure("near_duplicate_calls", keys).flagged  # only the key names were shared
+    writes = traj([("", "", [call("write", {"path": f"f{i}.py", "content": "x = 1\n" * 60}, "File written.")])
+                   for i in range(5)])  # fmt: skip
+    assert measure("no_new_info", writes) is None  # five writes are five actions, not lookups
+
+
+def test_zero_signal_loops_and_unpenalized_waste_are_for_training_groups():
+    from palingenesis.audit.hypotheses import unpenalized_waste
+    from palingenesis.audit.selectors import select
+
+    loop = "The bug must be in the parser. " * 10
+    evals = [traj([(loop, "")], id=f"e{i}", group=("ckpt", "t", "m", 1), reward=0.0) for i in range(4)]
+    result = _result(evals, kind="eval")
+    result.cases = select(result)
+    assert not [c for c in result.cases if c.kind == "zero_signal_loops"]  # an evaluation has no advantage
+    rows = []
+    for g in range(6):  # wasteful successes paid clearly less than clean ones: the reward sees the waste
+        same = [call("adjust", {"id": "INV1"}, "ok")] * 3
+        rows.append(traj([("", "", same), ("done", "")], id=f"w{g}", group=g, task=f"T{g}", reward=0.5))
+        rows.append(traj([("", "", [call("adjust", {"id": "INV1"}, "ok")]), ("done", "")], id=f"c{g}", group=g,
+                         task=f"T{g}", reward=1.0))  # fmt: skip
+        rows.append(traj([("no", "")], id=f"f{g}", group=g, task=f"T{g}", reward=0.0))
+    result = _result(rows)
+    result.cases = select(result)
+    assert unpenalized_waste(result) == []
+
+
+def test_several_runs_and_same_named_eval_directories_stay_apart(tmp_path):
+    loop = "The bug must be in the parser. " * 10
+    record = lambda reward, text: {"group": 0, "task": "id:1", "reward": reward, "finish": "stop",  # noqa: E731
+                                   "turns": [{"content": text}]}  # fmt: skip
+    a = _dump(tmp_path / "a", {0: [record(0.0, "no")] * 2})
+    b = _dump(tmp_path / "b", {0: [record(1.0, "yes")] * 2, 5: [record(1.0, loop)] * 2})
+    result = run_audit(discover([a, b]))
+    assert {r.kind for r in result.rows} == {"rl@a/run", "rl@b/run"}
+    assert not [c for c in result.cases if c.kind in ("flip", "regression")]  # a fails, b succeeds: not a flip
+    first, second = tmp_path / "x" / "eval", tmp_path / "y" / "eval"
+    _eval_dir(first, 0, {"q": (0.0, "wrong")})
+    _eval_dir(second, 0, {"q": (1.0, "right")})
+    sources = discover([first, second])
+    assert [s.checkpoint for s in sources] == ["x/eval", "y/eval"] and [s.step for s in sources] == [0, 1]
+    result = run_audit(sources)
+    assert len({r.group for r in result.rows}) == 2 and len({r.id for r in result.rows}) == 2
+    assert [c.ids for c in result.cases if c.kind == "flip"] == [
+        ["eval:x/eval:toy.plain:q:0", "eval:y/eval:toy.plain:q:0"]
+    ]
+    step_dirs = [tmp_path / "s" / "step_1000", tmp_path / "s" / "step_200"]  # a shell glob's order
+    _eval_dir(step_dirs[0], 0, {"q": (1.0, "x")})
+    _eval_dir(step_dirs[1], 0, {"q": (1.0, "x")})
+    assert [s.step for s in discover(step_dirs)] == [1000, 200]  # steps from the names, not the order given
+
+
+def test_cli_exit_codes_and_settings(tmp_path, capsys):
+    from palingenesis.agent_tooling.audit import main
+
+    run = tmp_path / "eval"
+    _eval_dir(run, 0, {"a": (1.0, "fine")})
+    assert main([str(run), "--set", "no_new_info.streak=abc"]) == 2
+    assert main([str(run), "--set", "no_new_info.nope=1"]) == 2
+    assert main([str(run), "--set", "flip.reverse=0"]) == 2  # a class constant, not a setting
+    assert main([str(run), "--plugin", str(tmp_path / "missing.py")]) == 2
+    assert main([str(run), "--plugin", "no_such_module_anywhere"]) == 2
+    with pytest.raises(SystemExit) as exit_:
+        main([str(run), "--per-kind", "0"])
+    assert exit_.value.code == 2
+    assert main(["--list"]) == 0
+    selector = registry.SELECTORS["flip"]
+    try:
+        assert main([str(run), "--set", "flip.low=0.1"]) in (0, 1) and selector.low == 0.1
+    finally:
+        selector.low = 0.2
+    capsys.readouterr()
+
+
+def test_wandb_export_with_a_stub(monkeypatch, tmp_path):
+    import types
+
+    from palingenesis.audit.wandb_export import export
+
+    logged, artifacts = [], []
+
+    class Table:
+        def __init__(self, columns):
+            self.columns, self.data = columns, []
+
+        def add_data(self, *row):
+            assert len(row) == len(self.columns)
+            self.data.append(row)
+
+    class Run:
+        id, url, summary = "abc123", None, {}
+
+        def define_metric(self, *a, **k):
+            pass
+
+        def log(self, row):
+            logged.append(row)
+
+        def log_artifact(self, artifact):
+            artifacts.append(artifact)
+
+        def finish(self):
+            pass
+
+    class Artifact:
+        def __init__(self, name, type):
+            self.name, self.type, self.dirs = name, type, []
+
+        def add_dir(self, path):
+            self.dirs.append(path)
+
+    stub = types.SimpleNamespace(init=lambda **k: Run(), Table=Table, Artifact=Artifact)
+    monkeypatch.setitem(sys.modules, "wandb", stub)
+    run = _run_dir(tmp_path)
+    result = run_audit(discover([run]))
+    from palingenesis.audit import write_packet
+
+    packet = write_packet(result, tmp_path / "audit")
+    assert export(result, packet, project="p", group="my run") == "abc123"
+    series = [row for row in logged if "train/global_step" in row]
+    assert series and all(isinstance(v, int | float) for row in series for v in row.values())
+    tables = next(row for row in logged if "audit/cases" in row)
+    assert len(tables["audit/cases"].data) == len(result.cases)
+    assert artifacts[0].name == "audit-my-run-abc123" and artifacts[0].type == "trajectory-audit"
+    assert Run.summary["audit/status"] == "ISSUES"
+
+
+def test_rerunning_into_a_packet_removes_its_own_stale_cases(tmp_path):
+    from palingenesis.audit import write_packet
+
+    run = _run_dir(tmp_path)
+    out = tmp_path / "audit"
+    write_packet(run_audit(discover([run]), Options(per_kind=3)), out)
+    keep = out / "notes.md"
+    keep.write_text("mine")
+    write_packet(run_audit(discover([run]), Options(per_kind=1)), out)
+    listed = {json.loads(line)["file"] for line in (out / "cases.jsonl").read_text().splitlines()}
+    on_disk = {str(p.relative_to(out)) for p in (out / "cases").rglob("*.md")}
+    assert on_disk == listed and keep.read_text() == "mine"
+
+
+def test_live_metrics_never_raise_and_stay_cheap():
+    import time
+
+    from palingenesis.audit.live import step_metrics
+
+    prompt = [{"role": "user", "content": "q"}]
+    bad = SimpleNamespace(info={"prompt": prompt}, messages=None, finish="stop", sampled_tokens=1)  # not a list
+    turn = [{"role": "assistant", "content": "x" * 4000, "reasoning_content": "r" * 40_000,
+             "tool_calls": [{"id": "1", "function": {"name": "grep", "arguments": '{"q": "a"}'}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "y" * 8000}]  # fmt: skip
+    big = SimpleNamespace(info={"prompt": prompt}, messages=prompt + turn * 20, finish="stop", sampled_tokens=1)
+    start = time.perf_counter()
+    metrics = step_metrics([bad] + [big] * 64)
+    elapsed = time.perf_counter() - start
+    assert metrics["behavior/unmeasured"] == 1.0 and "behavior/think_share" in metrics
+    assert elapsed < 5.0, elapsed  # 64 trajectories of 20 long turns: bounded work per turn
+
+
+def test_row_task():
+    from palingenesis.rollouts import row_task
+
+    assert row_task({"id": "a"}) == "id:a" and row_task({"id": 7}) == "id:7"
+    assert row_task({"id": True, "x": 1}).startswith("row:") and row_task({"id": None, "x": 1}).startswith("row:")
+    assert row_task({"prompt": "q", "image": object()}) == row_task({"prompt": "q", "image": object()})
+    assert row_task({1: "a", "b": 2}).startswith("row:")  # keys that cannot be sorted
+
+
+def test_render_escapes_and_fences():
+    from palingenesis.audit.render import _value, clip, fence
+
+    assert fence("a ``` b").startswith("````") and fence("plain").startswith("```\n")
+    cut = clip("a" * 100 + "b" * 100, 60)
+    assert cut.startswith("a" * 40) and cut.endswith("b" * 20) and "140 characters left out" in cut
+    assert _value("x | y\nz") == "x \\| y z"
+
+
+def test_roles_split_tasks_and_repeated_ids_are_reported(tmp_path):
+    solver = from_dump({"task": "id:1", "family": "math", "role": "solver", "group": 0, "turns": []})
+    checker = from_dump({"task": "id:1", "family": "math", "role": "checker", "group": 0, "turns": []})
+    assert solver.task != checker.task and solver.family == "math#solver" and solver.group != checker.group
+    records = [
+        {"group": 0, "task": "id:7", "reward": 1.0, "prompt": [{"role": "user", "content": p}], "turns": []}
+        for p in ("one prompt", "another prompt")
+    ]
+    result = run_audit(discover([_dump(tmp_path, {0: records})]))
+    assert any("1 task id(s) name several different prompts (e.g. id:7)" in n for n in result.notes)

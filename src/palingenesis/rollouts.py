@@ -305,8 +305,14 @@ def row_task(row: dict) -> str:
         return f"id:{ident}"
     import hashlib
 
-    blob = json.dumps(row, sort_keys=True, ensure_ascii=False, default=lambda o: type(o).__name__)
-    return "row:" + hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest()[:12]
+    def blob(sort_keys: bool) -> str:
+        return json.dumps(row, sort_keys=sort_keys, ensure_ascii=False, default=lambda o: type(o).__name__)
+
+    try:
+        text = blob(True)
+    except TypeError:  # keys of mixed types cannot be sorted: their order as given (stable for one dataset)
+        text = blob(False)
+    return "row:" + hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def rl_record(item: tuple[bool, Any], content: bool = True, family_keys: list[str] | tuple = ()) -> dict:

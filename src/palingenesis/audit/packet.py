@@ -77,8 +77,24 @@ def write_series(result, path: Path) -> None:
         writer.writerows(rows)
 
 
+def _remove_previous_cases(out: Path) -> None:
+    """The case files an earlier packet in `out` listed in its cases.jsonl: only those, so nothing else is touched."""
+    listing = out / "cases.jsonl"
+    if not listing.is_file():
+        return
+    for line in listing.read_text(encoding="utf-8").splitlines():
+        try:
+            relative = json.loads(line).get("file", "")
+        except (ValueError, AttributeError):
+            continue
+        path = (out / relative).resolve()
+        if relative.startswith("cases/") and path.suffix == ".md" and (out / "cases").resolve() in path.parents:
+            path.unlink(missing_ok=True)
+
+
 def write_packet(result, out: str | Path) -> Path:
     out = Path(out)
+    _remove_previous_cases(out)  # a packet written again into its folder leaves no stale case behind
     (out / "cases").mkdir(parents=True, exist_ok=True)
     report = to_dict(result)
     rows = result.by_id()
@@ -147,15 +163,20 @@ def _index(report: dict, links: list) -> str:
                 lines.append("- read: " + ", ".join(f"`{i}`" for i in h["evidence"]))
             lines.append("")
     lines += ["## Cases", ""]
+    found = report.get("found", {})
+    unshown = [kind for kind, count in found.items() if count and not any(c.kind == kind for c, _ in links)]
+    if unshown:  # every candidate of these was already shown under an earlier reason
+        lines += ["Also found, all shown under earlier reasons: " + ", ".join(f"{k} ({found[k]})" for k in unshown), ""]
     current = None
     for case, path in links:
         if case.kind != current:
             current = case.kind
             shown = sum(c.kind == current for c, _ in links)
-            found = report.get("found", {}).get(current, shown)
-            lines += ["", f"### {current}" + (f" ({shown} of {found})" if found > shown else ""), ""]
+            total = found.get(current, shown)
+            lines += ["", f"### {current}" + (f" ({shown} of {total})" if total > shown else ""), ""]
         also = f" (also {', '.join(case.also)})" if case.also else ""
-        lines.append(f"- [{case.title}]({path}){also}: {case.why}")
+        title = case.title.replace("[", "\\[").replace("]", "\\]")
+        lines.append(f"- [{title}]({path}){also}: {case.why}")
     for note in report["notes"]:
         lines += ["", f"_Note: {note}_"]
     return "\n".join(lines) + "\n"
