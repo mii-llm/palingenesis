@@ -59,6 +59,11 @@ class Options:
     per_kind: int = 5  # cases per selector
     since: int | None = None  # only steps >= since
     until: int | None = None  # only steps <= until
+    # rewards in the reward's own units, when the automatic scale misreads them (palingenesis.audit.selectors.
+    # RewardScale): at or above success_reward a rollout succeeded; at or below failure_reward (default: anything
+    # below success_reward) it failed
+    success_reward: float | None = None
+    failure_reward: float | None = None
 
 
 @dataclass

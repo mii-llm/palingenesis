@@ -35,7 +35,7 @@ pgs audit --list                                      # the signals, selectors, 
 ```
 
 Exit codes: 0 no findings, 1 findings (a hypothesis or a flagged trend), 2 a usage error (a path, a setting, a
-plugin).
+plugin) or a failed wandb export (the report is printed first).
 
 It needs trajectories with their text: `logging.dump_trajectories: N` in `pgs rl` or `pgs distill` (with the default
 `dump_content: true`; without it, only the counts and how episodes ended are judged), or evaluations. Dumps written
@@ -78,7 +78,9 @@ What they deliberately do not flag, after reading real runs: the same test comma
 result changes: a check, not a loop), two rewrites of one file (long arguments are edits, not spellings of a lookup), five different writes or clicks
 that each answer "File written." or "ok" (distinct actions), screenshots (image results are never compared by their
 text), searches for different dates (numbers make calls different), a retry that
-succeeds (a transient failure handled), and a short correct answer where every answer is short.
+succeeds (a transient failure handled), and a short correct answer where every answer is short. An image result,
+or a call whose turn is answered by an image (`env.image_results: user`), is never "the same result" as another: the
+text cannot tell two screenshots apart, so a real screenshot loop is left to the eye (and to `idle_turns`).
 Change a threshold with `--set no_new_info.streak=6` (any signal or selector field).
 
 ## What it picks to read
@@ -107,6 +109,11 @@ Comparisons stay within a task (its group-mates at the same step, then the same 
 to a family only when one is recorded (`data.metrics_key` in `pgs rl`, the task of an evaluation): the tasks of a
 mixed run differ in everything, and pooling them makes a clarifying question look like a missing tool call. In
 multi-role scenarios the role is part of the task and the family, so a checker is never compared with a solver.
+
+No automatic scale reads every reward. With levels 1.0 / 0.9 / 0 (a format bonus on a right answer), 0.9 counts as a
+failure; with a rare 2.0 bonus over 1.0 for right answers, only the bonus counts as a success. Then give the
+thresholds in the reward's own units: `--success-reward 0.9` (and `--failure-reward 0`; by default, anything below
+success is a failure). They replace the scale for successes, flips, regressions and the waste comparison.
 
 ## Hypotheses
 

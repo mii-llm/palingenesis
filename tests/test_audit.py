@@ -1040,3 +1040,91 @@ def test_a_pair_already_shown_is_listed_as_also():
         type(flips).order = order
     assert not any(c.kind == "flip" for c in result.cases)
     assert any("flip" in c.also for c in result.cases)
+
+
+# ------------------------------------------------------------------ final review
+
+
+def test_reward_levels_the_scale_misreads_and_raw_thresholds():
+    from palingenesis.audit.selectors import RewardScale, successes
+
+    levels = [1.0] * 12 + [0.9] * 6 + [0.0] * 2  # a format bonus on top of a right answer
+    rows = [traj([("x", "")], id=f"l{i}", reward=r) for i, r in enumerate(levels)]
+    result = _result(rows)
+    assert len(successes(result)) == 12  # the documented limit: 0.9 reads as a failure
+    result.options = Options(success_reward=0.9, failure_reward=0.0)
+    assert len(successes(result)) == 18
+    scale = RewardScale(result.rows, result.options)
+    zero = next(r for r in result.rows if r.reward == 0.0)
+    assert scale(zero) == 0.0 and scale(zero, 0.5) == 0.5  # between the thresholds: neither
+    bonus = [traj([("x", "")], id=f"b{i}", reward=r) for i, r in enumerate([2.0] * 1 + [1.0] * 15 + [0.0] * 14)]
+    result = _result(bonus)
+    assert len(successes(result)) == 1  # a rare bonus: only it counts, unless told otherwise
+    result.options = Options(success_reward=1.0)
+    assert len(successes(result)) == 16
+
+
+def test_cli_raw_thresholds(tmp_path, capsys):
+    from palingenesis.agent_tooling.audit import main
+
+    run = tmp_path / "eval"
+    _eval_dir(run, 0, {"a": (1.0, "fine")})
+    with pytest.raises(SystemExit) as exit_:
+        main([str(run), "--failure-reward", "0"])  # a failure threshold alone means nothing
+    assert exit_.value.code == 2
+    assert main([str(run), "--success-reward", "0.9", "--failure-reward", "0", "--json"]) in (0, 1)
+    capsys.readouterr()
+
+
+def test_screenshots_sent_after_the_results_are_media():
+    shot = [{"type": "text", "text": "Here:"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
+    note = "Screenshot attached below."
+    record = {"turns": [
+        {"content": "", "tool_calls": [{"gen_ai.tool.name": "screenshot", "gen_ai.tool.call.arguments": "{}",
+                                        "gen_ai.tool.call.result": note}],
+         "observations": [{"role": "user", "content": shot}]}
+        for _ in range(4)]}  # fmt: skip
+    t = from_dump(record)
+    assert all(c.media for _, _, c in t.calls)
+    assert not measure("repeated_calls", t).flagged and measure("no_new_info", t) is None
+    messages = []
+    for k in range(4):
+        request = {"id": str(k), "function": {"name": "screenshot", "arguments": "{}"}}
+        messages += [{"role": "assistant", "content": "", "tool_calls": [request]},
+                     {"role": "tool", "tool_call_id": str(k), "content": note}, {"role": "user", "content": shot}]  # fmt: skip
+    live = from_messages(messages)
+    assert all(c.media for _, _, c in live.calls) and not measure("repeated_calls", live).flagged
+
+
+def test_different_queries_with_the_same_short_answer_are_not_redundant():
+    """Pinned on purpose: a short "No results found." to five different questions is five answers. The same question
+    asked again (or respelled) is what no_new_info counts."""
+    queries = ("alpha", "beta", "gamma", "delta", "epsilon")
+    different = traj([("", "", [call("search", {"q": q}, "No results found.")]) for q in queries])
+    assert not measure("no_new_info", different).flagged
+    again = traj(
+        [("", "", [call("search", {"q": q}, "No results found.")]) for q in ("alpha", "Alpha", "ALPHA", "alpha.")]
+    )
+    assert measure("no_new_info", again).flagged
+
+
+def test_evidence_from_late_steps_and_the_comparison_gate():
+    from palingenesis.audit.hypotheses import _flagged, unpenalized_waste
+    from palingenesis.audit.selectors import select
+
+    loop = "The bug must be in the parser. " * 10
+    rows = [traj([(loop, "")], id=f"s{step}", step=step) for step in range(9)]
+    result = _result(rows)
+    result.shown = set()
+    assert _flagged(result, "rl", ("text_loop",), late_only=True) == ["s6", "s7", "s8"]
+    pairs = []
+    for g in range(2):  # two groups with both kinds of success: too few to say the reward ignores the waste
+        same = [call("adjust", {"id": "INV1"}, "ok")] * 3
+        pairs.append(traj([("", "", same), ("done", "")], id=f"w{g}", group=g, task=f"T{g}"))
+        pairs.append(traj([("", "", [call("adjust", {"id": "INV1"}, "ok")]), ("done", "")], id=f"c{g}", group=g,
+                          task=f"T{g}"))  # fmt: skip
+        pairs.append(traj([("no", "")], id=f"f{g}", group=g, task=f"T{g}", reward=0.0))
+    pairs += [traj([("", "", [call("adjust", {"id": "X"}, "ok")] * 3), ("done", "")], id=f"x{i}") for i in range(4)]
+    result = _result(pairs)
+    result.cases = select(result)
+    assert unpenalized_waste(result) == []

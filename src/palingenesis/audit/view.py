@@ -83,7 +83,9 @@ class Call:
     result: str | None = None
     error: bool = False
     duration_s: float | None = None
-    media: bool = False  # the result holds images or other non-text parts: its text alone does not identify it
+    # the result holds images or other non-text parts, or its turn's images follow it (env.image_results user): its
+    # text alone does not identify it, so it is never "the same result" as another
+    media: bool = False
 
     @property
     def key(self) -> str:
@@ -241,13 +243,17 @@ def from_dump(record: dict) -> Trajectory:
             )
             for c in _dicts(turn.get("tool_calls"))
         ]
+        observations = _dicts(turn.get("observations"))
+        if any(_has_media(o.get("content")) for o in observations):  # env.image_results user: the image follows
+            for c in calls:
+                c.media = True
         turns.append(
             Turn(
                 index=i,
                 content=_text(turn.get("content")),
                 reasoning=_text(turn.get("reasoning_content")),
                 calls=calls,
-                observations=[_text(o.get("content")) for o in _dicts(turn.get("observations")) if "content" in o],
+                observations=[_text(o.get("content")) for o in observations if "content" in o],
                 output_tokens=_count(turn.get("gen_ai.usage.output_tokens")) or None,
             )
         )
@@ -326,9 +332,12 @@ def from_messages(
                 call = None
             if call is None:
                 turn.observations.append(text)
+                if _has_media(message.get("content")):  # an image sent after the results (env.image_results user)
+                    for c in turn.calls:
+                        c.media = True
             else:
                 call.result = text
-                call.media = _has_media(message.get("content"))
+                call.media = call.media or _has_media(message.get("content"))
                 call.error = call.error or _looks_failed(text)
     return Trajectory(id=id, source=source, turns=turns, has_content=content_complete, **fields)
 
