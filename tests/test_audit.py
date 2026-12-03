@@ -539,8 +539,15 @@ def test_rerunning_a_check_after_an_edit_is_not_a_loop():
 def test_reward_decline_names_what_moved_with_it():
     def batch(step):
         late = step >= 50
-        return [traj([("x", "")], reward=float(i % 4 == 0) if late else float(i % 2), finish="turns" if late and i % 3 == 0 else "stop",
-                      output_tokens=300 if late else 100) for i in range(40)]  # fmt: skip
+        return [
+            traj(
+                [("x", "")],
+                reward=float(i % 4 == 0) if late else float(i % 2),
+                finish="turns" if late and i % 3 == 0 else "stop",
+                output_tokens=300 if late else 100,
+            )
+            for i in range(40)
+        ]
 
     result = _result([])
     result.rows = _rows(batch, range(0, 90, 10))
