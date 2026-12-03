@@ -50,6 +50,7 @@ field carries that name (gen_ai.*), so an exporter is a mapping; everything else
 import atexit
 import contextlib
 import gzip
+import hashlib
 import itertools
 import json
 import logging
@@ -303,7 +304,6 @@ def row_task(row: dict) -> str:
     ident = row.get("id")
     if isinstance(ident, str | int) and not isinstance(ident, bool):
         return f"id:{ident}"
-    import hashlib
 
     def blob(sort_keys: bool) -> str:
         return json.dumps(row, sort_keys=sort_keys, ensure_ascii=False, default=lambda o: type(o).__name__)

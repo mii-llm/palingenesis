@@ -43,34 +43,47 @@ import time
 
 _STDERR_KEEP = 4096
 _SLOT_UID = 20000  # slot i runs as uid/gid 20000 + i (under a root worker)
-_EXEC_FAILED = 126  # the launcher's exit code when the program could not be started (a sandbox failure)
-_EXEC_MARK = "pgs-sandbox: cannot start the program:"
+_LAUNCH_FAILED = 126  # the launcher's exit code when the program could not be started
 
 # Applies the limits, drops privileges, then becomes the program (exec). It runs as its own fresh, single-threaded
 # interpreter (-I -S: no site, no environment), because Python code run between fork and exec in the worker
 # (subprocess's preexec_fn) is not safe in a process with threads: measured, the child sometimes crashed when the
 # worker ran inside a training process with torch loaded, and a correct program was scored as a runtime error.
-_LAUNCHER = """
+#
+# A failure before the program runs (a limit refused, privileges not dropped, nothing to execute) is the sandbox's,
+# not the program's. The launcher reports it on a pipe of its own (argv[1]), marked close-on-exec first: the program
+# never holds it, so it cannot fake the report (a message on stderr and an exit code could be printed by any program,
+# turning its own failure into a skipped sample).
+_LAUNCHER = f"""
 import json, os, resource, sys
-spec = json.loads(sys.argv[1])
-for name, value in spec["limits"]:
-    try:
-        resource.setrlimit(getattr(resource, name), (value, value))
-    except (ValueError, OSError):
-        pass
-if spec["nproc"]:
-    resource.setrlimit(resource.RLIMIT_NPROC, (spec["nproc"], spec["nproc"]))
-if spec["uid"] is not None:
-    os.setgroups([])
-    os.setgid(spec["uid"])
-    os.setuid(spec["uid"])
+report = int(sys.argv[1])
+os.set_inheritable(report, False)
 try:
-    os.execvp(sys.argv[2], sys.argv[2:])
-except OSError as e:
-    sys.stderr.write("%s %s: %s\\n" % (spec["mark"], sys.argv[2], e))
-    sys.stderr.flush()
-    os._exit(spec["failed"])
+    spec = json.loads(sys.argv[2])
+    for name, value in spec["limits"]:
+        try:
+            resource.setrlimit(getattr(resource, name), (value, value))
+        except (ValueError, OSError):  # a limit the platform refuses (RLIMIT_AS on macOS): skipped
+            pass
+    if spec["nproc"]:
+        resource.setrlimit(resource.RLIMIT_NPROC, (spec["nproc"], spec["nproc"]))
+    if spec["uid"] is not None:  # last: from here on no privilege remains
+        os.setgroups([])
+        os.setgid(spec["uid"])
+        os.setuid(spec["uid"])
+    os.execvp(sys.argv[3], sys.argv[3:])
+except BaseException as e:
+    os.write(report, ("%s: %s: %s" % (sys.argv[3:4], type(e).__name__, e)).encode("utf-8", "replace"))
+    os._exit({_LAUNCH_FAILED})
 """
+
+
+def _read_report(fd: int) -> str:
+    """What the launcher wrote on its report pipe (empty: the program started)."""
+    chunks = []
+    while chunk := os.read(fd, 4096):
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", "replace")
 
 
 def _processes_of(uid: int) -> list[int]:
@@ -125,6 +138,7 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
         "wall": 0.0,
     }
     workdir = tempfile.mkdtemp(prefix="pgs_", dir=root)
+    report_read: int | None = None  # the launcher's report pipe (read end), once opened
     try:
         for name, text in (job.get("files") or {}).items():
             with open(os.path.join(workdir, os.path.basename(name)), "w") as f:
@@ -155,10 +169,7 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
             ],
             "nproc": nproc,
             "uid": uid,
-            "mark": _EXEC_MARK,
-            "failed": _EXEC_FAILED,
         }
-        launch = [sys.executable, "-I", "-S", "-c", _LAUNCHER, json.dumps(spec), *argv]
 
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -184,16 +195,21 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
             open(paths["stderr"], "w+b") as ferr,
         ):
             start = time.monotonic()
-            proc = subprocess.Popen(
-                launch,
-                cwd=workdir,
-                stdin=fin,
-                stdout=fout,
-                stderr=ferr,
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-            )
+            report_read, report_write = os.pipe()  # here: its write end is closed on every path just below
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(report_write), json.dumps(spec), *argv],
+                    cwd=workdir,
+                    stdin=fin,
+                    stdout=fout,
+                    stderr=ferr,
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                    pass_fds=(report_write,),
+                )
+            finally:
+                os.close(report_write)  # the launcher holds the only write end now: EOF once it exits or execs
             timed_out = False
             try:
                 proc.wait(timeout=timeout)
@@ -205,6 +221,7 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
                 except (ProcessLookupError, PermissionError):
                     pass
                 proc.wait()
+            launch_error = _read_report(report_read)
             result["wall"] = time.monotonic() - start
             fout.seek(0)
             stdout = fout.read(max_output + 1)
@@ -221,8 +238,9 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
         result["stderr"] = stderr.decode(errors="replace")
         result["exit_code"] = code
         result["signal"] = -code if code is not None and code < 0 else None
-        if code == _EXEC_FAILED and _EXEC_MARK in result["stderr"]:  # the program never started: not its failure
+        if launch_error:  # the program never started: not its failure
             result["status"] = "sandbox_error"
+            result["stderr"] = f"cannot start the program: {launch_error}"
         elif timed_out or result["signal"] == signal.SIGXCPU:
             result["status"] = "timeout"
         elif len(stdout) > max_output or result["signal"] == signal.SIGXFSZ:
@@ -235,6 +253,8 @@ def run_job(job: dict, python: str = sys.executable, root: str | None = None, ui
         result["status"] = "sandbox_error"
         result["stderr"] = f"{type(e).__name__}: {e}"
     finally:
+        if report_read is not None:
+            os.close(report_read)
         if uid is not None:
             _sweep(uid)
         shutil.rmtree(workdir, ignore_errors=True)

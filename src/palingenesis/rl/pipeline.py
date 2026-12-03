@@ -23,6 +23,7 @@ import re
 import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -117,6 +118,9 @@ class RLPipeline:
         self.carry: list[list[Trajectory]] = []  # surplus informative groups (max_staleness > 0)
         self.continuing: set[asyncio.Task] = set()  # groups still generating at the last batch's end
         self.drop_rate = 0.0  # expected fraction of zero-variance groups (running, per batch)
+        # logging.behavior_metrics: one thread of its own (created on first use), not the loop's default executor,
+        # which also runs sync tools, rewards and judge calls and could make the metrics wait for a free worker
+        self._metrics_executor: ThreadPoolExecutor | None = None
         self.reported_errors = 0
         self.batches = 0  # batches collected (the dump's step numbers; the trainer sets the resumed step)
         self.rollout_start = 0.0  # loop time the current batch's collection started
@@ -275,12 +279,8 @@ class RLPipeline:
             self.drop_rate = 0.5 * self.drop_rate + 0.5 * counts["zero_variance"] / counts["groups"]
         stats = self._group_stats([t for g in kept for t in g])
         stats.update(self._outcome_stats(finished))
-        if self.config.logging.behavior_metrics:
-            # off the event loop (partial rollouts keep going meanwhile), on a thread of its own: the loop's default
-            # executor also runs sync tools, rewards and judge calls, which could make it wait for a free worker
-            if getattr(self, "_metrics_executor", None) is None:
-                from concurrent.futures import ThreadPoolExecutor
-
+        if self.config.logging.behavior_metrics:  # off the event loop: partial rollouts keep going meanwhile
+            if self._metrics_executor is None:
                 self._metrics_executor = ThreadPoolExecutor(1, thread_name_prefix="pgs-behavior-metrics")
             batch = [t for g in finished for t in g]
             loop = asyncio.get_running_loop()
@@ -975,7 +975,7 @@ class RLPipeline:
                 logger.warning("sandbox close failed", exc_info=True)
         if self.owns_client:
             self.client.close()
-        if getattr(self, "_metrics_executor", None) is not None:
+        if self._metrics_executor is not None:
             self._metrics_executor.shutdown(wait=False)
             self._metrics_executor = None
         # Release the threads (a notebook runs many trainings in one process): the loop's default executor

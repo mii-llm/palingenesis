@@ -24,7 +24,9 @@ def job(code: str, **fields) -> dict:
 
 
 def test_a_program_runs_with_its_files_stdin_and_result_file():
-    code = "import os, sys\ndata = sys.stdin.read()\nopen(os.environ['PGS_RESULT'], 'w').write(data.upper())\nprint('ok')"
+    code = (
+        "import os, sys\ndata = sys.stdin.read()\nopen(os.environ['PGS_RESULT'], 'w').write(data.upper())\nprint('ok')"
+    )
     r = run_job(job(code, stdin="hello"))
     assert r["status"] == "ok" and r["stdout"] == "ok\n" and r["result"] == "HELLO" and r["exit_code"] == 0
 
@@ -79,11 +81,50 @@ def test_the_program_runs_in_its_own_session_and_its_children_die_with_it(tmp_pa
         pytest.fail("the program's child outlived it")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="a root caller may switch users")
+def test_a_launcher_failure_is_reported_on_its_own_pipe():
+    """A failure before the program exists (here: dropping privileges without root) is written on the launcher's
+    report pipe, not on the program's stderr, and the launcher exits with its own code."""
+    import json
+    import subprocess
+
+    from palingenesis.rl.sandbox_worker import _LAUNCH_FAILED, _LAUNCHER, _read_report
+
+    read, write = os.pipe()
+    spec = json.dumps({"limits": [], "nproc": 0, "uid": 12345})
+    done = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(write), spec, "true"],
+        capture_output=True,
+        text=True,
+        pass_fds=(write,),
+    )
+    os.close(write)
+    report = _read_report(read)
+    os.close(read)
+    assert done.returncode == _LAUNCH_FAILED and "PermissionError" in report and done.stderr == ""
+
+
 def test_a_program_that_cannot_start_is_a_sandbox_error():
     r = run_job(job("print(1)", argv=["/nonexistent/interpreter", "main.py"]))
     assert r["status"] == "sandbox_error" and "cannot start the program" in r["stderr"]
-    r = run_job(job("import sys\nsys.exit(126)"))  # the exit code alone does not make it the sandbox's failure
-    assert r["status"] == "runtime_error"
+    assert "FileNotFoundError" in r["stderr"]
+
+
+def test_a_program_cannot_pass_its_failure_off_as_the_sandboxs():
+    """A program that prints what a launcher failure looks like and exits with the launcher's code is still scored as
+    its own failure: the report pipe was closed when it started, so it cannot write the real report."""
+    from palingenesis.rl.sandbox_worker import _LAUNCH_FAILED
+
+    fake = f"import sys\nsys.stderr.write('cannot start the program: FileNotFoundError')\nsys.exit({_LAUNCH_FAILED})"
+    r = run_job(job(fake))
+    assert r["status"] == "runtime_error" and r["exit_code"] == _LAUNCH_FAILED
+    probe = (  # every descriptor a program could hold beyond stdin, stdout and stderr
+        "import os\nfor fd in range(3, 64):\n    try:\n        os.write(fd, b'x')\n        print(fd)\n"
+        "    except OSError:\n        pass"
+    )
+    r = run_job(job(probe))
+    assert r["status"] == "ok" and r["stdout"] == ""  # no inherited descriptor to write to at all
+    assert run_job(job("import sys\nsys.exit(126)"))["status"] == "runtime_error"  # the code alone proves nothing
 
 
 def test_many_threads_of_a_torch_process_start_programs_cleanly():
