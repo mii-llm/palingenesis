@@ -62,8 +62,8 @@ def register_source(name: str, factory: Any) -> Any:
 
 
 def set_setting(part: Any, key: str, value: str) -> None:
-    """Set a signal's or selector's setting from its text: only its dataclass fields (not its class constants), converted
-    to the field's type ("true" / "1" / "yes" for booleans). Raises ValueError with what is wrong."""
+    """Set a signal's or selector's setting from its text: only its dataclass fields (not its class constants),
+    converted to the field's type ("true" / "1" / "yes" for booleans). Raises ValueError with what is wrong."""
     import dataclasses
 
     fields = {f.name: f for f in dataclasses.fields(part)} if dataclasses.is_dataclass(part) else {}

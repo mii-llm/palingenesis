@@ -615,8 +615,9 @@ def _clustered_run(rng, steps=30, groups=8, size=8, loop_from=None, loop_share=0
             difficulty, scale = rng.random(), rng.uniform(50, 400)
             for k in range(size):
                 text = "The bug must be in the parser. " * 10 if loops else f"answer {k}"
-                t = traj([(text, "")], id=f"{step}-{g}-{k}", step=step, group=(step, g),
-                         reward=float(rng.random() > difficulty), output_tokens=int(scale * rng.uniform(0.8, 1.2)))  # fmt: skip
+                reward, tokens = float(rng.random() > difficulty), int(scale * rng.uniform(0.8, 1.2))
+                t = traj([(text, "")], id=f"{step}-{g}-{k}", step=step, group=(step, g), reward=reward,
+                         output_tokens=tokens)  # fmt: skip
                 rows.append(t)
     return rows
 
@@ -661,9 +662,12 @@ def _dump(tmp_path, records, name="run"):
 
 def test_multimodal_tool_results_and_malformed_records_do_not_stop_the_audit(tmp_path):
     parts = [{"type": "text", "text": "no match"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
+    calls = [
+        {"gen_ai.tool.name": "grep", "gen_ai.tool.call.arguments": {"q": q}, "gen_ai.tool.call.result": parts}
+        for q in "abcde"
+    ]
     good = {"group": 0, "reward": 1.0, "finish": "stop", "task": "id:1", "prompt": [{"role": "user", "content": "q"}],
-            "turns": [{"content": "", "tool_calls": [{"gen_ai.tool.name": "grep", "gen_ai.tool.call.arguments": {"q": q},
-                                                       "gen_ai.tool.call.result": parts} for q in "abcde"]}]}  # fmt: skip
+            "turns": [{"content": "", "tool_calls": calls}]}  # fmt: skip
     malformed = [
         {"turns": [None], "reward": 1.0},
         {"turns": [{"tool_calls": ["str"], "observations": ["str"], "content": [{"text": None}]}]},

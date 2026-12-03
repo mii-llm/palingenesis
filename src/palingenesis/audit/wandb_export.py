@@ -89,7 +89,8 @@ def export(
             run.summary[f"audit/cases/{kind}"] = count
         if packet is not None and Path(packet).is_dir():
             artifact = wandb.Artifact(
-                re.sub(r"[^A-Za-z0-9_.-]+", "-", f"audit-{group or name or 'run'}")[:100] + f"-{run.id}", type="trajectory-audit"
+                re.sub(r"[^A-Za-z0-9_.-]+", "-", f"audit-{group or name or 'run'}")[:100] + f"-{run.id}",
+                type="trajectory-audit",
             )
             artifact.add_dir(str(packet))
             run.log_artifact(artifact)

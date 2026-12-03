@@ -242,8 +242,11 @@ def _tests(kind: str, rows: list) -> list[Trend]:
             if trend is not None and trend.direction != "flat":
                 trends.append(trend)
             continue
-        trend = _compare(kind, f"flagged/{name}", early, late,
-                         lambda r, n=name: (float(n in r.flags) if n in r.values else None), span, rising_share)  # fmt: skip
+
+        def flagged(row, n=name) -> float | None:
+            return float(n in row.flags) if n in row.values else None
+
+        trend = _compare(kind, f"flagged/{name}", early, late, flagged, span, rising_share)
         if trend is not None:
             if trend.direction != "flat" and abs(trend.late - trend.early) < MIN_SHARE_DELTA:
                 trend.direction = "flat"  # significant but negligible
