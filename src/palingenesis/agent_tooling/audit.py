@@ -56,6 +56,8 @@ def main(argv=None):
     parser.add_argument("--until", type=int, help="only steps <= this one")
     parser.add_argument("--per-kind", type=int, default=5, help="cases per reason (default 5)")
     parser.add_argument("--seed", type=int, default=0, help="seed of the control sample")
+    parser.add_argument("--success-reward", type=float, help="a success in the reward's units (default: automatic)")
+    parser.add_argument("--failure-reward", type=float, help="a failure in the reward's units (default: below success)")
     parser.add_argument(
         "--set", action="append", default=[], metavar="PART.KEY=VALUE", help="a signal's or selector's setting"
     )
@@ -106,7 +108,11 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         print(f"pgs audit: {e}", file=sys.stderr)
         return 2
-    result = run_audit(sources, Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until))
+    if args.failure_reward is not None and (args.success_reward is None or args.failure_reward >= args.success_reward):
+        parser.error("--failure-reward needs --success-reward, and must be below it")
+    options = Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until,
+                      success_reward=args.success_reward, failure_reward=args.failure_reward)  # fmt: skip
+    result = run_audit(sources, options)
     packet = write_packet(result, args.out) if args.out else None
     report = to_dict(result)
     if packet is not None:

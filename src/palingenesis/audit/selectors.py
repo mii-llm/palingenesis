@@ -95,9 +95,16 @@ class RewardScale:
     -10 format penalty does not squash the rest, nor do frequent ones (with 10% at -10, 60% at 0 and 30% at 1, a 0 is
     still a failure). A family whose rewards are all equal takes the range of its kind (every family of the run); if
     that is constant too, a positive reward is a success and any other a failure: a verifier that pays every rollout
-    1.0 still has successes to look at."""
+    1.0 still has successes to look at.
 
-    def __init__(self, rows):
+    No automatic rule reads every reward: with levels 1.0 / 0.9 / 0 (a format bonus on top of a right answer), 0.9
+    counts as a failure; with a rare 2.0 bonus over 1.0 for right answers, only the bonus counts as a success. Give
+    the thresholds in the reward's units then (`pgs audit --success-reward 0.9`, `--failure-reward 0`), and they
+    replace the scale everywhere."""
+
+    def __init__(self, rows, options=None):
+        self.success = getattr(options, "success_reward", None)
+        self.failure = getattr(options, "failure_reward", None)
         self.ranges: dict[Any, tuple[float, float]] = {}
         by_kind: dict[str, list[float]] = defaultdict(list)
         for (kind, family), members in _families(rows).items():
@@ -117,6 +124,12 @@ class RewardScale:
         value = row.reward if value is None else value
         if value is None:
             return None
+        if self.success is not None:  # thresholds given in the reward's units
+            if value >= self.success:
+                return 1.0
+            if self.failure is None or value <= self.failure:
+                return 0.0
+            return 0.5
         low, high = self.ranges.get((row.kind, row.family), (0.0, 0.0))
         if high <= low:
             low, high = self.kinds.get(row.kind, (0.0, 0.0))
@@ -127,7 +140,7 @@ class RewardScale:
 
 def successes(result, high: float = 0.9) -> list:
     """The scored rows in the top (1 - high) of their family's reward range (RewardScale)."""
-    scale = RewardScale(result.rows)
+    scale = RewardScale(result.rows, result.options)
     return [r for r in result.rows if _scored(r) and (scale(r) or 0.0) >= high]
 
 
@@ -244,7 +257,7 @@ class Flips(Selector):
     reverse: ClassVar[bool] = False
 
     def select(self, result) -> list[Case]:
-        scale = RewardScale(result.rows)
+        scale = RewardScale(result.rows, result.options)
         by_task: dict[tuple, dict[int, list]] = defaultdict(lambda: defaultdict(list))
         for row in result.rows:
             if row.task is not None and row.step is not None and _scored(row):

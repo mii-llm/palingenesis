@@ -177,7 +177,7 @@ def unpenalized_waste(result) -> list[Hypothesis]:
     from palingenesis.audit.selectors import WASTE, RewardScale, successes
 
     high = getattr(SELECTORS.get("wasteful_success"), "high", 0.9)
-    scale = RewardScale(result.rows)
+    scale = RewardScale(result.rows, result.options)
     out = []
     for kind in result.kinds():
         found = [r for r in successes(result, high) if r.kind == kind]
