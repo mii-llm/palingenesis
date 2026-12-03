@@ -20,6 +20,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # cut-cross-entropy declare a dependency on PyPI's `triton`, which would shadow the
 # image's ROCm Triton, so they go in without dependencies. The last line fails the
 # build if anything replaced the ROCm torch.
+# transformers 5.22 (for the aiter Hub kernels) is outside the release palingenesis pins: pip reports the conflict,
+# and SeCO refuses to run on it (palingenesis.compat; see the AMD guide).
 # hadolint ignore=DL3013
 RUN --mount=type=bind,source=.,target=/source,rw \
     python3 -m pip install --no-cache-dir "/source[logging,rl,mcp]" && \

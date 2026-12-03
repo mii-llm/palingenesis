@@ -27,6 +27,7 @@ python -c "import torch; print(torch.__version__, torch.version.hip)"           
 - **flash-linear-attention** (Qwen3.5 / Qwen3-Next linear-attention layers) has a `rocm` extra that does not pin a Triton build ([README](https://github.com/fla-org/flash-linear-attention#installation)).
 - **causal-conv1d** (the `hybrid` extra) is compiled against your torch; it is untested here on ROCm. Without it Qwen3.5 trains with transformers' slower convolution and cannot use `data.packing`.
 - **kernels** (only for Hub attention kernels such as aiter) must match transformers: transformers 5.22 accepts `kernels>=0.17.2,<0.18` and treats newer releases as not installed, and transformers 5.12.x fails at `import transformers.activations` (`ValueError: Either a revision or a version must be specified`) once a current `kernels` is installed, which stops every model load. Hence both pins above.
+- **transformers 5.22 is outside the range palingenesis pins (5.12.x).** pip reports the conflict after the last install; it is expected. On that release SeCO (`memory.seco`) and RL prompt sharing refuse to run, `train.prompt_sharing: auto` falls back to plain batches, and everything else runs as on CUDA (palingenesis.compat: SeCO's gradients are only checked on the pinned release, and on transformers 5.15 to 5.25 they were wrong without an error). Without the aiter kernels, leave the `transformers>=5.22 kernels` line out and keep the pinned release. `PGS_ALLOW_UNTESTED_TRANSFORMERS=1` lifts the refusal at your own risk.
 
 ### Container
 
