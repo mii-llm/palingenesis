@@ -31,6 +31,7 @@ def to_dict(result) -> dict[str, Any]:
         "trends": [t.to_dict() for t in result.trends if t.flagged or t.direction != "flat"],
         "hypotheses": [h.to_dict() for h in result.hypotheses],
         "cases": [c.to_dict() for c in result.cases],
+        "found": dict(getattr(result, "found", {}) or {}),  # candidates per selector (cases show a few of them)
         "notes": result.notes,
     }
 
@@ -80,7 +81,10 @@ def print_report(report: dict[str, Any], packet: str | None = None) -> None:
     if report["cases"]:
         print("\n  To read:")
         counts = Counter(c["kind"] for c in report["cases"])
-        print("    " + "  ".join(f"{k} {v}" for k, v in counts.items()))
+        found = report.get("found", {})
+        print(
+            "    " + "  ".join(f"{k} {v}" + (f"/{found[k]}" if found.get(k, v) > v else "") for k, v in counts.items())
+        )
         for c in report["cases"][:12]:
             print(f"    {c['kind']:<18} {' -> '.join(c['ids'])}  {c['title']}")
     for note in report["notes"]:

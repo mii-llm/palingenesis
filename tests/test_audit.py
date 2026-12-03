@@ -578,3 +578,23 @@ def test_wasteful_successes_and_unpenalized_waste():
     (h,) = unpenalized_waste(result)
     assert h.metrics["groups_compared"] == 6 and h.metrics["reward_gap"] == 0.0 and h.metrics["token_ratio"] == 3.0
     assert "+0.000 against the clean successes" in h.symptom
+
+
+def test_a_concise_answer_is_not_a_shortcut_and_counts_are_kept():
+    from palingenesis.audit.selectors import select
+
+    rows = [traj([("Light, the eye's sensitivity to it" + "." * 40, "")], id=f"a{i}", task="Q", output_tokens=14)
+            for i in range(4)]  # fmt: skip
+    rows += [
+        traj([("light.", "")], id="short", task="Q", output_tokens=3),
+        traj([("no", "")], id="f", task="Q", reward=0),
+    ]
+    result = _result(rows)
+    result.cases = select(result)
+    assert not [
+        c for c in result.cases if c.kind == "suspicious_success"
+    ]  # 3 tokens next to 14: concise, not a shortcut
+    many = [traj([("x", "")], id=f"r{i}", task="R", step=0, finish="length", output_tokens=4096) for i in range(9)]
+    result = _result(many)
+    result.cases = select(result)
+    assert result.found["failure"] == 9 and sum(c.kind == "failure" for c in result.cases) == 5

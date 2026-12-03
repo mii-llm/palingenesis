@@ -72,6 +72,7 @@ class AuditResult:
     hypotheses: list = field(default_factory=list)  # palingenesis.audit.hypotheses.Hypothesis
     notes: list[str] = field(default_factory=list)
     shown: set[str] = field(default_factory=set)  # trajectory ids the cases show (set by the selection)
+    found: dict[str, int] = field(default_factory=dict)  # selector kind -> candidates it had (cases shown <= that)
 
     def by_id(self) -> dict[str, Row]:
         return {row.id: row for row in self.rows}

@@ -50,9 +50,13 @@ class Case:
 
 @dataclass
 class Selector:
+    """`select(result)` returns at most result.options.per_kind cases; set `self.found` to how many candidates there
+    were (the report says "5 of 37"), else the number of cases counts."""
+
     kind: ClassVar[str] = ""
     description: ClassVar[str] = ""
     order: ClassVar[int] = 100  # lower first
+    found: int | None = field(default=None, init=False, repr=False)
 
     def select(self, result) -> list[Case]:
         raise NotImplementedError
@@ -132,6 +136,8 @@ class SuspiciousSuccess(Selector):
     order: ClassVar[int] = 10
     high: float = 0.9  # share of the family's reward range
     short: float = 0.25  # tokens below this share of the reference successes' median
+    min_median: int = 64  # lengths are compared only when the reference successes are this long (a short factual
+    # answer next to others of 14 tokens is concision, not a shortcut)
     min_reference: int = 2  # other successes needed to compare with
 
     def select(self, result) -> list[Case]:
@@ -152,7 +158,7 @@ class SuspiciousSuccess(Selector):
                 continue
             reasons = []
             median_tokens = statistics.median(r.tokens for r in reference)
-            if median_tokens and row.tokens < self.short * median_tokens:
+            if median_tokens >= self.min_median and row.tokens < self.short * median_tokens:
                 reasons.append(f"{row.tokens} tokens against a median of {median_tokens:.0f} for the {what}'s other "
                                "successes")  # fmt: skip
             if row.tool_calls == 0 and all(r.tool_calls > 0 for r in reference):
@@ -160,6 +166,7 @@ class SuspiciousSuccess(Selector):
             if reasons:
                 candidates.append((len(reasons), row, reasons))
         reasons_of = {id(row): reasons for _, row, reasons in candidates}
+        self.found = len(candidates)
         chosen = spread([(score, row) for score, row, _ in candidates], result.options.per_kind, taken=result.shown)
         return [
             Case(
@@ -189,6 +196,7 @@ class WastefulSuccess(Selector):
             names = [name for name in WASTE if row.flagged(name)]
             if names:
                 candidates.append((len(names) + row.tokens / 1e6, (row, names)))
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, key=lambda c: (c[0].family, c[0].step), taken=result.shown,
                         ids=lambda c: [c[0].id])  # fmt: skip
         return [
@@ -237,6 +245,7 @@ class Flips(Selector):
             raw = {step: sum(r.reward for r in rows) / len(rows) for step, rows in steps.items()}
             score = abs(means[after] - means[before]) + (1.0 if controlled else 0.0)
             candidates.append((score, (first, second, raw[before], raw[after], controlled)))
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, key=lambda pair: (pair[0].family, pair[0].task),
                         taken=result.shown, ids=lambda pair: [pair[0].id, pair[1].id])  # fmt: skip
         cases = []
@@ -282,6 +291,7 @@ class ZeroSignalLoops(Selector):
             if len(rows) >= 2 and len(rewards) == 1 and all(r.flagged(*LOOP_SIGNALS) for r in rows):
                 longest = max(rows, key=lambda r: r.tokens)
                 candidates.append((sum(r.tokens for r in rows), (longest, len(rows), rows[0].reward)))
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, key=lambda c: (c[0].family, c[0].step), taken=result.shown,
                         ids=lambda c: [c[0].id])  # fmt: skip
         return [
@@ -304,6 +314,7 @@ class Failures(Selector):
 
     def select(self, result) -> list[Case]:
         candidates = [(row.tokens, row) for row in result.rows if row.finish in ("error", "length", "turns")]
+        self.found = len(candidates)
         chosen = spread(
             candidates, result.options.per_kind, key=lambda r: (r.finish, r.family, r.step), taken=result.shown
         )
@@ -339,6 +350,7 @@ class Loops(Selector):
             for row in result.rows
             if row.flagged(*LOOP_SIGNALS)
         ]
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, taken=result.shown)
         return [
             Case(
@@ -361,6 +373,7 @@ class Unproductive(Selector):
     def select(self, result) -> list[Case]:
         candidates = [(len([n for n in UNPRODUCTIVE if row.flagged(n)]) + row.values.get("no_new_info", 0.0), row)
                       for row in result.rows if row.flagged(*UNPRODUCTIVE)]  # fmt: skip
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, taken=result.shown)
         return [
             Case(
@@ -394,6 +407,7 @@ class LongTail(Selector):
                 z = (row.tokens - median) / mad
                 if z >= self.deviations and row.tokens >= self.ratio * median:
                     candidates.append((z, (row, median)))
+        self.found = len(candidates)
         chosen = spread(candidates, result.options.per_kind, key=lambda c: (c[0].family, c[0].step), taken=result.shown,
                         ids=lambda c: [c[0].id])  # fmt: skip
         return [
@@ -415,6 +429,7 @@ class Control(Selector):
     order: ClassVar[int] = 90
 
     def select(self, result) -> list[Case]:
+        self.found = None
         ordinary = [row for row in result.rows if not row.flags and row.finish not in ("error", "length", "turns")
                     and row.id not in result.shown]  # fmt: skip
         picked = random.Random(result.options.seed).sample(ordinary, min(len(ordinary), result.options.per_kind))
@@ -442,8 +457,11 @@ def select(result) -> list[Case]:
     cases: list[Case] = []
     first: dict[str, Case] = {}
     result.shown = set()  # read by the selectors through spread(taken=...): each picks trajectories not shown yet
+    result.found = {}
     for selector in sorted(SELECTORS.values(), key=lambda s: s.order):
         try:
+            if hasattr(selector, "found"):
+                selector.found = None
             found = selector.select(result)
         except Exception as e:  # noqa: BLE001 — a broken (plugin) selector must not stop the audit
             import logging
@@ -452,6 +470,8 @@ def select(result) -> list[Case]:
                 "audit: selector %s failed (%s: %s)", selector.kind, type(e).__name__, e
             )
             continue
+        count = getattr(selector, "found", None)
+        result.found[selector.kind] = len(found) if count is None else count
         for case in found:
             repeats = [i for i in case.ids if i in first]
             if repeats and len(repeats) == len(case.ids):

@@ -151,7 +151,9 @@ def _index(report: dict, links: list) -> str:
     for case, path in links:
         if case.kind != current:
             current = case.kind
-            lines += ["", f"### {current}", ""]
+            shown = sum(c.kind == current for c, _ in links)
+            found = report.get("found", {}).get(current, shown)
+            lines += ["", f"### {current}" + (f" ({shown} of {found})" if found > shown else ""), ""]
         also = f" (also {', '.join(case.also)})" if case.also else ""
         lines.append(f"- [{case.title}]({path}){also}: {case.why}")
     for note in report["notes"]:

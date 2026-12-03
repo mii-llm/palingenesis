@@ -140,9 +140,10 @@ def verifier_gap(result) -> list[Hypothesis]:
         Hypothesis(
             "verifier_gap",
             "environment / verifier",
-            f"{len(cases)} success(es) unlike the other successes of their task (far shorter, or no tool call)",
-            "the reward may pay for something other than the task (a shortcut, an unchecked format, a test that "
-            "passes on a wrong answer)",
+            f"{result.found.get('suspicious_success', len(cases))} success(es) unlike the other successes of their "
+            "task (far shorter, or no tool call where the others call one)",
+            "the reward may pay for something other than the task: a shortcut (an answer without the work, a "
+            "question instead of the action), a lucky guess, or a verifier that cannot tell right from wrong",
             [
                 "read each case: is the answer actually right?",
                 "pgs env test <environment> (degenerate policies against the verifier), then add the shortcut found",
