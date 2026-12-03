@@ -3,9 +3,9 @@
 Uniform samples are mostly ordinary; the audit picks by reason instead (each selector at most --per-kind cases,
 spread over families and steps), in this order:
 
-  suspicious_success  a high reward next to an anomaly (a loop, no new information, a failure retried, far shorter than
-                      the family's other successes, or no tool call where they all call one): a shortcut or a verifier
-                      that cannot tell right from wrong, before it is trained in
+  suspicious_success  a success unlike the same task's other successes (far shorter, or no tool call where they all
+                      call one): a shortcut or a verifier that cannot tell right from wrong, before it is trained in
+  wasteful_success    a success that loops or wastes calls: paid like a clean one, so nothing discourages the waste
   flip                the same task failed at an earlier step (mean reward <= 0.2) and succeeds at a later one
                       (>= 0.8): a pair, before and after. Evaluations first (the same items at every step)
   regression          the reverse: succeeded, then fails
@@ -111,44 +111,52 @@ class RewardScale:
         return None if value is None or high <= low else (value - low) / (high - low)
 
 
+WASTE = tuple(dict.fromkeys((*LOOP_SIGNALS, *UNPRODUCTIVE)))  # a trajectory's own anomalies, each once
+
+
+def successes(result, high: float = 0.9) -> list:
+    """The scored rows in the top (1 - high) of their family's reward range."""
+    scale = RewardScale(result.rows)
+    return [r for r in result.rows if _scored(r) and (scale(r) or 0.0) >= high]
+
+
 @dataclass
 class SuspiciousSuccess(Selector):
-    """A success (in the top tenth of its family's reward range) with an anomaly of its own (a loop, calls without
-    new information, a failure retried, idle turns), or unlike the other successes of the same task: far shorter, or
-    without a tool call where they all call one. The same task first (its group-mates, the same prompt at other
-    steps); the family only when one is recorded (data.metrics_key, an eval task), since a run's families can differ
-    in everything."""
+    """A success (in the top tenth of its family's reward range) unlike the other successes of the same task: far
+    shorter, or without a tool call where they all call one. A shortcut the verifier pays, or a verifier hole. The
+    same task first (its group-mates, the same prompt at other steps); the family only when one is recorded
+    (data.metrics_key, an eval task), since a run's families can differ in everything."""
 
     kind: ClassVar[str] = "suspicious_success"
-    description: ClassVar[str] = "a high reward next to an anomaly: a shortcut, or a verifier hole"
+    description: ClassVar[str] = "a success unlike the task's other successes: a shortcut, or a verifier hole"
     order: ClassVar[int] = 10
     high: float = 0.9  # share of the family's reward range
     short: float = 0.25  # tokens below this share of the reference successes' median
     min_reference: int = 2  # other successes needed to compare with
 
     def select(self, result) -> list[Case]:
-        scale = RewardScale(result.rows)
-        successes = [r for r in result.rows if _scored(r) and (scale(r) or 0.0) >= self.high]
+        found = successes(result, self.high)
         by_task: dict[Any, list] = defaultdict(list)
         by_family: dict[Any, list] = defaultdict(list)
-        for row in successes:
+        for row in found:
             if row.task is not None:
                 by_task[(row.kind, row.task)].append(row)
             if row.family is not None:
                 by_family[(row.kind, row.family)].append(row)
         candidates = []
-        for row in successes:
-            reasons = [name for name in (*LOOP_SIGNALS, *UNPRODUCTIVE) if row.flagged(name)]
+        for row in found:
             reference, what = [r for r in by_task.get((row.kind, row.task), []) if r is not row], "task"
             if len(reference) < self.min_reference:
                 reference, what = [r for r in by_family.get((row.kind, row.family), []) if r is not row], "family"
-            if len(reference) >= self.min_reference:
-                median_tokens = statistics.median(r.tokens for r in reference)
-                if median_tokens and row.tokens < self.short * median_tokens:
-                    reasons.append(f"{row.tokens} tokens against a median of {median_tokens:.0f} for the {what}'s "
-                                   "other successes")  # fmt: skip
-                if row.tool_calls == 0 and all(r.tool_calls > 0 for r in reference):
-                    reasons.append(f"no tool call, where every other success of the {what} calls one")
+            if len(reference) < self.min_reference:
+                continue
+            reasons = []
+            median_tokens = statistics.median(r.tokens for r in reference)
+            if median_tokens and row.tokens < self.short * median_tokens:
+                reasons.append(f"{row.tokens} tokens against a median of {median_tokens:.0f} for the {what}'s other "
+                               "successes")  # fmt: skip
+            if row.tool_calls == 0 and all(r.tool_calls > 0 for r in reference):
+                reasons.append(f"no tool call, where every other success of the {what} calls one")
             if reasons:
                 candidates.append((len(reasons), row, reasons))
         reasons_of = {id(row): reasons for _, row, reasons in candidates}
@@ -157,11 +165,41 @@ class SuspiciousSuccess(Selector):
             Case(
                 self.kind,
                 [row.id],
-                f"reward {row.reward:g} with {len(reasons_of[id(row)])} anomaly(ies)",
+                f"reward {row.reward:g}, unlike the other successes",
                 "; ".join(reasons_of[id(row)]),
                 score,
             )  # fmt: skip
             for score, row in chosen
+        ]
+
+
+@dataclass
+class WastefulSuccess(Selector):
+    """A success that loops, repeats calls without new information, retries failures or idles: the reward pays it
+    like a clean one, so nothing in the gradient discourages the waste."""
+
+    kind: ClassVar[str] = "wasteful_success"
+    description: ClassVar[str] = "a success that loops or wastes calls: the reward does not see the process"
+    order: ClassVar[int] = 15
+    high: float = 0.9
+
+    def select(self, result) -> list[Case]:
+        candidates = []
+        for row in successes(result, self.high):
+            names = [name for name in WASTE if row.flagged(name)]
+            if names:
+                candidates.append((len(names) + row.tokens / 1e6, (row, names)))
+        chosen = spread(candidates, result.options.per_kind, key=lambda c: (c[0].family, c[0].step), taken=result.shown,
+                        ids=lambda c: [c[0].id])  # fmt: skip
+        return [
+            Case(
+                self.kind,
+                [row.id],
+                f"reward {row.reward:g} with {' + '.join(names)}",
+                _evidence_line(row, names) or "read what the reward did not see",
+                score,
+            )  # fmt: skip
+            for score, (row, names) in chosen
         ]
 
 
@@ -386,6 +424,7 @@ class Control(Selector):
 
 for _selector in (
     SuspiciousSuccess(),
+    WastefulSuccess(),
     Flips(),
     Regressions(),
     ZeroSignalLoops(),

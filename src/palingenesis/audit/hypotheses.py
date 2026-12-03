@@ -7,7 +7,8 @@ trajectories it cites, not on the rule's wording.
 
   infrastructure_burst   errors concentrated in a few steps (many trajectories at once): engine, sandbox, pool
   budget_pressure        many episodes end on the token budget or the turn limit
-  verifier_gap           high rewards next to anomalies (suspicious_success cases)
+  verifier_gap           successes unlike the same task's other successes (suspicious_success cases)
+  unpenalized_waste      successes that loop or waste calls earn what clean successes of the same group earn
   search_strategy        tool loops and calls without new information are common or rising
   reasoning_action_gap   turns that neither act nor end the episode, or a thinking share that grows without reward
   zero_signal_loops      looping groups with zero advantage
@@ -139,7 +140,7 @@ def verifier_gap(result) -> list[Hypothesis]:
         Hypothesis(
             "verifier_gap",
             "environment / verifier",
-            f"{len(cases)} high-reward trajectory(ies) with anomalies",
+            f"{len(cases)} success(es) unlike the other successes of their task (far shorter, or no tool call)",
             "the reward may pay for something other than the task (a shortcut, an unchecked format, a test that "
             "passes on a wrong answer)",
             [
@@ -149,6 +150,55 @@ def verifier_gap(result) -> list[Hypothesis]:
             _ids(cases),
         )
     ]
+
+
+@hypothesis("unpenalized_waste")
+def unpenalized_waste(result) -> list[Hypothesis]:
+    from palingenesis.audit.selectors import WASTE, successes
+
+    out = []
+    for kind in result.kinds():
+        found = [r for r in successes(result) if r.kind == kind]
+        wasteful = [r for r in found if r.flagged(*WASTE)]
+        if len(wasteful) < 5 or len(wasteful) < 0.01 * len(found):
+            continue
+        groups: dict = defaultdict(lambda: ([], []))
+        for row in found:
+            if row.group is not None:
+                groups[row.group][0 if row.flagged(*WASTE) else 1].append(row)
+        pairs = [(w, c) for w, c in groups.values() if w and c]
+        metrics: dict[str, Any] = {
+            "wasteful_successes": len(wasteful),
+            "share_of_successes": len(wasteful) / len(found),
+        }
+        comparison = ""
+        if pairs:
+            mean = lambda rows, f: sum(f(r) for r in rows) / len(rows)  # noqa: E731
+            gap = sum(mean(w, lambda r: r.reward) - mean(c, lambda r: r.reward) for w, c in pairs) / len(pairs)
+            cost = sum(mean(w, lambda r: r.tokens) / max(mean(c, lambda r: r.tokens), 1) for w, c in pairs) / len(pairs)
+            metrics.update(groups_compared=len(pairs), reward_gap=gap, token_ratio=cost)
+            comparison = (
+                f"; in {len(pairs)} group(s) with both, they earn {gap:+.3f} against the clean successes and use "
+                f"{cost:.1f}x their tokens"
+            )
+        out.append(
+            Hypothesis(
+                "unpenalized_waste",
+                "environment / reward",
+                f"{kind}: {len(wasteful)} success(es) ({len(wasteful) / len(found):.1%} of the successes) loop or waste "
+                f"calls{comparison}",
+                "the reward pays the outcome, not the process: a wasteful success gets the advantage of a clean one, so "
+                "the policy is not pushed away from the waste",
+                [
+                    "read the wasteful_success cases: is the waste harmless, or does it change state (a write or an "
+                    "action repeated)?",
+                    "if it matters: a process term (repeated calls, repeated actions) in the reward, measured on a slice",
+                ],
+                _ids(_cases(result, "wasteful_success")),
+                metrics,
+            )
+        )
+    return out
 
 
 @hypothesis("search_strategy")

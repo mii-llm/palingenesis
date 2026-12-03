@@ -256,7 +256,8 @@ def _eval_dir(path, step, outcomes):
 
 
 def _run_dir(tmp_path):
-    """A run with dumps at 6 steps and eval_tasks at 2: a flip, a suspicious success, a looping group."""
+    """A run with dumps at 6 steps and eval_tasks at 2: a flip, a success far shorter than its task's others (step
+    50), wasteful successes, a looping group from step 30."""
     run = tmp_path / "run"
     sink = RolloutSink(run / "rollouts", "rl", queue_size=16)  # the default 4 drops batches submitted at once
     for step in range(0, 60, 10):
@@ -275,12 +276,12 @@ def _run_dir(tmp_path):
                         "reward": 0.0 if loop else float(k % 2),
                         "scored": True,
                         "finish": "stop",
-                        "gen_ai.usage.output_tokens": 400 if loop else 120,
+                        "gen_ai.usage.output_tokens": 400 if loop else (3 if (step, g, k) == (50, 1, 1) else 120),
                         "prompt": [{"role": "user", "content": "q"}],
                         "turns": [{"content": text}],
                     }  # fmt: skip
                 )
-        records.append(  # a high reward far shorter than the other successes, with a call made 3 times
+        records.append(  # a success that makes one call 3 times with the same result: a wasteful success
             {
                 "step": step,
                 "group": 9,
@@ -314,13 +315,15 @@ def _run_dir(tmp_path):
 def test_audit_of_a_run_finds_the_flip_the_suspicious_success_and_the_looping_groups(tmp_path):
     result = run_audit(discover([_run_dir(tmp_path)]), Options(per_kind=3))
     kinds = {c.kind for c in result.cases}
-    assert {"flip", "suspicious_success", "zero_signal_loops", "loop", "control"} <= kinds
+    assert {"flip", "suspicious_success", "wasteful_success", "zero_signal_loops", "loop", "control"} <= kinds
+    suspicious = next(c for c in result.cases if c.kind == "suspicious_success")
+    assert suspicious.ids == ["rl:50-0-5"] and "3 tokens against a median of 120" in suspicious.why
     flip = next(c for c in result.cases if c.kind == "flip" and "evaluation" in c.why)
     assert flip.ids == ["eval:step 0:toy.plain:a:0", "eval:step 50:toy.plain:a:0"]
     shown = [i for c in result.cases for i in c.ids]
     assert len(shown) == len(set(shown))  # each trajectory once
     rules = {h.rule for h in result.hypotheses}
-    assert {"verifier_gap", "zero_signal_loops", "rising_loops"} <= rules
+    assert {"verifier_gap", "unpenalized_waste", "zero_signal_loops", "rising_loops"} <= rules
     gap = next(h for h in result.hypotheses if h.rule == "verifier_gap")
     assert gap.evidence and all(i in result.by_id() for i in gap.evidence)
     sources = result.sources
@@ -547,3 +550,24 @@ def test_reward_decline_names_what_moved_with_it():
     (h,) = reward_decline(result)
     assert "0.500 -> 0.250" in h.symptom and "flagged/turn_limit" in h.symptom and "tokens_mean" in h.symptom
     assert "harder rows" in h.statement  # training rollouts: the mix may explain it
+
+
+def test_wasteful_successes_and_unpenalized_waste():
+    from palingenesis.audit.hypotheses import unpenalized_waste
+    from palingenesis.audit.selectors import select
+
+    rows = []
+    for g in range(6):
+        same = [call("adjust", {"id": "INV1", "by": 70}, "ok")] * 3  # an action repeated, the same result each time
+        rows.append(traj([("", "", same), ("done", "")], id=f"w{g}", group=g, task=f"T{g}", output_tokens=300))
+        rows.append(traj([("", "", [call("adjust", {"id": "INV1", "by": 70}, "ok")]), ("done", "")], id=f"c{g}",
+                         group=g, task=f"T{g}", output_tokens=100))  # fmt: skip
+        rows.append(traj([("no", "")], id=f"f{g}", group=g, task=f"T{g}", reward=0.0))
+    result = _result(rows)
+    result.cases = select(result)
+    wasteful = [c for c in result.cases if c.kind == "wasteful_success"]
+    assert wasteful and all(c.ids[0].startswith("w") for c in wasteful) and "repeated_calls" in wasteful[0].title
+    assert not [c for c in result.cases if c.kind == "suspicious_success"]  # not unlike its peers: wasteful
+    (h,) = unpenalized_waste(result)
+    assert h.metrics["groups_compared"] == 6 and h.metrics["reward_gap"] == 0.0 and h.metrics["token_ratio"] == 3.0
+    assert "+0.000 against the clean successes" in h.symptom
