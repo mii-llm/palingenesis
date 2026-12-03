@@ -127,6 +127,19 @@ def row_of(t: Trajectory, source: Source) -> Row:
     )
 
 
+def _unique(ident: str, source: Source, seen: set[str]) -> str:
+    """An id not seen yet: a repeat is qualified with its source, then numbered (deterministic, so the second pass
+    finds the same ids)."""
+    if ident in seen:
+        base, n = f"{ident}@{source.label}", 1
+        ident = base
+        while ident in seen:
+            n += 1
+            ident = f"{base}#{n}"
+    seen.add(ident)
+    return ident
+
+
 def _in_range(t: Trajectory, options: Options) -> bool:
     if t.step is None:
         return True
@@ -148,9 +161,7 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
         for t in source.trajectories():
             if not _in_range(t, options):
                 continue
-            if t.id in seen:  # an id must be unique: qualify a repeat with its source
-                t.id = f"{t.id}@{source.label}"
-            seen.add(t.id)
+            t.id = _unique(t.id, source, seen)
             rows.append(row_of(t, source))
             count += 1
         logger.info("audit: %d trajectories from %s", count, source.label)
@@ -175,9 +186,7 @@ def load(sources: list[Source], ids: set[str], options: Options | None = None) -
         for t in source.trajectories():
             if not _in_range(t, options):
                 continue
-            if t.id in seen:
-                t.id = f"{t.id}@{source.label}"
-            seen.add(t.id)
+            t.id = _unique(t.id, source, seen)
             if t.id in ids:
                 out[t.id] = t
                 if len(out) == len(ids):

@@ -90,34 +90,67 @@ def _families(rows):
     return by
 
 
+def _scored(row) -> bool:
+    return row.reward is not None and row.scored
+
+
+class RewardScale:
+    """Rewards mapped to [0, 1] by the range each family (kind and family) reaches: thresholds such as "failed"
+    (<= 0.2) and "succeeded" (>= 0.8) then mean the same for 0/1 rewards and for shaped ones (-1.2 .. 1)."""
+
+    def __init__(self, rows):
+        self.ranges: dict[Any, tuple[float, float]] = {}
+        for key, members in _families(rows).items():
+            rewards = [r.reward for r in members if _scored(r)]
+            if rewards:
+                self.ranges[key] = (min(rewards), max(rewards))
+
+    def __call__(self, row, value: float | None = None) -> float | None:
+        low, high = self.ranges.get((row.kind, row.family), (0.0, 0.0))
+        value = row.reward if value is None else value
+        return None if value is None or high <= low else (value - low) / (high - low)
+
+
 @dataclass
 class SuspiciousSuccess(Selector):
+    """A success (in the top tenth of its family's reward range) with an anomaly of its own (a loop, calls without
+    new information, a failure retried, idle turns), or unlike the other successes of the same task: far shorter, or
+    without a tool call where they all call one. The same task first (its group-mates, the same prompt at other
+    steps); the family only when one is recorded (data.metrics_key, an eval task), since a run's families can differ
+    in everything."""
+
     kind: ClassVar[str] = "suspicious_success"
     description: ClassVar[str] = "a high reward next to an anomaly: a shortcut, or a verifier hole"
     order: ClassVar[int] = 10
-    high_quantile: float = 0.9
-    short: float = 0.25  # tokens below this share of the family's median success
+    high: float = 0.9  # share of the family's reward range
+    short: float = 0.25  # tokens below this share of the reference successes' median
+    min_reference: int = 2  # other successes needed to compare with
 
     def select(self, result) -> list[Case]:
+        scale = RewardScale(result.rows)
+        successes = [r for r in result.rows if _scored(r) and (scale(r) or 0.0) >= self.high]
+        by_task: dict[Any, list] = defaultdict(list)
+        by_family: dict[Any, list] = defaultdict(list)
+        for row in successes:
+            if row.task is not None:
+                by_task[(row.kind, row.task)].append(row)
+            if row.family is not None:
+                by_family[(row.kind, row.family)].append(row)
         candidates = []
-        for rows in _families(result.rows).values():
-            rewards = sorted(r.reward for r in rows if r.reward is not None and r.scored)
-            if len(rewards) < 4:
-                continue
-            high = rewards[min(len(rewards) - 1, int(self.high_quantile * len(rewards)))]
-            if high <= rewards[0]:  # everything scores the same: no "high"
-                continue
-            successes = [r for r in rows if r.reward is not None and r.scored and r.reward >= high]
-            median_tokens = statistics.median(r.tokens for r in successes)
-            calls = statistics.median(r.tool_calls for r in successes)
-            for row in successes:
-                reasons = [name for name in (*LOOP_SIGNALS, *UNPRODUCTIVE) if row.flagged(name)]
+        for row in successes:
+            reasons = [name for name in (*LOOP_SIGNALS, *UNPRODUCTIVE) if row.flagged(name)]
+            reference, what = [r for r in by_task.get((row.kind, row.task), []) if r is not row], "task"
+            if len(reference) < self.min_reference:
+                reference, what = [r for r in by_family.get((row.kind, row.family), []) if r is not row], "family"
+            if len(reference) >= self.min_reference:
+                median_tokens = statistics.median(r.tokens for r in reference)
                 if median_tokens and row.tokens < self.short * median_tokens:
-                    reasons.append(f"{row.tokens} tokens against a median success of {median_tokens:.0f}")
-                if calls >= 1 and row.tool_calls == 0:
-                    reasons.append("no tool call where the family's successes call tools")
-                if reasons:
-                    candidates.append((len(reasons), row, reasons))
+                    reasons.append(f"{row.tokens} tokens against a median of {median_tokens:.0f} for the {what}'s "
+                                   "other successes")  # fmt: skip
+                if row.tool_calls == 0 and all(r.tool_calls > 0 for r in reference):
+                    reasons.append(f"no tool call, where every other success of the {what} calls one")
+            if reasons:
+                candidates.append((len(reasons), row, reasons))
         reasons_of = {id(row): reasons for _, row, reasons in candidates}
         chosen = spread([(score, row) for score, row, _ in candidates], result.options.per_kind, taken=result.shown)
         return [
@@ -134,6 +167,10 @@ class SuspiciousSuccess(Selector):
 
 @dataclass
 class Flips(Selector):
+    """The same task's mean reward at two steps, on its family's reward scale (RewardScale): at most `low` at the
+    earlier step and at least `high` at the later one (the reverse for regressions). One pair per task: its earliest
+    such change, the worst rollout before and the best after."""
+
     kind: ClassVar[str] = "flip"
     description: ClassVar[str] = "the same task fails at an earlier step and succeeds at a later one"
     order: ClassVar[int] = 20
@@ -142,49 +179,44 @@ class Flips(Selector):
     reverse: ClassVar[bool] = False
 
     def select(self, result) -> list[Case]:
+        scale = RewardScale(result.rows)
         by_task: dict[tuple, dict[int, list]] = defaultdict(lambda: defaultdict(list))
         for row in result.rows:
-            if row.task is not None and row.step is not None and row.reward is not None and row.scored:
+            if row.task is not None and row.step is not None and _scored(row) and scale(row) is not None:
                 by_task[(row.kind, row.controlled, row.task)][row.step].append(row)
         candidates = []
-        for (kind, controlled, task), steps in by_task.items():
+        for (_, controlled, _), steps in by_task.items():
             if len(steps) < 2:
                 continue
-            means = {step: sum(r.reward for r in rows) / len(rows) for step, rows in steps.items()}
-            ordered = sorted(means)
-            for i, before in enumerate(ordered):
-                for after in ordered[i + 1 :]:
-                    a, b = means[before], means[after]
-                    if self.reverse:
-                        hit = a >= self.high and b <= self.low
-                    else:
-                        hit = a <= self.low and b >= self.high
-                    if hit:
-                        worse = min if not self.reverse else max
-                        better = max if not self.reverse else min
-                        first = worse(steps[before], key=lambda r: r.reward)
-                        second = better(steps[after], key=lambda r: r.reward)
-                        score = abs(b - a) + (1.0 if controlled else 0.0)
-                        candidates.append((score, (first, second, a, b, controlled)))
-                        break
-                else:
-                    continue
-                break
+            means = {step: sum(scale(r) for r in rows) / len(rows) for step, rows in steps.items()}
+            found = self._first_change(means)
+            if found is None:
+                continue
+            before, after = found
+            pick_before, pick_after = (min, max) if not self.reverse else (max, min)
+            first = pick_before(steps[before], key=lambda r: r.reward)
+            second = pick_after(steps[after], key=lambda r: r.reward)
+            raw = {step: sum(r.reward for r in rows) / len(rows) for step, rows in steps.items()}
+            score = abs(means[after] - means[before]) + (1.0 if controlled else 0.0)
+            candidates.append((score, (first, second, raw[before], raw[after], controlled)))
         chosen = spread(candidates, result.options.per_kind, key=lambda pair: (pair[0].family, pair[0].task),
                         taken=result.shown, ids=lambda pair: [pair[0].id, pair[1].id])  # fmt: skip
         cases = []
         for score, (first, second, a, b, controlled) in chosen:
             where = "evaluation (same items each step)" if controlled else "training rollouts (the task mix varies)"
-            cases.append(
-                Case(
-                    self.kind,
-                    [first.id, second.id],
-                    f"{first.task}: {a:.2f} at step {first.step} -> {b:.2f} at " f"step {second.step}",
-                    f"{where}; read what changed between the two",
-                    score,
-                )  # fmt: skip
-            )
+            title = f"{first.task}: mean reward {a:.2f} at step {first.step} -> {b:.2f} at step {second.step}"
+            cases.append(Case(self.kind, [first.id, second.id], title, f"{where}; read what changed between the two",
+                              score))  # fmt: skip
         return cases
+
+    def _first_change(self, means: dict[int, float]) -> tuple[int, int] | None:
+        ordered = sorted(means)
+        for i, before in enumerate(ordered):
+            for after in ordered[i + 1 :]:
+                a, b = means[before], means[after]
+                if (a >= self.high and b <= self.low) if self.reverse else (a <= self.low and b >= self.high):
+                    return before, after
+        return None
 
 
 @dataclass

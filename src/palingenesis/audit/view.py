@@ -36,9 +36,11 @@ def canonical_arguments(arguments: Any) -> str:
 
 
 def loose_words(text: str, min_length: int = 3) -> frozenset[str]:
-    """The words of a call's arguments, case-folded, without punctuation, flags and short tokens: `grep -r "Parse"
-    src/` and `grep -rn parse src` share them. Order does not count."""
-    return frozenset(w.strip(".") for w in _WORD.findall(text.lower()) if len(w.strip(".")) >= min_length)
+    """The words of a call's arguments, case-folded, without punctuation, flags and short words: `grep -r "Parse"
+    src/` and `grep -rn parse src` share them. Order does not count. Numbers always count, short or not: 2026-09-05
+    and 2026-09-06 are two different calls."""
+    words = (w.strip(".") for w in _WORD.findall(text.lower()))
+    return frozenset(w for w in words if len(w) >= min_length or (w.isdigit() and w))
 
 
 def content_hash(text: str | None) -> str:
@@ -123,8 +125,38 @@ def _number(value: Any) -> float | None:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
+def _from_legacy_dump(record: dict) -> Trajectory:
+    """A dump record written before the schema was versioned: the whole conversation in `messages`, `turns` a count."""
+    info = record.get("info") if isinstance(record.get("info"), dict) else {}
+    messages = record.get("messages") or []
+    prompt = info.get("prompt")
+    if not isinstance(prompt, list):
+        first = next((i for i, m in enumerate(messages) if m.get("role") == "assistant"), len(messages))
+        prompt = messages[:first]
+    step = record.get("step")
+    return from_messages(
+        messages[len(prompt) :],
+        id=f"rl:{record.get('trajectory_id') or step}",
+        source="rl",
+        step=step,
+        checkpoint=None if step is None else f"step {step}",
+        task=task_key(prompt),
+        group=None if record.get("group") is None else (step, 0, record.get("group")),
+        reward=_number(record.get("reward")),
+        scored=record.get("finish") != "error",
+        finish=record.get("finish") or "unknown",
+        output_tokens=int(record.get("sampled_tokens") or 0),
+        kept=record.get("kept"),
+        prompt=prompt,
+        meta={k: record[k] for k in ("rewards", "version") if k in record} | {"info": info},
+    )
+
+
 def from_dump(record: dict) -> Trajectory:
-    """A record of an RL or on-policy distillation dump (palingenesis.rollouts, schema version 1)."""
+    """A record of an RL or on-policy distillation dump (palingenesis.rollouts, schema version 1, or the unversioned
+    format before it)."""
+    if not isinstance(record.get("turns"), list) and "messages" in record:
+        return _from_legacy_dump(record)
     trainer = record.get("trainer", "rl")
     turns = []
     has_content = "prompt" in record or any("content" in t for t in record.get("turns") or [])

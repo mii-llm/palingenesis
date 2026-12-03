@@ -445,3 +445,66 @@ def test_step_metrics_of_rl_trajectories():
     assert metrics["behavior/repeated_calls"] == 1.0 and metrics["behavior/no_new_info"] == 1.0  # of those with calls
     assert 0 < metrics["behavior/think_share"] < 1
     assert step_metrics([]) == {}
+
+
+# ------------------------------------------------------------------ cases found on real dumps
+
+
+def test_numbers_make_calls_different():
+    dates = traj([("", "", [call("search_todos", {"query": f"2026-09-0{d}"})]) for d in (5, 6, 7)])
+    assert not measure("near_duplicate_calls", dates).flagged  # three dates, three calls
+    assert loose_words('{"query": "2026-09-05"}') != loose_words('{"query": "2026-09-06"}')
+
+
+def test_legacy_dump_records_are_read(tmp_path):
+    rollouts = tmp_path / "rollouts"
+    rollouts.mkdir()
+    record = {
+        "group": 3, "kept": True, "finish": "stop", "reward": 1.0, "turns": 1, "sampled_tokens": 17,
+        "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+        "info": {"prompt": [{"role": "user", "content": "q"}]},
+    }  # fmt: skip
+    (rollouts / "step_100.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(record) + "\n")
+    result = run_audit(discover([tmp_path]))
+    assert [(r.id, r.step, r.tokens, r.turns) for r in result.rows] == [
+        ("rl:100-0-0", 100, 17, 1),
+        ("rl:100-0-1", 100, 17, 1),
+    ]
+    assert result.rows[0].task == result.rows[1].task and result.rows[0].task.startswith("prompt:")
+
+
+def _result(trajectories, kind="rl"):
+    source = SimpleNamespace(label="s", kind=kind, controlled=False)
+    return AuditResult(sources=[], rows=[row_of(t, source) for t in trajectories], options=Options())
+
+
+def test_suspicious_success_compares_with_the_same_task_not_with_other_families():
+    from palingenesis.audit.selectors import SuspiciousSuccess
+
+    tool_task = [traj([("", "", [call("f", {"x": i})]), ("done " * 40, "")], id=f"tool{i}", task="T", output_tokens=200)
+                 for i in range(3)]  # fmt: skip
+    ask = traj([("Which priority?", "")], id="ask", task="ASK", output_tokens=8)  # a clarifying question, rewarded
+    asks = [traj([("Which one do you mean?", "")], id=f"ask{i}", task="ASK", output_tokens=9) for i in range(2)]
+    result = _result(tool_task + [ask, *asks, traj([("no", "")], id="failed", task="T", reward=0.0)])
+    result.shown = set()
+    assert SuspiciousSuccess().select(result) == []  # no family recorded: tasks are not pooled
+    short = traj([("", "", [call("f", {"x": 9})]), ("ok", "")], id="short", task="T", output_tokens=20)
+    lazy = traj([("done", "")], id="lazy", task="T", output_tokens=150)
+    failed = traj([("no", "")], id="failed", task="T", reward=0.0)  # a reward range: what "success" means
+    result = _result(tool_task + [short, lazy, failed])
+    result.shown = set()
+    picked = {c.ids[0]: c.why for c in SuspiciousSuccess().select(result)}
+    assert set(picked) == {"short", "lazy"}
+    assert "for the task's other successes" in picked["short"] and "no tool call" in picked["lazy"]
+
+
+def test_flips_on_shaped_rewards():
+    from palingenesis.audit.selectors import Flips
+
+    rows = [traj([("x", "")], id=f"{s}-{i}", task="T", step=s, reward=r)
+            for s, r in ((0, -1.2), (5, 0.1), (9, 1.0)) for i in range(2)]  # fmt: skip
+    rows += [traj([("x", "")], id=f"o{i}", task="O", step=i, reward=0.5) for i in range(3)]
+    result = _result(rows)
+    result.shown = set()
+    (case,) = Flips().select(result)
+    assert case.ids == ["0-0", "9-0"] and "-1.20 at step 0 -> 1.00 at step 9" in case.title

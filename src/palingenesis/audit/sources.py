@@ -46,7 +46,12 @@ class DumpSource(Source):
     def trajectories(self) -> Iterator[Trajectory]:
         from palingenesis.rollouts import read_records
 
+        index: dict[tuple, int] = {}  # records without a trajectory_id (the unversioned format) get <step>-<rank>-<n>
         for record in read_records(self.directory):
+            if not record.get("trajectory_id"):
+                key = (record.get("step"), record.get("rank", 0))
+                n = index[key] = index.get(key, -1) + 1
+                record["trajectory_id"] = f"{key[0]}-{key[1]}-{n}"
             yield from_dump(record)
 
 
