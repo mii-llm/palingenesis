@@ -35,17 +35,37 @@ def canonical_arguments(arguments: Any) -> str:
     return json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
-def loose_words(text: str, min_length: int = 3) -> frozenset[str]:
-    """The words of a call's arguments, case-folded, without punctuation, flags and short words: `grep -r "Parse"
-    src/` and `grep -rn parse src` share them. Order does not count. Numbers always count, short or not: 2026-09-05
-    and 2026-09-06 are two different calls."""
+def _leaves(value: Any) -> list[str]:
+    """The string and number values of a parsed JSON value, keys left out."""
+    if isinstance(value, dict):
+        return [leaf for v in value.values() for leaf in _leaves(v)]
+    if isinstance(value, list):
+        return [leaf for v in value for leaf in _leaves(v)]
+    return [] if value is None or isinstance(value, bool) else [str(value)]
+
+
+def loose_words(arguments: str, min_length: int = 3) -> frozenset[str]:
+    """The words of a call's argument values (keys do not count), case-folded, without punctuation, flags and short
+    words: `grep -r "Parse" src/` and `grep -rn parse src` share them. Order does not count. Numbers always count,
+    short or not: 2026-09-05 and 2026-09-06 are two different calls. Empty when the values hold no such word."""
+    try:
+        text = " ".join(_leaves(json.loads(arguments)))
+    except (ValueError, TypeError):
+        text = arguments  # a text-protocol call: its words
     words = (w.strip(".") for w in _WORD.findall(text.lower()))
     return frozenset(w for w in words if len(w) >= min_length or (w.isdigit() and w))
 
 
+HASHED = 4096  # characters hashed from each end of a long text (and its length): bounded cost on huge results
+
+
 def content_hash(text: str | None) -> str:
-    """A whitespace-insensitive fingerprint of a tool result (or of any text)."""
-    return hashlib.sha1(" ".join((text or "").split()).encode("utf-8", "replace")).hexdigest()[:16]
+    """A whitespace-insensitive fingerprint of a tool result (or of any text). A text longer than 2 * HASHED
+    characters is fingerprinted by its two ends and its length."""
+    text = text or ""
+    if len(text) > 2 * HASHED:
+        text = f"{text[:HASHED]}\x00{len(text)}\x00{text[-HASHED:]}"
+    return hashlib.sha1(" ".join(text.split()).encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def task_key(prompt: Any) -> str | None:
@@ -111,29 +131,71 @@ class Trajectory:
 
 
 # --------------------------------------------------------------------- adapters
+#
+# Records come from files a trainer, an evaluator or a person wrote: every field may be missing, None or of another
+# type. The adapters read what they can and never raise on a field's type (palingenesis.audit.sources still skips and
+# counts a record whose adapter fails).
 
 
 def _text(value: Any) -> str:
+    """A message content as text: a string, content parts (their "text" fields; images count as nothing), or the
+    string of anything else."""
     if isinstance(value, str):
         return value
-    if isinstance(value, list):  # content parts
-        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in value)
+    if isinstance(value, list):
+        return "".join(
+            (p.get("text") if isinstance(p.get("text"), str) else "") if isinstance(p, dict) else _text(p)
+            for p in value
+        )
     return "" if value is None else str(value)
 
 
 def _number(value: Any) -> float | None:
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    try:
+        return float(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _count(value: Any) -> int:
+    number = _number(value)
+    return int(number) if number is not None and number == number and abs(number) < 1e15 else 0
+
+
+def _step(value: Any) -> int | None:
+    number = _number(value)
+    return int(number) if number is not None and number == int(number) else None
+
+
+def _key(value: Any) -> str | None:
+    """A hashable key (a task id, a family) from whatever the record holds."""
+    if value is None or value == "":
+        return None
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+
+
+def _dicts(value: Any) -> list[dict]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _with_role(key: str | None, role: Any) -> str | None:
+    """A scenario's sessions share their row: the role makes solver and checker two tasks."""
+    return key if key is None or not role else f"{key}#{role}"
 
 
 def _from_legacy_dump(record: dict) -> Trajectory:
     """A dump record written before the schema was versioned: the whole conversation in `messages`, `turns` a count."""
     info = record.get("info") if isinstance(record.get("info"), dict) else {}
-    messages = record.get("messages") or []
+    messages = _dicts(record.get("messages"))
     prompt = info.get("prompt")
     if not isinstance(prompt, list):
         first = next((i for i, m in enumerate(messages) if m.get("role") == "assistant"), len(messages))
         prompt = messages[:first]
-    step = record.get("step")
+    step = _step(record.get("step"))
     return from_messages(
         messages[len(prompt) :],
         id=f"rl:{record.get('trajectory_id') or step}",
@@ -141,12 +203,12 @@ def _from_legacy_dump(record: dict) -> Trajectory:
         step=step,
         checkpoint=None if step is None else f"step {step}",
         task=task_key(prompt),
-        group=None if record.get("group") is None else (step, 0, record.get("group")),
+        group=None if record.get("group") is None else (step, 0, _key(record.get("group"))),
         reward=_number(record.get("reward")),
         scored=record.get("finish") != "error",
-        finish=record.get("finish") or "unknown",
-        output_tokens=int(record.get("sampled_tokens") or 0),
-        kept=record.get("kept"),
+        finish=str(record.get("finish") or "unknown"),
+        output_tokens=_count(record.get("sampled_tokens")),
+        kept=record.get("kept") if isinstance(record.get("kept"), bool) else None,
         prompt=prompt,
         meta={k: record[k] for k in ("rewards", "version") if k in record} | {"info": info},
     )
@@ -157,19 +219,20 @@ def from_dump(record: dict) -> Trajectory:
     format before it)."""
     if not isinstance(record.get("turns"), list) and "messages" in record:
         return _from_legacy_dump(record)
-    trainer = record.get("trainer", "rl")
+    trainer = str(record.get("trainer") or "rl")
+    raw_turns = _dicts(record.get("turns"))
+    has_content = "prompt" in record or any("content" in t for t in raw_turns)
     turns = []
-    has_content = "prompt" in record or any("content" in t for t in record.get("turns") or [])
-    for i, turn in enumerate(record.get("turns") or []):
+    for i, turn in enumerate(raw_turns):
         calls = [
             Call(
                 name=str(c.get("gen_ai.tool.name") or "(unnamed)"),
                 arguments=canonical_arguments(c.get("gen_ai.tool.call.arguments")),
-                result=c.get("gen_ai.tool.call.result") if "gen_ai.tool.call.result" in c else None,
+                result=_text(c["gen_ai.tool.call.result"]) if c.get("gen_ai.tool.call.result") is not None else None,
                 error=bool(c.get("error")),
                 duration_s=_number(c.get("duration_s")),
             )
-            for c in turn.get("tool_calls") or []
+            for c in _dicts(turn.get("tool_calls"))
         ]
         turns.append(
             Turn(
@@ -177,33 +240,39 @@ def from_dump(record: dict) -> Trajectory:
                 content=_text(turn.get("content")),
                 reasoning=_text(turn.get("reasoning_content")),
                 calls=calls,
-                observations=[_text(o.get("content")) for o in turn.get("observations") or [] if "content" in o],
-                output_tokens=turn.get("gen_ai.usage.output_tokens"),
+                observations=[_text(o.get("content")) for o in _dicts(turn.get("observations")) if "content" in o],
+                output_tokens=_count(turn.get("gen_ai.usage.output_tokens")) or None,
             )
         )
-    step = record.get("step")
-    prompt = record.get("prompt")
+    step = _step(record.get("step"))
+    prompt = record.get("prompt") if isinstance(record.get("prompt"), list) else None
+    role = record.get("role")
     return Trajectory(
         id=f"{trainer}:{record.get('trajectory_id') or step}",
         source=trainer,
         step=step,
         checkpoint=None if step is None else f"step {step}",
-        task=record.get("task") or task_key(prompt),
-        family=record.get("family") or record.get("source"),
-        group=None if record.get("group") is None else (step, record.get("rank", 0), record.get("group")),
+        task=_with_role(_key(record.get("task")) or task_key(prompt), role),
+        family=_with_role(_key(record.get("family")) or _key(record.get("source")), role),
+        group=None
+        if record.get("group") is None
+        else (step, _key(record.get("rank")) or 0, _key(record.get("group")), role or ""),
         reward=_number(record.get("reward")),
         scored=bool(record.get("scored", True)) and record.get("finish") != "error",
-        finish=record.get("finish") or "unknown",
-        output_tokens=int(record.get("gen_ai.usage.output_tokens") or 0),
+        finish=str(record.get("finish") or "unknown"),
+        output_tokens=_count(record.get("gen_ai.usage.output_tokens")),
         turns=turns,
         has_content=has_content,
         advantage=_number(record.get("advantage")),
-        kept=record.get("kept"),
+        kept=record.get("kept") if isinstance(record.get("kept"), bool) else None,
         prompt=prompt,
         meta={
-            k: record[k]
-            for k in ("trajectory_id", "rank", "rewards", "info", "version", "role", "k1_mean", "teacher")
-            if k in record
+            **{
+                k: record[k]
+                for k in ("trajectory_id", "rank", "rewards", "info", "version", "role", "k1_mean", "teacher")
+                if k in record
+            },
+            "prompt_key": task_key(prompt),
         },
     )
 
@@ -215,17 +284,16 @@ def from_messages(
     matched to its call by tool_call_id, else to the turn's first call still without a result."""
     turns: list[Turn] = []
     call_ids: list[list[Any]] = []  # per turn: its calls' ids, in order
-    for message in messages:
+    for message in _dicts(messages):
         role = message.get("role")
         if role == "assistant":
-            listed = message.get("tool_calls") or []
-            calls = [
-                Call(
-                    name=str((c.get("function") or {}).get("name") or "(unnamed)"),
-                    arguments=canonical_arguments((c.get("function") or {}).get("arguments")),
+            listed = _dicts(message.get("tool_calls"))
+            calls = []
+            for c in listed:
+                function = c.get("function") if isinstance(c.get("function"), dict) else {}
+                calls.append(
+                    Call(name=str(function.get("name") or "(unnamed)"), arguments=canonical_arguments(function.get("arguments")))
                 )
-                for c in listed
-            ]
             turns.append(
                 Turn(
                     index=len(turns),
@@ -257,16 +325,30 @@ _FAILED = re.compile(r"^\s*(error|exception|traceback|failed)\b", re.I)
 
 
 def _looks_failed(text: str) -> bool:
-    """A tool result that reports a failure in its first words (chat messages carry no error flag)."""
-    return bool(_FAILED.match(text or ""))
+    """A tool result that reports a failure (chat messages carry no error flag): its first word (Error, Exception,
+    Traceback, Failed), or a JSON object with an "error" member or a "status" of "error"."""
+    if _FAILED.match(text or ""):
+        return True
+    stripped = (text or "").lstrip()
+    if stripped.startswith("{"):
+        try:
+            value = json.loads(stripped)
+        except ValueError:
+            return False
+        return isinstance(value, dict) and (bool(value.get("error")) or value.get("status") in ("error", "failed"))
+    return False
 
 
 def from_eval_sample(sample: dict, *, task: str, mode: str, step: int | None, checkpoint: str | None) -> Trajectory:
     """A `pgs eval` sample (<task>.<mode>.samples.jsonl): multi-turn samples carry their messages after the prompt,
-    single-turn ones their completion and reasoning."""
-    item = sample.get("id")
+    single-turn ones their completion and reasoning. `checkpoint` names the evaluated directory (unique within an
+    audit, palingenesis.audit.sources), so samples of two checkpoints never share a group."""
+    item = _key(sample.get("id"))
     index = sample.get("sample", 0)
     label = checkpoint if checkpoint is not None else ("" if step is None else f"step {step}")
+    meta = {k: sample[k] for k in ("rewards", "tool_calls", "tool_errors") if k in sample}
+    if sample.get("error"):
+        meta["info"] = {"error": str(sample["error"])}
     fields = dict(
         source="eval",
         step=step,
@@ -275,11 +357,11 @@ def from_eval_sample(sample: dict, *, task: str, mode: str, step: int | None, ch
         family=f"{task}.{mode}",
         group=(label, task, mode, item),
         reward=_number(sample.get("score")),
-        scored=sample.get("score") is not None,
-        finish=sample.get("finish") or "unknown",
-        output_tokens=int(sample.get("tokens") or 0),
-        prompt=sample.get("prompt"),
-        meta={k: sample[k] for k in ("rewards", "error", "tool_calls", "tool_errors") if k in sample},
+        scored=_number(sample.get("score")) is not None,
+        finish=str(sample.get("finish") or "unknown"),
+        output_tokens=_count(sample.get("tokens")),
+        prompt=sample.get("prompt") if isinstance(sample.get("prompt"), list) else None,
+        meta=meta,
     )
     ident = f"eval:{label}:{task}.{mode}:{item}:{index}"
     messages = sample.get("messages")

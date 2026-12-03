@@ -5,18 +5,21 @@ and the evidence (turn, call, excerpt) a reader can check. A flag is a reason to
 an agent that greps four times may be exploring well, which is why every flag carries its evidence.
 
   budget, turn_limit, error   how the episode ended (the token budget, the turn limit, a failed rollout)
-  text_loop                   an answer repeats a 60-character span 4+ times in its last 1,500 characters (the
-                              detector of the dumps' `loop` flag), or the same answer text comes back in 3+ turns
+  text_loop                   an answer repeats a 60-character span 4+ times in its last 1,500 characters, or the
+                              same answer text comes back in 3+ turns; the answer after any inline </think> and
+                              without <tool_call> markup, as the dumps' `loop` flag judges it
   reasoning_loop              the same, in the reasoning (thinking) text, which the dumps' flag does not judge
   repeated_calls              one call (same tool, same arguments) made 3+ times with the same result (the same
                               test run after each edit is not a loop: its results differ)
-  near_duplicate_calls        3+ short calls (arguments up to 200 characters: lookups, not file writes) to one
-                              tool whose arguments differ only in case, punctuation, flags or word
-                              order (grep "Parse", then grep -i parse, then grep -rn parse ...), 2+ spellings
-  no_new_info                 tool calls whose result repeats an earlier result: the share, and the longest run of
-                              calls without new information (4+ calls and half of them, or a run of 4, flag it)
-  ignored_failures            a failed call retried at once, unchanged, twice or more: nothing was done about
-                              the failure (a re-run after an edit is a check, not a retry)
+  near_duplicate_calls        3+ short calls (arguments up to 200 characters: lookups, not file writes) to one tool
+                              whose argument values differ only in case, punctuation, flags or word order (grep
+                              "Parse", then grep -i parse, then grep -rn parse ...), 2+ spellings; keys and short
+                              words do not count, numbers do
+  no_new_info                 lookups (arguments up to 200 characters) whose result repeats an earlier result: the
+                              share, and the longest run without new information (4+ lookups and half of them, or a
+                              run of 4, flag it)
+  ignored_failures            a failed call retried at once, unchanged, failing again, twice or more: nothing was
+                              done about the failure (a re-run after an edit is a check, not a retry)
   think_share                 the reasoning's share of the text (characters): a trend, not a flag
   idle_turns                  turns of an agentic episode that neither call a tool nor end it, 2+ of them
 
@@ -27,6 +30,7 @@ Signal and registers itself (palingenesis.audit.registry).
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -165,9 +169,12 @@ class Repetition(Signal):
     live: ClassVar[bool] = True
     text_field: ClassVar[str] = "content"
 
+    def prepare(self, text: str) -> str:
+        return text
+
     def measure(self, t: Trajectory) -> Measure | None:
-        texts = [(turn.index, getattr(turn, self.text_field)) for turn in t.turns]
-        texts = [(i, text) for i, text in texts if text]
+        texts = [(turn.index, self.prepare(getattr(turn, self.text_field))) for turn in t.turns]
+        texts = [(i, text) for i, text in texts if text.strip()]
         if not texts:
             return None
         best, evidence = 0, []
@@ -176,10 +183,12 @@ class Repetition(Signal):
             if count >= self.min_count:
                 evidence.append(Evidence(index, field=self.text_field, excerpt=excerpt(span), note=f"span x{count}"))
             best = max(best, count)
-        same = Counter(" ".join(text.split()) for _, text in texts if len(text.strip()) >= self.min_length)
-        text, turns = same.most_common(1)[0] if same else ("", 0)
+        fingerprints = {i: content_hash(text) for i, text in texts if len(text.strip()) >= self.min_length}
+        same = Counter(fingerprints.values())
+        top, turns = same.most_common(1)[0] if same else ("", 0)
         if turns >= self.min_turns:
-            first = next(i for i, x in texts if " ".join(x.split()) == text)
+            first = next(i for i, fingerprint in fingerprints.items() if fingerprint == top)
+            text = dict(texts)[first]
             evidence.append(
                 Evidence(first, field=self.text_field, excerpt=excerpt(text), note=f"same text in {turns} turns")
             )
@@ -188,11 +197,21 @@ class Repetition(Signal):
         )
 
 
+_THINK_END = "</think>"
+_TOOL_CALL = re.compile(r"<tool_call>.*?</tool_call>", re.S)
+
+
 @dataclass
 class TextLoop(Repetition):
+    """Judged like the dumps' `loop` flag (palingenesis.opd.formatting.looped): the answer after any inline
+    </think>, without text-protocol <tool_call> blocks (calls are judged as calls, by repeated_calls)."""
+
     name: ClassVar[str] = "text_loop"
     description: ClassVar[str] = "the answer text repeats itself"
     text_field: ClassVar[str] = "content"
+
+    def prepare(self, text: str) -> str:
+        return _TOOL_CALL.sub("", text.split(_THINK_END)[-1])
 
 
 @dataclass
@@ -270,15 +289,24 @@ class NearDuplicateCalls(Signal):
 
 @dataclass
 class NoNewInformation(Signal):
+    """Lookups whose result repeats an earlier result. Calls with long arguments (a file written, a patch, a script)
+    are actions, not lookups: five different writes that each answer "File written." changed five things, so they
+    are left out."""
+
     name: ClassVar[str] = "no_new_info"
-    description: ClassVar[str] = "tool results that repeat earlier ones: calls that taught the policy nothing"
+    description: ClassVar[str] = "lookups whose results repeat earlier ones: calls that taught the policy nothing"
     live: ClassVar[bool] = True
     min_calls: int = 4
     share: float = 0.5
     streak: int = 4
+    max_length: int = 200  # arguments longer than this are actions, not lookups
 
     def measure(self, t: Trajectory) -> Measure | None:
-        calls = [(turn, k, call) for turn, k, call in t.calls if call.result is not None]
+        calls = [
+            (turn, k, call)
+            for turn, k, call in t.calls
+            if call.result is not None and len(call.arguments) <= self.max_length
+        ]
         if not calls:
             return None
         seen: set[str] = set()
@@ -317,11 +345,12 @@ class NoNewInformation(Signal):
 
 @dataclass
 class IgnoredFailures(Signal):
-    """A failed call made again at once, unchanged, with no other call in between: nothing was done about the
-    failure. (The same test command after an edit is a check, not a retry.)"""
+    """A failed call made again at once, unchanged, with no other call in between, that fails again: nothing was
+    done about the failure. (The same test command after an edit is a check; one retry that succeeds is a transient
+    failure handled.)"""
 
     name: ClassVar[str] = "ignored_failures"
-    description: ClassVar[str] = "a failed call retried at once, unchanged"
+    description: ClassVar[str] = "a failed call retried at once, unchanged, failing again"
     min_count: int = 2
 
     def measure(self, t: Trajectory) -> Measure | None:
@@ -331,7 +360,7 @@ class IgnoredFailures(Signal):
         retries = [
             (turn, k, call)
             for (_, _, previous), (turn, k, call) in zip(calls, calls[1:])
-            if previous.error and call.key == previous.key
+            if previous.error and call.error and call.key == previous.key
         ]
         flagged = len(retries) >= self.min_count
         evidence = [
@@ -340,7 +369,7 @@ class IgnoredFailures(Signal):
                 k,
                 "call",
                 excerpt(call.key),
-                "retried at once after a failure" + (" (fails again)" if call.error else ""),
+                "retried at once after a failure, and failed again",
             )
             for turn, k, call in retries[:4]
         ]

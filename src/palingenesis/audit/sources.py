@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from palingenesis.audit.registry import SOURCES, register_source
 from palingenesis.audit.view import Trajectory, from_dump, from_eval_sample
@@ -32,11 +33,24 @@ _SAMPLES = ".samples.jsonl"
 @dataclass
 class Source:
     label: str
-    kind: str  # rl | opd | eval | ...
+    kind: str  # rl | opd | eval_tasks | eval | ... (qualified with the run's name when an audit reads several runs)
     controlled: bool  # the same tasks at every step (evaluations), so changes across steps are the policy's
+    ordinal: bool = False  # the step is a checkpoint's position on the command line, not a training step
+    skipped: int = field(default=0, init=False)  # records whose adapter failed (malformed), left out
+    first_error: str = field(default="", init=False)
 
     def trajectories(self) -> Iterator[Trajectory]:
         raise NotImplementedError
+
+    def _guarded(self, records: Iterable, adapt: Callable[[Any], Trajectory]) -> Iterator[Trajectory]:
+        """Adapt each record; one that fails is skipped and counted (the audit says how many), never fatal."""
+        for record in records:
+            try:
+                yield adapt(record)
+            except Exception as e:  # noqa: BLE001 — a malformed record must not stop the audit
+                self.skipped += 1
+                if not self.first_error:
+                    self.first_error = f"{type(e).__name__}: {e}"
 
 
 @dataclass
@@ -47,12 +61,16 @@ class DumpSource(Source):
         from palingenesis.rollouts import read_records
 
         index: dict[tuple, int] = {}  # records without a trajectory_id (the unversioned format) get <step>-<rank>-<n>
-        for record in read_records(self.directory):
-            if not record.get("trajectory_id"):
-                key = (record.get("step"), record.get("rank", 0))
-                n = index[key] = index.get(key, -1) + 1
-                record["trajectory_id"] = f"{key[0]}-{key[1]}-{n}"
-            yield from_dump(record)
+
+        def numbered() -> Iterator[dict]:
+            for record in read_records(self.directory):
+                if not record.get("trajectory_id"):
+                    key = (record.get("step"), record.get("rank", 0))
+                    n = index[key] = index.get(key, -1) + 1
+                    record["trajectory_id"] = f"{key[0]}-{key[1]}-{n}"
+                yield record
+
+        yield from self._guarded(numbered(), from_dump)
 
 
 @dataclass
@@ -73,13 +91,15 @@ class EvalSource(Source):
     def trajectories(self) -> Iterator[Trajectory]:
         for task, mode, path in self.files():
             with open(path, encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        sample = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(sample, dict):
-                        yield from_eval_sample(sample, task=task, mode=mode, step=self.step, checkpoint=self.checkpoint)
+                yield from self._guarded(
+                    (line for line in f if line.strip()), lambda line, t=task, m=mode: self._adapt(line, t, m)
+                )
+
+    def _adapt(self, line: str, task: str, mode: str) -> Trajectory:
+        sample = json.loads(line)
+        if not isinstance(sample, dict):
+            raise ValueError(f"a sample is a JSON object, got {type(sample).__name__}")
+        return from_eval_sample(sample, task=task, mode=mode, step=self.step, checkpoint=self.checkpoint)
 
 
 def _dump_dir(path: Path) -> Path | None:
@@ -93,7 +113,7 @@ def _trainer_of(directory: Path) -> str:
     from palingenesis.rollouts import read_records
 
     for record in read_records(directory):
-        return record.get("trainer", "rl")
+        return str(record.get("trainer") or "rl")
     return "rl"
 
 
@@ -106,24 +126,31 @@ def run_sources(path: Path) -> list[Source] | None:
         found.append(DumpSource(label=f"{kind} dumps ({dumps})", kind=kind, controlled=False, directory=dumps))
     tasks = path / "eval_tasks"
     if tasks.is_dir():
-        for step_dir in sorted(
-            tasks.iterdir(), key=lambda p: int(m.group(1)) if (m := _STEP_DIR.match(p.name)) else -1
-        ):
-            m = _STEP_DIR.match(step_dir.name)
-            if m and step_dir.is_dir() and any(step_dir.glob(f"*{_SAMPLES}")):
-                step = int(m.group(1))
+        for step_dir in sorted(tasks.iterdir(), key=lambda p: _step_of(p) if _step_of(p) is not None else -1):
+            step = _step_of(step_dir)
+            if step is not None and step_dir.is_dir() and any(step_dir.glob(f"*{_SAMPLES}")):
                 found.append(
                     EvalSource(
-                        label=f"eval_tasks step {step}", kind="eval", controlled=True, directory=step_dir, step=step
+                        label=f"eval_tasks step {step} ({path})",
+                        kind="eval_tasks",
+                        controlled=True,
+                        directory=step_dir,
+                        step=step,
+                        checkpoint=f"step {step}",
                     )
                 )
     return found or None
 
 
+def _step_of(path: Path) -> int | None:
+    m = _STEP_DIR.search(path.name)
+    return int(m.group(1)) if m else None
+
+
 def eval_dir_source(path: Path) -> list[Source] | None:
-    """The output directory of one `pgs eval` run."""
+    """The output directory of one `pgs eval` run (a checkpoint: its step is set by discover)."""
     if path.is_dir() and any(path.glob(f"*{_SAMPLES}")):
-        return [EvalSource(label=f"eval {path}", kind="eval", controlled=True, directory=path, checkpoint=path.name)]
+        return [EvalSource(label=f"eval {path}", kind="eval", controlled=True, directory=path)]
     return None
 
 
@@ -131,27 +158,60 @@ register_source("run", run_sources)
 register_source("eval", eval_dir_source)
 
 
+def _names(paths: list[Path]) -> list[str]:
+    """Short names that tell the paths apart: the last part, with as many parents as needed."""
+    parts = [p.resolve().parts for p in paths]
+    depth = 1
+    while depth < max((len(x) for x in parts), default=1):
+        names = ["/".join(x[-depth:]) for x in parts]
+        if len(set(names)) == len(names):
+            return names
+        depth += 1
+    return ["/".join(x) for x in parts]
+
+
 def discover(paths: list[str | Path]) -> list[Source]:
-    """The sources of the paths given to `pgs audit`, in order. Standalone `pgs eval` directories without a step are
-    checkpoints: the n-th such directory gets step n, so flips compare them in the order given."""
-    sources: list[Source] = []
+    """The sources of the paths given to `pgs audit`, in order.
+
+    - Standalone `pgs eval` directories are checkpoints compared on one axis (kind "eval"): a directory named
+      step_<n> (or ending so) is at step n when all of them are; otherwise they are 0, 1, 2, ... in the order given
+      (ordinal: --since / --until do not apply to them). Each is labelled by a name that tells it apart from the
+      others (two directories named "eval" stay two checkpoints).
+    - A training run's dumps and eval_tasks keep their kinds (rl, opd, eval_tasks); with several runs in one audit,
+      each run's kinds are qualified with its name (rl@run_a, rl@run_b), so their steps, trends and tasks never mix.
+    """
+    per_path: list[tuple[Path, list[Source]]] = []
     for raw in paths:
         path = Path(raw)
         if not path.exists():
             raise FileNotFoundError(f"audit: {path} does not exist")
-        for name, factory in reversed(list(SOURCES.items())):  # plugins (registered last) are asked first
+        for _, factory in reversed(list(SOURCES.items())):  # plugins (registered last) are asked first
             found = factory(path)
             if found:
-                sources.extend(found)
+                per_path.append((path, found))
                 break
         else:
             raise ValueError(
                 f"audit: nothing to read in {path} (expected a run's output_dir with rollouts/ or eval_tasks/, a "
                 f"rollouts/ directory, or a `pgs eval` output with *{_SAMPLES} files)"
             )
-    ordinal = 0
-    for source in sources:
-        if isinstance(source, EvalSource) and source.step is None:
-            source.step = ordinal
-            ordinal += 1
-    return sources
+    names = dict(zip([p for p, _ in per_path], _names([p for p, _ in per_path])))
+    checkpoints = [(path, s) for path, found in per_path for s in found if isinstance(s, EvalSource) and s.step is None]
+    steps = [_step_of(path) for path, _ in checkpoints]
+    numbered = all(step is not None for step in steps) and len(set(steps)) == len(steps)
+    for n, (path, source) in enumerate(checkpoints):
+        source.checkpoint = names[path]
+        source.label = f"eval {names[path]}"
+        if numbered:
+            source.step = steps[n]
+        else:
+            source.step, source.ordinal = n, True
+    runs = [
+        path for path, found in per_path if any(not (isinstance(s, EvalSource) and s.kind == "eval") for s in found)
+    ]
+    if len(runs) > 1:
+        for path, found in per_path:
+            for source in found:
+                if path in runs and source.kind != "eval":
+                    source.kind = f"{source.kind}@{names[path]}"
+    return [source for _, found in per_path for source in found]

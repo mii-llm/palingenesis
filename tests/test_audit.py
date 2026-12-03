@@ -69,7 +69,8 @@ def test_from_dump_reads_turns_calls_results_and_identity():
         ],
     }  # fmt: skip
     t = from_dump(record)
-    assert (t.id, t.source, t.step, t.task, t.family, t.group) == ("rl:40-0-3", "rl", 40, "id:7", "sql", (40, 0, 2))
+    assert (t.id, t.source, t.step, t.task, t.family) == ("rl:40-0-3", "rl", 40, "id:7", "sql")
+    assert t.group == (40, "0", "2", "")  # step, rank, group, role: one prompt's rollouts at one step
     assert t.kept is False and t.reward == 0.0 and t.finish == "turns" and t.output_tokens == 812 and t.has_content
     first, second = t.turns
     assert (
@@ -323,11 +324,12 @@ def test_audit_of_a_run_finds_the_flip_the_suspicious_success_and_the_looping_gr
     shown = [i for c in result.cases for i in c.ids]
     assert len(shown) == len(set(shown))  # each trajectory once
     rules = {h.rule for h in result.hypotheses}
-    assert {"verifier_gap", "unpenalized_waste", "zero_signal_loops", "rising_loops"} <= rules
+    assert {"verifier_gap", "unpenalized_waste", "zero_signal_loops"} <= rules
+    assert "rising_loops" not in rules  # one looping group of five per step: too few groups to call it a trend
     gap = next(h for h in result.hypotheses if h.rule == "verifier_gap")
     assert gap.evidence and all(i in result.by_id() for i in gap.evidence)
     sources = result.sources
-    assert [s.kind for s in sources] == ["rl", "eval", "eval"] and sources[1].controlled and not sources[0].controlled
+    assert [s.kind for s in sources] == ["rl", "eval_tasks", "eval_tasks"] and sources[1].controlled and not sources[0].controlled
 
 
 def test_packet_and_cli(tmp_path, capsys):
@@ -598,3 +600,45 @@ def test_a_concise_answer_is_not_a_shortcut_and_counts_are_kept():
     result = _result(many)
     result.cases = select(result)
     assert result.found["failure"] == 9 and sum(c.kind == "failure" for c in result.cases) == 5
+
+
+def _clustered_run(rng, steps=30, groups=8, size=8, loop_from=None, loop_share=0.0):
+    """Rollouts in groups that share a prompt: its difficulty, its length and whether it loops (an audit's unit)."""
+    rows = []
+    for step in range(steps):
+        for g in range(groups):
+            p_loop = 0.2 if loop_from is None or step < loop_from else loop_share
+            loops = rng.random() < p_loop  # the whole group loops or not
+            difficulty, scale = rng.random(), rng.uniform(50, 400)
+            for k in range(size):
+                text = "The bug must be in the parser. " * 10 if loops else f"answer {k}"
+                t = traj([(text, "")], id=f"{step}-{g}-{k}", step=step, group=(step, g),
+                         reward=float(rng.random() > difficulty), output_tokens=int(scale * rng.uniform(0.8, 1.2)))  # fmt: skip
+                rows.append(t)
+    return rows
+
+
+def test_trends_are_calibrated_on_clustered_rollouts():
+    """Nothing changes over the steps, but rollouts of a prompt share its loops, difficulty and length: counted as
+    independent, such runs showed a "trend" a third of the time; tested on groups, almost never."""
+    import random
+
+    flagged = 0
+    for seed in range(40):
+        rows = [
+            row_of(t, SimpleNamespace(label="s", kind="rl", controlled=False))
+            for t in _clustered_run(random.Random(seed))
+        ]
+        _, trends = follow(rows)
+        flagged += any(t.flagged or (t.metric == "reward_mean" and t.direction != "flat") for t in trends)
+    assert flagged <= 2, flagged  # 40 runs, about 3 tests each at alpha 0.01
+
+
+def test_a_real_rise_over_groups_is_found():
+    import random
+
+    rows = _clustered_run(random.Random(1), loop_from=15, loop_share=0.7)
+    source = SimpleNamespace(label="s", kind="rl", controlled=False)
+    _, trends = follow([row_of(t, source) for t in rows])
+    (loop,) = [t for t in trends if t.metric == "flagged/text_loop"]
+    assert loop.flagged and loop.direction == "rising" and loop.n[0] >= 50 and loop.early < 0.3 < 0.6 < loop.late

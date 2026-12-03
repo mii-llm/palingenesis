@@ -47,7 +47,7 @@ class Row:
     values: dict[str, float] = field(default_factory=dict)  # signal -> value
     flags: tuple[str, ...] = ()  # the signals that flagged it
     evidence: dict[str, list[dict]] = field(default_factory=dict)  # flagged signal -> its evidence
-    text: str = ""  # the tail of its last answer, for listings
+    prompt_key: str | None = None  # a fingerprint of its prompt (dumps with texts): checks that a task id is one task
 
     def flagged(self, *names: str) -> bool:
         return any(name in self.flags for name in names)
@@ -91,15 +91,6 @@ class AuditResult:
         return {name: flagged[name] / applied[name] for name in applied}
 
 
-def _last_text(t: Trajectory) -> str:
-    from palingenesis.audit.signals import excerpt
-
-    for turn in reversed(t.turns):
-        if turn.content.strip():
-            return excerpt(turn.content, 200)
-    return ""
-
-
 def row_of(t: Trajectory, source: Source) -> Row:
     measures = measure_all(t)
     flags = tuple(name for name, m in measures.items() if m.flagged)
@@ -124,7 +115,7 @@ def row_of(t: Trajectory, source: Source) -> Row:
         values={name: m.value for name, m in measures.items()},
         flags=flags,
         evidence={name: [e.to_dict() for e in measures[name].evidence] for name in flags},
-        text=_last_text(t),
+        prompt_key=t.meta.get("prompt_key") if isinstance(t.meta, dict) else None,
     )
 
 
@@ -141,10 +132,28 @@ def _unique(ident: str, source: Source, seen: set[str]) -> str:
     return ident
 
 
-def _in_range(t: Trajectory, options: Options) -> bool:
-    if t.step is None:
+def _in_range(t: Trajectory, options: Options, source: Source) -> bool:
+    """--since / --until: training steps only (a checkpoint's position on the command line is not a step)."""
+    if t.step is None or source.ordinal:
         return True
     return (options.since is None or t.step >= options.since) and (options.until is None or t.step <= options.until)
+
+
+def _task_collisions(rows: list[Row]) -> list[str]:
+    """Task ids that name several different prompts (an "id" column repeated across the datasets of a mix): flips and
+    comparisons within a task would mix them."""
+    prompts: dict[tuple, set] = {}
+    for row in rows:
+        if row.task is not None and row.prompt_key is not None and not row.task.startswith("prompt:"):
+            prompts.setdefault((row.kind, row.task), set()).add(row.prompt_key)
+    mixed = [task for (_, task), keys in prompts.items() if len(keys) > 1]
+    if not mixed:
+        return []
+    return [
+        f"{len(mixed)} task id(s) name several different prompts (e.g. {mixed[0]}): the rows' \"id\" column repeats "
+        "across datasets, so flips and comparisons within those tasks may mix different prompts; give the rows "
+        "unique ids"
+    ]
 
 
 def run_audit(sources: list[Source], options: Options | None = None) -> AuditResult:
@@ -160,7 +169,7 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
     for source in sources:
         count = 0
         for t in source.trajectories():
-            if not _in_range(t, options):
+            if not _in_range(t, options, source):
                 continue
             t.id = _unique(t.id, source, seen)
             rows.append(row_of(t, source))
@@ -171,6 +180,12 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
         result.notes.append(
             "no texts in the dumps (logging.dump_content false): loops, tool arguments and results were not judged"
         )
+    for source in sources:
+        if source.skipped:
+            result.notes.append(
+                f"{source.label}: {source.skipped} malformed record(s) left out (first: {source.first_error[:200]})"
+            )
+    result.notes.extend(_task_collisions(rows))
     result.series, result.trends = follow(rows)
     result.cases = select(result)
     result.hypotheses = explain(result)
@@ -185,7 +200,7 @@ def load(sources: list[Source], ids: set[str], options: Options | None = None) -
     seen: set[str] = set()
     for source in sources:
         for t in source.trajectories():
-            if not _in_range(t, options):
+            if not _in_range(t, options, source):
                 continue
             t.id = _unique(t.id, source, seen)
             if t.id in ids:
