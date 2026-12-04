@@ -182,6 +182,31 @@ def test_watch_follows_checkpoints_as_they_appear(tmp_path):
     assert json.loads((run / "eval_tasks" / "service.json").read_text())["state"] == "ended"
 
 
+def test_watch_evaluates_a_final_checkpoint_announced_after_its_last_look(tmp_path):
+    """The run can end between the watcher's look for pending checkpoints and its check for the run's end, and
+    run_end.json is what announces the final checkpoint: the watcher must still evaluate it before it stops. The race
+    is made certain here: the run ends right after the watcher's first look that finds nothing."""
+    model = tiny_policy(tmp_path)
+    run = tmp_path / "run"
+    spec = _section(tmp_path, backlog="all")
+    _trainer_side(tmp_path, spec, model, prefix="step-", marker="training_meta.json", base=False)
+    _save(model, run / "final", marker="unused")
+
+    class Racing(Watcher):
+        ended = False
+
+        def pending(self, spec):
+            found = super().pending(spec)
+            if not found and not self.ended:
+                self.ended = True
+                end = {"final_step": 5, "final_path": str(run / "final"), "ended": time.time()}
+                handoff.write_json(handoff.root(run) / handoff.RUN_END, end)
+            return found
+
+    assert Racing(run, poll=0.05).run() == 0
+    assert _statuses(run) == {5: "done"}
+
+
 def test_watch_refuses_a_gpu_that_trains(tmp_path, monkeypatch):
     import palingenesis.eval.service as service
 

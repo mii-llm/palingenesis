@@ -528,6 +528,8 @@ class Watcher:
                     continue
                 write_service(self.output_dir, "watch", "ready", id=self.id, gpus=[g["uuid"] for g in gpus])
                 if self.once or (handoff.root(self.output_dir) / handoff.RUN_END).exists():
+                    if self.pending(spec):
+                        continue  # the run ended after the look above: run_end.json announces its final checkpoint
                     write_service(self.output_dir, "watch", "ended", id=self.id)
                     return 0
                 if self.parent_pid and not _alive(self.parent_pid):
