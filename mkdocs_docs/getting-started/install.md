@@ -116,7 +116,7 @@ pgs version
 Expected (versions from `uv.lock`):
 
 ```
-palingenesis 0.3.0
+palingenesis 0.3.1
   PyTorch: 2.11.0+cu129
   Transformers: 5.12.1
   GPU: 1x NVIDIA A100-SXM4-80GB (80 GB), CUDA 12.9, arch sm_80

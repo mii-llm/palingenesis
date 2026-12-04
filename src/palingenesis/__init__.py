@@ -11,4 +11,4 @@ import os
 # on its first steps, 370 autotunings and a 180-200 s first RL step on Qwen3.5 (37 s cached).
 os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
