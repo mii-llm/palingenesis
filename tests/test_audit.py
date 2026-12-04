@@ -852,7 +852,7 @@ def test_wandb_export_with_a_stub(monkeypatch, tmp_path):
         def add_dir(self, path):
             self.dirs.append(path)
 
-    stub = types.SimpleNamespace(init=lambda **k: Run(), Table=Table, Artifact=Artifact)
+    stub = types.SimpleNamespace(init=lambda **k: Run(), Table=Table, Artifact=Artifact, Html=lambda data, inject: data)
     monkeypatch.setitem(sys.modules, "wandb", stub)
     run = _run_dir(tmp_path)
     result = run_audit(discover([run]))

@@ -4,11 +4,13 @@ evidence points to. Long texts keep their head and tail; the cut says how much i
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
+from collections.abc import Collection
 from typing import Any
 
-from palingenesis.audit.view import Trajectory
+from palingenesis.audit.view import Trajectory, Turn
 
 LIMITS = {"prompt": 2000, "reasoning": 2500, "content": 3000, "arguments": 1200, "result": 1500, "observation": 800}
 
@@ -19,6 +21,68 @@ def clip(text: str, limit: int) -> str:
     head = limit * 2 // 3
     tail = limit - head
     return f"{text[:head]}\n[... {len(text) - head - tail} characters left out ...]\n{text[-tail:]}"
+
+
+def _turn_size(turn: Turn) -> int:
+    """The characters a turn takes once its texts are clipped to LIMITS."""
+    size = min(len(turn.reasoning), LIMITS["reasoning"]) + min(len(turn.content), LIMITS["content"])
+    for call in turn.calls:
+        size += min(len(call.arguments), LIMITS["arguments"]) + min(len(call.result or ""), LIMITS["result"])
+    return size + sum(min(len(o), LIMITS["observation"]) for o in turn.observations)
+
+
+def abridge(t: Trajectory, budget: int, keep: Collection[int] = ()) -> Trajectory:
+    """The trajectory with at most about `budget` characters of turns, for places that store what they are sent
+    (a wandb table, a trace store): clipping bounds each text, not a session of hundreds of turns.
+
+    A trajectory within the budget is returned as it is. Otherwise a copy keeps the turns listed in `keep` (the
+    ones a flag's evidence points to), then turns from the start (two thirds of what is left) and from the end; each
+    run of turns left out becomes one placeholder turn that says so, with the first index of the run, so the turns
+    kept still carry their own indices and evidence still points at them. The first and the last turn always stay.
+    The copy's meta["whole"] holds the real counts of turns and tool calls for the header.
+    """
+    sizes = [_turn_size(turn) for turn in t.turns]
+    if sum(sizes) <= budget or len(t.turns) <= 2:
+        return t
+    last = len(t.turns) - 1
+    chosen = {0, last}
+    spent = sizes[0] + sizes[last]
+    for position, turn in enumerate(t.turns):
+        if turn.index in keep and position not in chosen and spent + sizes[position] <= budget:
+            chosen.add(position)
+            spent += sizes[position]
+    head_budget = spent + max(0, budget - spent) * 2 // 3
+    for position in range(1, last):  # from the start, up to its share
+        if position not in chosen:
+            if spent + sizes[position] > head_budget:
+                break
+            chosen.add(position)
+            spent += sizes[position]
+    for position in range(last - 1, 0, -1):  # from the end, with the rest
+        if position not in chosen:
+            if spent + sizes[position] > budget:
+                break
+            chosen.add(position)
+            spent += sizes[position]
+    turns: list[Turn] = []
+    gap: list[int] = []  # positions of the run being left out
+
+    def close_gap() -> None:
+        if gap:
+            first, final = t.turns[gap[0]].index, t.turns[gap[-1]].index
+            which = f"turn {first}" if first == final else f"turns {first} to {final}"
+            left_out = sum(sizes[p] for p in gap)
+            turns.append(Turn(index=first, content=f"[... {which} left out here: {left_out} characters ...]"))
+            gap.clear()
+
+    for position, turn in enumerate(t.turns):
+        if position in chosen:
+            close_gap()
+            turns.append(turn)
+        else:
+            gap.append(position)
+    whole = {"turns": len(t.turns), "tool_calls": t.tool_calls}
+    return dataclasses.replace(t, turns=turns, meta={**t.meta, "whole": whole})
 
 
 def fence(text: str, info: str = "") -> str:
@@ -58,6 +122,7 @@ def _value(value: Any) -> str:
 
 def header(t: Trajectory, row=None) -> list[str]:
     lines = [f"# {t.id}", ""]
+    whole = t.meta.get("whole") if isinstance(t.meta.get("whole"), dict) else {}  # set by abridge
     facts = [
         ("source", t.source),
         ("step", t.checkpoint or _value(t.step)),
@@ -66,9 +131,11 @@ def header(t: Trajectory, row=None) -> list[str]:
         ("reward", _value(t.reward) + ("" if t.scored else " (not scored)")),
         ("finish", t.finish),
         ("sampled tokens", t.output_tokens),
-        ("turns", len(t.turns)),
-        ("tool calls", t.tool_calls),
+        ("turns", whole.get("turns", len(t.turns))),
+        ("tool calls", whole.get("tool_calls", t.tool_calls)),
     ]
+    if whole:
+        facts.append(("abridged", "some turns are left out to fit; each gap is marked where it is"))
     if t.advantage is not None:
         facts.append(("advantage", _value(t.advantage)))
     rewards = t.meta.get("rewards")
@@ -163,8 +230,8 @@ def render_case(case, trajectories: dict[str, Trajectory], rows: dict) -> str:
             ("reward", lambda t: t.reward),
             ("finish", lambda t: t.finish),
             ("sampled tokens", lambda t: t.output_tokens),
-            ("turns", lambda t: len(t.turns)),
-            ("tool calls", lambda t: t.tool_calls),
+            ("turns", lambda t: t.meta.get("whole", {}).get("turns", len(t.turns))),
+            ("tool calls", lambda t: t.meta.get("whole", {}).get("tool_calls", t.tool_calls)),
             ("flags", lambda t: ", ".join(rows[t.id].flags) if t.id in rows else ""),
         ):
             lines.append(f"| {label} | {_value(get(before))} | {_value(get(after))} |")

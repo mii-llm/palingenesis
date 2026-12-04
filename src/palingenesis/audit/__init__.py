@@ -15,7 +15,8 @@ on two levels:
     pgs audit outputs/rl                          # a run's dumps (logging.dump_trajectories) and its eval_tasks
     pgs audit eval/step100 eval/step200           # two `pgs eval` outputs: checkpoints compared on the same items
     pgs audit outputs/rl --out outputs/rl/audit   # + the audit packet (Markdown cases, AGENT_AUDIT.md)
-    pgs audit outputs/rl --wandb my-project       # + an audit run in wandb, grouped with the training run
+    pgs audit outputs/rl --wandb my-project       # + an audit run in wandb: the cases as a table to read in place
+    pgs audit outputs/rl --trackio my-project     # + an audit run in trackio: the cases as traces
 
 In Python:
 
@@ -31,6 +32,7 @@ Trajectories" (kokolerk.github.io/blog/rl-trajectory-audit); the signals, thresh
 """
 
 from palingenesis.audit.core import AuditResult, Options, Row, load, run_audit
+from palingenesis.audit.messages import to_messages
 from palingenesis.audit.packet import write_packet
 from palingenesis.audit.registry import hypothesis, load_plugin, register_selector, register_signal, register_source
 from palingenesis.audit.report import print_report, to_dict
@@ -60,5 +62,6 @@ __all__ = [
     "register_source",
     "run_audit",
     "to_dict",
+    "to_messages",
     "write_packet",
 ]

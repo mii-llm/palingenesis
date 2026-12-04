@@ -22,7 +22,8 @@ with a hundred, a loop costs nothing until it eats the budget, and a verifier ca
       and `pgs env run --samples` outputs, and [Harbor](#harbor) jobs (`harbor run`). Evaluations compare the same
       items at every step, which is what makes a 0 → 1 flip mean something.
     - `pgs rl` logs the cheap signals every step as `behavior/*` (log line, wandb, trackio), over every trajectory.
-    - `--wandb PROJECT` logs the audit as a wandb run next to the training run: series, tables, the packet.
+    - `--wandb PROJECT` logs the audit as a wandb run next to the training run: series, tables, the packet, and
+      the cases as a table with each trajectory to read in place. `--trackio PROJECT` logs them as trackio traces.
     - Signals, selectors, hypothesis rules and sources are registries: `--plugin my_checks.py` adds your own.
 
 ## Running it
@@ -37,8 +38,8 @@ pgs audit --list                                      # the signals, selectors, 
 ```
 
 Exit codes: 0 no findings, 1 findings (a hypothesis or a flagged trend) or nothing to audit (the notes say why: a
-Harbor job whose trials have not finished, say), 2 a usage error (a path, a setting, a plugin) or a failed wandb
-export (the report is printed first).
+Harbor job whose trials have not finished, say), 2 a usage error (a path, a setting, a plugin, `--wandb` or
+`--trackio` without the package installed) or a failed wandb or trackio export (the report is printed first).
 
 It needs trajectories with their text: `logging.dump_trajectories: N` in `pgs rl` or `pgs distill` (with the default
 `dump_content: true`; without it, only the counts and how episodes ended are judged), or evaluations. Dumps written
@@ -260,6 +261,49 @@ filter by the group name to see the audit next to its run, or start the training
 the same name. It needs
 `pip install wandb`.
 
+`audit/cases` has one row per case, to read without leaving wandb:
+
+| Column | |
+|---|---|
+| `kind`, `title`, `why`, `also` | the reason it was picked, and the later reasons that picked it too |
+| `trajectories` | its id, or `before -> after` for a `flip` or a `regression` |
+| `step`, `checkpoint`, `task`, `reward`, `finish`, `tokens` | of the trajectory (a pair's `before`; `checkpoint` names both) |
+| `flags`, `evidence` | the signals that flagged it, with the turn and call each points to and its note |
+| `reward_after`, `finish_after` | a pair's later outcome (empty otherwise) |
+| `trajectory`, `after` | the trajectory itself as an HTML cell (`wandb.Html`): its outcome, the prompt, every turn with its reasoning, answer, calls, arguments and results, ⚑ where a flag's evidence is; `after` is a pair's second trajectory |
+
+The HTML cells are the packet's Markdown cases translated, with the same clipping of long texts (the cut says how
+much is left out). A session whose turns exceed 200,000 characters after clipping keeps the turns its flags point to,
+then turns from its start and its end; each gap is marked, and the header still counts every turn. The packet's files
+are never shortened this way. The pages carry their own style, run no script and fetch nothing.
+
+## trackio
+
+```bash
+pgs audit outputs/rl --trackio my-project [--trackio-group my-run]
+trackio show --project my-project                  # the dashboard: the Traces page has the cases
+trackio list traces --project my-project --search grader_access
+```
+
+A new trackio run named `audit-<group>-<date>-<time>` in the group `--trackio-group` (by default the audited
+directory's name), stored locally like any trackio run (`TRACKIO_DIR`); trackio's own `TRACKIO_SPACE_ID` or
+`TRACKIO_SERVER_URL` send it elsewhere. It holds:
+
+- one trace per trajectory the cases show, under `audit/traces/<reason>`, at the trajectory's training step. Its
+  messages are the conversation in OpenAI style: the prompt, each assistant turn with `reasoning_content` and
+  `tool_calls`, a `tool` message per result (`is_error` on a failed call), a `user` message for an observation that
+  answered no call. Its metadata says why it is there and what was found: `reason`, `title`, `why`, `also`, `flags`,
+  `evidence` (per flag: turn, call, note), `reward`, `reward_components`, `step`, `checkpoint`, `task`, `family`,
+  `group`, `finish`, `output_tokens`, `turns`, `tool_calls`, `source`, and for a Harbor trial `trial_dir`, `agent`
+  and `cost_usd`. The two trajectories of a `flip` or a `regression` are two traces with `side` (`before`, `after`)
+  and `pair` (the other's id). `status` is `error` only for an episode that ended in an error;
+- the per-step series as `audit/<kind>/<metric>` at the training step;
+- tables `audit/cases` (the wandb table's columns without the HTML cells), `audit/hypotheses` and `audit/trends`.
+
+Texts are clipped and long sessions shortened as in the wandb table. It needs `pip install trackio` (0.25 or later,
+the first with traces; tested with 0.46). trackio reports a log call it could not store as a warning: the audit
+turns that into a failed export (exit 2).
+
 ## Your own checks
 
 ```python
@@ -295,13 +339,30 @@ def wrong_language(result):
 A signal appears in the report, the trends, the packet's flags and `series.csv` like a built-in one. Selectors
 (`palingenesis.audit.selectors.Selector`) and sources (`palingenesis.audit.registry.register_source`, for another dump
 format) register the same way; a part registered under an existing name replaces it. Installed packages can provide
-plugins through the `palingenesis.audit` entry point group. In Python:
+plugins through the `palingenesis.audit` entry point group.
+
+## Python
+
+The CLI's steps, and the trajectory as chat messages for a viewer of your own:
 
 ```python
 from palingenesis.audit import Options, discover, run_audit, write_packet
 
 result = run_audit(discover(["outputs/rl"]), Options(per_kind=8, since=200))
-write_packet(result, "outputs/rl/audit")
+packet = write_packet(result, "outputs/rl/audit")
+
+from palingenesis.audit import trackio_export, wandb_export
+
+wandb_export.export(result, packet, project="my-project", group="my-run")   # returns the run's URL
+trackio_export.export(result, project="my-project", group="my-run")         # returns the run's name
+
+from palingenesis.audit import to_messages
+from palingenesis.audit.export import exported_cases
+
+for item in exported_cases(result):          # the cases, their trajectories read back from the sources
+    for side in item.sides:                  # one, or before and after
+        if side.trajectory is not None:
+            messages = to_messages(side.trajectory)   # OpenAI-style; pass render.LIMITS to clip long texts
 ```
 
 ## Limits
@@ -321,6 +382,8 @@ write_packet(result, "outputs/rl/audit")
 - Single-turn evaluation samples keep the completion but not its parsed tool calls (`bfcl_simple`): their calls are
   not judged.
 - `--set` and `register_*` change process-wide registries: in a notebook, settings stay for later audits.
+- The trackio traces carry messages and metadata, not execution spans: its Traces page shows the conversation and
+  the tool calls with their results, but no latency or token totals per call.
 
 After "RL Training Notes (1): A Practical Guide to Reading Trajectories"
 ([kokolerk.github.io](https://kokolerk.github.io/blog/rl-trajectory-audit/en/)): the two levels, the trajectory

@@ -117,6 +117,8 @@ Training issue?
 │   │   suspicious / wasteful successes, flips between steps, loops; hypotheses with evidence; AGENT_AUDIT.md);
 │   │   live: behavior/* metrics in the step log (loops, repeated calls, calls without new information, grader access);
 │   │   Harbor: pgs audit jobs/<base> jobs/<tuned> reads `harbor run` jobs (trials, ATIF, test output) as checkpoints
+│   │   Read the cases where the run is tracked: --wandb PROJECT (table audit/cases, each trajectory an HTML cell),
+│   │   --trackio PROJECT (one trace per case trajectory: messages, tool calls, flags and evidence as metadata)
 │   ├── zero_variance_share high before the run: pgs screen --config <rl.yaml> --k 8 --output screened.jsonl
 │   │   (keeps 0 < pass rate < 1 rows in screened.kept.jsonl)
 │   ├── pass@1 up, pass@G down (sharpening): loss.pass_k (2 <= k < group_size), then a pass_k 1 stage

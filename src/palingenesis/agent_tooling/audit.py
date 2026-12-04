@@ -7,11 +7,13 @@ Usage:
     pgs audit eval/ckpt_a eval/ckpt_b --out audit/     # `pgs eval` outputs as checkpoints, in this order
     pgs audit outputs/rl --since 200 --per-kind 8 --json
     pgs audit outputs/rl --set no_new_info.streak=6 --plugin my_checks.py
-    pgs audit outputs/rl --out outputs/rl/audit --wandb my-project
+    pgs audit outputs/rl --out outputs/rl/audit --wandb my-project   # the cases as a wandb table, the packet
+    pgs audit outputs/rl --trackio my-project                        # the cases as trackio traces (local)
 
 Needs logging.dump_trajectories (RL, pgs distill) or eval_tasks / pgs eval samples. See palingenesis.audit.
 
-Exit codes: 0 no findings, 1 findings (hypotheses or flagged trends), 2 a usage error (a path, a setting, a plugin).
+Exit codes: 0 no findings, 1 findings (hypotheses or flagged trends), 2 a usage error (a path, a setting, a plugin,
+a tracker that is not installed) or a failed wandb / trackio export (the report prints first).
 """
 
 import argparse
@@ -48,6 +50,14 @@ def configure(settings: list[tuple[str, str, str]]) -> None:
             raise ValueError(f"--set {part}.{key}={value}: {e}") from None
 
 
+def _installed(module: str) -> bool:
+    try:
+        __import__(module)
+    except ImportError:
+        return False
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Audit RL / distillation trajectories", prog="pgs audit")
     parser.add_argument("paths", nargs="*", help="run output_dirs, rollouts/ directories or `pgs eval` outputs")
@@ -66,6 +76,8 @@ def main(argv=None):
     parser.add_argument("--wandb", metavar="PROJECT", help="log the audit to a wandb run in this project")
     parser.add_argument("--wandb-group", help="wandb group (default: the first path's directory name)")
     parser.add_argument("--wandb-entity", help="wandb entity")
+    parser.add_argument("--trackio", metavar="PROJECT", help="log the audit to a trackio run: the cases as traces")
+    parser.add_argument("--trackio-group", help="trackio group (default: the first path's directory name)")
     parser.add_argument("--list", action="store_true", help="list the signals, selectors, rules and sources, then exit")
     args = parser.parse_args(argv)
 
@@ -99,11 +111,9 @@ def main(argv=None):
         print(f"pgs audit: {e}", file=sys.stderr)
         return 2
 
-    if args.wandb:
-        try:
-            import wandb  # noqa: F401  (checked before the audit runs: a missing wandb is a usage error)
-        except ImportError:
-            print("pgs audit: --wandb needs wandb: pip install wandb", file=sys.stderr)
+    for tracker in ("wandb", "trackio"):  # checked before the audit runs: a missing tracker is a usage error
+        if getattr(args, tracker) and not _installed(tracker):
+            print(f"pgs audit: --{tracker} needs {tracker}: pip install {tracker}", file=sys.stderr)
             return 2
     try:
         sources = discover(args.paths)
@@ -121,22 +131,49 @@ def main(argv=None):
     report = to_dict(result)
     if packet is not None:
         report["packet"] = str(packet)
+    default_group = Path(args.paths[0]).resolve().name
+    exports = {}  # tracker -> what logs the audit there (given the cases' trajectories) and says where it went
     if args.wandb:
-        from palingenesis.audit.wandb_export import export
+        from palingenesis.audit import wandb_export
 
-        group = args.wandb_group or Path(args.paths[0]).resolve().name
+        exports["wandb"] = lambda trajectories: wandb_export.export(
+            result,
+            packet,
+            project=args.wandb,
+            group=args.wandb_group or default_group,
+            entity=args.wandb_entity,
+            trajectories=trajectories,
+        )
+    if args.trackio:
+        from palingenesis.audit import trackio_export
+
+        def to_trackio(trajectories):
+            group = args.trackio_group or default_group
+            name = trackio_export.export(result, project=args.trackio, group=group, trajectories=trajectories)
+            return f"project {args.trackio}, run {name} (trackio show --project {args.trackio})"
+
+        exports["trackio"] = to_trackio
+    trajectories = None
+    for tracker, export in exports.items():
         try:
-            report["wandb"] = export(result, packet, project=args.wandb, group=group, entity=args.wandb_entity)
-        except Exception as e:  # noqa: BLE001 — auth, network: the report still prints, then exit 2
-            report["wandb_error"] = f"{type(e).__name__}: {e}"
+            if trajectories is None:  # read back once for both trackers
+                from palingenesis.audit.export import selected_trajectories
+
+                trajectories = selected_trajectories(result)
+            report[tracker] = export(trajectories)
+        except Exception as e:  # noqa: BLE001 — auth, network, a full disk: the report still prints, then exit 2
+            report[f"{tracker}_error"] = f"{type(e).__name__}: {e}"
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
         print_report(report, str(packet) if packet else None)
-        if report.get("wandb"):
-            print(f"  wandb: {report['wandb']}\n")
-    if report.get("wandb_error"):
-        print(f"pgs audit: the wandb export failed: {report['wandb_error']}", file=sys.stderr)
+        for tracker in exports:
+            if report.get(tracker):
+                print(f"  {tracker}: {report[tracker]}\n")
+    failed = [tracker for tracker in exports if report.get(f"{tracker}_error")]
+    for tracker in failed:
+        print(f"pgs audit: the {tracker} export failed: {report[f'{tracker}_error']}", file=sys.stderr)
+    if failed:
         return 2
     return 0 if report["status"] == "HEALTHY" else 1
 
