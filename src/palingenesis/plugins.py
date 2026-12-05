@@ -22,6 +22,7 @@ Performance: All loss computations are compiled via torch.compile into fused
 kernels. Zero accuracy loss, pure speed.
 """
 
+import contextlib
 import functools
 import logging
 import math
@@ -765,6 +766,45 @@ def _pre_rl_loss_inner(
     return total
 
 
+_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+class ReferenceWeights:
+    """The model's parameters at the start of training, for pre_rl_loss's reference: `active()` puts them in the
+    model for a forward without gradients and puts the trained ones back after it, so the reference logits are
+    computed on the batch being trained. The two sets are exchanged in place by a bitwise swap (three XORs per
+    tensor): exact, and no third copy of the weights. Costs one copy of the parameters (each rank its shards) and
+    one forward without gradients per micro-batch.
+    """
+
+    def __init__(self, model: nn.Module):
+        self._live = [_local(p) for p in model.parameters()]
+        self._saved = [t.detach().clone() for t in self._live]
+
+    @torch.no_grad()
+    def _swap(self) -> None:
+        for live, saved in zip(self._live, self._saved):
+            bits = _BITS[live.element_size()]
+            a, b = live.view(bits), saved.view(bits)
+            a.bitwise_xor_(b)
+            b.bitwise_xor_(a)
+            a.bitwise_xor_(b)
+
+    @contextlib.contextmanager
+    def active(self):
+        self._swap()
+        try:
+            yield
+        finally:
+            self._swap()
+
+
+def _local(p: torch.Tensor) -> torch.Tensor:
+    """The tensor a parameter's values live in on this rank (an FSDP / tensor-parallel shard's local part)."""
+    with torch.no_grad():
+        return p.to_local() if hasattr(p, "to_local") else p.detach()
+
+
 def pre_rl_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
@@ -783,7 +823,7 @@ def pre_rl_loss(
     Args:
         logits: [B, S, V] current model logits
         labels: [B, S] target labels (with IGNORE_INDEX)
-        ref_logits: [B, S, V] reference model logits (base/init model)
+        ref_logits: [B, S, V] the starting model's logits on the same batch (ReferenceWeights)
         entropy_coeff: Weight for entropy bonus (higher = more diverse)
         kl_coeff: Weight for KL penalty (higher = less drift)
         entropy_threshold: Entropy above this -> mask token (default 2.0 nats)

@@ -315,8 +315,9 @@ def test_ga_ramp_counter():
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def test_pre_rl_stale_reference():
-    """Verify pre_rl produces non-zero KL with stale reference."""
+def test_pre_rl_kl_grows_from_the_reference():
+    """pre_rl's KL term is zero while the model is its reference and grows as it trains away (the reference is the
+    starting model on the same batch: tests/test_pre_rl.py)."""
     torch.manual_seed(42)
     model = TinyLM(vocab_size=64, hidden=32, layers=2)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
@@ -330,8 +331,7 @@ def test_pre_rl_stale_reference():
         output = model(batch["input_ids"])
         logits = output.logits
 
-        # Mimic train.py logic
-        if _pre_rl_ref_logits is None or _pre_rl_ref_logits.shape != logits.shape:
+        if _pre_rl_ref_logits is None:  # the starting model's logits (one fixed batch here)
             _pre_rl_ref_logits = logits.detach().clone()
 
         loss_with_kl = pre_rl_loss(logits, batch["labels"], _pre_rl_ref_logits, entropy_coeff=0.1, kl_coeff=0.5)
@@ -342,22 +342,15 @@ def test_pre_rl_stale_reference():
         loss_with_kl.backward()
         optimizer.step()
 
-        # Refresh ref every 10 steps (mimic train.py)
-        if (step + 1) % 10 == 0:
-            _pre_rl_ref_logits = None
-
     # Step 0: ref == current → KL should be ~0
     assert abs(kl_contributions[0]) < 0.01, f"Step 0 KL should be ~0, got {kl_contributions[0]:.4f}"
     # Steps 5+: model diverged from ref → KL should be > 0
     mid_kl = sum(kl_contributions[5:10]) / 5
     assert mid_kl > 0.001, f"Mid-training KL should be > 0, got {mid_kl:.4f}"
-    # After refresh (step 10): KL resets to ~0
-    assert abs(kl_contributions[10]) < 0.01, f"Post-refresh KL should be ~0, got {kl_contributions[10]:.4f}"
 
     print(f"  Step 0 KL: {kl_contributions[0]:.4f} (should be ~0)")
     print(f"  Steps 5-9 avg KL: {mid_kl:.4f} (should be > 0)")
-    print(f"  Step 10 KL (after refresh): {kl_contributions[10]:.4f} (should be ~0)")
-    print("✓ test_pre_rl_stale_reference PASSED\n")
+    print("✓ test_pre_rl_kl_grows_from_the_reference PASSED\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -569,7 +562,7 @@ if __name__ == "__main__":
     test_flagship_all_features()
     test_gradient_release_with_lion()
     test_ga_ramp_counter()
-    test_pre_rl_stale_reference()
+    test_pre_rl_kl_grows_from_the_reference()
     test_adamc_with_llrd()
     test_spike_detection_skip_and_recovery()
     test_health_monitor_during_training()

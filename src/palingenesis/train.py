@@ -137,6 +137,7 @@ from palingenesis.perf import (
 )
 from palingenesis.plugins import (
     GATED_OBJECTIVES,
+    ReferenceWeights,
     SymNoiseHook,
     build_schedule_free_optimizer,
     cadft_loss,
@@ -499,6 +500,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # ── MoE: expert compute, router balancing over the global batch, routing statistics ──
     set_experts_implementation(model, config.moe.experts_implementation)
     router_balancer = RouterBalancer.attach(model, config.moe)
+    if config.plugins.pre_rl and router_balancer is not None:
+        raise ConfigError(
+            "plugins.pre_rl is not supported on MoE models: its reference forward would be counted in the "
+            "router balancing and statistics"
+        )
 
     # ── Device mesh (FSDP2 / context parallel); sharded teachers use it too ──
     mesh = build_mesh(world_size, config.parallel)
@@ -1353,8 +1359,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         # Instance stays alive via the forward hook it registers on the model
         SymNoiseHook(model, alpha=config.plugins.sym_noise_alpha)
 
-    # Pre-RL reference logits (stale snapshot for KL anchoring)
-    _pre_rl_ref_logits: torch.Tensor | None = None
+    # Pre-RL: the KL reference is the model as training starts (taken before a resume loads a checkpoint)
+    _pre_rl_reference = ReferenceWeights(model) if config.plugins.pre_rl else None
 
     # ── Resume from Checkpoint ────────────────────────────────────────────
     start_step = 0
@@ -1933,16 +1939,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     loss = infosft_weighted_loss(logits, labels, p_bar=config.plugins.info_sft_pbar)
                     loss = loss / loss_denom
                 elif config.plugins.pre_rl:
-                    # KL anchoring: reference logits from a STALE model snapshot.
-                    # Without a stale snapshot, KL(current || current) = 0 always.
-                    # We use _pre_rl_ref_logits cached from a previous step.
-                    # Updated every eval_every steps (or first step if None).
+                    # the KL anchor: the starting model's logits on this same micro-batch
+                    with torch.no_grad(), _pre_rl_reference.active():
+                        ref_outputs = model(**fwd_kwargs)
+                        ref_logits = ref_outputs.logits if hasattr(ref_outputs, "logits") else ref_outputs[0]
+                        del ref_outputs
                     outputs = model(**fwd_kwargs)
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
-                    if _pre_rl_ref_logits is None or _pre_rl_ref_logits.shape != logits.shape:
-                        # First step or shape changed: use current as baseline (KL=0 for warmup)
-                        _pre_rl_ref_logits = logits.detach().clone()
-                    ref_logits = _pre_rl_ref_logits
                     loss = pre_rl_loss(
                         logits,
                         labels,
@@ -2103,11 +2106,6 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
                 # GNS: flush accumulated micro-batch data
                 health.flush_gns()
-
-                # Pre-RL: update stale reference every 10 steps
-                # (provides non-zero KL gradient signal for anchoring)
-                if config.plugins.pre_rl and global_step % 10 == 0:
-                    _pre_rl_ref_logits = None  # will be refreshed on next forward
 
                 # ── Log (and evaluate) ────────────────────────────────
                 # Evaluation runs every eval_every steps and at the last step,

@@ -71,7 +71,7 @@ plugins:
   pre_rl_kl_coeff: 0.5
 ```
 
-`pre_rl` splits tokens by entropy and by KL from a stale reference snapshot. "Safe" tokens (low entropy, low KL) get normal cross-entropy. "Unsafe" tokens, where the distribution is still wide or already drifting, are excluded from imitation and instead get:
+`pre_rl` splits tokens by entropy and by KL from the reference: the model as training starts (the paper's base model), evaluated on the batch being trained. "Safe" tokens (low entropy, low KL) get normal cross-entropy. "Unsafe" tokens, where the distribution is still wide or already drifting, are excluded from imitation and instead get:
 
 - **Entropy bonus**: $+H(p_\theta)$, which rewards output diversity
 - **KL anchor**: $-\mathrm{KL}(p_\theta \,\Vert\, p_{\text{ref}})$, which penalizes drift from the reference distribution
@@ -82,13 +82,13 @@ $$
 L = \mathrm{CE}_{\text{safe}} \;-\; c_H \, \overline{H(p_\theta)}_{\text{unsafe}} \;+\; c_{\mathrm{KL}} \, \overline{\mathrm{KL}(p_\theta \,\Vert\, p_{\text{ref}})}_{\text{unsafe}}
 $$
 
-where $p_\theta$ is the model's next-token distribution, $p_{\text{ref}}$ the reference snapshot's, $c_H$ is `pre_rl_entropy_coeff` and $c_{\mathrm{KL}}$ is `pre_rl_kl_coeff`.
+where $p_\theta$ is the model's next-token distribution, $p_{\text{ref}}$ the starting model's, $c_H$ is `pre_rl_entropy_coeff` and $c_{\mathrm{KL}}$ is `pre_rl_kl_coeff`.
 {: .pg-where }
 
 Together, these slow the entropy collapse while still allowing the model to learn the task format.
 
 !!! warning "pre_rl is one objective among alternatives, not an add-on"
-    The training loop runs **exactly one** loss objective; enabling `pre_rl` together with `deft`, `dft`, `cadft` or `info_sft` is a configuration error, and it is refused with `memory.seco`. It needs the full logits, so `memory.chunked_loss` is not used while it is on (a log line says so): batch × seq × vocab logits are materialized, plus float32 copies inside the loss and a cached reference snapshot, roughly 15–20 GB extra at batch 4 × seq 4096 × 150k vocabulary.
+    The training loop runs **exactly one** loss objective; enabling `pre_rl` together with `deft`, `dft`, `cadft` or `info_sft` is a configuration error, and it is refused with `memory.seco`. It needs the full logits, so `memory.chunked_loss` is not used while it is on (a log line says so): batch × seq × vocab logits are materialized, plus float32 copies inside the loss and the reference's logits, roughly 15–20 GB extra at batch 4 × seq 4096 × 150k vocabulary. The reference costs one copy of the weights (each GPU keeps its own shards) and one forward without gradients per micro-batch. Refused on MoE models (the reference forward would count in the router balancing).
 
 `train.base_merge` (experimental) is another lever: every `base_merge_every` steps it moves the weights a fraction `base_merge_ratio` back toward the starting model (`base_merge_method: lerp` or `slerp`). It also modifies the weights outside the optimizer, so combining it with `train.ema` logs a warning that the interaction is unverified at scale: use one of the two.
 
