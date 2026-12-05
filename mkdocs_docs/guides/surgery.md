@@ -37,9 +37,8 @@ margins of a same-lineage reference model from before the shift. It solves for t
 the groups' margin gradients, that closes the gaps. Such edits can be very small (around 1% of the distance between
 the shifted model and its reference), because the shift itself is low-dimensional.
 
-Matching the reference's margins on the groups fixes the **direction** of the edit, not its amount: in validation, an
-edit that brought the group margins back within a nat recovered only part of the behaviour, and a larger dose was
-needed. **The dose has to be chosen on a behavioural set** (see [Choosing the dose](#choosing-the-dose)).
+Matching the reference's margins on the groups fixes the **direction** of the edit, not its amount: an edit that brings
+the group margins back can recover only part of the behaviour, and a larger dose may be needed. **The dose has to be chosen on a behavioural set** (see [Choosing the dose](#choosing-the-dose)).
 
 ## When to use it, and when not
 
@@ -138,8 +137,8 @@ not single prompts, because one prompt's margin is noise and the solve would cha
 | `hinge_below` | only while $\bar m > \text{target}$ | the margin must not exceed the target |
 | `hinge_above` | only while $\bar m < \text{target}$ | the margin must not fall below the target |
 
-In our second application, call propensity was restored with equality groups on positive twins and `hinge_below`
-groups on negative twins (calls must not become more likely than the reference's where no call is right).
+For example, to restore the propensity to call a tool: equality groups on positive twins and `hinge_below` groups on
+negative twins (calls must not become more likely than the reference's where no call is right).
 
 ## The solve
 
@@ -180,8 +179,10 @@ The twin target fixes the direction, not the amount. Write several doses and cho
 2. Evaluate every dose on half A with your safety gates (over-calling, other categories, unrelated decisions).
 3. Take the smallest dose within 1 SE of the best passing one; report it on half B; then run held-out tests once.
 
-Always run the null baseline: a constant logit bias on the decision token, chosen on half A with the same rule. If the
-bias does as well, the weight edit adds nothing for this decision. Also check contexts where the decision must not
+Run the null baseline too: a constant logit bias on the decision token, chosen on half A with the same rule. palingenesis
+has no helper for it; apply the bias at inference, for example with the `logit_bias` field of an OpenAI-compatible
+request to a vLLM server, or `sequence_bias` in `transformers`' `generate`. If the bias does as well, the weight edit
+adds nothing for this decision. Also check contexts where the decision must not
 move (for an end-of-turn edit: turns where ending after one call is right) with `pgs surgery margins`.
 
 ## Precision
@@ -235,8 +236,9 @@ parameters, $P_{\text{edit}}$ the edited ones and $K$ the number of rows (bytes 
 - The reference is loaded on the CPU, $\lVert \theta_0 - \theta_{\text{ref}} \rVert$ is computed tensor by tensor, then it is moved to the device to
   measure the targets and freed before $\theta_0$ goes to the device: the two models are never on the device together.
 
-At 0.8B with $K = 16$ the `device` mode needs about $2 \cdot 0.8 + 4 \cdot 0.8 + 4 \cdot 0.8 + 2 \cdot 16 \cdot 0.8 \approx 34$ GB plus activations; a 4B model
-needs `cpu` (128 GB host) or `recompute` on one 80 GB GPU.
+At 0.8B with $K = 16$ the `device` mode needs about $2 \cdot 0.8 + 4 \cdot 0.8 + 4 \cdot 0.8 + 2 \cdot 16 \cdot 0.8 \approx 34$ GB plus activations. A 4B model
+on one 80 GB GPU stores $2 \cdot 16 \cdot 4 = 128$ GB of gradients: `auto` picks `cpu` only when that is within 70% of the
+available host RAM (about 185 GB available), else `recompute`.
 
 ## Outputs
 
@@ -280,9 +282,9 @@ Lower-level pieces for research scripts: `load_sides`, `make_groups`, `group_mar
 ## Limits
 
 - **Twins must represent the target distribution's positives and hard negatives.** An edit can restore the group
-  margins exactly and still move the behaviour only along the old axis: in one validation, restoring a tool-call
-  propensity with twins whose negatives were easy (irrelevant tool sets) raised needed and unneeded calls together on a
-  benchmark whose hard negatives are related tools with missing information. Build twins whose negatives look like the
+  margins exactly and still move the behaviour only along the old axis: restoring a tool-call propensity with twins
+  whose negatives are easy (irrelevant tool sets) can raise needed and unneeded calls together on a benchmark whose hard
+  negatives are related tools with missing information. Build twins whose negatives look like the
   hard cases, and always check discrimination, not only the level, on a held-out behavioural set.
 - **The dose is a free parameter.** Twin targets are a proxy; choose $\alpha$ on a behavioural split and confirm once.
 - **Run the logit-bias baseline** before crediting the weight edit.
@@ -290,9 +292,8 @@ Lower-level pieces for research scripts: `load_sides`, `make_groups`, `group_mar
 - **Calibrated int4 (GPTQ / AWQ) survival is unmeasured.**
 - **Chained surgeries** accumulate edit norm; edit several decisions in one system (hold rows for the earlier ones)
   rather than one after another.
-- **Status:** experimental; validated on one small model size so far. The ingredients (minimal-norm Gauss–Newton steps on a few
-  outputs, gradient-span edits, stochastic rounding) are known; the combination with decision margins at templated
-  positions, hinges and dose selection on a behavioural split is, as far as we know, new.
+- **Status:** experimental, validated on one small model size ([status](../reference/status.md)). It builds on known
+  ingredients: minimal-norm Gauss–Newton steps on a few outputs, gradient-span edits and stochastic rounding.
 
 ## Relation to CMR and merging
 

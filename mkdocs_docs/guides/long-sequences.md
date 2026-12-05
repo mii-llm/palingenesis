@@ -88,7 +88,7 @@ Chunks run in reverse, so every relayed gradient is complete when its chunk is r
 | SeCO, no checkpointing inside the chunk | 3, plus 1 for every chunk but the last | (4k − 1) / 3k: 1.33× for long sequences, 1× for one chunk |
 | SeCO with `gradient_checkpointing: full` inside the chunk | 4, plus 1 for every chunk but the last | (5k − 1) / 4k: 1.25× for long sequences, 1× for one chunk |
 
-This is a count of operations, not a measurement: the one measured point is in the [`pgs fit` example](single-gpu.md), where SeCO with 8k chunks ran 22% slower than full checkpointing at 16k tokens (two chunks; measured when stage 1 still ran the last chunk). A sequence that fits in one chunk costs what plain backpropagation costs. Where full activation checkpointing fits your sequences, it is the cheaper choice; SeCO is for the lengths where it does not.
+This is a count of operations, not a measurement. The measured point is the [`pgs fit` example](single-gpu.md#trading-speed-for-memory-pgs-fit) (Qwen3.5-0.8B, 16k tokens, one H100): SeCO with 8k chunks ran 22% slower than full checkpointing at a higher peak, in a measurement whose stage 1 also ran the last chunk. A sequence that fits in one chunk costs what plain backpropagation costs. Where full activation checkpointing fits your sequences, it is the cheaper choice; SeCO is for the lengths where it does not.
 
 ## Quickstart
 
@@ -124,7 +124,7 @@ With `data.packing: true`, the data pipeline fills blocks of up to `max_seq_leng
 
 Every document is a row of its own, from position 0 with a fresh cache. There is no attention across documents, no recurrent or convolution state carried over, and positions restart, whatever the layers are. This does not rely on the kernels that packing otherwise needs for linear-attention hybrids (the `hybrid` extra), and it also works for the architectures that plain packing refuses. The gradient is the sum of the documents' own full backpropagations, which the test suite checks on every architecture above, and against the trainer's ordinary packed forward.
 
-The price is the padding inside the batches of short documents. It depends on how many short documents a block holds: grouping random length mixes the way SeCO does (a simulation, log-uniform lengths) gave 2–8% padding with 64 or more short documents per block and up to 30% with 4 to 16. `ChunkwiseResult.padding` reports it, and `scripts/bench_seco.py` prints it. The time per token of packed against unpacked SeCO has not been measured on a GPU yet.
+The price is the padding inside the batches of short documents. It depends on how many short documents a block holds: grouping random length mixes the way SeCO does (a simulation, log-uniform lengths) gave 2–8% padding with 64 or more short documents per block and up to 30% with 4 to 16. `ChunkwiseResult.padding` reports it, and `scripts/bench_seco.py` prints it. The time per token of packed against unpacked SeCO is not measured; `scripts/bench_seco.py` measures it on your data.
 
 RL has its own packing of a step's trajectories, end to end or as a prefix trie that forwards shared prompts once: [RL: packing micro-batches](rl.md#packing-micro-batches).
 
@@ -156,10 +156,10 @@ Dropout and router jitter are replayed: each chunk's RNG state is saved in stage
 ## Efficiency
 
 - **The prefix is never copied.** Each full-attention layer keeps the whole sequence's K/V in one buffer. A chunk attends to it block by block, and to its own tokens causally; the parts are merged by their log-sum-exp, the exact combination flash and ring attention use internally. Backward runs per block from the merged output, so the gradients are exact and land straight in the prefix's gradient buffer. Memory that grows with length is then the K/V plus its gradient, 2x the K/V, instead of 4x.
-- **`memory.seco_kv_offload`.** The same block-by-block reads let the K/V (and the recurrent start states) live in pinned CPU memory, streamed to the GPU one block at a time. Only the gradient buffer stays resident: 1x the K/V. It costs PCIe transfers (measured 1.2x to 2.5x slower) and needs about the K/V size in host RAM.
+- **`memory.seco_kv_offload`.** The same block-by-block reads let the K/V (and the recurrent start states) live in pinned CPU memory, streamed to the GPU one block at a time. Only the gradient buffer stays resident: 1x the K/V. It costs PCIe transfers (1.2x to 2.5x slower in the tables below), needs about the K/V size in host RAM, and needs `model.attn_implementation: sdpa`.
 
     !!! warning "Offloading is bounded by host RAM, not GPU memory"
-        The stores are pinned, so the host cannot swap them. palingenesis refuses up front to hold more than 40% of the machine's RAM in K/V and says how much it would need. On a 117 GiB host, 28 GiB of pinned K/V trained fine, while 56 GiB left the machine unusable and the GPU waiting on page faults.
+        The stores are pinned, so the host cannot swap them. palingenesis refuses up front to hold more than 40% of the machine's RAM in K/V and says how much it would need: pinning much more than that can leave the host unusable and the GPU waiting on page faults.
 - **Grouped-query attention.** K/V heads go to the kernel as they are, never expanded to all query heads.
 - **Cache precision.** K/V are cached in the autocast dtype, exactly as attention consumes them.
 - **Logits.** The loss per chunk is the chunked cross-entropy, so logits never exist for more than one slice at a time.
@@ -168,33 +168,32 @@ Dropout and router jitter are replayed: each chunk's RNG state is saved in stage
 ### Measured on one A100 80GB
 
 !!! note "Read these against a strong baseline"
-    "Full backprop" below is the trainer's full-checkpointing path as it was, not a tuned one: it has no sequence-tiled MLP and no offload of the checkpointed layer inputs, and the Qwen3.5 rows use transformers' pure-torch linear attention. Its time gap to SeCO is larger than the extra work explains (SeCO does as much or more computation), so do not read it as a general speedup. At moderate lengths full checkpointing is the cheaper option: at 16k tokens on Qwen3.5-0.8B it used 11.5 GiB at 16.6k tok/s against SeCO's 15.9 GiB at 13.0k (8k chunks). SeCO pays off where full checkpointing stops fitting, on hybrid models (only the attention layers keep K/V), and on long agentic traces. Measure your case with `pgs fit`.
+    "Full backprop" below is full activation checkpointing without a sequence-tiled MLP or offload of the checkpointed layer inputs, and the Qwen3.5 rows use transformers' pure-torch linear attention: not a tuned baseline. Its time gap to SeCO is larger than the extra work explains (SeCO does as much or more computation), so do not read it as a general speedup. At moderate lengths full checkpointing is the cheaper option (the [`pgs fit` example](single-gpu.md#trading-speed-for-memory-pgs-fit) at 16k tokens). SeCO pays off where full checkpointing stops fitting, on hybrid models (only the attention layers keep K/V), and on long agentic traces. Measure your case with `pgs fit`.
 
-fp32 weights, bf16 autocast, full activation checkpointing, 4k chunks, real text, one forward+backward per row. Times in seconds, peak memory in GiB. These runs predate packing and the single run of the last chunk; neither changes the memory that grows with length, and the times are at most one chunk's forward lower now.
+fp32 weights, bf16 autocast, full activation checkpointing, 4k chunks, real text, unpacked rows, one forward+backward per row. Times in seconds, peak memory in GiB. In these runs stage 1 also ran the last chunk; skipping it changes no memory that grows with length and lowers the times by at most one chunk's forward.
 
 **Qwen3.5-0.8B** (hybrid: only 6 of 24 layers keep a K/V cache):
 
-| Tokens | Full backprop | SeCO, before this | **SeCO** | **SeCO + `seco_kv_offload`** |
-|---|---|---|---|---|
-| 131k | 440 s · 60 GiB | 152 s · 31 GiB | not run | not run |
-| 262k | not run (~116 GiB) | 327 s · 38 GiB | 333 s · 31 GiB | 397 s · 27 GiB |
-| 524k | not run | 857 s · 53 GiB | 809 s · 38 GiB | 1079 s · 30 GiB |
-| **1M** | not run | out of memory | **2154 s · 53 GiB** | **3124 s · 36 GiB** |
+| Tokens | Full backprop | **SeCO** | **SeCO + `seco_kv_offload`** |
+|---|---|---|---|
+| 131k | 440 s · 60 GiB | not run | not run |
+| 262k | not run (~116 GiB) | 333 s · 31 GiB | 397 s · 27 GiB |
+| 524k | not run | 809 s · 38 GiB | 1079 s · 30 GiB |
+| **1M** | not run | **2154 s · 53 GiB** | **3124 s · 36 GiB** |
 
 **Qwen3-0.6B** (dense: every one of its 28 layers keeps K/V). Its K/V per token is twice its residual stream, so it is the least favourable case for SeCO against full checkpointing; do not extrapolate it to 4B–8B dense models, whose K/V is a smaller share:
 
-| Tokens | SeCO, before this | **SeCO** | **SeCO + `seco_kv_offload`** |
-|---|---|---|---|
-| 65k | 22 s · 35 GiB | 24 s · 25 GiB | 54 s · 18 GiB |
-| 131k | 78 s · 64 GiB | 84 s · 39 GiB | 198 s · 25 GiB |
-| 262k | out of memory | 311 s · 67 GiB | 733 s · 39 GiB |
-| 524k | out of memory | out of memory | refused: needs 56 GiB of host RAM |
+| Tokens | **SeCO** | **SeCO + `seco_kv_offload`** |
+|---|---|---|
+| 65k | 24 s · 25 GiB | 54 s · 18 GiB |
+| 131k | 84 s · 39 GiB | 198 s · 25 GiB |
+| 262k | 311 s · 67 GiB | 733 s · 39 GiB |
+| 524k | out of memory | refused: needs 56 GiB of host RAM |
 
 Memory grows exactly as the K/V accounting predicts. Qwen3-0.6B stores 112 KB of K/V per token:
 
 | Path | Measured growth | = |
 |---|---|---|
-| Before | ~460 KB/token | ~4x the K/V |
 | K/V store | 224 KB/token | 2x (store + gradient) |
 | Offload | 112 KB/token | 1x (gradient only) |
 
@@ -224,20 +223,20 @@ The startup check then allows 2e-3 instead of 1e-4 in fp32. The first step of a 
 - **Larger chunks** mean fewer passes and better GPU utilisation, but more activation memory per chunk.
 - **Smaller chunks** use less memory, but each chunk re-reads the whole prefix's K/V.
 - **With `gradient_checkpointing: full`**, only one layer's recomputation is ever materialised, so larger chunks become affordable.
-- **With full checkpointing, 2k–4k chunks** are a good default. 4k is faster; 2k uses about 7 GB less.
-- **Without checkpointing, keep chunks around 1k.** Each chunk's full activations stay alive (about 8 GB per 1k tokens here). This was the fastest setting at 524k.
+- **With full checkpointing, 2k–4k chunks** are a good default. 4k is faster; 2k uses less memory.
+- **Without checkpointing, keep chunks small (around 1k).** Each chunk's full activations stay alive while it is recomputed.
 - **Rule of thumb:** memory ≈ model + optimizer + one chunk's activations + ~30 KB per token (Qwen3.5-0.8B, from the table above: 7 GiB more from 262k to 524k tokens, 15 GiB more from 524k to 1M; it scales with the model's K/V width and recurrent-state size).
 - **With packing**, the chunk size is also the size of a batch of short documents: larger chunks batch more of them per forward.
 
 ## SpaCO (approximate, faster)
 
-`memory.spaco_budget: t` recomputes only `t` random chunks per sequence instead of all `k`. Each visited chunk's loss and relayed gradients are scaled by `k/t`. The paper's pseudocode scales only the relayed gradients. We measured that this leaves the expected gradient shrunk by `t/k`, and with both scaled the expectation matches the true gradient (scale 0.92–0.99, cosine 0.98–0.9999). It is a stochastic estimate, not the exact gradient. Use it only when backward compute, not memory, is the bottleneck.
+`memory.spaco_budget: t` recomputes only `t` random chunks per sequence instead of all `k`. Each visited chunk's loss and relayed gradients are scaled by `k/t`. The paper's pseudocode scales only the relayed gradients, which leaves the expected gradient shrunk by `t/k`; with both scaled, the expectation matches the true gradient (measured scale 0.92–0.99, cosine 0.98–0.9999). It is a stochastic estimate, not the exact gradient. Use it only when backward compute, not memory, is the bottleneck.
 
 ## Measured and not measured
 
 Measured (the tables above, one A100 80GB): memory and time against length for two models, exactness against fp64, the K/V accounting. Checked by the CPU test suite on tiny random models: that every path gives the gradient of full backpropagation (every architecture, packed rows, offload, activation checkpointing, dropout replay).
 
-Not measured on a GPU yet, and stated above as counts or estimates only: the time saved by running the last chunk once, the throughput of packed against unpacked SeCO on a real length mix, and how much of a small chunk's time is spent outside the kernels. `scripts/bench_seco.py` measures all three (its header lists the configurations), and SeCO against full backpropagation at the same length:
+Not measured, and stated above as counts or estimates only: the time saved by running the last chunk once, the throughput of packed against unpacked SeCO on a real length mix, and how much of a small chunk's time is spent outside the kernels. `scripts/bench_seco.py` measures all three (its header lists the configurations), and SeCO against full backpropagation at the same length:
 
 ```bash
 python scripts/bench_seco.py --model Qwen/Qwen3.5-0.8B --documents 64 --min-length 256 --max-length 131072 \
@@ -246,8 +245,8 @@ python scripts/bench_seco.py --model Qwen/Qwen3.5-0.8B --documents 64 --min-leng
 
 ## Limits
 
-- **Single GPU only.** Multi-GPU SeCO is not validated. For multi-GPU long context use `parallel.context_parallel`.
+- **Single GPU only.** The trainer refuses SeCO with more than one process. For multi-GPU long context use `parallel.context_parallel`.
 - **Packing** takes the documents apart again (see above); it is not combined with SpaCO, off-policy distillation or MoE router balancing. Without packing, rows may be right-padded, and the padding is run.
 - **The K/V gradient stays on the GPU**, also with `seco_kv_offload`: for dense models it is what limits the length.
 - **Incompatible features.** Plugins that need full-sequence logits (DFT, DEFT, InfoSFT, pre-RL), `rl_readiness`, `sym_noise`, `gradient_release`, and DPO. `Config.validate()` rejects them.
-- **`torch.compile` is not validated with SeCO.**
+- **`torch.compile` is not validated with SeCO**: `model.compile: true` with `memory.seco` logs a warning (expect recompilations).

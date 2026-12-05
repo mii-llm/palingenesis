@@ -25,7 +25,7 @@ from palingenesis import merge
 merge.interpolate("runs/start/final", "runs/rl/final", 0.3, "runs/rl_interp_0.3")
 merge.task_arithmetic("Qwen/Qwen3.5-0.8B", ["runs/agent/final", "runs/expert/final"], [1.0, 0.3], "runs/agent_plus_expert")
 report = merge.soup(["runs/a/final", "runs/b/final"], "runs/soup")
-print(report)            # soup: 488 tensors -> runs/soup
+print(report)            # e.g. "soup: 488 tensors -> runs/soup"
 ```
 
 ## Operations
@@ -58,18 +58,19 @@ by $1 - a$, undoing part of A's training. $A + \lambda\,(B - W_{\text{base}})$ a
 
 ### Which method for which situation
 
-Measure the task vectors before choosing. Two numbers decide: how many weights each model changed, and how aligned the
-changes are. On our 0.8B RL runs from one base (LR 1e-6, 100–250 steps):
+Measure the task vectors $W_i - W_{\text{base}}$ before choosing. Two numbers decide: how many weights each model changed
+(the share above a small threshold such as 1e-5), and how aligned the changes are (pairwise cosine, and the share of
+weights changed by both models whose signs agree). Typical patterns for short RL runs at a low learning rate:
 
-- **Sparsity.** 19–37% of weights changed by more than 1e-5, so the task vectors are sparse.
-- **Separate experts are nearly orthogonal.** Pairwise cosine is .01–.13. Where two experts both changed a weight, their
-  signs agree only 51–60% of the time.
-- **Checkpoints of one run share a path.** Step 100 against step 250 has cosine .66 and 98% sign agreement.
+- **Sparse task vectors.** A minority of the weights changes by more than 1e-5.
+- **Separately trained experts are nearly orthogonal.** Pairwise cosines near 0, and sign agreement near 50% where two
+  experts changed the same weight.
+- **Checkpoints of one run share a path.** High cosine and sign agreement between an early and a late checkpoint.
 
 | Situation | Suited | Not suited, and why |
 |---|---|---|
-| A run overshot (general skills drifted) | `interpolate` toward the start (WiSE-FT); `soup` or `model_stock` of its checkpoints (Model Stock reduces to a mild shrink of the checkpoint average, $t \approx .9$) | `ram` and TIES: checkpoints share signs, so there is nothing to disentangle |
-| Combining experts trained separately from one base | `task_arithmetic` (keeps each whole; interference is low when the vectors are orthogonal); `ram` (also averages the overlapping elements) | `linear`, `soup`, `model_stock`: they divide each expert by about $k$ (Model Stock gave $t = .20$ for three experts). TIES sign election at ~50% agreement is a coin flip. DARE's random drop + rescale adds noise to already sparse vectors |
+| A run overshot (general skills drifted) | `interpolate` toward the start (WiSE-FT); `soup` or `model_stock` of its checkpoints (checkpoints of one run agree, so Model Stock's $t$ is close to 1: a mild shrink of the checkpoint average) | `ram` and TIES: checkpoints share signs, so there is nothing to disentangle |
+| Combining experts trained separately from one base | `task_arithmetic` (keeps each whole; interference is low when the vectors are orthogonal); `ram` (also averages the overlapping elements) | `linear`, `soup`, `model_stock`: they divide each expert by about $k$ (for nearly orthogonal task vectors $c \approx 0$, so Model Stock's $t$ is small and the merge stays close to the base). TIES sign election at ~50% agreement is a coin flip. DARE's random drop + rescale adds noise to already sparse vectors |
 
 A merge cannot remove a regression that an expert already has: check each expert alone before merging.
 
@@ -119,8 +120,8 @@ from palingenesis.checkpoint import save_hf_model
 save_hf_model(model, tok, out, source_layout=True, dtype=torch.bfloat16, rounding="stochastic", seed=0)
 ```
 
-- `--rounding {nearest,stochastic}` (default `nearest`) and `--seed` (default 0) exist on every `pgs merge` command, and
-  `rounding=` / `seed=` on every merge function. Each tensor's noise is seeded from `(seed, name)`, so the output is
+- `--rounding {nearest,stochastic}` (default `nearest`) and `--seed` (default 0) exist on every `pgs merge` command
+  except `ternary`, and `rounding=` / `seed=` on every merge function. Each tensor's noise is seeded from `(seed, name)`, so the output is
   reproducible and does not depend on tensor order or sharding. SR applies when the output dtype is bf16 or fp16.
   Casts to fp32 are exact anyway.
 - **Measured survival:** every merge records `edit_survival` against the first model in `merge_config.json`:
@@ -150,12 +151,14 @@ save_hf_model(model, tok, out, source_layout=True, dtype=torch.bfloat16, roundin
 - **Gate every candidate:** evaluate a few lam values (e.g. .3 and .5) on the same battery as the endpoints, and adopt the
   largest lam that passes every gate against the start and keeps the gain you trained for. Merges cost seconds; evaluations
   are the cost.
-- **Interpolating back beats stopping early.** In our small-model runs, interpolations of a finished SFT kept most of its
-  task gain and recovered its instruction-following losses. Intermediate checkpoints were worse: early checkpoints loop most.
+- **Compare interpolating back with stopping early.** An interpolation of a finished SFT toward its start can keep most
+  of the task gain while recovering instruction-following losses, which an intermediate checkpoint of the same run does
+  not necessarily do (early checkpoints can loop more). Evaluate both before adopting either.
 - **Build experts from the base** and add them with task arithmetic. Continue training from the merge, with the KL reference
   set to the merge, so later stages keep what it added.
-- **What did not transfer at 0.8B:** deltas from continued pretraining alone, and "chat vector" transfers that work at 70B,
-  collapsed instruction following. Re-check such recipes at your scale before relying on them.
+- **Recipes reported on large models may not transfer to small ones.** Adding a delta from continued pretraining alone, or
+  a "chat vector" ([Huang et al., 2023](https://arxiv.org/abs/2310.04799)), at full strength can collapse instruction
+  following on a small model. Re-check such recipes at your scale, starting from a small lam.
 - **Knowledge from raw text:** continued pretraining, then SFT, both from the base, added at a small lam; the recipe is in
   [Pretraining and Continued Pretraining](pretraining.md#continued-pretraining-of-an-instruction-tuned-model).
 - Merge only checkpoints of the same architecture and the same origin (shared base or shared initialization).

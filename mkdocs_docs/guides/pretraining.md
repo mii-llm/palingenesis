@@ -25,8 +25,6 @@ data:
   eval_dataset: data/heldout.jsonl
 ```
 
-One epoch is one pass over every chunk of every document.
-
 Raw text is a data **source** with `mode: pretrain`. The rest of the trainer (memory options, FSDP, checkpoints, resume, evaluation) is the one SFT uses. The full configs are [below](#a-minimal-config).
 
 ---
@@ -37,7 +35,7 @@ Raw text is a data **source** with `mode: pretrain`. The rest of the trainer (me
 |---|---|---|
 | Knowledge, vocabulary or fluency that lives in text you cannot turn into conversations (a technical domain, a language, an internal corpus) | **Continued pretraining** of the **base** model, then SFT on top, then [merge into the instruction-tuned model](#continued-pretraining-of-an-instruction-tuned-model) | Raw text teaches what to say; it does not teach how to answer, follow instructions or call tools |
 | A behaviour: answering, a format, tool calls, reasoning, refusals | **SFT** on conversations ([Data Preparation](data.md)), then RL or distillation | Loss only on the assistant's turns; the prompt is context, not a target |
-| A new model from random weights | `model.init: random` ([Training from random weights](#training-from-random-weights)) | The architecture comes from a `config.json`, the weights from a seed. The trainer runs it like any other run, but none of the defaults are tuned for it and it has only been tested at toy scale |
+| A new model from random weights | `model.init: random` ([Training from random weights](#training-from-random-weights)) | The architecture comes from a `config.json`, the weights from a seed. The trainer runs it like any other run, but none of the defaults are tuned for it ([scope](#training-from-random-weights)) |
 | A large teacher's knowledge on your corpus | [Off-policy distillation](offpolicy-distillation.md) with `mode: pretrain` sources | Pretraining-mode sources distill every token against the teacher's distribution |
 
 Continued pretraining usually trains on far more tokens than SFT, and its side effects are the ones a training loss hides best. Run it when the missing thing really is in raw text, and measure what it costs (see [Held-out loss and forgetting](#held-out-loss-and-forgetting)).
@@ -81,13 +79,13 @@ data:
 |---|---|
 | `true` (default) | `tokenizer.eos_token`. A tokenizer without one appends nothing and logs a warning |
 | a token string | That token; it must be exactly one token of the vocabulary, or the run stops with an error |
-| `false` | Nothing: the behaviour before this option existed |
+| `false` | Nothing |
 
 - **Chat models.** The EOS token of an instruction-tuned tokenizer is usually its end-of-turn token (`<|im_end|>` for Qwen chat models). Ending raw documents with it teaches that documents end like turns, and the trainer logs a warning when the default resolves to a token written in the chat template; name the base model's document separator instead (`append_eos: "<|endoftext|>"` for Qwen, `"<|end_of_text|>"` for Llama 3), and check with `pgs inspect` what the last token of a sequence is.
 - **Packing.** In a packed block the token closes each document: `[doc A … EOS][doc B … EOS]`. Position ids restart at every document and attention stays inside it. EOS is predicted from its own document's last token, and no loss is placed on EOS predicting the first token of the next document.
-- **Held-out sets** read as raw text (`data.eval_dataset` in a raw-text run, `eval_sources` with `mode: pretrain`) get the same token, so the evaluated loss includes predicting the end of each document. A held-out loss measured before this option existed is not comparable to one measured with it: compare against the baseline the run prints before its first step.
-- **Replay text** (`data.pretrain_replay_dataset`, raw text mixed into SFT) gets no end-of-document token: SFT runs use chat tokenizers, and the text is trained as it always was. Use a `mode: pretrain` source with `append_eos` when you want one.
-- A [pre-tokenized cache](data.md#pre-tokenized-cache) written without the token is rebuilt. Resuming a raw-text run from a checkpoint written by an earlier version logs a warning: the tokens and the epoch length have changed, so the position in the epoch is not the one the run stopped at (`append_eos: false` and `train.max_steps` keep the old stream's tokens and the run's length).
+- **Held-out sets** read as raw text (`data.eval_dataset` in a raw-text run, `eval_sources` with `mode: pretrain`) get the same token, so the evaluated loss includes predicting the end of each document. A held-out loss measured without the token is not comparable to one measured with it: compare against the baseline the run prints before its first step.
+- **Replay text** (`data.pretrain_replay_dataset`, raw text mixed into SFT) gets no end-of-document token: SFT runs use chat tokenizers, and the text is trained as written. Use a `mode: pretrain` source with `append_eos` when you want one.
+- A [pre-tokenized cache](data.md#pre-tokenized-cache) built with another `append_eos` setting is rebuilt (the setting is part of its fingerprint).
 
 ---
 
@@ -215,7 +213,7 @@ data:
 | `tokens` | 80% of the tokens trained on | its weight ÷ the mean length of its sequences | raw text of different lengths: replay shares, token budgets |
 
 How `tokens` is computed: the mean sequence length of each source is measured on the sequences drawn from it so far in the epoch (per data-loading worker), and the draw probabilities follow it. Until a source has been drawn once it takes the mean of the others, so the first few draws of an epoch are slightly off and the shares converge within a few hundred sequences. Every token of a sequence counts (for a conversation source in the mix, the prompt too, not only the trained tokens). The size estimate that sets the LR schedule uses the same rule.
-- **Replay general text.** A share of text like the model's original pretraining data (a general web or encyclopedic corpus in the languages the model already serves) slows the loss of general ability. Ibrahim et al. ([arXiv:2403.08763](https://arxiv.org/abs/2403.08763)) report that 5% replay was enough for a mild distribution shift and that a stronger one (a new language) needed about 25%. These are their numbers, not measured here: measure your own trade-off with a general held-out set (next sections).
+- **Replay general text.** A share of text like the model's original pretraining data (a general web or encyclopedic corpus in the languages the model already serves) slows the loss of general ability. Ibrahim et al. ([arXiv:2403.08763](https://arxiv.org/abs/2403.08763)) report that 5% replay was enough for a mild distribution shift and that a stronger one (a new language) needed about 25%. These are their numbers: measure your own trade-off with a general held-out set (next sections).
 - **Conversations in the mix** (`mode: sft` sources next to raw text) keep the chat behaviour of a model that has one. See [Continued pretraining of an instruction-tuned model](#continued-pretraining-of-an-instruction-tuned-model) for why that is usually not enough.
 
 !!! note "What an epoch is"
@@ -224,8 +222,6 @@ How `tokens` is computed: the mean sequence length of each source is measured on
     - **One raw-text source:** an epoch is one pass over every chunk of every document (10 documents of 3 chunks each: 30 sequences). `mix_epoch: first_exhausted` gives the same epoch.
     - **A mix without weights:** about one pass over every source.
     - **A mix with weights:** the same number of rows, distributed by the weights: a source weighted above its share is repeated in a new order, one below it contributes a random subset that changes every epoch. To fix the budget in tokens instead, set `train.max_steps`, with `train.epochs` large enough that the step limit ends the run.
-
-    Earlier versions counted one sequence per row, so an epoch over a corpus of long documents read only part of it (a third when documents gave three chunks each). A run sized in epochs on long documents is now longer by that factor; a run with `train.max_steps` is unchanged.
 
 ---
 
@@ -320,8 +316,7 @@ parallel:
   fsdp: true
 
 memory:
-  chunked_loss: true
-  loss_num_chunks: 8
+  chunked_loss: true    # the default; the number of loss chunks follows each batch's size
 ```
 
 ```bash
@@ -342,7 +337,7 @@ Launching on several GPUs and nodes is in [Multi-GPU](multi-gpu.md#launch) and [
 
 **Peak learning rate.** There is no measured default for raw text in this library: the `train.learning_rate` default (`2e-5`) is a fine-tuning value. Continued pretraining moves the model more than SFT does, and the peak LR is the main knob between learning the corpus and forgetting the rest. Gupta et al. ([arXiv:2308.04014](https://arxiv.org/abs/2308.04014)) report that a higher peak adapts more to the new data and forgets more of the old. To choose it:
 
-1. Start in the fine-tuning range (`1e-5` to `5e-5` for full fine-tuning of 1B–8B models; the range `pgs diagnose` checks against) and run short pilots of a few hundred steps at ×3 spacing.
+1. Start in the fine-tuning range (`1e-5` to `5e-5` for full fine-tuning of 1B–8B models; the range `pgs diagnose` suggests) and run short pilots of a few hundred steps at ×3 spacing.
 2. Keep the highest LR whose **general** held-out loss stays within what you accept while the domain loss falls. A lower LR for longer is the safer side.
 3. `pgs diagnose` flags a learning rate above `1e-3` as "very high for SFT": that check is tuned for fine-tuning, but at continued-pretraining scale such a rate is far above any of the starting points here, so treat the warning as meant.
 
@@ -354,7 +349,7 @@ Launching on several GPUs and nodes is in [Multi-GPU](multi-gpu.md#launch) and [
 |---|---|---|
 | `cosine` (default) | warmup, cosine decay to `min_learning_rate` | the baseline; any run whose length is fixed in advance |
 | `wsd` | warmup, peak LR for 80% of the post-warmup steps, then a power decay over the last 20% | long runs with a fixed `max_steps`; the decay is always the last 20% of the horizon |
-| `power_decay` | warmup, then $(1 - z/N)^4$ decay | derived for pretraining in a scaling-law model ([arXiv:2602.06797](https://arxiv.org/abs/2602.06797)); not benchmarked here |
+| `power_decay` | warmup, then $(1 - z/N)^4$ decay | derived for pretraining in a scaling-law model ([arXiv:2602.06797](https://arxiv.org/abs/2602.06797)); not benchmarked in palingenesis |
 | `constant` | warmup, then flat | pilots and LR sweeps only: the model never anneals |
 
 The decaying schedules end at `min_learning_rate`; with the defaults the floor is a tenth of the peak.
@@ -392,7 +387,7 @@ What you get:
 - `best/` holds the checkpoint with the lowest composite `eval/loss`; choose the weights so the composite reflects what you would adopt.
 - `health/weight_drift_max`, the largest relative change of a weight from its initial value, every 100 steps ([weight drift](../reference/health.md#weight-drift-healthweight_drift_max)).
 
-A loss is not a capability. Before adopting a checkpoint, evaluate it on downstream benchmarks of both the domain and the skills you want to keep (with your evaluation harness: palingenesis measures losses, not benchmark scores), and compare against the model you started from.
+A loss is not a capability. Before adopting a checkpoint, evaluate it on downstream tasks of both the domain and the skills you want to keep (`pgs eval`, then `pgs compare` against the model you started from; see [Evaluation](evaluation.md)).
 
 Follow a run from its console log:
 
@@ -406,7 +401,7 @@ pgs loss --log_file train.log                 # the whole curve
 
 ## Resuming
 
-Long runs get interrupted. With `train.resume_from: auto`, running the same command again resumes from the newest complete `step-N/` checkpoint in `train.output_dir`, or starts fresh if there is none:
+Long runs get interrupted. `train.resume_from` defaults to `auto`: running the same command again resumes from the newest complete `step-N/` checkpoint in `train.output_dir` (the log says `resuming from <checkpoint> (step N)`), or starts fresh if there is none. `train.resume_from: null` starts from scratch even when checkpoints exist:
 
 - Model, optimizer, LR schedule and position in the data are restored, and the metrics continue in the same tracker run. Pass an explicit `step-N` path to `resume_from` to resume from another checkpoint.
 - **Mid-epoch, the data before the saved position is read again and skipped** (not trained), so the restart of a long epoch takes time proportional to how far into it the run was. A [pre-tokenized cache](data.md#pre-tokenized-cache) makes that a read of tensors.
@@ -425,7 +420,7 @@ Continued pretraining is often also where a model learns longer sequences. Memor
 | One GPU, sequences beyond what checkpointing fits | `memory.seco: true` (exact gradients, chunk by chunk; works with packing) | [Long Sequences (SeCO)](long-sequences.md) |
 | Several GPUs, model or optimizer state too large for one | `parallel.fsdp: true` | [Multi-GPU](multi-gpu.md) |
 | Several GPUs, one sequence too long for one GPU | `parallel.context_parallel: true` with `fsdp: true`, `data.packing: false` (refused with packing) | [Context Parallel](multi-gpu.md#context-parallel) |
-| Large vocabulary | `memory.chunked_loss: true` (the default), more `memory.loss_num_chunks` | [Configuration](../reference/configuration.md#memory) |
+| Large vocabulary | `memory.chunked_loss: true` (the default; the chunk count is computed from each batch's tokens and the vocabulary) | [Configuration](../reference/configuration.md#memory) |
 
 Two things specific to raw text: with packing on Qwen3.5 and other linear-attention hybrids, install the `hybrid` extra or the trainer refuses to pack ([Installation](../getting-started/install.md)); and with context parallelism, where packing is off, every document shorter than `max_seq_length` is one padded sequence, so set `max_seq_length` to the length you train for, not far above it.
 
@@ -435,13 +430,13 @@ Two things specific to raw text: with packing on Qwen3.5 and other linear-attent
 
 The model you deploy is usually an instruction-tuned or agent checkpoint, and it is tempting to run continued pretraining on it directly. Don't:
 
-- Raw text has no turns, no tool calls and no end-of-turn tokens, and continued pretraining overwrites exactly the behaviour post-training added. In our tests on a small model, continued pretraining on an agent checkpoint **erased its tool calling** and cut its grade-school math accuracy by about a third.
+- Raw text has no turns, no tool calls and no end-of-turn tokens, and continued pretraining overwrites exactly the behaviour post-training added: tool calling, instruction following and reasoning habits can degrade sharply or disappear.
 - Mixing some conversations into the run slows this down but does not reproduce the post-training (RL, preference tuning) that produced the behaviour.
 
 Train the knowledge as an **expert from the base model** and add it to the instruction-tuned model by [task arithmetic](merging.md#operations):
 
 1. **Continued pretraining of the base** (the checkpoint the instruction-tuned model was post-trained from), as above.
-2. **A short SFT of that checkpoint** on conversations, in the domain or language of the corpus where possible. A delta shaped by SFT combined with the instruction-tuned model in our tests; a delta from continued pretraining alone did not (below).
+2. **A short SFT of that checkpoint** on conversations, in the domain or language of the corpus where possible. A delta shaped by SFT tends to combine with the instruction-tuned model better than a delta from continued pretraining alone (below).
 3. **Add the expert's change** to the instruction-tuned model, at a small strength:
 
     $$
@@ -453,12 +448,12 @@ Train the knowledge as an **expert from the base model** and add it to the instr
     ```
 
     The output keeps the instruction-tuned model's tokenizer, chat template and configs (the first model is the template).
-4. **Sweep λ and gate.** Merges take seconds. Evaluate a few values (for example 0.2, 0.3, 0.4) on the domain evaluation **and** on the instruction-tuned model's own battery (instruction following, tool calls, math, chat), and adopt the largest λ that keeps every gate ([Choosing lam](merging.md#choosing-lam-and-adopting-a-merge)). λ between 0.25 and 0.4 worked in our tests.
+4. **Sweep λ and gate.** Merges take seconds. Evaluate a few values (for example 0.2, 0.3, 0.4) on the domain evaluation **and** on the instruction-tuned model's own battery (instruction following, tool calls, math, chat), and adopt the largest λ that keeps every gate ([Choosing lam](merging.md#choosing-lam-and-adopting-a-merge)).
 5. **Train on from the merge** if needed (SFT, RL or distillation), with the merge as the starting point and, in RL, as the KL reference, so later stages keep what it added.
 
-Rules that held at small scale (re-check them at yours):
+Rules of thumb (re-check them at your scale):
 
-- **A delta from continued pretraining alone, added at full strength (λ = 1), collapsed instruction following** and made the model loop. Published "chat vector" transfers that work at 70B did not transfer to a sub-1B model.
+- **A delta from continued pretraining alone, added at full strength (λ = 1), can collapse instruction following** and make the model loop, especially on small models. Start from a small λ and measure.
 - **Small λ, SFT-shaped expert, from the same base.** Base, expert and instruction-tuned model must share the architecture, the tokenizer and the origin.
 - **A merge cannot remove a regression the expert already has**: evaluate the expert on its own first.
 
@@ -468,7 +463,7 @@ Rules that held at small scale (re-check them at yours):
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| An epoch is several times longer than in an earlier version | An epoch now covers every chunk of every document; it used to count one sequence per row | Expected ([What an epoch is](#mixing-sources)); fix the budget with `train.max_steps` |
+| An epoch has many more steps than rows ÷ batch size | An epoch covers every chunk of every document, and long documents give several chunks | Expected ([What an epoch is](#mixing-sources)); fix the budget with `train.max_steps` |
 | A weighted source takes far more (or fewer) tokens than its weight | Weights are shares of sequences by default | `data.mix_weights: tokens` |
 | `Data source '…' yielded 0 usable examples` | Wrong `text_field`, an empty file, or a source without `mode: pretrain` (read as conversations) | Check the column name with `pgs inspect`; set `mode: pretrain` |
 | Raw-text eval set gives no `eval/loss` in a mixed run | `data.eval_dataset` is read as conversations unless every training source is `mode: pretrain` | `data.eval_sources` with `mode: pretrain` |
@@ -539,8 +534,8 @@ tokenizer.save_pretrained("arch")
 - **Checked at startup:** a tokenizer with more tokens than the config's `vocab_size` is refused. A multimodal checkpoint's config gives its language model alone.
 - **Rejected combinations:** `dpo.enabled`, `multimodal.enabled`, `train.base_merge`, `train.freeze_non_attention`, `plugins.pre_rl` and scoring data with the model in `preprocess`: each of them needs trained weights to start from.
 - **Resume and export** work as in any run: `resume_from: auto` continues from the last checkpoint, and `final/` loads with `from_pretrained`.
-- **The defaults are fine-tuning defaults.** A learning rate at or below `1e-4` logs a warning: training from scratch usually takes a peak between `1e-4` and `1e-3` with AdamW, a real warmup, and a token budget far beyond anything in this guide ([how many tokens](#learning-rate-warmup-schedule-and-token-budget)). `pgs diagnose` checks its learning-rate range for fine-tuning and will flag such a rate.
-- **Scope.** `pgs train` only (`pgs rl` and `pgs distill` start from a trained model). Tested here on toy models on CPU; nothing in the library is tuned or benchmarked for pretraining at scale, and there is no tokenizer training.
+- **The defaults are fine-tuning defaults.** A learning rate at or below `1e-4` logs a warning: training from scratch usually takes a peak between `1e-4` and `1e-3` with AdamW, a real warmup, and a token budget far beyond anything in this guide ([how many tokens](#learning-rate-warmup-schedule-and-token-budget)). `pgs diagnose` flags only rates above `1e-3` ("very high for SFT"), and the range it suggests (`1e-5` to `5e-5`) is a fine-tuning range: ignore that suggestion here.
+- **Scope.** `pgs train` only (`pgs rl` and `pgs distill` start from a trained model). Not validated beyond small models ([status](../reference/status.md)); nothing in the library is tuned or benchmarked for pretraining at scale, and there is no tokenizer training.
 
 ---
 

@@ -5,7 +5,7 @@ built for post-training: run it before and after a stage to see what the stage c
 its outputs.
 
 !!! note "Status"
-    New in this release. Validated on CPU and on small models; large-model runs are pending, so expect follow-up fixes.
+    Validated on CPU and on small models; not yet on large models ([status](../reference/status.md)).
 
 !!! info "When to use it"
     Use it when an output metric moved after a training stage and you want to know *why*: whether the model lost a
@@ -33,7 +33,7 @@ in [Interpretability Research](../architecture/interpretability.md).
 ```bash
 pgs internals run --config internals.yaml       # capture + per-layer probes + checkpoint comparison
 pgs internals lens --model runs/sft/final --data chats.jsonl --decision "<tool_call>"
-pgs internals causal --model runs/sft/final --probe runs/internals/probes/sft/best.safetensors --data dev.jsonl --decision "I"
+pgs internals causal --model runs/sft/final --probe runs/internals/known/probes/sft/best.safetensors --data dev.jsonl --decision "I"
 ```
 
 ## The residual index
@@ -399,24 +399,31 @@ knowledge-aware reward or a gate has to connect the two.
 ## Python API
 
 ```python
-from palingenesis.internals import (
-    capture_dataset, ActivationStore, sweep, train_probe, evaluate, grouped_split, Probe,
-    compare_stores, linear_cka, lens_report, fit_tuned_lens, check_readout,
-    direction_effect, patching_sweep, generate, ProbeScorer, score_rows, probe_reward,
-    Recorder, Selection, steer, ablate, patch, edit_residual, find_sites, active_hooks,
-)
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from palingenesis.internals import Probe, Recorder, active_hooks, capture_dataset, load_rows, steer, sweep
 from palingenesis.internals.capture import run_backbone
 
-store = capture_dataset(model, tok, rows, "acts/m", layers="all", position="last_prompt")
-report = sweep(store, tests={"it": ActivationStore("acts/m_it")}, save_dir="probes/m")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B").eval()
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+rows = load_rows("known_en.jsonl")                       # labelled rows (see Data)
 
-with Recorder(model, [0, 12, 24], stop=True) as rec:     # any forward; Selection picks positions inside the hook
-    run_backbone(model, input_ids, attention_mask)
-    acts = rec.take()
-with steer(model, {18: 2.0 * probe.mean_diff}):          # any generate / forward
-    out = model.generate(**inputs)
+store = capture_dataset(model, tok, rows, "acts/m", layers="all", position="last_prompt")
+report = sweep(store, save_dir="probes/m")               # tests={"it": ActivationStore(...)} adds transfer sets
+probe = Probe.load("probes/m/best.safetensors")
+
+inputs = tok("Who was George Rankin?", return_tensors="pt")
+with Recorder(model, [0, 12, 24], stop=True) as rec:     # any forward; a Selection (select=) picks positions
+    run_backbone(model, inputs["input_ids"], inputs["attention_mask"])
+    acts = rec.take()                                    # {residual: [batch, tokens, hidden]}
+with steer(model, {probe.layer: 2.0 * probe.mean_diff}):  # any generate / forward
+    out = model.generate(**inputs, max_new_tokens=32)
 assert active_hooks(model) == 0                          # every context removes its hooks, also on errors
 ```
+
+The package also exports `train_probe`, `evaluate`, `grouped_split`, `compare_stores`, `linear_cka`, `lens_report`,
+`fit_tuned_lens`, `check_readout`, `direction_effect`, `patching_sweep`, `generate`, `ProbeScorer`, `score_rows`,
+`probe_reward`, `Selection`, `ablate`, `patch`, `edit_residual` and `find_sites`.
 
 Edits (`steer`, `ablate`, `patch`, `edit_residual`) run before readers on the same residual, so a `Recorder` sees the
 edited value whatever the order the contexts were entered in. Hooks fire on every forward while active: keep the model

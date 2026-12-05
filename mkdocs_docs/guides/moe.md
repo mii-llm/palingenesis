@@ -37,8 +37,8 @@ RL above all (the fine-tuning sections of ST-MoE, [arXiv:2202.08906](https://arx
 the balancing losses help fine-tuning too). Pre-training uses an auxiliary loss for this, and transformers models
 carry its coefficient (`router_aux_loss_coef`). They add the loss only inside their own forward with
 `output_router_logits=True` and labels. The trainers here compute their losses from the hidden states themselves
-(chunked cross-entropy, SeCO, distillation, policy gradients), so before this page's `RouterBalancer` existed that
-loss was silently absent.
+(chunked cross-entropy, SeCO, distillation, policy gradients), so the model's own loss would be silently absent:
+the `RouterBalancer` described here adds the balancing itself.
 
 ## What is added
 
@@ -84,7 +84,7 @@ global counts as the loss.
 
 | Model | Balancing loss | Selection bias |
 |-------|---------------|----------------|
-| Qwen3-MoE, Qwen3.5-MoE, Qwen3-Next, Mixtral, GPT-OSS (softmax routers) | on, coefficient `router_aux_loss_coef` of the model config (0.001 in these families) | not available |
+| Qwen3-MoE, Qwen3.5-MoE, Qwen3-Next, Mixtral, GPT-OSS (softmax routers) | on, coefficient `router_aux_loss_coef` of the model config (transformers' default is 0.001 in these families, but a released checkpoint's `config.json` can carry another value: check it; values above 0.01 are capped, see below) | not available |
 | DeepSeek-V3 family (sigmoid routers with a selection bias) | off (no coefficient in the config; set `balance_loss_coef`, DeepSeek-V3 used 0.0001) | on, rate 0.001 |
 
 With LoRA the selection bias belongs to the frozen base model: set `bias_update_rate: 0` unless you export merged
@@ -117,7 +117,7 @@ added to the task loss as one scalar, for every family and every path below.
 | Gradient accumulation | the load covers the step's micro-batches so far (tested) |
 | Packing, right padding | padding tokens are left out of the loads, the losses and the statistics (tested) |
 | FSDP, several ranks | one all-reduce of the counts per micro-batch; gradients equal one process on the whole batch (tested on 2 and 3 CPU ranks) |
-| Context parallel | each rank counts its slice of the rows (not tested on GPUs) |
+| Context parallel | each rank counts its slice of the rows ([status](../reference/status.md)) |
 | `model.compile` | the hooks and the `grouped` / `padded` experts stay Python (graph breaks); gradients tested equal on CPU with the eager and `grouped` experts. transformers' `grouped_mm` compiles only with bf16 weights |
 | RL prompt-sharing trees | the load is the shared prompt's; the losses are averaged over the group's tokens |
 
@@ -169,8 +169,8 @@ rollout:
   prefix_caching: true    # the vLLM backends need it to return routing
 ```
 
-Replay is off by default: the vLLM path (colocated engine and server) follows vLLM 0.26's source but has not yet run
-end to end on a GPU. The hf backend is tested.
+Replay is off by default. The vLLM path (colocated engine and server) follows vLLM 0.26's source but is not
+GPU-validated ([status](../reference/status.md)); the hf backend is tested.
 
 `moe/route_mismatch` reports how often the trainer's own routers would have chosen differently, per step. On the
 first step of an on-policy run it measures the engine against the trainer on identical weights. The token-level
@@ -202,7 +202,7 @@ has no importance ratio against the engine. The balancing above applies to it.
 ## Expert compute
 
 transformers keeps a layer's experts in stacked parameters and, since 5.x, runs them by default as a grouped GEMM over
-tokens sorted by expert (`grouped_mm`), so `pgs train` was already using it. `moe.experts_implementation` selects
+tokens sorted by expert (`grouped_mm`), which is what `moe.experts_implementation: auto` keeps. `moe.experts_implementation` selects
 another forward over the same parameters; checkpoints keep transformers' layout in every case.
 
 | Value | What runs |
@@ -243,8 +243,8 @@ Requirements and limits:
   inference): a rank's work follows the load of the experts it holds. `moe/rank_load_max` reports the imbalance
   between ranks, which is what a placement could remove; balanced routers keep it near 1.
 - **Experimental.** Losses and gradients are tested equal to a single process on 2 and 4 CPU ranks, with the
-  balancing losses, and a short training run reaches the same weights as FSDP alone. It has not been run on several
-  GPUs, so its speed is unmeasured.
+  balancing losses, and a short training run reaches the same weights as FSDP alone. Its speed is unmeasured
+  ([status](../reference/status.md)).
 
 ## Tiny models
 
@@ -253,14 +253,21 @@ classes (4 layers, 8 experts, 2 per token): `qwen3_moe`, `qwen3_5_moe`, `mixtral
 what the tests run on, and are handy for ablations of the options above:
 
 ```python
-from palingenesis.moe import RouterBalancer, find_moe_layers, tiny_moe
+import torch
+
+from palingenesis.moe import RouterBalancer, tiny_moe
 
 model = tiny_moe("deepseek_v3", num_hidden_layers=2)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
 balancer = RouterBalancer.attach(model)        # the defaults of this page
+ids = torch.randint(0, model.config.vocab_size, (2, 32))
+attention_mask = torch.ones_like(ids)          # the tokens that count in the loads
+
 with balancer.batch(attention_mask):
-    loss = model(input_ids=ids, labels=ids).loss
+    loss = model(input_ids=ids, attention_mask=attention_mask, labels=ids).loss
     balancer.sync()
     loss.backward()
+optimizer.step()
 balancer.step()                                 # after optimizer.step()
 print(balancer.metrics())
 ```
@@ -284,7 +291,7 @@ Not measured:
   here was ablated on a real MoE checkpoint.
 - Expert parallelism on GPUs (throughput, multi-node), NVFP4 / MXFP8 expert kernels, models of real size.
 - Routing replay against a real vLLM MoE deployment at scale. The numbers quoted for the mismatch are the cited
-  papers', not ours.
+  papers'.
 
 ## References
 
