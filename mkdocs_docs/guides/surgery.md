@@ -238,7 +238,7 @@ parameters, $P_{\text{edit}}$ the edited ones and $K$ the number of rows (bytes 
 
 At 0.8B with $K = 16$ the `device` mode needs about $2 \cdot 0.8 + 4 \cdot 0.8 + 4 \cdot 0.8 + 2 \cdot 16 \cdot 0.8 \approx 34$ GB plus activations. A 4B model
 on one 80 GB GPU stores $2 \cdot 16 \cdot 4 = 128$ GB of gradients: `auto` picks `cpu` only when that is within 70% of the
-available host RAM (about 183 GB or more available), else `recompute`.
+available host RAM (at least about 183 GB available), else `recompute`.
 
 ## Outputs
 
