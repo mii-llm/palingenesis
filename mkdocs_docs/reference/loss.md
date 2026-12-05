@@ -149,10 +149,11 @@ per-row NLL z-scores), which one extra no-grad pass over the chunks provides.
 
 `plugins.pre_rl: true` (arXiv:2605.29303): tokens whose predictive entropy is above 2 nats or whose KL to a reference
 is above 0.5 nats get no cross-entropy; they get an entropy bonus (`plugins.pre_rl_entropy_coeff`) and a KL penalty
-(`plugins.pre_rl_kl_coeff`) instead, to keep the output diversity a later RL stage explores with. The reference is a
-copy of the model's own logits, refreshed every 10 optimizer steps. Always forms the full logits (no chunking, no
-Cut Cross-Entropy), and is normalized per micro-batch, not as below. Not with `data.turn_scaling` or
-`train.stable_softmax`.
+(`plugins.pre_rl_kl_coeff`) instead, to keep the output diversity a later RL stage explores with. The reference is
+the model as training starts, evaluated on the micro-batch being trained (one copy of the weights, each rank its
+shards, and one forward without gradients per micro-batch). Always forms the full logits (no chunking, no Cut
+Cross-Entropy), and is normalized per micro-batch, not as below. Not with `data.turn_scaling`,
+`train.stable_softmax` or MoE models.
 
 ---
 

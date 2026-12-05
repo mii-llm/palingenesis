@@ -282,7 +282,7 @@ The **final export** (`<output_dir>/final/`) gathers the full model to rank 0 in
 
 ## Fault tolerance
 
-- **Auto-resume**: `train.resume_from` defaults to `auto` in `pgs train`. If a node dies, resubmit the same `sbatch`: rank 0 finds the last complete checkpoint in `train.output_dir`, every rank continues from it, and the log says `resuming from <checkpoint> (step N)`. `train.resume_from: null` starts from scratch even when checkpoints exist. With `#SBATCH --requeue`, Slurm resubmits a preempted job by itself.
+- **Auto-resume**: `train.resume_from` defaults to `auto` in `pgs train`. If a node dies, resubmit the same `sbatch`: rank 0 finds the last complete checkpoint in `train.output_dir`, every rank continues from it, and the log says `Resuming from <checkpoint>` and `Resumed: step=N`. `train.resume_from: null` starts from scratch even when checkpoints exist. With `#SBATCH --requeue`, Slurm resubmits a preempted job by itself.
 - **Checkpoint validity**: only directories with a `training_meta.json` (written last, after every rank's shard) are considered complete. Half-written checkpoints from node failures are automatically ignored.
 - **Preemption and time limits**: `pgs train` does not save on `SIGTERM`. What a preempted run loses is the work since the last `train.save_steps` checkpoint: choose `save_steps` so that this is minutes, not hours. (The RL trainer does save on `SIGUSR1` / `SIGTERM`: see `examples/rl/slurm.sbatch`.)
 - **Auto-purge**: `train.keep_checkpoints` (default 5; 0 keeps all) step checkpoints are kept and older ones deleted; `best/` and `final/` are never purged. Even on multi-day runs, disk usage stays bounded.

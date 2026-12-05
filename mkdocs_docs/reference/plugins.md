@@ -40,8 +40,8 @@ plugins:
 ## Pre-RL mode
 
 For an SFT stage before RL: tokens with high predictive entropy or a large KL to a reference get no cross-entropy, but
-an entropy bonus and a KL penalty instead, to keep the output diversity RL explores with. The reference is a copy of
-the model's own logits, refreshed every 10 optimizer steps (not the base model). Details:
+an entropy bonus and a KL penalty instead, to keep the output diversity RL explores with. The reference is the model
+as training starts, evaluated on the micro-batch being trained; refused on MoE models. Details:
 [Loss Functions](loss.md#pre-rl).
 
 ```yaml
@@ -85,8 +85,9 @@ weight decay on biases, norms and embeddings, warmup of `train.warmup_ratio` of 
 `pip install "palingenesis[optim]"` (or `pip install schedulefree`). Refused with `optimizer: adamw_bf16`,
 `train.hyperball`, `train.mona` and `train.fused_optimizer`.
 
-The trainer does not switch the optimizer to its averaged weights (`optimizer.eval()`) before evaluation or export:
-evaluations and saved checkpoints hold the point the gradients are taken at, not the average.
+Evaluation, checkpoints, the best and final models and the weights sent to an asynchronous evaluator use the
+averaged weights (`optimizer.eval()`); training steps run on the point the gradients are taken at, and a resume puts
+it back.
 
 ---
 
