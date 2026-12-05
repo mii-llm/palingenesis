@@ -202,6 +202,16 @@ def short_frame(frame: str) -> str:
     return f"{path}:{line} {func}".strip() if line else frame
 
 
+RANGE_PREFIXES = ("seco.", "pgs.", "bench.", "ProfilerStep")  # named ranges, not kernels (GPU-side annotations)
+
+
+def is_meter(frames: list[str]) -> bool:
+    """Work the meter itself does (its per-step synchronisation): its frame is the innermost palingenesis one. Every
+    stack of a benchmarked run contains the meter's frames further out (it runs the trainer)."""
+    first = next((f for f in frames if _OWN_ROOT in f), None)
+    return first is not None and _METER in first
+
+
 def code_site(frames: list[str]) -> str:
     """The innermost frame of library or model code (palingenesis, transformers, kernel packages), else the
     innermost frame: where a kernel's work is written."""
@@ -232,23 +242,33 @@ def phase_of(frames: list[str], ancestors: list[str]) -> str:
 
 
 def attribute(records: list[dict], steps: int, top: int = 15) -> dict:
-    """GPU time per step by code site, by palingenesis call site and by phase, from records
-    {"us": kernel time, "frames": [...], "ancestors": [...]} of the profiled steps."""
+    """GPU time per step by code site, by palingenesis call site, by phase, and the code sites behind each kind of
+    kernel, from records {"us": kernel time, "name": kernel name, "frames": [...], "ancestors": [...]} of the
+    profiled steps (one per kernel)."""
     per = max(steps, 1)
     sites: dict[str, dict] = {}
     own: dict[str, float] = {}
     phases: dict[str, float] = {}
+    kind_sites: dict[str, dict[str, float]] = {}
     for r in records:
         phase = phase_of(r["frames"], r["ancestors"])
         site = code_site(r["frames"])
-        entry = sites.setdefault(site, {"us": 0.0, "phases": {}})
+        kind = kernel_kind(r.get("name", ""))
+        entry = sites.setdefault(site, {"us": 0.0, "phases": {}, "kinds": {}})
         entry["us"] += r["us"]
         entry["phases"][phase] = entry["phases"].get(phase, 0.0) + r["us"]
+        entry["kinds"][kind] = entry["kinds"].get(kind, 0.0) + r["us"]
         caller = own_site(r["frames"]) or "(outside palingenesis)"
         own[caller] = own.get(caller, 0.0) + r["us"]
         phases[phase] = phases.get(phase, 0.0) + r["us"]
+        by_site = kind_sites.setdefault(kind, {})
+        by_site[site] = by_site.get(site, 0.0) + r["us"]
     total = sum(phases.values()) or 1.0
     return {
+        "kinds_by_site": {
+            kind: [{"site": s, "ms_per_step": us / 1e3 / per} for s, us in sorted(v.items(), key=lambda kv: -kv[1])[:4]]
+            for kind, v in sorted(kind_sites.items(), key=lambda kv: -sum(kv[1].values()))
+        },
         "gpu_ms_per_step": total / 1e3 / per,
         "phases_ms_per_step": {k: v / 1e3 / per for k, v in sorted(phases.items(), key=lambda kv: -kv[1])},
         "sites": [
@@ -257,6 +277,7 @@ def attribute(records: list[dict], steps: int, top: int = 15) -> dict:
                 "ms_per_step": e["us"] / 1e3 / per,
                 "share": e["us"] / total,
                 "phases_ms_per_step": {k: v / 1e3 / per for k, v in sorted(e["phases"].items(), key=lambda kv: -kv[1])},
+                "kinds_ms_per_step": {k: v / 1e3 / per for k, v in sorted(e["kinds"].items(), key=lambda kv: -kv[1])},
             }
             for s, e in sorted(sites.items(), key=lambda kv: -kv[1]["us"])[:top]
         ],  # fmt: skip
@@ -273,7 +294,7 @@ def sync_points(records: list[dict], steps: int, top: int = 10) -> dict:
     per = max(steps, 1)
     by_site: dict[tuple[str, str], list[float]] = {}
     for r in records:
-        if any(_METER in f for f in r["frames"]):
+        if is_meter(r["frames"]):
             continue
         site = own_site(r["frames"]) or code_site(r["frames"])
         entry = by_site.setdefault((site, SYNC_OPS.get(r["op"], r["op"])), [0, 0.0])
@@ -373,7 +394,11 @@ def findings(s: dict) -> list[str]:
             ("host transfers", 0.05, "host-device copies (offload): overlapped only if the GPU stays busy"),
         ):
             if share.get(kind, 0.0) > limit:
-                out.append(f"{kind}: {share[kind]:.0%} of GPU time ({kinds[kind]:.1f} ms per step): {why}")
+                line = f"{kind}: {share[kind]:.0%} of GPU time ({kinds[kind]:.1f} ms per step): {why}"
+                behind = (attr or {}).get("kinds_by_site", {}).get(kind)
+                if behind:
+                    line += "; mostly at " + ", ".join(f"{x['site']} ({x['ms_per_step']:.0f} ms)" for x in behind[:2])
+                out.append(line)
     if attr:
         rec = attr["phases_ms_per_step"].get("recompute", 0.0)
         if attr["gpu_ms_per_step"] > 0 and rec / attr["gpu_ms_per_step"] > 0.15:
@@ -442,6 +467,7 @@ def _meter_plugin(
             self.sync: dict | None = None
             self.memory_result: dict | None = None
             self._recording = False
+            self._memory_pending = False
             self._mem_base = 0
             self._mem_parts: dict[str, int] = {}
             self.model = None
@@ -463,6 +489,9 @@ def _meter_plugin(
             self.last = time.perf_counter()
 
         def on_forward_start(self, model, batch, ctx):
+            if self._memory_pending:  # the first forward of the recorded step: the trainer is between steps here
+                self._memory_pending = False
+                self._start_memory()
             if not isinstance(batch, dict):
                 return
             masks = [
@@ -487,7 +516,8 @@ def _meter_plugin(
             if self._recording and done == memory_start + 1:
                 self._end_memory()
             elif memory_start is not None and done == memory_start and self.cuda:
-                self._start_memory()
+                # not here: the trainer frees the gradients after its logging, later in this step
+                self._memory_pending = True
             if profile and done == warmup + timed:
                 self._start_profile(with_stack=False)
             elif self._prof is not None and done == light_end and not self._prof_stacks:
@@ -555,7 +585,7 @@ def _meter_plugin(
                     t for state in optimizer.state.values() for t in state.values()
                 )
             grads = cuda_bytes(p.grad for p in self.model.parameters() if p.grad is not None)
-            if grads:
+            if grads:  # measured at the first forward of a step: gradients still allocated then are held across steps
                 self._mem_parts["gradients kept between steps"] = grads
             try:
                 # Python stacks at allocation only (context "alloc"): recording them at frees too makes a compiled
@@ -615,10 +645,10 @@ def _meter_plugin(
                 return
             kernels, ranges = [], {}
             for e in prof.events():
-                if e.device_type == torch.autograd.DeviceType.CUDA:
+                if e.device_type == torch.autograd.DeviceType.CUDA and not e.name.startswith(RANGE_PREFIXES):
                     kernels.append((e.name, e.time_range.start, e.time_range.end))
             for e in prof.key_averages():
-                if e.key.startswith(("seco.", "bench.", "pgs.")):
+                if e.key.startswith(RANGE_PREFIXES[:3]) and e.device_type == torch.autograd.DeviceType.CPU:
                     ranges[e.key] = {"gpu_us": e.device_time_total, "cpu_us": e.cpu_time_total, "calls": e.count}
             self.profile_result = summarize_profile(kernels, ranges, steps, now - self._prof_t0)
             if trace_dir:
@@ -641,9 +671,9 @@ def _meter_plugin(
                         p = p.cpu_parent
                     if e.name in SYNC_OPS and not any(a in SYNC_OPS for a in ancestors):
                         syncs.append({"op": e.name, "us": e.cpu_time_total, "frames": frames})
-                    if e.kernels:
-                        us = sum(k.duration for k in e.kernels)
-                        records.append({"us": us, "frames": frames, "ancestors": ancestors})
+                    for k in e.kernels:
+                        if not k.name.startswith(RANGE_PREFIXES):
+                            records.append({"us": k.duration, "name": k.name, "frames": frames, "ancestors": ancestors})
             self.attribution = attribute(records, steps)
             self.sync = sync_points(syncs, steps)
 
@@ -886,12 +916,12 @@ def report(summaries: list[dict]) -> str:
         for s in profiled:
             names += [n for n in s["profile"]["ranges"] if n not in names]
         if names:
-            lines += ["", "  Named ranges, GPU ms per step (calls per step):"]
+            lines += ["", "  Named ranges, wall ms per step (calls per step), the GPU work they wait for included:"]
             for n in names:
                 cells = []
                 for s in profiled:
                     r = s["profile"]["ranges"].get(n)
-                    cells.append(f"{r['gpu_ms_per_step']:>8.1f} ({r['calls_per_step']:.0f})" if r else f"{'-':>13}")
+                    cells.append(f"{r['cpu_ms_per_step']:>8.1f} ({r['calls_per_step']:.0f})" if r else f"{'-':>13}")
                 lines.append("  " + f"{n:<22}" + "".join(f"{c:>13}" for c in cells))
         for s in profiled:
             lines += ["", f"  Top kernels, {s['name']} (ms per step, calls per step, kind):"]
@@ -924,6 +954,15 @@ def _code_sections(s: dict) -> list[str]:
         lines.append("  by the palingenesis code that asked for it:")
         for c in attr["callers"][:8]:
             lines.append(f"    {c['ms_per_step']:>8.1f} {c['share']:>5.0%}  {c['site'][:90]}")
+        total = attr["gpu_ms_per_step"] or 1.0
+        lines.append(
+            "  the code behind each kind of GPU work (other than matmul and attention, over 3% of GPU time; ms per step):"
+        )
+        for kind, sites in attr.get("kinds_by_site", {}).items():
+            ms = sum(x["ms_per_step"] for x in sites)
+            if ms / total < 0.03 or kind in ("matmul", "attention", "linear attention"):
+                continue
+            lines.append(f"    {kind}: " + "; ".join(f"{x['site'][:60]} {x['ms_per_step']:.0f}" for x in sites[:3]))
     if sync:
         lines.append(f"  Sync points (the CPU waits for the GPU): {sync['per_step']:.0f} per step, "
                      f"{sync['cpu_ms_per_step']:.1f} ms per step")  # fmt: skip

@@ -140,6 +140,7 @@ MODEL = "/x/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py(812): 
 TORCH = "/x/site-packages/torch/nn/modules/module.py(1790): _call_impl"
 UNPACK = "/x/site-packages/torch/utils/checkpoint.py(1177): unpack_hook"
 METER = "/x/src/palingenesis/agent_tooling/bench.py(250): on_after_optimizer_step"
+RUN_ONE = "/x/src/palingenesis/agent_tooling/bench.py(480): run_one"  # outermost in every benchmarked stack
 
 
 def test_frames_and_sites():
@@ -160,11 +161,18 @@ def test_phases():
 
 def test_attribute_by_site_caller_and_phase():
     records = [
-        {"us": 3000, "frames": [MODEL, TRAIN], "ancestors": []},
-        {"us": 1000, "frames": [MODEL, UNPACK, TRAIN], "ancestors": ["autograd::engine::evaluate_function: X"]},
-        {"us": 2000, "frames": [LOSS, TRAIN], "ancestors": []},
-    ]
+        {"us": 3000, "name": "ampere_bf16_s16816gemm", "frames": [MODEL, TRAIN, RUN_ONE], "ancestors": []},
+        {"us": 1000, "name": "ampere_bf16_s16816gemm", "frames": [MODEL, UNPACK, TRAIN],
+         "ancestors": ["autograd::engine::evaluate_function: X"]},
+        {"us": 1500, "name": "cunn_SoftMaxForward", "frames": [LOSS, TRAIN], "ancestors": []},
+        {"us": 500, "name": "direct_copy_kernel_cuda", "frames": [LOSS, TRAIN], "ancestors": []},
+    ]  # fmt: skip
     a = attribute(records, steps=2)
+    assert a["kinds_by_site"]["copies and casts"] == [
+        {"site": "palingenesis/loss.py:301 chunked_cross_entropy_loss", "ms_per_step": 0.25}
+    ]
+    loss_site = next(x for x in a["sites"] if x["site"].startswith("palingenesis/loss.py"))
+    assert loss_site["kinds_ms_per_step"] == pytest.approx({"loss": 0.75, "copies and casts": 0.25})
     assert a["gpu_ms_per_step"] == pytest.approx(3.0)
     assert a["phases_ms_per_step"] == pytest.approx({"forward": 2.5, "recompute": 0.5})
     top = a["sites"][0]
@@ -176,10 +184,11 @@ def test_attribute_by_site_caller_and_phase():
 
 
 def test_sync_points_leave_out_the_meter():
+    seco = "/x/src/palingenesis/seco.py(651): _sweep"
     records = [
-        {"op": "aten::_local_scalar_dense", "us": 500, "frames": ["/x/src/palingenesis/seco.py(651): _sweep", TRAIN]},
-        {"op": "aten::_local_scalar_dense", "us": 700, "frames": ["/x/src/palingenesis/seco.py(651): _sweep", TRAIN]},
-        {"op": "cudaDeviceSynchronize", "us": 9000, "frames": [METER]},
+        {"op": "aten::_local_scalar_dense", "us": 500, "frames": [seco, TRAIN, RUN_ONE]},
+        {"op": "aten::_local_scalar_dense", "us": 700, "frames": [seco, TRAIN, RUN_ONE]},
+        {"op": "cudaDeviceSynchronize", "us": 9000, "frames": [METER, TRAIN, RUN_ONE]},
     ]
     s = sync_points(records, steps=2)
     assert s["per_step"] == 1 and s["cpu_ms_per_step"] == pytest.approx(0.6)
@@ -262,3 +271,11 @@ def test_memory_sites_name_the_palingenesis_caller():
     m = memory_at_peak([{"action": "alloc", "addr": 1, "size": gib, "frames": [model, *frames[2:]]}], base_bytes=0)
     assert m["sites"][0]["site"] == "transformers/models/m/modeling_m.py:7 forward"
     assert m["sites"][0]["caller"] == "palingenesis/train.py:1912 _train_on"
+
+
+def test_annotations_are_not_kernels():
+    from palingenesis.agent_tooling.bench import RANGE_PREFIXES, is_meter
+
+    assert "seco.stage2.forward".startswith(RANGE_PREFIXES) and "ProfilerStep#3".startswith(RANGE_PREFIXES)
+    assert not "ampere_bf16_s16816gemm".startswith(RANGE_PREFIXES)
+    assert is_meter([METER, TRAIN, RUN_ONE]) and not is_meter([LOSS, TRAIN, RUN_ONE])
