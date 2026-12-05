@@ -940,6 +940,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             model, config.train.learning_rate, config.train.weight_decay, warmup_steps
         )
         _override_groups(optimizer)
+        optimizer.train()  # Schedule-Free steps only in train mode (see _averaged_weights)
         scheduler = None  # Schedule-Free doesn't need a scheduler
     else:
         optimizer = build_optimizer(
@@ -1228,13 +1229,29 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             export.after_save = plugin_mgr.on_export_saved  # files next to the written model (a quantised copy)
         return export
 
+    @contextlib.contextmanager
+    def _averaged_weights():
+        """Schedule-Free trains one sequence of weights and evaluates another, their average: its optimizer's eval()
+        puts the averaged weights in the model and train() puts the training ones back. Everything that evaluates or
+        writes the model (evaluation, checkpoints, the final model, an asynchronous evaluator's weights) runs inside
+        this; without Schedule-Free it does nothing."""
+        if not config.plugins.schedule_free:
+            yield
+            return
+        optimizer.eval()
+        try:
+            yield
+        finally:
+            optimizer.train()
+
     def _served_weights():
         """The weights an asynchronous evaluator gets (eval_tasks transport push): gathered as save_final does,
         through the export (tensor-parallel layout, plugins); see palingenesis.eval.async_eval.full_weights."""
         from palingenesis.eval.async_eval import full_weights
 
         export = _export_to(Path(config.train.output_dir) / "eval_tasks" / ".export")
-        return full_weights(model, fsdp=is_fsdp and dist.is_initialized(), main=is_main(), export=export)
+        with _averaged_weights():
+            return full_weights(model, fsdp=is_fsdp and dist.is_initialized(), main=is_main(), export=export)
 
     _best_tracker = (
         BestModelTracker(
@@ -1357,6 +1374,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         start_micro = meta["micro_step"] + 1 if start_step > 0 and "micro_step" in meta else 0
         start_micro = _rescale_resume_position(start_micro, meta.get("data_ranks"), data_world)
         _warn_stream_change(config, meta)
+        if config.plugins.schedule_free:
+            optimizer.train()  # the checkpoint was written with the averaged weights in place (eval mode)
         logger.info(f"Resumed: step={start_step}, epoch={start_epoch}")
         if plugin_mgr:
             _load_plugin_state(plugin_mgr, resume_path)
@@ -1409,7 +1428,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     has_eval = _pref_evaluator is not None or bool(eval_batches) or _multi_evaluator is not None
 
     def _evaluate() -> dict:
-        """eval/* metrics on the configured eval set(s); {} if there is none."""
+        """eval/* metrics on the configured eval set(s); {} if there is none (with Schedule-Free: of its averaged
+        weights)."""
+        with _averaged_weights():
+            return _evaluate_now()
+
+    def _evaluate_now() -> dict:
         if _pref_evaluator is not None:
             return _pref_evaluator.evaluate(
                 model,
@@ -2178,7 +2202,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                                 metrics["eval/gap"] = eval_loss - step_loss
                         # Best model tracking: save if eval loss is new minimum
                         if eval_loss is not None and _best_tracker is not None:
-                            _best_tracker.update(eval_loss, global_step, model, tokenizer, is_fsdp)
+                            with _averaged_weights():  # the weights that were evaluated
+                                _best_tracker.update(eval_loss, global_step, model, tokenizer, is_fsdp)
 
                     if _async_eval is not None and is_main():  # evaluations that arrived, at their own steps
                         for evaluated, results in _async_eval.poll(global_step):
@@ -2245,20 +2270,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 if config.train.save_steps > 0 and global_step % config.train.save_steps == 0:
                     if plugin_mgr:
                         _save_plugin_state(plugin_mgr, config.train.output_dir, global_step)
-                    save_checkpoint(
-                        model,
-                        tokenizer,
-                        optimizer,
-                        scheduler,
-                        global_step,
-                        config.train.output_dir,
-                        is_fsdp,
-                        epoch=epoch,
-                        micro_step=micro_step,
-                        keep_latest_k=config.train.keep_checkpoints,
-                        data_ranks=data_world,
-                        layout=tp.layout() if tp is not None else None,
-                    )
+                    with _averaged_weights():  # the model a checkpoint holds is the one to evaluate and serve
+                        save_checkpoint(
+                            model,
+                            tokenizer,
+                            optimizer,
+                            scheduler,
+                            global_step,
+                            config.train.output_dir,
+                            is_fsdp,
+                            epoch=epoch,
+                            micro_step=micro_step,
+                            keep_latest_k=config.train.keep_checkpoints,
+                            data_ranks=data_world,
+                            layout=tp.layout() if tp is not None else None,
+                        )
                     if _async_eval is not None:  # transport checkpoint: leased until the evaluator loaded it
                         _async_eval.saved(global_step, Path(config.train.output_dir) / f"step-{global_step}")
 
@@ -2309,13 +2335,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if plugin_mgr:
         plugin_mgr.on_train_end(model)
     if config.train.save_final:
-        save_final(
-            model,
-            tokenizer,
-            config.train.output_dir,
-            is_fsdp,
-            export=_export_to(Path(config.train.output_dir) / "final"),
-        )
+        with _averaged_weights():
+            save_final(
+                model,
+                tokenizer,
+                config.train.output_dir,
+                is_fsdp,
+                export=_export_to(Path(config.train.output_dir) / "final"),
+            )
     if _async_eval is not None:  # the final evaluation, waited for up to eval_tasks.final_timeout_s
         last = Path(config.train.output_dir) / f"step-{global_step}"
         final = (
