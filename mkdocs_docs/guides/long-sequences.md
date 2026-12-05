@@ -163,10 +163,11 @@ Dropout and router jitter are replayed: each chunk's RNG state is saved in stage
     transformers puts that context in front of the chunk with `torch.cat` and slices it off after the convolution: a
     copy of the chunk's projections, and its mirror in the backward. SeCO runs these layers with
     `palingenesis.fast_gated_deltanet` instead, which hands the context to causal-conv1d as the kernel's initial state:
-    the same outputs, gradients and cache, without the copy (Qwen3.5-0.8B, 4 x 32k-token rows, A100: about 6% faster).
+    the same outputs, gradients and cache, without the copy (Qwen3.5-0.8B, 4 x 32k-token rows, A100: 11,888-11,949 to 12,487
+    tokens/s, about 5%).
     It replaces the layer's forward only when that forward is exactly the transformers source it was copied from
     (the 5.12.1 release, Qwen3.5 and Qwen3.5-MoE) and causal-conv1d is installed; otherwise the layers run
-    transformers' own code, and the log says so once. `tests/test_fast_gated_deltanet.py` fails on a transformers
+    transformers' own code (on a different source, the log says so once). `tests/test_fast_gated_deltanet.py` fails on a transformers
     whose source differs, which is the signal to re-copy the forward and re-run its GPU test.
 
 !!! warning "Offloading is bounded by host RAM, not GPU memory"

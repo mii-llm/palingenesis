@@ -231,7 +231,7 @@ Training issue?
 │   └── A gain on a public benchmark only: check the training data for its test items (contamination)
 ├── Training too slow (or using more memory than it should)
 │   ├── Measure: pgs bench --config ... --profile 2 [--variant name:key=value,...] (tokens/s, peak memory; GPU time
-│   │   by kind, by code line and by phase; sync points; memory at the peak by allocating line; graph breaks)
+│   │   by kind, by function and by phase; sync points; memory at the peak by allocating line; graph breaks)
 │   ├── Check: python -m palingenesis.agent_tooling.monitor_run --log_file ... --brief
 │   ├── Likely causes: Data loading bottleneck, no compile, small batch
 │   └── Fix: Increase num_workers, enable compile, use packing

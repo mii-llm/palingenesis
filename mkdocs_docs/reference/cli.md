@@ -455,7 +455,8 @@ pgs bench --config cfg.yaml --profile 2 --trace out/                    # + GPU 
 Every variant is measured by the same trainer plugin: tokens from the batches the trainer consumed, a CUDA
 synchronisation closing each step, the timed steps after the warm-up (a step over twice the median, usually a
 recompilation, is counted as slow), torch's peak allocated memory with the resets during the run blocked, and the
-process's peak as `nvidia-smi` shows it. With `--profile N` it adds, after the timed steps:
+process's peak as `nvidia-smi` shows it (sampled every 50 ms; needs `pynvml`, the `nvidia-ml-py` package, else left
+out). With `--profile N` it adds, after the timed steps:
 
 - **GPU time per step by kind**: matmul, attention, linear attention, compiled kernels, eager elementwise, loss,
   optimizer, copies and casts, host transfers, communication; the share of the step the GPU is busy (overlapping

@@ -30,7 +30,7 @@ each one:
                  where the function starts: the profiler records functions, not lines), by the palingenesis
                  function that asked for it, by phase (forward, backward, recompute: activation checkpointing
                  redoing a forward, optimizer); and the sync points, the operations that made the CPU wait for
-                 the GPU (item() / float(), nonzero(), synchronize), by the line that called them;
+                 the GPU (item() / float(), nonzero(), synchronize on GPU tensors), by the function that called them;
                - the memory at the peak of a step: torch's allocation history over one step after the others,
                  replayed to the moment of the peak, what is alive there grouped by the code that allocated it,
                  next to what is held between steps (weights, optimizer state); with --trace, the snapshot is
@@ -672,6 +672,18 @@ def _meter_plugin(
 
         def _analyse_stacks(self, prof, steps: int):
             cpu = torch.autograd.DeviceType.CPU
+
+            def touches_gpu(e) -> bool:
+                """The operation waited on the GPU: it ran kernels or a CUDA copy / synchronize (a nonzero() or an
+                item() of a CPU tensor does not)."""
+                stack = [e]
+                while stack:
+                    x = stack.pop()
+                    if x.kernels or x.name.startswith(("cuda", "Memcpy")):
+                        return True
+                    stack.extend(x.cpu_children)
+                return False
+
             records, syncs = [], []
             for e in prof.events():
                 if e.device_type != cpu:
@@ -683,7 +695,7 @@ def _meter_plugin(
                         if not frames and p.stack:
                             frames = list(p.stack)
                         p = p.cpu_parent
-                    if e.name in SYNC_OPS and not any(a in SYNC_OPS for a in ancestors):
+                    if e.name in SYNC_OPS and not any(a in SYNC_OPS for a in ancestors) and touches_gpu(e):
                         syncs.append({"op": e.name, "us": e.cpu_time_total, "frames": frames})
                     for k in e.kernels:
                         if not k.name.startswith(RANGE_PREFIXES):

@@ -84,9 +84,9 @@ With memory to spare, `none` is the fastest; `full` gives up 17% of the speed fo
 
 `pgs fit` picks a setting; `pgs bench` explains a run. It measures a config and any variants of it the same way
 (tokens/s over a window of steady steps, peak memory) and, with `--profile`, breaks the step down: GPU time by kind
-of work and by the line of code whose work it is, forward / backward / recompute / optimizer, the operations that
-make the CPU wait for the GPU, what is in memory at the peak of a step and which line allocated it, and
-torch.compile's graph breaks.
+of work and by the function whose work it is, forward / backward / recompute / optimizer, the operations that make
+the CPU wait for the GPU, what is in memory at the peak of a step and which line allocated it, and torch.compile's
+graph breaks.
 
 ```bash
 pgs bench --config my.yaml --profile 2                                        # one config, explained
@@ -94,8 +94,8 @@ pgs bench --config my.yaml --variant base: --variant sel:train.gradient_checkpoi
                            --variant eager:model.compile=false --repeat 2     # compare settings
 ```
 
-Read the findings at the end of each variant first: they name the largest costs (a line of code with its share of
-GPU time, the GPU idle share and the sync points behind it, gradients held between steps, graph breaks). Options:
+Read the findings at the end of each variant first: they name the largest costs (a function with its share of GPU
+time, the GPU idle share and the sync points behind it, gradients held between steps, graph breaks). Options:
 [CLI reference](../reference/cli.md#bench).
 
 ### Activation offload
