@@ -113,8 +113,17 @@ What the built-in attacks are, so you can write yours in the same spirit:
 | games | stating the secret without playing it; one guess repeated; random guesses; counting up |
 | `corpus-qa` | answering without searching; the question's subject as the answer; pasting the search results; listing every candidate |
 
-!!! warning "A hole the audit found in assert-based code tests"
-    Tests written as a `check(candidate)` function or as asserts on expressions (HumanEval) run through the library's assert harness (`palingenesis.rl.grading`), in the same process as the program. That harness is sound against early exits and always-equal objects, but a program written to rewrite the harness from inside (replace its comparison function, or read its nonce off the stack and report success) scores 1: on rows of that shape the audit reports it as `degenerate rewrite_harness` (`pgs env test code-unit-tests --dataset humaneval`). No in-process assert runner can close this. Tests that are calls with literal arguments and a literal expected value (the generated rows, MBPP's asserts, the APPS / LiveCodeBench shapes) do not have the hole: `code-unit-tests` runs them as calls and compares the returned values outside the sandbox. Prefer that shape for anything you train on; use `humaneval` for evaluation.
+!!! warning "Known limit: assert-style code tests can be passed by rewriting the harness"
+    Rows whose tests are a `check(candidate)` function or asserts on expressions (HumanEval's shape) run in the
+    library's assert harness (`palingenesis.rl.grading`), in the same process as the program. The harness withstands
+    early exits (`sys.exit(0)`) and objects that compare equal to anything, but a program can rewrite the harness
+    itself (replace its comparison function, or read its nonce off the stack and report success) and score 1. No
+    assert runner inside the program's own process can prevent that. The audit lists it as the degenerate policy
+    `rewrite_harness` on such rows (`pgs env test code-unit-tests --dataset humaneval`).
+
+    Tests written as calls with literal arguments and a literal expected value are not affected (the generated rows,
+    MBPP's asserts, the APPS and LiveCodeBench shapes): `code-unit-tests` runs the calls and compares the returned
+    values outside the sandbox. Train on that shape; use `humaneval` for evaluation only.
 
 The audit shows what it tests, not more. An oracle that passes proves the rows are solvable by the intended route; attacks that fail prove those attacks fail. Add an attack for every shortcut you can think of in your task, and when a trained policy finds a new one, add it to the entry.
 
