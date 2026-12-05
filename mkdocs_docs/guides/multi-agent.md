@@ -1,11 +1,11 @@
 # Multi-Agent RL (Scenarios)
 
-A **scenario** is a task played by several roles: two players of a game, a lead and its workers, a solver and a verifier. `pgs rl` trains on scenarios when its config has a `scenario:` section. Each role is a model: the trained policy, a LoRA adapter of its own on the policy's base, or a frozen partner. Without the section, `pgs rl` is single-agent RL exactly as before.
+A **scenario** is a task played by several roles: two players of a game, a lead and its workers, a solver and a verifier. `pgs rl` trains on scenarios when its config has a `scenario:` section. Each role is a model: the trained policy, a LoRA adapter of its own on the policy's base, or a frozen partner. Without the section, `pgs rl` is ordinary single-agent RL.
 
 !!! abstract "When to use it"
     You want a skill that only shows up between agents: writing for a reader with no context, checking someone else's answer, delegating, playing against an opponent. Run the [verifier audit](#audit-a-verifier-before-training) first, and always train a single-agent control next to it: published multi-agent gains often disappear against a single agent given the same number of tokens (see [What to compare against](#what-to-compare-against)).
 
-    Everything on this page is tested on CPU with tiny models. Nothing has been run on a GPU yet.
+    Scenarios are not GPU-validated yet: see the [status](../reference/status.md) page.
 
 ## Quick start
 
@@ -67,8 +67,8 @@ There are three ways to get rows, from least to most work.
 `pgs scenario generate <name> --n N --seed S --out rows.jsonl` writes the rows of a [starter scenario](#the-starter-scenarios): synthetic tasks with a known solution, for learning the machinery and for tests. Use a different seed for held-out rows (`data.eval_dataset`).
 
 ```json
-{"scenario": "ledger_sum", "id": "ledger_sum-0-3", "language": "it", "item": "pere",
- "ledgers": {"nord": {"pere": 12, "mele": 40}, "sud": {"fichi": 7}}, "answer": 12}
+{"scenario": "ledger_sum", "id": "ledger_sum-0-3", "language": "en", "item": "pears",
+ "ledgers": {"north": {"pears": 12, "apples": 40}, "south": {"figs": 7}}, "answer": 12}
 ```
 
 ### (b) Your RL dataset plus a pattern
@@ -93,7 +93,7 @@ A pattern is a scenario with no generator and no verifier of its own. It reads a
 {"question": "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?", "answer": "72"}
 ```
 
-The config is the single-agent one plus `scenario:` (the whole file is `configs/rl_scenario_solve_check.yaml`):
+The config is the single-agent one plus `scenario:` (an excerpt of `configs/rl_scenario_solve_check.yaml`, which also sets the batch, staleness, evaluation and logging):
 
 ```yaml
 model:
@@ -151,6 +151,9 @@ degenerate  checker/always_reject    -0.250
 scenario check: passed
 ```
 
+The audit lines are mean rewards per session: "always reject" earns −0.5 per episode, the sum of two checker
+sessions, so −0.25 per session.
+
 It does four things, and exits 1 if any fails:
 
 1. **Fields.** Every sampled row must have what the pattern reads. A miss names the row, its columns and the option that fixes it (`scenario.args.prompt_field`, `gold_field`, `material_field`, ...). `pgs rl` makes the same check on its first 200 rows and stops before the first rollout.
@@ -182,7 +185,7 @@ pgs rl --config configs/rl_math.yaml        # the same data and reward, one agen
 
 #### `solve_check`
 
-In every episode the checker judges two candidates in two separate sessions: one that your rewards score as right and one that they score as wrong. One of them is the solver's own answer, the other its twin of the opposite class. So "always accept" earns +1 −1 = 0 in every episode, and "always reject" −1 +0.5 = −0.5, or 0 when it always adds the right answer (it is then a solver that wrongly rejects): never above 0, whatever the solver's accuracy.
+In every episode the checker judges two candidates in two separate sessions: one that your rewards score as right and one that they score as wrong. One of them is the solver's own answer, the other its twin of the opposite class. So, summed over the episode's two verdicts, "always accept" earns +1 −1 = 0 in every episode, and "always reject" −1 +0.5 = −0.5, or 0 when it always adds the right answer (it is then a solver that wrongly rejects): never above 0, whatever the solver's accuracy.
 
 - Solver right: the wrong twin is the wrong answer of another solver attempt of the same episode (`solver_samples`, default 2); else a numeric gold one slip away (±1, ±10, digits reversed); else an entry of the row's `distractors` column (`distractor_field`); else the gold answer of another row.
 - Solver wrong: the right twin is the gold answer; without a gold that passes the rewards, a right answer of another attempt.
@@ -192,7 +195,7 @@ In every episode the checker judges two candidates in two separate sessions: one
 | Role | Component | Value |
 |---|---|---|
 | solver | `correct` | the rewards' weighted sum on its final answer |
-| checker | `verdict` | right accept +1, wrong accept −1, right reject −1, wrong reject +0.5, +1 with a right correction, no verdict −1 |
+| checker | `verdict` | accepting a right answer +1, accepting a wrong one −1, rejecting a right one −1, rejecting a wrong one +0.5 (+1 when its correction is right), no verdict −1 |
 
 Other options: `checker_samples` (2), `max_candidate_chars` (400). The candidates are final answers only, never the reasoning. One cue remains: a gold answer is written the way the dataset writes it, a solver's answer the way the model does. Watch `metric/twin_gold` against `metric/twin_slip`, `twin_distractor` and `twin_other_row`; the module docstring has the full analysis. Keep the answer line for this pattern: with `answer_tag: ""` the candidates are whole replies, and a gold answer next to a reply of a few sentences is told apart by its length.
 
@@ -306,7 +309,7 @@ class Handoff(Scenario):
 
         async def read(sub):                    # two readers of the same note: one comparison group
             reader = await sub.run("reader", [user(f"Notes:\n{note}\n\n{row['question']}")])
-            reader.reward("correct", check(reader.text, row["answer"]))
+            reader.reward("correct", float(str(row["answer"]) in reader.text))
             return reader
 
         readers = await episode.branch(2, read)
@@ -337,7 +340,8 @@ Agent harnesses compose agents in a handful of ways: a main agent that calls sub
 | MCP tools, A2A tasks | by wrapping | MCP tools as async functions; an A2A task is a spawned session with notifications |
 | Fork (a child that inherits the running parent's context) | **not supported** | a tool cannot read its caller's live transcript; a *finished* session can be continued from its `messages` |
 | Interrupting a session in the middle of a turn | **not supported** | delivery is at turn boundaries only |
-| A shared filesystem, worktrees, containers | **not supported** | scenario tools are Python functions; no sandbox per episode yet |
+| Containers | per session | an environment kept alive across sessions (`tools=SessionEnv(env)`): `harbor_steps` runs a Harbor task's sessions in one container, `plan_execute` gives each executor a container of its own ([Limits](#limits)) |
+| A filesystem or container shared between roles, worktrees | **not supported** | not implemented |
 | A token budget shared by a whole delegation tree | **not supported** | limits are per session, plus `scenario.timeout` |
 | Anything that outlives an episode (schedules, long waits) | **not supported** | an episode is the unit of training |
 
@@ -351,12 +355,12 @@ These are the scenarios of [path (a)](#a-a-built-in-generator). Each has a seede
 |---|---|---|---|
 | `take_away` | `first`, `second` | A subtraction game with a known solution; heap, largest move and variant change per row; half of the rows are lost for the first player. Each player answers `TAKE: n`. | `win` +1 / −1. Breaking the protocol forfeits: −1, and 0 for the opponent. `optimal`: share of moves that kept a won position (weight 0, logged). |
 | `ledger_sum` | `lead`, `worker` | The lead must total one item over regional ledgers it cannot see. It asks each region's clerk through an `ask(region, question)` tool; the clerks run in parallel. | lead `total` 1 / 0; `coverage` (weight 0). worker `value` +1 / −1 on **the question it received**; unjudgeable questions stay out of the loss. |
-| `checked_answer` | `solver`, `verifier` | The solver answers an arithmetic question. The verifier judges two candidates per episode, one right and one wrong (the solver's answer and its opposite-class twin). | solver `correct` 1 / 0 / −0.5 (no answer). verifier `verdict`: right accept +1, wrong accept −1, wrong reject −1, right reject +0.5, +1 with the right correction. |
+| `checked_answer` | `solver`, `verifier` | The solver answers an arithmetic question. The verifier judges two candidates per episode, one right and one wrong (the solver's answer and its opposite-class twin). | solver `correct` 1 / 0 / −0.5 (no answer). verifier `verdict`: accepting a right answer +1, accepting a wrong one −1, rejecting a right one −1, rejecting a wrong one +0.5 (+1 when its correction is right). |
 
 Three properties are checked by tests, not asserted:
 
 - In `take_away`, the two players' rewards never add up to more than 0, for every pair of scripted policies. Cooperation cannot be paid.
-- In `checked_answer`, "always accept" earns exactly 0 in every episode and "always reject" −0.25, whatever the solver's accuracy.
+- In `checked_answer`, "always accept" earns exactly 0 in every episode and "always reject" −0.25 per verifier session on average (−0.5 per episode), whatever the solver's accuracy.
 - In `ledger_sum`, a lead that does not ask cannot reach the total, and "always 0" earns a worker −0.5 on average.
 
 ## Roles
@@ -390,7 +394,7 @@ With `lora.rank` and `roles.<name>.adapter`, each named adapter is a separate po
 The rollout engine needs each policy as a model:
 
 - `rollout.backend: hf` generates with the trainer's own model, one adapter per call. Slow; tests and debugging.
-- `rollout.backend: vllm_server` starts one vLLM server per adapter (and one for `partner: base`), each fed that adapter's folded weights after every step. Set `rollout.gpu_memory_utilization` per server. This path is **not validated on a GPU**.
+- `rollout.backend: vllm_server` starts one vLLM server per adapter (and one for `partner: base`), each fed that adapter's folded weights after every step. Set `rollout.gpu_memory_utilization` per server. This path is not GPU-validated ([status](../reference/status.md)).
 - The in-process `vllm` backend holds one model, so it is refused with several adapters.
 
 ## Credit
@@ -429,11 +433,11 @@ Episodes never leave their rank: every GPU runs a trainer rank, its own engine a
 | FSDP (default under torchrun) | the policy is sharded; gathered weights go to each rank's engine | per layer, in every forward and backward |
 | `train.replicate_base: true` (with `lora.rank`) | every rank holds the whole frozen base and a copy of the adapters; only the adapters' gradients are summed | one, of a few megabytes, plus the scalar normalisers |
 
-With a replicated base each rank folds and loads its own engine's weights locally, on the rollout thread. Every 50 steps the ranks compare a checksum of their adapters (`replica/drift`, 0 when they agree) and take rank 0's on a mismatch. A two-rank run is tested on CPU; nothing on GPUs.
+With a replicated base each rank folds and loads its own engine's weights locally, on the rollout thread. Every 50 steps the ranks compare a checksum of their adapters (`replica/drift`, 0 when they agree) and take rank 0's on a mismatch. Not GPU-validated: see [status](../reference/status.md).
 
 ### Engines on other GPUs or nodes
 
-`rollout.backend: remote` takes the engines out of the trainer's process and off its GPUs. Each engine is a worker started with `python -m palingenesis.rl.pool.worker --model <policy> --port <port>` (`--backend sglang` for an SGLang engine, with `--sglang-args` as `rollout.sglang_args`; native adapters through SGLang's LoRA serving are not run on a GPU yet) on its own GPU (a worker over several GPUs with vLLM's tensor parallelism is planned for by `pgs scenario plan --engine-tp` but has never been run); `rollout.engines` lists their addresses. Under torchrun, rank *r* generates with `engines[r::ranks]` and rank 0 sends the weights to all of them.
+`rollout.backend: remote` takes the engines out of the trainer's process and off its GPUs. Each engine is a worker on its own GPU, started with `python -m palingenesis.rl.pool.worker --model <policy> --port <port>`; `--backend sglang` makes it an SGLang engine, with `--sglang-args` as `rollout.sglang_args`. `pgs scenario plan --engine-tp` sizes workers that span several GPUs with tensor parallelism. `rollout.engines` lists the workers' addresses. Under torchrun, rank *r* generates with `engines[r::ranks]` and rank 0 sends the weights to all of them. Which of these paths are GPU-validated is on the [status](../reference/status.md) page.
 
 - **A weight update never waits for the engines.** The trainer copies what has to travel into host staging buffers (pinned with a GPU), which is the only part under its weights lock, and goes on with its next step. The bytes leave on the pool's own thread.
 - **An engine never samples from half an update.** It receives a push into its own staging area while it keeps generating with the weights it has, applies the complete push between two of its steps, and tags everything it samples from then on with the new version. A push whose sender dies in the middle is dropped whole.
@@ -441,13 +445,13 @@ With a replicated base each rank folds and loads its own engine's weights locall
 - **Staleness decides what trains.** Every turn carries the version that sampled it; a row older than `rollout.max_staleness` is dropped. With `max_staleness: 0` an update waits instead: rank 0 for every engine it sends to, each other rank for its own engines, so no rank collects rows of the old version. If the engines do not confirm in 30 minutes the run stops with an error that names them; an update a worker could not apply stops it at once with the worker's reason.
 - **The first update of a run always waits**, whatever `max_staleness` is, and until it has arrived a worker tags what it samples with version -1, which is never trained. A worker that outlived a crashed or finished run therefore never contributes rows sampled by that run's weights. Rows whose version is above the trainer's own are dropped too.
 - **A worker is checked when the trainer connects.** The trainer compares its model's architecture, stop tokens, chat-template arguments, context length and head precision with the worker's and refuses a worker that was started with others. `pgs scenario plan --engine-gpus` prints launch lines that carry them.
-- **A lost worker ends the run.** Requests it was running are sent again to the other engines of the same trainer rank, so no rollout waits for it (a rank whose only engine is gone fails its rollouts at once); the next weight update raises an error that names the worker. Restart it and resume from the last checkpoint: a restarted worker holds none of the run's weights, and the first update of a run sends everything an engine needs. The trainer does not reconnect on its own.
+- **A lost worker.** Requests it was running are sent again to the other engines of the same trainer rank, so no rollout waits for it (a rank whose only engine is gone fails its rollouts at once). With the default `rollout.min_engines: 0` the next weight update raises an error that names the worker: restart it and resume from the last checkpoint. With `rollout.min_engines: n` the run goes on while n engines are alive: the lost one gets no more pushes, its address is tried again every `rollout.reconnect_s` seconds (10), and a restarted worker rejoins after a full push; nothing it samples before that is trained (`pool/lost`, `pool/rejoined`). See [Many engines, and losing one](rl.md#many-engines-and-losing-one).
 
 What travels (`rollout.push`):
 
 | Push | Sent per update | Engine side | Use |
 |---|---|---|---|
-| `full` | every weight, 2 bytes per parameter | loaded as is | full-weight training; adapters under FSDP |
+| `full` | every weight, as the trainer holds it: 4 bytes per parameter for fp32 masters, 2 with `rollout.push_dtype: bfloat16` | loaded as is | full-weight training; adapters under FSDP |
 | `fold` | the adapters' factors, megabytes (and the base, once) | computes $W + sBA$ against the base it was sent | one adapter; any engine |
 | `native` | every named adapter's factors (and the base, once) | loaded as named LoRA adapters of the engine; a request names its adapter and adapters share the batch | roles with their own adapter, or a role on the frozen base (`partner: base`) |
 
@@ -455,14 +459,19 @@ What travels (`rollout.push`):
 
 The first update of a run also carries the frozen base, so that an engine never folds into, or serves adapters next to, weights of another run. The engine applies the base together with the factors that follow it, never before. That first update is as large as a full one.
 
-**Memory on the hosts.** With `fold` each worker keeps the base in host memory to fold against, next to the copy on its GPU: 2 bytes per parameter for a bf16 model, so 8 GB per worker for 4B parameters, 16 GB for 8B, 64 GB for 32B; eight workers of a 4B policy on one node hold 64 GB of host memory. The trainer needs the same amount once, while the first update is staged (freed when it has been sent). `native` keeps no base on the host. `full` stages every update on both sides: up to two snapshots on the trainer (2 x 2 bytes per parameter) and one on each worker.
+**Memory on the hosts.** With `fold` each worker keeps the base in host memory to fold against, next to the copy on its GPU: 2 bytes per parameter for a bf16 model, so 8 GB per worker for 4B parameters, 16 GB for 8B, 64 GB for 32B; eight workers of a 4B policy on one node hold 64 GB of host memory. The trainer needs the same amount once, while the first update is staged (freed when it has been sent). `native` keeps no base on the host. `full` stages every update on both sides: up to two snapshots on the trainer (two copies at the push dtype: 2 x 4 bytes per parameter for fp32 masters, 2 x 2 with `push_dtype: bfloat16`) and one on each worker.
 
-`native` is how several roles' policies are served by **one** engine pool: vLLM loads LoRA adapters next to the base, so no server per adapter is needed. Each pushed version is an adapter of its own to vLLM (its own name, id and directory): requests in flight keep the version they started with, and the prefix cache is reset on every update. Start the workers with `--max-loras` at least twice the number of adapters (the planner's launch lines do). With the `hf` worker the adapters are this library's own layers, which is what the tests run. The trainer's default adapter is the adapter `policy` there: a request that names no adapter samples it, not the bare base. Each update writes the adapters to `--adapter-dir` (a memory file system) in the PEFT layout and deletes the versions before the last two. The vLLM side has not been run: whether vLLM's LoRA loader accepts the module names as written, and whether the base loads by name into an engine built with `enable_lora`, are the first things to check on a GPU. The handshake covers the model's architecture, stop tokens, chat-template arguments, context length, head precision and the LoRA rank served; other engine settings (`kv_cache_dtype`, quantization, `--vllm-args`) are the operator's to keep equal.
+`native` is how several roles' policies are served by **one** engine pool: vLLM loads LoRA adapters next to the base, so no server per adapter is needed. Each pushed version is an adapter of its own to vLLM (its own name, id and directory): requests in flight keep the version they started with, and the prefix cache is reset on every update. Start the workers with `--max-loras` at least twice the number of adapters (the planner's launch lines do). With the `hf` worker the adapters are this library's own layers. The trainer's default adapter is the adapter `policy` there: a request that names no adapter samples it, not the bare base. Each update writes the adapters to `--adapter-dir` (a memory file system) in the PEFT layout and deletes the versions before the last two. The vLLM side of `native` is not GPU-validated ([status](../reference/status.md)). The handshake covers the model's architecture, stop tokens, chat-template arguments, context length, head precision and the LoRA rank served; other engine settings (`kv_cache_dtype`, quantization, `--vllm-args`) are the operator's to keep equal.
 
-The transport is a TCP stream per engine, not an NCCL collective. Two reasons, both derived, not measured:
-
-- The trainers' process group is theirs: FSDP's gathers and the batch normalisers run on it, so engines in that group would have to take part in every collective, and a second NCCL communicator driven from a background thread could not be exercised without GPUs.
-- The traffic does not call for it. With adapters an update is megabytes: about 160 MB for 4B parameters at rank 16, 0.05 s on a 25 Gbit link. A full push of 4B parameters is 8 GB: about 2.6 s at 25 Gbit, 6.5 s at 10 Gbit, travelling while the trainer steps. NCCL over InfiniBand would cut that several times, which matters only when full-weight updates take longer than a training step.
+The transport is a TCP stream per engine by default (`rollout.push_link: tcp`). Full-weight pushes can instead go GPU
+to GPU over a two-rank NCCL group per engine (`rollout.push_link: nccl`, falling back to TCP for an engine whose link
+fails); adapter pushes (`fold`, `native`) always travel over TCP. Never one collective for all engines: the trainers'
+process group runs FSDP's gathers and the batch normalisers, and a collective fails for every rank when one dies.
+See [Fail-safe weight pushes](rl.md#fail-safe-weight-pushes-to-engines-in-other-processes). Sizes, from the bytes
+alone: with adapters an update is megabytes (about 160 MB for 4B parameters at rank 16, 0.05 s on a 25 Gbit link). A
+full push of 4B parameters is 8 GB in bf16 (`push_dtype: bfloat16`), about 2.6 s at 25 Gbit and 6.5 s at 10 Gbit,
+twice that for fp32 masters, travelling while the trainer steps; a faster link matters only when full-weight updates
+take longer than a training step.
 
 `pool/push_mb`, `pool/push_s`, `pool/lag` (versions the slowest engine is behind), `pool/skipped` and `pool/engines` (workers still generating) are logged every step.
 
@@ -470,7 +479,7 @@ The wire format is a length-prefixed JSON header followed by the raw bytes of th
 
 `pgs scenario plan --config rl.yaml --params-b 4 --nodes 2 --gpus-per-node 8 --engine-gpus 8 --hosts node1,node2` prints this layout for a cluster: the trainers' GPUs, one launch line per engine worker, the `rollout.engines` list, the estimated size of an update and the time until the last engine has it (the engines of other nodes share rank 0's link), and the trainer's launch command. Without `--engine-gpus` it sizes engines on the trainers' own GPUs: ranks, estimated trainer memory, the memory share per engine, the launch command, and what does not fit.
 
-A two-rank trainer sharing two engine workers, pushes overlapping training, the staleness drop, a sender dying mid-push, a worker dying or restarting, and a role on the frozen base are tested across processes on CPU. Nothing on GPUs.
+A two-rank trainer sharing two engine workers, pushes overlapping training, the staleness drop, a sender dying mid-push, a worker dying or restarting, and a role on the frozen base are tested across processes on CPU; for GPU validation see the [status](../reference/status.md) page.
 
 Roles with their own adapter need `rollout.backend: remote` (named adapters of one engine pool) to use several GPUs; with `vllm_server` they stay on one.
 
@@ -509,11 +518,11 @@ Multi-agent training has a poor record against simple controls. Before trusting 
 
 ## Limits
 
-- No GPU run has been made: the vLLM paths (a server per adapter, folded pushes, replicated ranks) are untested.
+- Not GPU-validated: scenarios on vLLM (a server per adapter, folded and native pushes, replicated ranks); see the [status](../reference/status.md) page.
 - Roles with their own adapter: not with DoRA, LoRA+, FSDP or `kl_ref_reset`. Several GPUs need `rollout.backend: remote` (with `train.replicate_base` for several trainer ranks); with `vllm_server` they stay on one.
 - `set_adapter` (what the trainer selects a micro-batch's adapter with) is process-wide, so that a forward recomputed under gradient checkpointing uses the right adapter; rollout threads select theirs with `use_adapter`, which wins inside its block.
-- Scenario sessions have no sandbox of their own: tools are Python functions of the scenario, or an environment object the scenario keeps alive across sessions (`tools=SessionEnv(env)`: the environment's schemas, text protocol and harness notes reach the session as in single-agent RL). `harbor_steps` runs the sessions of one Harbor task, one per step, in one container that way, harness profiles included. `plan_execute` gives each executor session a Harbor container through `HarborEnv`; a container shared between roles is not implemented, and harness profiles are refused there, because its executor's conversation is the scenario's. `plan_execute` is tested with a stand-in environment and has not been run against Docker.
+- Scenario sessions have no sandbox of their own: tools are Python functions of the scenario, or an environment object the scenario keeps alive across sessions (`tools=SessionEnv(env)`: the environment's schemas, text protocol and harness notes reach the session as in single-agent RL). `harbor_steps` runs the sessions of one Harbor task, one per step, in one container that way, harness profiles included. `plan_execute` gives each executor session a Harbor container through `HarborEnv`; a container shared between roles is not implemented, and harness profiles are refused there, because its executor's conversation is the scenario's. `plan_execute` is tested with a stand-in environment ([status](../reference/status.md)).
 - Patterns read rows whose prompt ends with a user message of text: no images, and a row's `tools` column is not passed on. Their prompts exist in English and Italian only.
 - In `lead_workers`, a sub-answer is not checked by itself: workers share their team's reward.
 - `loss.overlong_buffer`, `loss.group_shaping`, `loss.observation_weight`, `rollout.think_skip` and `model.multimodal` are refused with a scenario.
-- Remote engines take no images and no MoE routing replay yet, and their weights travel over TCP (no NCCL or RDMA transport).
+- Remote engines take no images and no MoE routing replay yet. Adapter pushes travel over TCP; full-weight pushes over TCP or NCCL (`rollout.push_link`), no RDMA transport.

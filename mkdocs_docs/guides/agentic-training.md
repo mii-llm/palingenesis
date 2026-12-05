@@ -118,7 +118,7 @@ data:
   observation_weight: 0.05     # the default
 ```
 
-What the paper does: $\mathcal{L}_{\text{ECHO}} = \mathcal{L}_{\text{GRPO}}(\theta; \mathcal{A}) + \lambda \, \mathcal{L}_{\text{Env}}(\theta; \mathcal{O}')$, where $\mathcal{L}_{\text{Env}}$ is the negative log-likelihood of the observation targets $\mathcal{O}'$ of a rollout (the environment's output, without the harness's warning prefix), summed and divided by the rollout's whole observation length $|\mathcal{O}|$ ("so runs with different target subsets remain comparable"). The paper does not say how the per-sequence terms are averaged over a batch. It sweeps $\lambda \in \{0.001, \ldots, 0.2\}$: 0.01–0.05 worked, runs degraded at 0.1 and could collapse at 0.2; the main text uses a constant $\lambda = 0.05$ in all reported runs, while an appendix lists $\lambda \in \{0.02, 0.05\}$ ("SFT vs. base") without saying which run used 0.02.
+What the paper does: $\mathcal{L}_{\text{ECHO}} = \mathcal{L}_{\text{GRPO}}(\theta; \mathcal{A}) + \lambda \, \mathcal{L}_{\text{Env}}(\theta; \mathcal{O}')$, where $\mathcal{L}_{\text{Env}}$ is the negative log-likelihood of the observation targets $\mathcal{O}'$ of a rollout (the environment's output, without the harness's warning prefix), summed and divided by the rollout's whole observation length $|\mathcal{O}|$ ("so runs with different target subsets remain comparable"). The paper does not say how the per-sequence terms are averaged over a batch. It sweeps $\lambda \in \{0.001, \ldots, 0.2\}$: 0.01–0.05 worked, runs degraded at 0.1 and could collapse at 0.2; the reported runs use $\lambda = 0.05$.
 
 | | ECHO (the paper) | `pgs rl`: `loss.observation_weight` | `pgs train`: `data.include_observations` |
 |---|---|---|---|
@@ -150,15 +150,14 @@ $$
 
 with $A_c$ the assistant tokens of conversation $c$, $O_c$ its observation tokens, $\ell_t$ the token's cross-entropy and $w_t$ the [turn-scaling](#turn-scaling) weight (1 by default): each conversation's observation term is weighted by its share of the assistant tokens, like its assistant loss. It is carried by per-token loss weights, so plain, chunked and Cut Cross-Entropy, the chunked DEFT-family objectives, packing, SeCO, context parallel, pre-tokenized caches and off-policy distillation apply it the same way; `plugins.pre_rl` and the DEFT family without `memory.chunked_loss` ignore the weights and are refused. A conversation whose only targets are observations is dropped. The held-out loss (`eval/loss`) measures the assistant's tokens.
 
-!!! warning "Behaviour change"
-    Before `data.observation_weight` existed, `include_observations: true` trained every token of the tool messages, wrapper tokens included, at the assistant's weight and counted them in the denominator. Now it trains the tool text at λ = 0.05 per conversation. To get the old weighting back (on the text only):
+To weight observation tokens like assistant tokens instead (each one counted in the denominator, the text only):
 
-    ```yaml
-    data:
-      include_observations: true
-      observation_normalization: token   # observation tokens like assistant tokens, counted in the denominator
-      observation_weight: 1.0            # their per-token weight
-    ```
+```yaml
+data:
+  include_observations: true
+  observation_normalization: token   # observation tokens like assistant tokens, counted in the denominator
+  observation_weight: 1.0            # their per-token weight
+```
 
 Treat both as untested experiments: compare against the run without the loss on your own evals. When to try it, and when not:
 
@@ -190,7 +189,7 @@ A small student trained on a stronger teacher's traces often repeats a failed to
 
 Two levels of fix:
 
-- **During SFT** (`data` keys, all opt-in): `loop_recovery` and `reasoning_loop_recovery` paste untrained copies of a call or a sentence so the model sees itself mid-loop and is trained on the gold way out; `repeat_unlikelihood` lowers the probability of continuing a repeat exactly where the gold escapes, and `stop_unlikelihood` lowers the probability of another tool call in the final reply. They need `memory.seco: true`. Watch `train/repeat_p` and `train/stop_p`: both should fall. These remove the loop forms they target; they do not teach recovery from states the teacher's traces never contain.
+- **During SFT** (`data` keys, all opt-in): `loop_recovery` and `reasoning_loop_recovery` paste untrained copies of a call or a sentence so the model sees itself mid-loop and is trained on the gold way out; `repeat_unlikelihood` lowers the probability of continuing a repeat exactly where the gold escapes, and `stop_unlikelihood` lowers the probability of another tool call in the final reply. The two unlikelihood terms need `memory.seco: true` without `data.pretokenize`; the two recovery shares work on any path (`reasoning_loop_recovery` needs a fast tokenizer). Watch `train/repeat_p` and `train/stop_p`: both should fall. These remove the loop forms they target; they do not teach recovery from states the teacher's traces never contain.
 
   ```yaml
   memory: {seco: true}
@@ -203,7 +202,7 @@ Two levels of fix:
 
 - **On the student's own episodes** (the cause): record the student's episodes and distil a teacher on them, with extra branches where the student starts to repeat itself, extra weight on failed calls, and a cutoff where the teacher stops being reliable. See [Distillation: agent traces](distillation.md#the-students-own-episodes-training-where-it-starts-to-repeat-itself).
 
-At inference, `presence_penalty` (in rollout and eval sampling, e.g. `sampling_mix` entries of a distillation source) reduces repetition without training; it is a stopgap, not a fix.
+At inference, `presence_penalty` (`pgs eval --presence_penalty`, the `sampling_mix` entries of a `pgs distill` source; not a `pgs rl` rollout key) reduces repetition without training; it is a stopgap, not a fix.
 
 ---
 

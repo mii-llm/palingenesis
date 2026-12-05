@@ -12,8 +12,8 @@ To train a model that works well inside real agent harnesses (opencode, mini-swe
 <figure class="pg-figure">
 <div class="pg-figure__canvas">
 <svg class="pg-fig" viewBox="0 0 700 232" role="img" aria-labelledby="fig-harbor-title fig-harbor-desc">
-<title id="fig-harbor-title">One Harbor episode: a fresh container, tool calls until submit, a verifier in a clean container, a reward</title>
-<desc id="fig-harbor-desc">A dataset row with a task directory and messages goes to HarborEnv.reset, which starts a fresh container with the task's resource limits, network policy, users and starting files. The policy then takes turns: each tool call, bash, read, write or edit, runs in the container and its result returns to the policy. When the policy submits or a stop rule fires, the verifier runs tests/test.sh in the agent's container or in a separate one that receives the declared artifacts; the tests write reward.txt or reward.json.</desc>
+<title id="fig-harbor-title">One Harbor episode: a fresh container, tool calls until submit, the task's verifier, a reward</title>
+<desc id="fig-harbor-desc">A dataset row with a task directory and messages goes to HarborEnv.reset, which starts a fresh container with the task's resource limits, network policy, users and starting files. The policy then takes turns: each tool call (by default bash, read_file, write_file or str_replace) runs in the container and its result returns to the policy. When the policy submits or a stop rule fires, the verifier runs tests/test.sh in the agent's container or in a separate one that receives the declared artifacts; the tests write reward.txt or reward.json.</desc>
 <defs><marker id="fig-harbor-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker><marker id="fig-harbor-arrow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-accent" d="M0,0 L10,5 L0,10 z"/></marker></defs>
 <rect class="box" x="10" y="20" width="140" height="50" rx="4"/>
 <text class="" x="22" y="40">row</text>
@@ -21,7 +21,7 @@ To train a model that works well inside real agent harnesses (opencode, mini-swe
 <path class="line" d="M150,45 H176" marker-end="url(#fig-harbor-arrow)"/>
 <rect class="box" x="178" y="20" width="150" height="50" rx="4"/>
 <text class="" x="190" y="40">HarborEnv.reset</text>
-<text class="t-muted t-small" x="190" y="56"></text>
+<text class="t-muted t-small" x="190" y="56">starts the episode</text>
 <path class="line" d="M328,45 H354" marker-end="url(#fig-harbor-arrow)"/>
 <rect class="box" x="356" y="10" width="170" height="70" rx="4"/>
 <text class="" x="368" y="30">fresh container</text>
@@ -33,7 +33,7 @@ To train a model that works well inside real agent harnesses (opencode, mini-swe
 <text class="t-muted t-small" x="492" y="148">the model being trained</text>
 <rect class="box" x="180" y="112" width="200" height="48" rx="4"/>
 <text class="" x="192" y="132">tool call in the container</text>
-<text class="t-muted t-small t-mono" x="192" y="148">bash / read / write / edit</text>
+<text class="t-muted t-small t-mono" x="192" y="148">bash / read_file / ...</text>
 <path class="line" d="M478,128 H382" marker-end="url(#fig-harbor-arrow)"/>
 <path class="line" d="M382,148 H478" marker-end="url(#fig-harbor-arrow)"/>
 <text class="t-muted t-small" x="430" y="122" text-anchor="middle">call</text>
@@ -68,7 +68,7 @@ data:
   prompt_field: messages
 env:
   type: palingenesis.rl.envs.harbor:HarborEnv
-  max_turns: 16                       # default; a row's own "max_turns" overrides it (long tasks next to short ones)
+  max_turns: 16                       # per episode (env.max_turns default: 8); a row's own "max_turns" overrides it
   max_concurrent: 64                  # containers alive at once
   max_tool_output_tokens: 1024
   tool_timeout: 120                   # a bash command may run tests or a build
@@ -97,12 +97,12 @@ A multi-step task replaces `instruction.md` with `steps/<name>/instruction.md` p
 
 ### Two readings of task.toml
 
-palingenesis read its own, earlier variant of this layout before it read Harbor's schema, and existing task sets rely on its defaults. A `task.toml` is therefore read in one of two ways (`pgs harbor inspect <task>` shows which):
+Besides Harbor's schema, palingenesis reads its own variant of this layout, with other defaults. A `task.toml` is therefore read in one of two ways (`pgs harbor inspect <task>` shows which):
 
 | Reading | When | Defaults |
 |---|---|---|
 | **Harbor** | The file declares `schema_version` (or its older name `version`), or uses any field only Harbor defines: `network_mode`, `allowed_hosts`, `[agent] user`, `[verifier] user`, `environment_mode`, `[verifier.environment]`, `[[verifier.collect]]`, `artifacts`, `[[steps]]`, `[solution]`, `os`, `storage_mb`, `gpus`, `mcp_servers`, `skills_dir` | Harbor's: network `public` unless restricted, the verifier in the agent's container unless a separate one is configured, the image's `WORKDIR`, no agent timeout, a 600 s verifier timeout, `bash -c` |
-| **palingenesis** | Every other task (only fields both formats share) | The library's historical ones: no network unless `allow_internet = true`, `/workdir`, the tests in a clean container holding a copy of the working directory, a 120 s verifier timeout, `bash -lc`, plus the extensions below |
+| **palingenesis** | Every other task (only fields both formats share) | The library's own: no network unless `allow_internet = true`, `/workdir`, the tests in a clean container holding a copy of the working directory, a 120 s verifier timeout, `bash -lc`, plus the extensions below |
 
 `HarborEnv(semantics="harbor" | "palingenesis")` and `--semantics` force one reading.
 
@@ -202,7 +202,7 @@ When a phase's policy differs from the baseline, the sidecar switches the policy
 
 ## The verifier
 
-`tests/test.sh` writes `/logs/verifier/reward.txt` (one number) or `/logs/verifier/reward.json` (`{"name": value, ...}`; preferred when both exist). Stale reward files are deleted before the tests run. Every numeric key is logged as `env/<key>`; the reward is the `reward` key (or `HarborEnv(reward_key=...)`), else the first key. A verifier that writes no reward, an empty or non-numeric file, a non-finite value or a timeout scores 0 and is logged as `env/metric/verifier_failed` (timeouts also as `env/metric/verifier_timeout`). In the palingenesis reading the files are read leniently, as before (the first line of `reward.txt`, numeric keys of `reward.json`).
+`tests/test.sh` writes `/logs/verifier/reward.txt` (one number) or `/logs/verifier/reward.json` (`{"name": value, ...}`; preferred when both exist). Stale reward files are deleted before the tests run. Every numeric key is logged as `env/<key>`; the reward is the `reward` key (or `HarborEnv(reward_key=...)`), else the first key. A verifier that writes no reward, an empty or non-numeric file, a non-finite value or a timeout scores 0 and is logged as `env/metric/verifier_failed` (timeouts also as `env/metric/verifier_timeout`). In the palingenesis reading the files are read leniently (the first line of `reward.txt`, numeric keys of `reward.json`).
 
 ### Shared and separate verifiers (Harbor reading)
 
@@ -239,7 +239,7 @@ Episode containers (task, egress sidecars, compose services and networks) carry 
 ## Multi-step tasks
 
 A task with `[[steps]]` is one **trial**: one container, and one agent session per step, run one after another as
-Harbor runs them (harbor `src/harbor/trial/multi_step.py`):
+Harbor runs them:
 
 1. A step starts: the previous shared verifier's `/tests` and `/logs/verifier` are cleared, `steps/<name>/workdir/` is
    copied into the working directory, its `setup.sh` runs with bash as the step's agent user, the step's healthcheck
@@ -310,8 +310,8 @@ failed, `metric/setup_failed`), as Harbor marks such a reward invalid, and every
 
 **Evaluation reports the trial reward.** `pgs harbor check` runs the oracle and a nop through every step and reports
 the trial reward; `pgs env run harbor` and `run_episodes(..., scenario=build_scenario("harbor_steps", {...}))` run
-tasks with `[[steps]]` through the scenario and report one result per episode (its trial reward), single-step tasks
-as before. `pgs scenario check --config <rl.yaml>` plays an oracle (each step's `solution/solve.sh`) and an idle agent
+tasks with `[[steps]]` through the scenario and report one result per episode (its trial reward); single-step tasks
+report one result per episode as usual. `pgs scenario check --config <rl.yaml>` plays an oracle (each step's `solution/solve.sh`) and an idle agent
 through the scenario.
 
 ## Multi-container tasks
@@ -432,10 +432,13 @@ An **inventory** is a dataset with one row per task that says where the task's f
 | `training_admissible`, `usage` | Rows whose source says they are not for training (`training_admissible = false`, `usage = quarantine_only`, `eval_only`, ...) are **left out** unless `--for eval` |
 | `pool`, `source_license`, `license` | Kept in each task's record; `--pool` selects pools |
 
+For example, with the public inventory [`harness-hub/UltraTerminal`](https://huggingface.co/datasets/harness-hub/UltraTerminal)
+(its dataset card describes the pools and row fields used here):
+
 ```bash
-# the whole UltraTerminal workflow: inventory -> task directories -> check -> rows -> training
+# inventory -> task directories -> check -> rows -> training
 pgs harbor fetch harness-hub/UltraTerminal --out data/ut --pool knowledge_work \
-    --filter nine_point_qualified=true                     # the reviewed tasks
+    --filter nine_point_qualified=true                     # the pool's reviewed tasks
 pgs harbor check data/ut --workers 4 --max-image-gb 8     # oracle / nop of every task (Docker)
 pgs harbor inspect data/ut/<task_id>                      # network per phase, users, verifier, images
 pgs harbor rows data/ut data/ut_rows.jsonl                # rows for HarborEnv (or: pgs env rows harbor --dataset data/ut)
@@ -446,8 +449,6 @@ Each task directory gets a `.pgs-fetch.json` record (its source, the row's image
 
 !!! warning "Licences and usage"
     An inventory aggregates tasks under their sources' licences. Read the dataset card and the `source_license` of the tasks you keep; `--for eval` keeps rows marked for evaluation or quarantine for evaluation; training refuses them. Keep `tests/` and `solution/` out of training data.
-
-For UltraTerminal specifically: the coding pool's Tasksmith tasks use a separate verifier built from `tests/Dockerfile` and run the agent as an unprivileged user; the knowledge-work tasks use a prebuilt image with their inputs uploaded into `/workspace` and declare `public` network access; the SWE-smith tasks of the coding baseline are marked `quarantine_only` by their source and are excluded by default.
 
 ## HarborEnv
 
@@ -478,12 +479,13 @@ HarborEnv(
     mcp_call_timeout=120.0,     # the longest one MCP call may take
     mcp_images=False,           # image content of MCP results to a multimodal policy (else a placeholder)
     skills=True,                # list the skills of [environment] skills_dir in the instruction
+    allow_restricted=False,     # True: run tasks marked not for training (evaluation only)
 )
 ```
 
 `enforce_agent_timeout` is off by default: in training, an episode's wall-clock time includes waiting for the sampler, which is not the agent's time. Episode length is bounded by `env.max_turns` and token limits instead.
 
-Without `profile`/`profiles`, the policy gets HarborEnv's own dialect (`palingenesis-default@1`):
+Without `profile`/`profiles`, the policy gets HarborEnv's own dialect, which the profile `palingenesis-default@1` reproduces (the bare name `palingenesis-default` selects `@2`, a different dialect: see [Harness Profiles](harness-profiles.md#built-in-profiles)):
 
 | Tool | Behaviour |
 |---|---|
@@ -499,7 +501,7 @@ System prompt (`harbor_rows` puts it in each row; `--no-system` leaves it out): 
 Files the tools write belong to the agent's user, so an unprivileged user can still change them from the shell. Relative paths resolve against the working directory.
 
 !!! warning "Answer tasks and `submit`"
-    `submit` ends the episode immediately, and the final message is the last assistant text. A model that calls `submit` before it has written its answer hands the verifier an empty reply. In a calibration run, about 70 of 3,360 answer episodes of a 27B model ended this way. For tasks graded on the reply, prefer a profile that ends on a reply without tool calls: `palingenesis-default` (= `@2`), opencode, pi or qwen-code.
+    `submit` ends the episode immediately, and the final message is the last assistant text. A model that calls `submit` before it has written its answer hands the verifier an empty reply: count empty replies when you calibrate. For tasks graded on the reply, prefer a profile that ends on a reply without tool calls: `palingenesis-default` (the bare name selects `@2`, not this default dialect), opencode, pi or qwen-code.
 
 ### Rewards and metrics
 
@@ -515,6 +517,7 @@ from palingenesis.rl.envs.harbor import HarborEnv, harbor_rows
 from palingenesis.rl.episodes import run_episodes
 
 rows = harbor_rows("data/harbor_tasks")
+# engine: a rollout engine, e.g. VLLMColocateRollout (below); tok: the policy's tokenizer
 groups = run_episodes(engine, tok, rows, HarborEnv, {"profiles": {"opencode": 1, "pi": 1}}, k=4,
                       temperature=Sampling(0.7, 0.8, 20), chat_template_kwargs={"enable_thinking": False},
                       max_turns=16, max_concurrent=256)

@@ -6,10 +6,10 @@
 #    "rejected": [{"role": "assistant", "content": "..."}],
 #    "chat_template_kwargs": {"enable_thinking": true}}
 # Mixed thinking / non-thinking rows are fine: kwargs are applied per row.
-# See docs/dpo.md.
+# See the DPO guide (mkdocs_docs/guides/dpo.md).
 #
 # Launch:
-#   torchrun --standalone --nproc_per_node=1 -m palingenesis.train --config configs/dpo_qwen35_08b.yaml
+#   pgs train --config configs/dpo_qwen35_08b.yaml
 
 model:
   name_or_path: ./checkpoints/qwen35-08b-sft/final   # the SFT policy; also the reference

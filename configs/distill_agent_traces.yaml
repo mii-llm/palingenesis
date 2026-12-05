@@ -7,7 +7,8 @@
 #   pgs distill --config configs/distill_agent_traces.yaml
 #
 # Data: parquet or JSONL rows with `messages` (list or JSON string), `tools`, and a
-# topic column (here `domain`). The guide shows how to stream a subset of the dataset.
+# topic column (here `domain`). The on-policy distillation guide ("Agent traces") shows how to stream a
+# subset of the dataset into sources.agent.path.
 
 model:
   student: Qwen/Qwen3.5-0.8B

@@ -18,29 +18,38 @@
 | States the student trains on | the dataset's sequences (gold or teacher-written) | the student's own samples |
 | Cost per token | one teacher forward (or none, with a cache) | sampling + a teacher forward |
 | Teacher signal | full distribution, or a cached top-k | full distribution, top-k, or sampled |
-| Scale | the SFT trainer's: FSDP2 over many GPUs, long contexts, packing | one GPU per run |
+| Scale | the SFT trainer's: FSDP2 over many GPUs, long contexts, packing | one training GPU; teachers and rollout engines can run on other GPUs or nodes |
 | Fits | compressing a large teacher on a big corpus; continued pretraining with a teacher; quantisation-aware training against the full-precision model; context distillation of system prompts / documents | fixing the student's own errors and loops (exposure bias); reasoning and agent behaviour |
 
-The two compose: off-policy distillation on a large corpus first (cheap, dense, parallel), then on-policy distillation on the tasks where the student's own trajectories matter. On-policy distillation addresses exposure bias, which off-policy training cannot see (arXiv:2306.13649, 2306.08543); off-policy is what you can afford on billions of tokens.
+The two compose: off-policy distillation on a large corpus first (cheap, dense, parallel), then on-policy distillation on the tasks where the student's own trajectories matter. On-policy distillation addresses exposure bias, which off-policy training cannot see ([arXiv:2306.13649](https://arxiv.org/abs/2306.13649), [arXiv:2306.08543](https://arxiv.org/abs/2306.08543)); off-policy is what you can afford on billions of tokens.
 
 ## Quickstart
 
+`pgs init kd` writes `kd.yaml`, Qwen3-4B into Qwen3-0.6B on chat data; its main keys (the file also sets the batch
+size, the schedule and logging):
+
 ```yaml
-# pgs init kd   writes this file
 model:
   name_or_path: Qwen/Qwen3-0.6B
-  torch_dtype: float32            # fp32 master weights, bf16 compute (train.bf16)
+  torch_dtype: float32            # fp32 master weights; compute runs in bf16 (train.bf16)
+  attn_implementation: sdpa
 data:
   dataset: HuggingFaceH4/ultrachat_200k
   dataset_split: train_sft
   max_seq_length: 4096
+  chat_template_kwargs: {enable_thinking: false}
 distill:
   enabled: true
   divergence: forward_kl
   temperature: 1.0
+  kd_weight: 1.0
   ce_weight: 0.1                  # a little cross-entropy on the gold tokens
   teachers:
-    big: {model: Qwen/Qwen3-4B}   # online: runs on every micro-batch, frozen
+    qwen3_4b:
+      model: Qwen/Qwen3-4B        # online: runs on every micro-batch, frozen
+      dtype: bfloat16
+      placement: auto
+      top_k: 64                   # used by pgs distill-cache
 train:
   output_dir: runs/kd
   max_steps: 2000
@@ -48,6 +57,7 @@ train:
 ```
 
 ```bash
+pgs init kd
 pgs train --config kd.yaml
 torchrun --nproc_per_node 8 -m palingenesis.train --config kd.yaml     # student and teacher sharded
 ```
@@ -82,12 +92,15 @@ The per-token losses are weighted by the data's per-token weights and divided by
 A teacher you cannot afford to run on every step (a 70B teacher for a 1B student, or a teacher served elsewhere) can be scored once:
 
 ```bash
-pgs distill-cache --config kd.yaml --teacher big --out caches/big --top_k 64              # HF teacher
-torchrun --nproc_per_node 8 -m palingenesis.distill.build --config kd.yaml --teacher big   # 8 GPUs, one shard each
-pgs distill-cache --config kd.yaml --teacher big --backend vllm --tensor_parallel_size 4   # vLLM prompt log-probs
+pgs distill-cache --config kd.yaml --teacher qwen3_4b --out caches/qwen3_4b --top_k 64      # HF teacher
+torchrun --nproc_per_node 8 -m palingenesis.distill.build --config kd.yaml --teacher qwen3_4b \
+    --out caches/qwen3_4b                                                                    # 8 GPUs, one shard each
+pgs distill-cache --config kd.yaml --teacher qwen3_4b --out caches/qwen3_4b \
+    --backend vllm --tensor_parallel_size 4                                                  # vLLM prompt log-probs
 ```
 
-then train against it: `teachers.big.cache: caches/big`. With both `model` and `cache` set, training reads the cache and the builder uses the model.
+then train against it: `teachers.qwen3_4b.cache: caches/qwen3_4b`. `--out` defaults to the teacher's `cache` key; with
+neither set the builder stops with an error. With both `model` and `cache` set, training reads the cache and the builder uses the model.
 
 - **Same documents.** The builder walks the training config's own data (every row of every source once, unpacked, with its masking and its teacher view), so a cache matches the run it was built for.
 - **Content-addressed.** Each document is keyed by a 128-bit hash of its token ids and its loss mask. The trainer finds a document's targets whatever the order, the shuffling, the packing, the number of ranks, the epoch or a resume. A document the cache does not hold is an error by default (`distill.missing: error`): the data or its masking changed since the build.
@@ -96,7 +109,7 @@ then train against it: `teachers.big.cache: caches/big`. With both `model` and `
 - **Resumable.** Shards become visible when their index is written (atomically, last); an interrupted build discards the unfinished shard and skips the finished documents. Every rank of a multi-GPU build writes its own shards.
 - **vLLM.** The `vllm` backend runs the teacher prefill-only (`max_tokens=1`, `prompt_logprobs=k`) and reads the top-k and the gold token's log-prob at every position, at temperature 1. Much faster for large teachers; needs the `vllm` extra.
 
-**Top-k is an approximation; how its tail is handled matters.** `distill.topk_mode: tail` (default) adds the gold token to the teacher's top-k and one bucket per side holding the rest of the mass, so the divergence is between the two full distributions coarse-grained on the same partition of the vocabulary (it equals the exact divergence when k covers the teacher's mass). `renorm` renormalises both sides over the support, the convention of the sparse-KD literature (arXiv:2503.16870 shows top-k renormalisation biases the student's calibration); use it to apply a temperature other than the cache's. `train/topk_mass/<teacher>` reports how much of the teacher's mass the cached top-k holds: at a well-trained teacher's states it is usually above 0.95 with k = 64.
+**Top-k is an approximation; how its tail is handled matters.** `distill.topk_mode: tail` (default) adds the gold token to the teacher's top-k and one bucket per side holding the rest of the mass, so the divergence is between the two full distributions coarse-grained on the same partition of the vocabulary (it equals the exact divergence when k covers the teacher's mass). `renorm` renormalises both sides over the support, the convention of the sparse-KD literature ([arXiv:2503.16870](https://arxiv.org/abs/2503.16870) shows top-k renormalisation biases the student's calibration); use it to apply a temperature other than the cache's. `train/topk_mass/<teacher>` reports how much of the teacher's mass the cached top-k holds: at a well-trained teacher's states it is usually above 0.95 with k = 64.
 
 ### Several teachers
 
@@ -123,11 +136,11 @@ Token-level KD compares the two distributions id by id, so the teacher must shar
 
 | `distill.divergence` | $D(p \,\Vert\, q)$, $p$ = teacher, $q$ = student | Source |
 |---|---|---|
-| `forward_kl` | $\sum_v p_v (\log p_v - \log q_v)$: mode-covering, the classic KD objective | Hinton et al., arXiv:1503.02531 |
-| `reverse_kl` | $\sum_v q_v (\log q_v - \log p_v)$: mode-seeking | MiniLLM, arXiv:2306.08543 |
-| `jsd` | $\beta\,\mathrm{KL}(p \,\Vert\, m) + (1-\beta)\,\mathrm{KL}(q \,\Vert\, m)$, with $m = \beta p + (1-\beta) q$ | generalized JSD, GKD, arXiv:2306.13649 |
-| `skew_forward_kl` | $\mathrm{KL}\big(p \,\Vert\, \beta p + (1-\beta) q\big)$ | DistiLLM, arXiv:2402.03898 |
-| `skew_reverse_kl` | $\mathrm{KL}\big(q \,\Vert\, \beta q + (1-\beta) p\big)$ | DistiLLM, arXiv:2402.03898 |
+| `forward_kl` | $\sum_v p_v (\log p_v - \log q_v)$: mode-covering, the classic KD objective | Hinton et al., [arXiv:1503.02531](https://arxiv.org/abs/1503.02531) |
+| `reverse_kl` | $\sum_v q_v (\log q_v - \log p_v)$: mode-seeking | MiniLLM, [arXiv:2306.08543](https://arxiv.org/abs/2306.08543) |
+| `jsd` | $\beta\,\mathrm{KL}(p \,\Vert\, m) + (1-\beta)\,\mathrm{KL}(q \,\Vert\, m)$, with $m = \beta p + (1-\beta) q$ | generalized JSD, GKD, [arXiv:2306.13649](https://arxiv.org/abs/2306.13649) |
+| `skew_forward_kl` | $\mathrm{KL}\big(p \,\Vert\, \beta p + (1-\beta) q\big)$ | DistiLLM, [arXiv:2402.03898](https://arxiv.org/abs/2402.03898) |
+| `skew_reverse_kl` | $\mathrm{KL}\big(q \,\Vert\, \beta q + (1-\beta) p\big)$ | DistiLLM, [arXiv:2402.03898](https://arxiv.org/abs/2402.03898) |
 | `tvd` | $\tfrac{1}{2} \sum_v \lvert p_v - q_v \rvert$: bounded, robust to a teacher that is confidently wrong | |
 
 $v$ runs over the vocabulary (for a cached teacher: its top-k, the gold token and the tail bucket) and $\beta$ is `distill.beta`.
@@ -139,7 +152,7 @@ $v$ runs over the vocabulary (for a cached teacher: its top-k, the gold token an
 
 ## Context distillation (teacher views)
 
-The teacher can read a different rendering of each row than the student: the student learns to answer without the context as the teacher answers with it (arXiv:2112.00861, 2209.15189).
+The teacher can read a different rendering of each row than the student: the student learns to answer without the context as the teacher answers with it ([arXiv:2112.00861](https://arxiv.org/abs/2112.00861), [arXiv:2209.15189](https://arxiv.org/abs/2209.15189)).
 
 ```yaml
 distill:
@@ -170,9 +183,9 @@ distill:
   feature_lr: 1.0e-4               # learning rate of the projections (0: train.learning_rate)
 ```
 
-Matches module outputs at the trained positions (FitNets, arXiv:1412.6550; layer-wise hidden-state targets of low-bit distillation, e.g. arXiv:2402.11295). `student` / `teacher`: a decoder-layer index (negative from the end) or a module path (matched against the end of module names, so wrappers do not matter). When the widths differ a learnable linear projection is created (`projection: auto`), trained with the student, checkpointed with it and left out of exported models. `loss`: `mse`, `nmse` (of L2-normalised vectors), `cosine`, or `lens_kl`: a logit-lens target, the forward KL between the two layers read through each model's own final norm and output head (frozen for this term, so only the layers below learn from it; useful for the last few layers, where intermediate states are already decodable; no projection needed). `via` picks the online teacher (default the first). Needs an online teacher; not available with SeCO.
+Matches module outputs at the trained positions (FitNets, [arXiv:1412.6550](https://arxiv.org/abs/1412.6550); layer-wise hidden-state targets of low-bit distillation, e.g. [arXiv:2402.11295](https://arxiv.org/abs/2402.11295)). `student` / `teacher`: a decoder-layer index (negative from the end) or a module path (matched against the end of module names, so wrappers do not matter). When the widths differ a learnable linear projection is created (`projection: auto`), trained with the student, checkpointed with it and left out of exported models. `loss`: `mse`, `nmse` (of L2-normalised vectors), `cosine`, or `lens_kl`: a logit-lens target, the forward KL between the two layers read through each model's own final norm and output head (frozen for this term, so only the layers below learn from it; useful for the last few layers, where intermediate states are already decodable; no projection needed). `via` picks the online teacher (default the first). Needs an online teacher; not available with SeCO.
 
-Attention-score distillation is not built in: it needs the `[T, T]` attention maps, which fused attention kernels never materialise. A plugin can capture the q/k/v projections of one layer (`feature_requests` / module hooks) and compute relation matrices on a subsample of rows (MiniLM-style, arXiv:2012.15828); see [Plugins](../reference/plugins.md#trainer-plugins).
+Attention-score distillation is not built in: it needs the `[T, T]` attention maps, which fused attention kernels never materialise. A plugin can capture the q/k/v projections of one layer (`feature_requests` / module hooks) and compute relation matrices on a subsample of rows (MiniLM-style, [arXiv:2012.15828](https://arxiv.org/abs/2012.15828)); see [Plugins](../reference/plugins.md#trainer-plugins).
 
 ## Long contexts and many GPUs
 
@@ -181,7 +194,7 @@ Attention-score distillation is not built in: it needs the `[T, T]` attention ma
 - **Packing** keeps documents apart in the student and the teacher (each model gets its own variable-length arguments when one flattens a packed batch and the other does not); cached targets follow their documents into the packed rows.
 - **SeCO** (`memory.seco`): chunk-wise forward/backward for sequences far longer than activations allow on one GPU; the distillation loss runs per chunk on the trained rows inside it. The online teacher's forward runs once over the whole sequence (no gradient, so only one layer's activations at a time).
 - **FSDP2.** The student is sharded as in SFT; the teacher shards with it under `placement: shard`. Gradients are reduced exactly like the SFT loss's (tested: two-process FSDP equals one process on the whole batch, student and teacher sharded, QAT plugin included).
-- **Context parallel.** Under `parallel.context_parallel` each rank holds a slice of every row, and attention is exact across the group (see the multi-GPU guide). Cached teachers' targets are computed on whole rows and sharded like the inputs, with source tags and data weights. An online teacher runs on the student's slices, with its attention also routed through the group, so it reads the whole row. Its layers must be supported too: a recurrent / linear-attention teacher is refused. A teacher view (context distillation) with an online teacher is refused, because the view is a different rendering of the row and is not split like it. Cache such a teacher instead.
+- **Context parallel.** Under `parallel.context_parallel` each rank holds a slice of every row, and attention is exact across the group (see the multi-GPU guide). Cached teachers' targets are computed on whole rows and sharded like the inputs, with source tags and data weights. An online teacher runs on the student's slices, with its attention also routed through the group, so it reads the whole row. Its layers must be supported too: softmax attention and transformers' Gated DeltaNet (Qwen3.5, Qwen3-Next) are; a teacher with other recurrent or linear-attention layers (Mamba, short convolutions) is refused. A teacher view (context distillation) with an online teacher is refused, because the view is a different rendering of the row and is not split like it. Cache such a teacher instead.
 - **Resume** is deterministic like SFT's: the data stream is replayed to the next micro-batch, a cached teacher's targets are found by content, and plugin state is restored from the checkpoint.
 - **Memory estimate**: `pgs profile --config kd.yaml` counts the teachers' weights (exact, divided by the ranks when sharded) and their per-micro-batch targets.
 
@@ -200,7 +213,8 @@ plugins:
       args:
         group_size: 128                          # absmean scale per 128 weights (0: per tensor, -1: per row)
         exclude: ["lm_head", "embed"]
-        quantize_embedding: false                # true: the embedding (and a tied head) too
+        quantize_embedding: false                # true: the input embedding too
+        quantize_head: false                     # true: the output head too (set both for a tied head)
         strength: {start: 0.0, end: 0.1}         # ramp the quantisation in over the first 10%
         grid_weight: {start: 0.5, end: 1.0, start_value: 0.0, end_value: 1.0e-4}
         latent_lr: 2.0e-4
@@ -215,13 +229,13 @@ What it does, hook by hook:
 | Hook | Effect |
 |---|---|
 | `transform_model` | every matching `nn.Linear` becomes a `TernaryLinear` (same Parameter, same name: checkpoints, resume and tied embeddings unchanged); optional `TernaryEmbedding` / ternary head |
-| forward | $W_q = s \cdot \operatorname{clip}\big(\operatorname{round}(W/s), -1, 1\big)$ with $s$ = the mean of $\lvert W \rvert$ per group (absmean, BitNet b1.58, arXiv:2402.17764), straight-through estimator, optional int8 per-token activations |
+| forward | $W_q = s \cdot \operatorname{clip}\big(\operatorname{round}(W/s), -1, 1\big)$ with $s$ = the mean of $\lvert W \rvert$ per group (absmean, BitNet b1.58, [arXiv:2402.17764](https://arxiv.org/abs/2402.17764)), straight-through estimator, optional 8- or 4-bit per-token activations (`activation_bits`) |
 | `on_forward_start` | sets the quantisation `strength` (a buffer, so torch.compile does not recompile): $W + \texttt{strength} \cdot (W_q - W)$ |
 | `feature_requests` | hidden-state targets from the full-precision teacher |
 | `param_groups` | the latent weights in their own optimizer group (learning rate, Adam eps, no weight decay) |
 | `on_before_optimizer_step` | adds the gradient of $\texttt{grid\_weight} \cdot \sum (W - W_q)^2$, pulling latents to their grid points (elementwise on each rank's shard: exact under FSDP) |
 | `on_after_optimizer_step` | clamps latents to $\pm\,\texttt{clamp} \cdot s$ |
-| `metrics` | `codes_changed` (share of codes different from the start), `zero_share`, `strength`, `grid_reg` |
+| `metrics` | `strength`, `grid_reg` every step; every `metrics_every` steps (default 50) `codes_changed` (share of codes different from the start), `zero_share`, `at_bound` (share of latents at the clamp bound) and `scale_mean` (mean scale) |
 | `export_state_dict` | `folded`: the exported model holds `W_q` in the original layout (any loader reads it); `latent`: the latents as trained |
 
 For FP4 / FP8 (NVFP4, MXFP4, FP8) use `palingenesis.qat:FloatQAT`: same mechanics, the formats vLLM serves, and a packed checkpoint next to every export ([Quantisation-Aware Training](qat.md)).
@@ -299,7 +313,7 @@ Before a large run, `pgs profile --config kd.yaml` counts the teachers' weights 
 | `view_fn` | str | `""` | View: `module:function` (row, messages) → messages |
 | `max_seq_length` | int | `0` | View token limit (0 = 2 × `data.max_seq_length`) |
 
-Command-line overrides reach named teachers (see the [CLI reference](../reference/cli.md) and the [configuration reference](../reference/configuration.md)): `--distill.teachers.big.placement shard`, `--distill.teachers.cached.cache caches/big`.
+Command-line overrides reach named teachers (see the [CLI reference](../reference/cli.md) and the [configuration reference](../reference/configuration.md)): `--distill.teachers.qwen3_4b.placement shard`, `--distill.teachers.qwen3_4b.cache caches/qwen3_4b`.
 
 **Not combinable** (refused by validation): `dpo.enabled`, the gated SFT objectives (`plugins.deft`, `dft`, `cadft`, `info_sft`, `pre_rl`), `memory.gradient_release`; feature matching with `memory.seco`; an online teacher view with `parallel.context_parallel`; an online teacher view with packing or pretokenize; teacher views with loop-recovery augmentation; `sources` routing of an online teacher with pretokenize.
 
@@ -360,7 +374,7 @@ config = Config.from_yaml("kd.yaml")
 result = train(config, plugins=[TernaryQAT(group_size=128, strength={"start": 0.0, "end": 0.1})])
 ```
 
-`palingenesis.distill.build.build_cache(config, "big")` builds a cache in-process.
+`palingenesis.distill.build.build_cache(config, "qwen3_4b", out="caches/qwen3_4b")` builds a cache in-process.
 
 ## Limitations
 
@@ -369,4 +383,4 @@ result = train(config, plugins=[TernaryQAT(group_size=128, strength={"start": 0.
 - Feature matching needs an online teacher and is not available under SeCO; with `model.compile`, the capture hooks may cause graph breaks.
 - Attention-score / relation distillation is left to plugins (fused attention never materialises the maps).
 - Evaluation (`data.eval_dataset`) still reports the student's cross-entropy, not the divergence to the teacher.
-- Validated on CPU and small models in the test suite (losses against references, chunked equal to unchunked, two-process FSDP equal to one process, cache round trips, end-to-end runs); large-model GPU runs are pending.
+- Tested on CPU and small models (losses against references, chunked equal to unchunked, two-process FSDP equal to one process, cache round trips, end-to-end runs); for its GPU validation see [status](../reference/status.md).

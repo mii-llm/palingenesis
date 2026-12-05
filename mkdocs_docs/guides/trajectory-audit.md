@@ -42,9 +42,8 @@ Harbor job whose trials have not finished, say), 2 a usage error (a path, a sett
 `--trackio` without the package installed) or a failed wandb or trackio export (the report is printed first).
 
 It needs trajectories with their text: `logging.dump_trajectories: N` in `pgs rl` or `pgs distill` (with the default
-`dump_content: true`; without it, only the counts and how episodes ended are judged), or evaluations. Dumps written
-before the schema was versioned are read too. Reading is streamed in two passes, so the size of the dump does not
-matter: on agentic RL runs of 5,000 to 32,000 dumped trajectories it took 1 to 6 seconds and under 130 MB.
+`dump_content: true`; without it, only the counts and how episodes ended are judged), or evaluations. Dumps without a `schema_version` field are read too. Reading is streamed in two passes: the
+whole dump is never held in memory.
 
 Point it at a run's `output_dir` and it reads both the dumps (`rollouts/`, kind `rl` or `opd`) and the evaluations
 during training (`eval_tasks/step_<n>/`, kind `eval_tasks`). Training dumps show the policy at work, but each step
@@ -101,10 +100,10 @@ With `HarborEnv` in `pgs rl`, an episode whose verifier or setup failed (`env/me
 `env/metric/setup_failed`) is read as an infrastructure error, not as a failed episode, and a task is named by its
 directory and the task set holding it (`task:<set>/<name>`), so two task sets that share a task name stay apart.
 
-On a real `harbor run` of a small model under terminus-2, every trial ran into the agent's timeout after about 200
-turns: the model wrote its JSON action inside an unclosed reasoning block, the server's reasoning parser took it all,
-and terminus-2 answered each empty turn with a parse error. The audit's reading: `no_valid_action`, "1652 of 1652
-idle turns are all reasoning", rather than tasks that need more time.
+An example of what the Harbor reading catches: a model that writes its JSON action inside an unclosed reasoning
+block leaves every turn empty once the server's reasoning parser takes the block, terminus-2 answers each empty turn
+with a parse error, and the trials end on the agent's timeout. The audit reports `no_valid_action` ("N of N idle
+turns are all reasoning") rather than tasks that need more time.
 
 `harbor analyze` grades trials with an LLM against a rubric. `pgs audit` is complementary: deterministic signals on
 every trajectory, trends over checkpoints with tests, and the trajectories worth reading. Its `grader_access` signal
@@ -241,9 +240,7 @@ there, and they are the groups the loss never sees), and logs them with its othe
 
 `logging.behavior_metrics: false` turns them off. The evaluation pass logs them too (`eval/behavior/*`). They run off
 the rollout event loop, and their work is bounded per turn (the repetition check reads the last 1,500 characters of a
-text, fingerprints the ends of long results): measured on one laptop CPU, trajectories of 20 turns
-with 40,000-character reasoning and 8,000-character tool results took 0.13 s for 64 of them and 0.54 s for 256
-(a slower machine measured 1.2 s for 256). They run on a thread of their own, not on the loop's default executor
+text, fingerprints the ends of long results). They run on a thread of their own, not on the loop's default executor
 (which sync tools, rewards and judge calls share). A trajectory that cannot be measured is left out
 and counted, never stops the metrics. A rising `behavior/*` curve is the moment to run `pgs audit`.
 
@@ -301,7 +298,7 @@ directory's name), stored locally like any trackio run (`TRACKIO_DIR`); trackio'
 - tables `audit/cases` (the wandb table's columns without the HTML cells), `audit/hypotheses` and `audit/trends`.
 
 Texts are clipped and long sessions shortened as in the wandb table. It needs `pip install trackio` (0.25 or later,
-the first with traces; tested with 0.46). trackio reports a log call it could not store as a warning: the audit
+the first with traces). trackio reports a log call it could not store as a warning: the audit
 turns that into a failed export (exit 2).
 
 ## Your own checks
@@ -356,7 +353,7 @@ from palingenesis.audit import trackio_export, wandb_export
 wandb_export.export(result, packet, project="my-project", group="my-run")   # returns the run's URL
 trackio_export.export(result, project="my-project", group="my-run")         # returns the run's name
 
-from palingenesis.audit import to_messages
+from palingenesis.audit import render, to_messages
 from palingenesis.audit.export import exported_cases
 
 for item in exported_cases(result):          # the cases, their trajectories read back from the sources

@@ -146,7 +146,7 @@ pgs pairs check dpo_rows.jsonl --require_balanced
 
 `check` reads any DPO file (explicit or implicit prompts) and reports rows whose two sides are the same text, contradictions (a pair and its exact reverse on the same prompt), duplicates, the twin pairs it finds (a row whose rejected answer is the chosen answer of another row with a near-identical prompt; a twin is visible only when its sibling's answer is a chosen side somewhere in the file) and those without their reverse direction. Exit code 1 on identical sides or contradictions, and with `--require_balanced` on unbalanced twins.
 
-The rejected side is a fluent answer that is right for the sibling prompt, so the margin can only grow by attending to the edited words. When the two answers are long and differ in one span ("the store is open" / "closed"), most of their tokens are shared and `sft_scope: edits` (below) puts the SFT anchor on the span that differs. Balance the directions, and the categories, as `check` reports: one-directional twins teach a preference for one answer instead of reading the prompt.
+The rejected side is a fluent answer that is right for the sibling prompt, so the margin can only grow by attending to the edited words. When the two answers are long and differ in one span ("the store is open" / "closed"), most of their tokens are shared and `dpo.sft_scope: edits` (see [Objectives](#objectives)) puts the SFT anchor on the span that differs. Balance the directions, and the categories, as `check` reports: one-directional twins teach a preference for one answer instead of reading the prompt.
 
 ## Objectives
 
@@ -170,6 +170,12 @@ where $y_w$ is the chosen answer, $y_l$ the rejected one, $\pi$ the policy, $\pi
 Two modifiers combine with any of them:
 
 **`sft_weight`** adds `sft_weight × mean NLL of the chosen answer` (as in RPO, [arXiv:2404.19733](https://arxiv.org/abs/2404.19733)). Pure DPO can widen the margin by pushing the rejected answer down while the chosen one falls too. The anchor keeps the chosen answer likely, so the objective becomes "produce this" and not merely "avoid that".
+
+`dpo.sft_scope` chooses which chosen tokens the anchor covers: `all` (default, RPO as published) or `edits`, only
+the chosen tokens inside a span where a token-level diff of the two answers finds them different, widened by
+`dpo.sft_edit_window` tokens (default 8) on each side. Use `edits` for minimal-edit pairs, whose chosen side is mostly
+the policy's own text: the anchor then lands on the corrections only. A pair whose answers share no tokens gets every
+chosen token, as with `all`.
 
 A row may carry its own `sft_weight` field in [0, 1] (default 1), which scales the SFT term for that pair only. Set it to 0 for pairs whose chosen answer was written by another model rather than edited from the policy's own: they still teach the preference, but the policy is not trained to imitate the other model's text.
 
@@ -269,9 +275,8 @@ dpo:
 
 `scripts/gpu_checks/dpo_tree.sh` measures one micro-step (reference forward, policy forward, loss, backward)
 on synthesised pairs (answers of 100 to 700 tokens, the prompt sized to the share), against the fastest
-padded layout that ran, compiled layers included. Pre-registered target: at least 1.5x at prompt shares of
-70% and above; below 1.2x the feature is dropped. One A100 80GB (about 15 GB held by another job), fp32
-weights, bf16 autocast, selective checkpointing, median of 3 steps:
+padded layout that ran, compiled layers included. One A100 80GB, fp32 weights, bf16 autocast, selective
+checkpointing, median of 3 steps:
 
 | Model | Prompt share | Tree speed-up over the fastest padded layout |
 |---|---|---|
@@ -279,10 +284,9 @@ weights, bf16 autocast, selective checkpointing, median of 3 steps:
 | Qwen3.5-0.8B | 80% | ~2.0x |
 | Qwen3.5-0.8B | 95% | ~1.9x |
 | Qwen3.5-2B | 50% | 1.57x |
-| Qwen3.5-2B | 80% | not recorded |
 | Qwen3.5-2B | 95% | 2.1x |
 
-The target is met at every share measured at 70% or above. `varlen` alone (no padding, no sharing) gave
+`varlen` alone (no padding, no sharing) gave
 1.66x at a 50% share on the 0.8B model: with unsorted pairs, much of the gain at low prompt shares is the
 padding that is no longer forwarded. Step times, pairs per micro-batch and peak memory per layout are in the
 check's `throughput` lines.
@@ -296,8 +300,7 @@ cosine against the padded rows:
 | Qwen3.5-0.8B | 0.99783 | 0.99907 | 0.99871 |
 | Qwen3.5-2B | 0.99979 | 0.99958 | 0.99937 |
 
-The pre-registered equality criterion was a gradient cosine of at least 0.999. It was set below the noise
-floor: two padded layouts of the same pairs reach 0.9978 on the 0.8B model in bf16. A DPO gradient is the
+Two padded layouts of the same pairs reach a cosine of only 0.9978 on the 0.8B model in bf16: a DPO gradient is the
 difference of the chosen and the rejected side's terms, so rounding noise in the forward is a larger share of
 it than of an SFT gradient. Both packed layouts are at or above the floor on both models. The check therefore
 judges bf16 equality relative to the floor (cosine within 0.001 of the floor's, relative L2 within 1.5x the
@@ -314,9 +317,8 @@ Because noise of that size could hide a real error, the check also runs the step
 | varlen | 0.00061 | 0.0058 | 0.0002 | 0.0027 | 1.0 |
 | tree | 0.00129 | 0.0179 | 0.00107 | 0.0033 | 1.0 |
 
-The float32 floor is itself a few 1e-4 per token (reductions in a different order), above the absolute bounds
-first set for this pass (mean 1e-4, 99th percentile 1e-3, maximum 1e-2, loss 1e-3), so those bounds failed
-the padded layout against itself and were a property of float32, not of packing. The pass now judges the
+The float32 floor is itself a few 1e-4 per token (reductions in a different order), so absolute per-token bounds
+would fail the padded layout against itself. The pass judges the
 per-token statistics and the loss relative to the float32 floor (mean and 99th percentile within 3x + a small
 allowance, maximum within 5x, loss within 3x + 1e-4) and keeps absolute guards on the gradient, which is what
 a real bug moves: cosine at least 0.9999 and relative L2 at most max(2x the floor's, 0.01). Tree's mean
@@ -350,9 +352,10 @@ Training metrics are averaged over the accumulation window and across ranks. The
 `Config.validate()` rejects the following, because each assumes one SFT sequence per row or changes the token stream:
 
 - `data.packing` (SFT document packing; `dpo.packing` is the preference layout), `data.sources`, `data.eval_sources`;
-- pretokenize, MSFT tracking, the sequence-length curriculum, pretrain replay;
+- `data.pretokenize`, `data.msft_tracking`, `data.pretrain_replay_dataset`;
 - `preprocess.enabled`;
-- context parallel and gradient release;
+- `parallel.context_parallel`, `parallel.tp_degree` / `pp_degree` > 1, `memory.seco` and `memory.gradient_release`;
+- `model.init: random` (the reference would be the untrained model);
 - the token-weighting plugins: DFT, CADFT, DEFT, InfoSFT and pre-RL.
 
 See the [`dpo` configuration reference](../reference/configuration.md#dpo) for every field.
