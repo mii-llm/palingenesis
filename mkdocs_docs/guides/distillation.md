@@ -106,9 +106,9 @@ Every option can be overridden on the command line, including those of a named t
 | `sglang` | an in-process `sglang.Engine` on the student's GPU | Sleeps while the trainer trains (weights, KV cache and CUDA graphs released); new weights arrive as bucketed bf16 CUDA IPC handles after every step, and the radix cache is flushed with them. SGLang in its own environment. |
 | `sglang_server` | an SGLang server on the student's GPU, or one at `rollout.url` | Weights by CUDA IPC (`rollout.weight_sync: tensor`), NCCL from the trainer (`distributed`, a server on another GPU or node) or a checkpoint on a shared file system (`disk`). |
 
-**vLLM or SGLang.** Both sample the student's completions with their own log-probs and receive its weights after every step; the losses and metrics do not change. vLLM is the default and the measured path below; SGLang is the alternative when it is faster for the model and batch (its radix cache shares long common prefixes such as the turns of agent traces), or to sample on another node. Two differences matter for distillation: with `max_staleness: 1` a weight update waits for SGLang's requests in flight (no rollout spans two versions), and for `sampling_mix` entries with top-k / top-p SGLang returns the renormalised log-probs only from 0.5.12 on. The support table, the options (`rollout.sglang_args`, `rollout.weight_sync`, `rollout.weight_bucket_mb`), the installation and the GPU checks are in the RL guide, [Rollout engines](rl.md#rollout-engines-vllm-or-sglang).
+**vLLM or SGLang.** Both sample the student's completions with their own log-probs and receive its weights after every step; the losses and metrics do not change. `hf` is the default; vLLM is the measured path below and the one to use for real runs; SGLang is the alternative when it is faster for the model and batch (its radix cache shares long common prefixes such as the turns of agent traces), or to sample on another node. Two differences matter for distillation: with `max_staleness: 1` a weight update waits for SGLang's requests in flight (no rollout spans two versions), and for `sampling_mix` entries with top-k / top-p SGLang returns the renormalised log-probs only from 0.5.12 on. The support table, the options (`rollout.sglang_args`, `rollout.weight_sync`, `rollout.weight_bucket_mb`), the installation and the GPU checks are in the RL guide, [Rollout engines](rl.md#rollout-engines-vllm-or-sglang).
 
-`rollout.gpu_memory_utilization` is the engine's share of the GPU (weights and KV cache; SGLang's `mem_fraction_static`); with `vllm` and `sglang` it only holds that memory while it generates.
+`rollout.gpu_memory_utilization` is the engine's share of the GPU (weights and KV cache; SGLang's `mem_fraction_static`). With `vllm` and `sglang` the engine releases that memory while the trainer trains, unless `rollout.sleep: false` or `rollout.max_staleness` above 0 keeps it resident ([Memory](#memory)).
 
 ### Staleness and asynchrony
 
@@ -117,7 +117,7 @@ Every option can be overridden on the command line, including those of a named t
 - `0` (default): batch k is generated with the weights of step k, strictly on-policy. The orchestrator thread still samples and renders the next prompts while the trainer trains.
 - `1`: batch k+1 is generated (and scored by the teacher) while the trainer trains on batch k. The divergence losses need no correction for this: the student's distribution is computed with the current weights, only the visited states come from a one-step-old policy. The policy-gradient losses (`sampled_rkl`, `xtok`) weight each token by the importance ratio to the rollout policy's log-probabilities, and zero it outside `[loss.is_low, loss.is_high]`.
 
-With `vllm` and `max_staleness: 1` the engine stays awake (its memory is held during training) and its kernels share the trainer's CUDA stream, so what overlaps is mostly host work: vLLM's scheduling and the trainer's Python. On a second stream the in-process engine raced with the trainer's kernels (illegal memory accesses that disappear with `CUDA_LAUNCH_BLOCKING=1`), so it is kept on one. With `vllm_server` and `sglang_server` the rollouts run in another process, and the teacher scoring on a stream of its own. The in-process `sglang` engine decodes in its own scheduler process too; its weight pushes run on the default stream.
+With `vllm` and `max_staleness: 1` the engine stays awake (its memory is held during training) and its kernels share the trainer's CUDA stream, so what overlaps is mostly host work: vLLM's scheduling and the trainer's Python. The in-process engine is kept on the trainer's stream because on a stream of its own it races with the trainer's kernels. With `vllm_server` and `sglang_server` the rollouts run in another process, and the teacher scoring on a stream of its own. The in-process `sglang` engine decodes in its own scheduler process too; its weight pushes run on the default stream.
 
 A batch older than `max_staleness` when it reaches the trainer is dropped and counted (`dropped_samples`); the orchestrator only starts a batch once the weights it may use are published, so this does not happen in normal operation. `staleness` is logged every step.
 
@@ -128,7 +128,7 @@ A teacher is `hf` (in-process, frozen bf16, full distribution) or `vllm` (a vLLM
 | Loss | Needs | What it minimizes | Default for |
 |---|---|---|---|
 | `full_rkl` | hf teacher, shared vocabulary | exact reverse KL over the shared vocabulary at every completion token | hf teacher, shared vocabulary |
-| `rs_kd` | hf teacher, shared vocabulary | forward KL to tokens drawn from the teacher's distribution, importance-weighted (Random Sampling KD, arXiv 2503.16870): unbiased, `loss.rs_rounds` ids per token | — |
+| `rs_kd` | hf teacher, shared vocabulary | forward KL to tokens drawn from the teacher's distribution, importance-weighted (Random Sampling KD, [arXiv:2503.16870](https://arxiv.org/abs/2503.16870)): unbiased, `loss.rs_rounds` ids per token | — |
 | `topk_kl` | shared vocabulary | KL between coarse distributions: the teacher's top-k plus the realized token, and one tail bucket holding the rest of each side's mass (`loss.beta`: 1 reverse, 0 forward) | vllm teacher, shared vocabulary |
 | `sampled_rkl` | shared vocabulary | REINFORCE on the per-token reward $\log p_T(y) - \log p_S(y)$ (the sampled reverse KL), with an importance ratio to the rollout policy | — |
 | `xtok` | any tokenizers | REINFORCE on text chunks: reward $\log p_T(c) - \log p_S(c)$ for chunk $c$; optional top-k KL where a chunk is one token on each side | teacher with another tokenizer |
@@ -262,14 +262,14 @@ Metrics are reported per teacher (`kl/<teacher>`, `k1/<teacher>`, `tokens/<teach
 
 ### Privileged context (on-policy self-distillation)
 
-A `messages` source can give the teacher information the student does not see: `privileged_field` names a row field
-(a resolved fact, a tool result, a short hint), and `privileged_template` (`{content}`, `{privileged}`) places it. With
-`privileged_role: user` (default) the template rewrites the last user turn; with `privileged_role: system` it rewrites the
-system turn (or adds one), so the teacher reads the note as an instruction to itself rather than as the user's words.
-With the student's own checkpoint as teacher this is on-policy self-distillation with privileged information (OPSD,
-arXiv:2602.04942): the student is pulled towards what it would say if it knew. It works best when the privileged text is
-something the student could look up or decide in one step; a full reference solution tends to teach the teacher's
-compressed style instead.
+A `messages` source can give the teacher information the student does not see: `privileged_field` names a row field (a
+resolved fact, a tool result, a short hint), and `privileged_template` (`{content}`, `{privileged}`) places it. With
+`privileged_role: user` (default) the template rewrites the last user turn; with `privileged_role: system` it rewrites
+the system turn (or adds one), so the teacher reads the note as an instruction to itself rather than as the user's
+words. With the student's own checkpoint as teacher this is on-policy self-distillation with privileged information
+(OPSD, [arXiv:2602.04942](https://arxiv.org/abs/2602.04942)): the student is pulled towards what it would say if it
+knew. It works best when the privileged text is something the student could look up or decide in one step; a full
+reference solution tends to teach the teacher's compressed style instead.
 
 ```yaml
 sources:
@@ -290,7 +290,7 @@ turn's text) and `{system}` (the system turn's text, empty without one).
 
 | Kind | Row field | Template | Role |
 |---|---|---|---|
-| the question read twice (RE2, arXiv:2309.06275) | none | `{content}\n\nRead the question again: {question}` | user |
+| the question read twice (RE2, [arXiv:2309.06275](https://arxiv.org/abs/2309.06275)) | none | `{content}\n\nRead the question again: {question}` | user |
 | a restated constraint | `constraint` | `{content}\n\nRemember: {privileged}` | user |
 | system facts repeated next to the question | none | `{system}\n\n{content}` | user |
 | a fact card | `facts` | `{content}\n\nFacts you can rely on:\n{privileged}` | system |
@@ -349,12 +349,12 @@ To measure which kind carries signal, put each view in its own source over the s
 `eval/dev_acc/<source>` then split by kind), or compare `kl/<teacher>` at step 0 between configs: a view whose teacher
 agrees with the student everywhere (step-0 KL near 0) teaches nothing. The privileged text must never reach the
 student: check a few rendered teacher prompts against the student's before a long run. With the frozen starting
-checkpoint as teacher, the target does not move with the student; nothing in this library measures yet how far the
-student follows before the gap closes (watch `kl/<teacher>` fall and the held-out accuracy of the task).
+checkpoint as teacher, the target does not move with the student; how far the student follows before the gap closes
+depends on the task: watch `kl/<teacher>` fall and the held-out accuracy of the task.
 
 ## Measured
 
-Student Qwen3-0.6B, non-thinking, on GSM8K train prompts; one A100 80GB (vLLM 0.26, torch 2.11, cu129). Every run: 64 prompts per step, 512 new tokens, temperature 1, 60 steps, learning rate 3e-6 (5 warmup steps, cosine), `configs/distill_math.yaml` with the changes listed. Dev metrics on 200 GSM8K test questions: `dev_kl` is the on-policy sampled reverse-KL estimate per student token (on the teacher's own tokens for xtok, whitespace chunks excluded), accuracy is greedy with the last number after "Answer:". Greedy accuracy of the models alone on the same questions: Qwen3-0.6B 64.5%, Qwen3-1.7B 79.0%, Qwen3.5-0.8B 52.0%, SmolLM2-360M-Instruct 10.0%.
+Student Qwen3-0.6B, non-thinking, on GSM8K train prompts; one A100 80GB (vLLM 0.26, torch 2.11, cu129). Every run: 64 prompts per step, 512 new tokens, temperature 1, 60 steps, learning rate 3e-6 (5 warmup steps, cosine), `configs/distill_math.yaml` with the changes listed. Dev metrics on 200 GSM8K test questions: `dev_kl` is the on-policy sampled reverse-KL estimate per student token (on the teacher's own tokens for xtok, whitespace chunks excluded), accuracy is greedy with the last number after "Answer:". Greedy accuracy of the models alone on the same questions: Qwen3-0.6B 64.5%, Qwen3-1.7B 79.0%, Qwen3.5-0.8B 52.0%, SmolLM2-360M-Instruct 10.0%. The step-0 column is the same Qwen3-0.6B evaluated inside each run, by that run's rollout engine (61.0 to 63.0%): greedy decoding in bf16 is not bit-identical across engines and batch layouts, so a few answers flip, well within one standard error (~3.4 points on 200 questions).
 
 | Run | Rollout | Teacher → loss | Rollout tok/s (median) | s / step (median) | dev_kl, step 0 → 60 | GSM8K %, step 0 / 20 / 40 / 60 |
 |---|---|---|---:|---:|---|---|
@@ -379,17 +379,18 @@ What the numbers say:
 
 ### Qwen3.5-4B → Qwen3.5-0.8B, and where a step's time goes
 
-`configs/distill_qwen35.yaml`: `full_rkl` from an hf teacher, 64 prompts × 512 new tokens per step, on-policy (`max_staleness: 0`). In 100 steps (11 minutes, five evaluations included) GSM8K accuracy goes 53.0 → 55.5 → 59.5 → 62.0 → 62.5% (steps 0/25/50/75/100; the teacher scores 87.5%) and dev KL 0.344 → 0.245. A step takes 5.5 s, down from 8.4 s before these changes (the same batch; timings are means over steps 3–8):
+`configs/distill_qwen35.yaml`: `full_rkl` from an hf teacher, 64 prompts × 512 new tokens per step, on-policy (`max_staleness: 0`). In 100 steps (11 minutes, five evaluations included) GSM8K accuracy goes 53.0 → 55.5 → 59.5 → 62.0 → 62.5% (steps 0/25/50/75/100; the teacher scores 87.5%) and dev KL 0.344 → 0.245. (Qwen3.5-0.8B scores 52.0% alone in the table above and 53.0% at step 0 here: the same
+bf16 engine effect, within noise.) A step takes 5.5 s (means over steps 3–8):
 
-| Phase (s) | before | after | what changed |
-|---|---:|---:|---|
-| rollout (vLLM, 64 × ~375 tokens) | 2.58 | 2.46 | — (decode-bound: see below) |
-| vLLM sleep/wake | 1.07 | 0 | `rollout.sleep: false`, `gpu_memory_utilization: 0.1`: the engine stays resident |
-| weight sync | 0.23 | 0.03 | no weights to re-map after a sleep |
-| teacher scoring | 1.92 | 1.46 | no output-head pass the loss does not use; Liger kernels |
-| student forward/backward + optimizer | 2.57 | 1.67 | fused `full_rkl` (below); Liger kernels |
+| Phase | s per step | notes |
+|---|---:|---|
+| rollout (vLLM, 64 × ~375 tokens) | 2.46 | decode-bound: see below |
+| vLLM sleep/wake | 0 | `rollout.sleep: false` with `gpu_memory_utilization: 0.1` keeps the engine resident; with the default `sleep: true` it costs ~1.1 s |
+| weight sync | 0.03 | ~0.2 s when the engine wakes from sleep and re-maps its weights |
+| teacher scoring | 1.46 | hf teacher, final hidden states only (the loss projects them) |
+| student forward/backward + optimizer | 1.67 | fused `full_rkl` (below) |
 
-The fused `full_rkl` (`opd/fused_rkl.py`, used automatically for plain linear output heads and a shared vocabulary without end-of-turn remapping) computes both models' logits in fp32 straight from bf16 GEMMs, then makes two streaming passes over them in Triton: one for both log-sum-exps, the KL and its statistics, one for the analytic gradient q·(log q − log p + 1 − KL − S). Autograd through the definition, which the generic path uses, takes about a dozen elementwise passes over the [tokens, 248k] logits and recasts the output head's weight for every slice. The fused path is also more exact: against fp64 on the same inputs its loss is within 4e-6 and its gradients within 1.3% (norm), where the autocast path's are 9e-6 and 2.9%.
+The fused `full_rkl` (`opd/fused_rkl.py`, used automatically for plain linear output heads and a shared vocabulary without end-of-turn remapping) computes both models' logits in fp32 straight from bf16 GEMMs, then makes two streaming passes over them in Triton: one for both log-sum-exps, the KL and its statistics, one for the analytic gradient q·(log q − log p + 1 − KL − S), where S is the student's probability mass on the shared vocabulary (1 − S is its residual mass on tokens the teacher does not have). Autograd through the definition, which the generic path uses, takes about a dozen elementwise passes over the [tokens, 248k] logits and recasts the output head's weight for every slice. The fused path is also more exact: against fp64 on the same inputs its loss is within 4e-6 and its gradients within 1.3% (norm), where the autocast path's are 9e-6 and 2.9%.
 
 The fused path covers every head `logits.output_head` produces: a logit scale (Cohere, Granite, Falcon-H1) and Gemma 2's final-logit softcap are applied inside the kernels, with the softcap's derivative computed as $4\,\sigma(2x)\,\sigma(-2x)$ (no cancellation where the logits saturate). On real hidden states against fp64: Gemma-2-2B-it ← Gemma-2-2B (softcap 30, 256k vocabulary) loss error 2.6e-4 vs 4.8e-3 for the generic path, gradients 5–12× closer, 79 vs 197 ms; Granite-3.3-2B ← 8B (logit scales 1/8 and 1/16) 3.6e-5 vs 7.5e-5, 46 vs 61 ms.
 
@@ -432,17 +433,25 @@ What it does not cover:
 
 Memory: a packed micro-batch holds `train.packing_tokens` tokens of activations, by default what a padded micro-batch holds at most (`score_micro_seqs` × the longest sequence), so more completions fit a forward. If it does not fit, lower `train.packing_tokens`; `model.gradient_checkpointing` works with packed rows.
 
-**Measured** (`scripts/gpu_checks/opd_tree.sh`: one A100, vLLM rollout, Qwen3.5-0.8B student, Qwen3.5-2B hf teacher, `full_rkl`, prompts of about 630 tokens and completions of about 160, one sampled batch timed in each mode). The pre-registered target was a step at least 25% faster at group size 8 with the same dev KL, and the mode is not recommended below 10%.
+**Measured** (`scripts/gpu_checks/opd_tree.sh`: one A100, vLLM rollout, Qwen3.5-0.8B student, Qwen3.5-2B hf teacher, `full_rkl`, prompts of about 630 tokens and completions of about 160, one sampled batch timed in each mode):
 
 | Group size | `tree` step time vs padded | `varlen` step time vs padded |
 |---:|---:|---:|
 | 4 | -28% | -7% |
-| 8 | -33% (target: at least 25%, met) | -6% |
+| 8 | -33% | -6% |
 | 16 | -40% | -10% |
 
-At group size 8 `tree` cuts the teacher's time by 64% and the student's by 54%; the rest of the step (the rollout, the output-head work) is the same in every mode. `varlen` shares nothing between a prompt's completions, so it gains only the padding it removes. Equality with the padded path on the real models (the teacher's log-probs and top-k, the loss statistics, `dev_kl` and the student's gradients, judged against the noise between two padded layouts) passes for both `varlen` and `tree` with `full_rkl`. The `topk_kl` equality has not been measured on a GPU: the check's second trainer in the same process could not load the student, because the first trainer's vLLM engine had registered its own Qwen3.5 config class with transformers (fixed: pgs restores transformers' classes after each engine start; not rerun on a GPU yet). Absolute step times, peak memory and the dev-KL difference are in the check's `speed` lines. The gain grows with the group size and with the prompt's share of the tokens; with short prompts next to long completions it is smaller.
+At group size 8 `tree` cuts the teacher's time by 64% and the student's by 54%. `varlen` shares nothing between a
+prompt's completions, so it gains only the padding it removes. On the same models the check also compares each mode
+with the padded path (the teacher's log-probs and top-k, the loss statistics, `dev_kl` and the student's gradients,
+against the noise between two padded layouts): `varlen` and `tree` pass with `full_rkl`. The same comparison for
+`topk_kl` is tested on CPU only ([status](../reference/status.md)). The script prints absolute step times, peak memory
+and the dev-KL difference in its `speed` lines.
 
-Why the step gains less than the backbones do: packing shortens the two backbones' passes, by the share of forwarded tokens it removes (a 300-token prompt under eight 300-token completions: 2700 tokens instead of 4800). The rollout and the output-head work of the loss (one projection per completion token, per model) are the same in every mode, so the step gains less than the backbones do, and little when prompts are short next to the completions.
+Packing shortens only the two backbones' passes, by the share of forwarded tokens it removes (a 300-token prompt under
+eight 300-token completions: 2,700 tokens instead of 4,800). The rollout and the output-head work of the loss (one
+projection per completion token, per model) are the same in every mode, so the step gains less than the backbones do:
+more with larger groups and longer prompts, little when prompts are short next to the completions.
 
 ### Sparse teacher targets and token selection
 
@@ -455,10 +464,10 @@ Same setup (Qwen3.5-4B → 0.8B, 100 steps, one seed each; one standard error on
 | `token_weighting: entropy`, keep 20% | 53.0 / 62.5 / 63.0 / 59.0 / 64.0 | 0.249 | 5.7 |
 | `rs_kd`, 50 draws | 53.0 / 53.5 / 59.0 / 58.5 / 56.5 | 0.284 | 7.0 |
 
-- **Token selection matches the baseline, within noise.** SuRe (arXiv 2608.25643) up-weights tokens the student found unlikely; `entropy` trains on only the 20% of tokens where the student is most uncertain (the forking tokens of arXiv 2506.01939, an RL result applied here to distillation). Training on a fifth of the tokens loses nothing measurable here, and neither beats the baseline by more than the noise.
-- **Random Sampling KD is unbiased but noisier than top-k on-policy.** On a real batch, against the exact full forward-KL gradient: rs_kd with 50 draws is 13° off (25° with 12), top-12 with a tail bucket 2.6°, top-50 0.6°, and even renormalized top-12 (the paper's Top-K baseline) 4.4°. The paper (arXiv 2503.16870) reports the opposite ordering (top-12 58°, its method 4°) on pretraining text, where the teacher's distribution is broad; at the states an on-policy student visits the teacher is confident (4.3 distinct ids in 50 draws), so a top-k captures nearly all the mass and sampling only adds variance. rs_kd optimizes forward KL, which is mode-covering: completions grew to ~455 tokens (vs ~380) and accuracy trailed. It is also slower here (the teacher projects and samples the full vocabulary per token). Use it where sparse targets are the point — caching a teacher's targets offline, a teacher on another device — not in place of `full_rkl` on one GPU.
+- **Token selection matches the baseline, within noise.** SuRe ([arXiv:2608.25643](https://arxiv.org/abs/2608.25643)) up-weights tokens the student found unlikely; `entropy` trains on only the 20% of tokens where the student is most uncertain (the forking tokens of [arXiv:2506.01939](https://arxiv.org/abs/2506.01939), an RL result applied here to distillation). Training on a fifth of the tokens loses nothing measurable here, and neither beats the baseline by more than the noise.
+- **Random Sampling KD is unbiased but noisier than top-k on-policy.** On a real batch, against the exact full forward-KL gradient: rs_kd with 50 draws is 13° off (25° with 12), top-12 with a tail bucket 2.6°, top-50 0.6°, and even renormalized top-12 (the paper's Top-K baseline) 4.4°. The paper ([arXiv:2503.16870](https://arxiv.org/abs/2503.16870)) reports the opposite ordering (top-12 58°, its method 4°) on pretraining text, where the teacher's distribution is broad; at the states an on-policy student visits the teacher is confident (4.3 distinct ids in 50 draws), so a top-k captures nearly all the mass and sampling only adds variance. rs_kd optimizes forward KL, which is mode-covering: completions grew to ~455 tokens (vs ~380) and accuracy trailed. It is also slower here (the teacher projects and samples the full vocabulary per token). Use it where sparse targets are the point — caching a teacher's targets offline, a teacher on another device — not in place of `full_rkl` on one GPU.
 
-Also run, 5 steps each: an hf teacher with `offload: true` (moving Qwen3-1.7B on and off the GPU adds 1.4 s per step) and a vLLM teacher (Qwen3.5-0.8B) for `xtok` with the dense term. Runs are in the `palingenesis-validation` wandb project, named `opd2-*`.
+An hf teacher with `offload: true` costs time: moving Qwen3-1.7B on and off the GPU adds about 1.4 s per step in the setup above.
 
 ## Agent traces: distill every turn of recorded trajectories
 
@@ -504,7 +513,23 @@ In an `agent_traces` run, every row of a source renders with that source's argum
 `chat_template_kwargs` disagree with its source's is an error: split such rows into two sources. `mcqa` sources, and
 `messages` sources with `sampling_mix` or privileged context, need a plain OPD run.
 
-`configs/distill_agent_traces.yaml` is the full example (openbmb/UltraData-SFT-Agent-2609: code, search, office and tool-use agents; contexts of 5k–120k tokens, 2–95 assistant turns per trace).
+`configs/distill_agent_traces.yaml` is the full example (openbmb/UltraData-SFT-Agent-2609: code, search, office and tool-use agents; contexts of 5k–120k tokens, 2–95 assistant turns per trace). Its `path`, a subset of the dataset, can be streamed from the Hub without downloading the whole dataset (about 5 GB for the code agents alone):
+
+```python
+import itertools, json
+import pandas as pd
+from datasets import load_dataset
+
+def as_json(value):  # messages and tools as JSON strings: parquet keeps them as they are
+    return value if isinstance(value, str) else json.dumps(value)
+
+rows = []
+for subset in ["Code-Agent", "Search-Agent", "General-Agent", "Tool-Use"]:
+    stream = load_dataset("openbmb/UltraData-SFT-Agent-2609", subset, split="train", streaming=True)
+    for r in itertools.islice(stream, 500):
+        rows.append({"messages": as_json(r["messages"]), "tools": as_json(r["tools"]), "domain": r["domain"]})
+pd.DataFrame(rows).to_parquet("data/ultradata_agent_subset.parquet")
+```
 
 **Each context is the student's own rendering.** Contexts are rendered with the student's chat template exactly as at inference, tools included, and the student generates from those token ids; the teacher (same tokenizer) scores the same ids. Set the template options the traces were made with: with Qwen3.5 small models, `enable_thinking: true` (their template defaults to non-thinking, which would render every recorded turn's reasoning as a history the model never sees at inference).
 
@@ -528,14 +553,17 @@ On an 8-turn, 30k-token trace, prefix caching alone turns 3.2 s of prefill into 
 
 A student distilled from teacher traces is trained only on states the teacher reached. Its own failure states, the
 context after its own wrong command or several thousand tokens into a turn that keeps restating the same doubt, never
-appear in that data, and that is where small distilled students loop (2512.12895; self-conditioning on one's own
-errors, 2509.09677). Patching the forms one can name (an exact repeated call, a repeated sentence) moves the failure to
-the forms one did not name: sub-word runs, counting enumerations, near-paraphrases.
+appear in that data, and that is where small distilled students loop
+([arXiv:2512.12895](https://arxiv.org/abs/2512.12895); self-conditioning on one's own errors,
+[arXiv:2509.09677](https://arxiv.org/abs/2509.09677)). Patching the forms one can name (an exact repeated call, a
+repeated sentence) moves the failure to the forms one did not name: sub-word runs, counting enumerations,
+near-paraphrases.
 
 Recorded traces need not come from a teacher. Run the student in its environment, record its episodes (successes and
 failures, tools included), and give them to an `agent_traces` source: every regenerated turn then starts from a state
-the student reached itself, and the teacher's distribution says what to do there (DAgger, 1011.0686; for LLM agents
-2605.12913). Two options aim that compute at the states that matter:
+the student reached itself, and the teacher's distribution says what to do there (DAgger,
+[arXiv:1011.0686](https://arxiv.org/abs/1011.0686); for LLM agents
+[arXiv:2605.12913](https://arxiv.org/abs/2605.12913)). Two options aim that compute at the states that matter:
 
 ```yaml
 sources:
@@ -563,11 +591,11 @@ search-agent traces, the defaults (6, 32, .75, .5) put 3% of assistant tokens in
 
 **`onset_branches`.** Up to this many extra regenerated turns per trace start at the earliest runs, mid-turn: the
 student continues from the token before the repetition and the teacher scores its continuation (reported as
-`kl_onset/<teacher>`, and `eval/dev_kl_onset/<source>` on held-out traces). The earliest runs, because a teacher
-reading a long loop starts agreeing with it (TIDE, 2608.09836): the corrective signal sits at the onset. With either
-option on, the trunk may be the whole trace, so the last turn (where an episode cut at the token budget runs on) is
-scanned and distilled too. The scan sees what the template renders: a template that drops earlier reasoning after a
-new user message hides that reasoning from the scan as from the model.
+`kl_onset/<teacher>`, and `eval/dev_kl_onset/<source>` on held-out traces). The earliest runs, because a teacher reading
+a long loop starts agreeing with it (TIDE, [arXiv:2608.09836](https://arxiv.org/abs/2608.09836)): the corrective signal
+sits at the onset. With either option on, the trunk may be the whole trace, so the last turn (where an episode cut at
+the token budget runs on) is scanned and distilled too. The scan sees what the template renders: a template that drops
+earlier reasoning after a new user message hides that reasoning from the scan as from the model.
 
 **`onset_kd_tokens`.** With `trace_kd_weight`, recorded-turn distillation keeps this many tokens of each run and drops
 the rest: thousands of loop tokens on which the teacher agrees would otherwise dilute the per-token mean. Turns that
@@ -602,11 +630,12 @@ sources:
     cutoff_weight: 0.0                 # turns after the cutoff: dropped (or down-weighted, e.g. 0.25)
 ```
 
-**Failed turns.** A turn whose tool call failed is a state the student caused and must learn to avoid, and where
-its episode starts to drift. SAGE-OPD (2606.19659) gives such deterministic failures (malformed actions, failed tool
-calls) full weight while down-weighting other turns, and STRIDE (2609.14636) finds the teacher's endorsement of a
-student trajectory drops at its first wrong action, not gradually with the turn index. Failures are read from the
-data, never from the rendered text, so any harness and chat template qualify:
+**Failed turns.** A turn whose tool call failed is a state the student caused and must learn to avoid, and where its
+episode starts to drift. SAGE-OPD ([arXiv:2606.19659](https://arxiv.org/abs/2606.19659)) gives such deterministic
+failures (malformed actions, failed tool calls) full weight while down-weighting other turns, and STRIDE
+([arXiv:2609.14636](https://arxiv.org/abs/2609.14636)) finds the teacher's endorsement of a student trajectory drops at
+its first wrong action, not gradually with the turn index. Failures are read from the data, never from the rendered
+text, so any harness and chat template qualify:
 
 - `error_patterns`: regular expressions (`re.search`) on the observations that answer the turn, i.e. the messages
   after it up to the next assistant turn whose role is in `error_roles` (default `[tool]`; add `user` for harnesses
@@ -625,19 +654,19 @@ SAGE-OPD's normalization, so the loss scale does not move with the share of fail
 regenerated turns there. Reported as `error_branches` and `error_token_share` (the share of regenerated tokens on
 failed turns) per step, `kl_error/<teacher>` (the KL on those turns) and `eval/dev_kl_error/<source>`.
 
-**The teacher-reliability cutoff.** Deep into a drifted episode the teacher reads a history it would never have
-written, and its targets there are least reliable (teacher perplexity on student tokens grows with the turn index,
-Guided-OPD 2606.15912). STRIDE stops a rollout once the running sum of per-turn mean teacher log-probs of the
-student's tokens falls below $\lambda$ ($-1$ to $-3$ on τ²-bench), keeping the turn that crossed it, and finds the informative
-part of a turn in its first ~150 tokens. Here, per recorded turn $k$ inside the trunk, $l_k$ is the teacher's mean
-log-prob of the turn's recorded tokens (its first `cutoff_tokens`); the statistic is the sum $l_1 + \dots + l_k$
-(`cutoff_window: 0`, STRIDE's; it grows with the number of turns, so on long episodes it acts partly as a turn
-budget) or the mean of the last `cutoff_window` values (a per-token scale, independent of the episode's length; e.g.
-`cutoff_window: 3, cutoff_logp: -1.5`). At the first turn where it falls below `cutoff_logp`, the turns after it,
-recorded and regenerated (their context holds it), get `cutoff_weight`: 0 drops them. The teacher computes these
-log-probs in the pass it makes anyway; turns are chosen before the teacher reads the trace, so the regenerated turns
-it then drops have cost a rollout. Screen $\lambda$ on the teacher's log-probs over a sample of episodes first (the
-`teacher_turn_logp` metric reports their mean). Reported per step as `cut_trace_share` (traces cut),
+**The teacher-reliability cutoff.** Deep into a drifted episode the teacher reads a history it would never have written,
+and its targets there are least reliable (teacher perplexity on student tokens grows with the turn index, Guided-OPD
+[arXiv:2606.15912](https://arxiv.org/abs/2606.15912)). STRIDE stops a rollout once the running sum of per-turn mean
+teacher log-probs of the student's tokens falls below $\lambda$ ($-1$ to $-3$ on τ²-bench), keeping the turn that
+crossed it, and finds the informative part of a turn in its first ~150 tokens. Here, per recorded turn $k$ inside the
+trunk, $l_k$ is the teacher's mean log-prob of the turn's recorded tokens (its first `cutoff_tokens`); the statistic is
+the sum $l_1 + \dots + l_k$ (`cutoff_window: 0`, STRIDE's; it grows with the number of turns, so on long episodes it
+acts partly as a turn budget) or the mean of the last `cutoff_window` values (a per-token scale, independent of the
+episode's length; e.g. `cutoff_window: 3, cutoff_logp: -1.5`). At the first turn where it falls below `cutoff_logp`, the
+turns after it, recorded and regenerated (their context holds it), get `cutoff_weight`: 0 drops them. The teacher
+computes these log-probs in the pass it makes anyway; turns are chosen before the teacher reads the trace, so the
+regenerated turns it then drops have cost a rollout. Screen $\lambda$ on the teacher's log-probs over a sample of
+episodes first (the `teacher_turn_logp` metric reports their mean). Reported per step as `cut_trace_share` (traces cut),
 `cut_token_share` (recorded-turn tokens after the cutoff), `cut_branch_share` (regenerated turns after it) and
 `teacher_turn_logp` (mean per-turn teacher log-prob of the recorded turns: it should rise as the student improves,
 STRIDE's progress signal). Training only: evaluation scores every held-out turn the same way in every configuration.
@@ -666,12 +695,13 @@ cache, so every regenerated turn costs a full prefill of its context (an `hf` te
 per trace): keep `branches_per_trace` small on long traces. And the response carries `top_k` entries for every
 position of the context, not only the completion's, so its size grows with context × `top_k`. The targets are sparse
 (the teacher's top-k plus the student's token, the rest in one tail bucket), so `kl/<teacher>` is the coarse KL.
-The path is tested against a mock server on CPU (its loss equals `topk_kl` turn by turn); the sizes above are
-illustrative, so check the teacher server's and the trainer's memory together on a short run first.
+This path is tested on CPU against a mock server (its loss equals `topk_kl` turn by turn), not yet with a real
+teacher on a GPU ([status](../reference/status.md)); the sizes above are illustrative, so check the teacher server's
+and the trainer's memory together on a short run first.
 
 ## Multiple-choice pools
 
-`format: mcqa` sources train on multiple-choice pools in a benchmark's exact prompt format (`configs/distill_opd.yaml` carries ITALIC's verbatim templates), with the reference shots, random pool shots and zero-shot mixed per prompt, and greedy letter accuracy as the dev metric.
+`format: mcqa` sources train on multiple-choice pools in a benchmark's exact prompt format (`configs/distill_opd.yaml` carries the verbatim prompt templates of ITALIC, an Italian multiple-choice benchmark), with the reference shots, random pool shots and zero-shot mixed per prompt, and greedy letter accuracy as the dev metric.
 
 !!! warning "Dedup your pool against the target benchmark"
     Training pools are often drawn from the same corpora a benchmark was curated
@@ -715,10 +745,10 @@ To read what the student samples, `logging.dump_trajectories: N` writes every Nt
 
 ## Checkpoints and resume
 
-Every `train.save_steps` steps the trainer writes `output_dir/step_N`: the student in Hugging Face format (loadable and servable as is) plus `trainer_state.pt` with the optimizer, the policy version and the random states. `final` is the model only. To continue an interrupted run, rerun the same command with `--train.resume_from auto` (the newest complete checkpoint in `output_dir`; a fresh start if there is none) or a checkpoint path. The student reloads from the checkpoint, the rollout engine syncs to it before its first rollout, the learning-rate schedule and wandb run continue where they were. Prompts continue from the sampler's saved state; the few drawn ahead of training when the checkpoint was written are skipped, not repeated.
+Every `train.save_steps` steps the trainer writes `output_dir/step_N`: the student in Hugging Face format (loadable and servable as is) plus `trainer_state.pt` with the optimizer, the policy version and the random states. `final` is the model only. `pgs distill` starts from scratch unless told otherwise (`train.resume_from` is empty by default). To continue an interrupted run, rerun the same command with `--train.resume_from auto` (the newest complete checkpoint in `output_dir`; a fresh start if there is none) or a checkpoint path. The student reloads from the checkpoint, the rollout engine syncs to it before its first rollout, the learning-rate schedule and wandb run continue where they were. Prompts continue from the sampler's saved state; the few drawn ahead of training when the checkpoint was written are skipped, not repeated.
 
 ## Memory
 
 With `rollout.sleep: false` the vLLM engine keeps its `gpu_memory_utilization` share while the trainer trains, which saves the wake-up each step (about 1 s for Qwen3.5-0.8B) when it fits: models with little KV cache per token (hybrid linear-attention models, small models) need only a small share.
 
-Student (fp32 master weights + bf16 autocast, AdamW) and frozen bf16 hf teachers share the GPU; the `vllm` rollout engine takes `rollout.gpu_memory_utilization` of it only while it generates. If it does not fit: lower `train.score_micro_seqs` (gradient accumulation keeps the math identical; with `train.packing` varlen / tree, `train.packing_tokens`), enable `model.gradient_checkpointing`, move a teacher to another GPU (`device`), or offload it between uses (`offload`). vLLM's sleep mode is not compatible with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+Student (fp32 master weights + bf16 autocast, AdamW) and frozen bf16 hf teachers share the GPU; the `vllm` rollout engine takes `rollout.gpu_memory_utilization` of it, released while the trainer trains unless `rollout.sleep: false` or `rollout.max_staleness` above 0 keeps it resident. If it does not fit: lower `train.score_micro_seqs` (gradient accumulation keeps the math identical; with `train.packing` varlen / tree, `train.packing_tokens`), enable `model.gradient_checkpointing`, move a teacher to another GPU (`device`), or offload it between uses (`offload`). vLLM's sleep mode is not compatible with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.

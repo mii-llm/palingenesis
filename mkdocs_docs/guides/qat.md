@@ -10,7 +10,7 @@
     FP8 rarely needs QAT (its PTQ is close to lossless, see [Measured](#measured)). Measure first: `pgs quantize` writes the PTQ checkpoint in seconds.
 
 !!! note "What is measured"
-    One model (Qwen3.5-0.8B), one seed, one A100: PTQ, the packed checkpoints in vLLM, the dequantized export, and the QAT recipe below, which recovered more than half of the PTQ model's held-out KL for NVFP4 and MXFP4 without lowering a 200-item GSM8K proxy ([Measured](#measured)). The A100 has no FP4 / FP8 matmuls: training fake-quantises and vLLM serves weight-only, so there are no FP4 speed numbers here. On another model or task, compare the QAT model with `pgs quantize` on held-out KL **and** a task metric before using it: a first recipe made the model worse ([the lesson](#the-first-recipe-a-lesson)).
+    One model (Qwen3.5-0.8B), one seed, one A100: PTQ, the packed checkpoints in vLLM, the dequantized export, and the QAT recipe below, which recovered more than half of the PTQ model's held-out KL for NVFP4 and MXFP4 without lowering a 200-item GSM8K proxy ([Measured](#measured)). The A100 has no FP4 / FP8 matmuls: training fake-quantises and vLLM serves weight-only, so there are no FP4 speed numbers here. On another model or task, compare the QAT model with `pgs quantize` on held-out KL **and** a task metric before using it: a recipe with a higher learning rate on narrow data made the model worse than PTQ (see the notes on the recipe).
 
 ## The two steps
 
@@ -25,7 +25,8 @@ vllm serve runs/qat/final-nvfp4
 
 ## Recipe: QAT with knowledge distillation
 
-The recommended recipe is quantisation-aware distillation: the student is the model being quantised, the teacher is the same model at full precision, and the loss is the KL divergence between them (no labels needed). Matching the full-precision model's distribution recovers more than training the quantised model on the original labels, which also pulls it away from the behaviour it had (LLM-QAT, BitDistiller, NVIDIA ModelOpt's QAD; see [References](#references)).
+`configs/qat_nvfp4_qwen35_08b.yaml` is the complete config of this recipe; the excerpt below shows the keys that
+matter. The recommended recipe is quantisation-aware distillation: the student is the model being quantised, the teacher is the same model at full precision, and the loss is the KL divergence between them (no labels needed). Matching the full-precision model's distribution recovers more than training the quantised model on the original labels, which also pulls it away from the behaviour it had (LLM-QAT, BitDistiller, NVIDIA ModelOpt's QAD; see [References](#references)).
 
 ```yaml
 model:
@@ -61,14 +62,40 @@ plugins:
 
 Notes on the recipe:
 
-- **Data.** Self-generated text (the full-precision model's own sampled answers to diverse prompts) is in the teacher's distribution and needs no labels (LLM-QAT). It must cover what the model will be used for, in the prompt formats it will see, and no single template may dominate: the weights are free to change wherever the data does not constrain them, and with 4-bit weights every change is a whole quantisation step. Thousands of distinct prompts, each seen once, rather than a few hundred repeated. Mix in your SFT data if the model is also being fine-tuned.
+- **Data.** Self-generated text (the full-precision model's own sampled answers to diverse prompts) is in the teacher's distribution and needs no labels (LLM-QAT). It must cover what the model will be used for, in the prompt formats it will see, and no single template may dominate: the weights are free to change wherever the data does not constrain them, and with 4-bit weights every change is a whole quantisation step. Thousands of distinct prompts, each seen once, rather than a few hundred repeated. Mix in your SFT data if the model is also being fine-tuned. See [Making the self-generated set](#making-the-self-generated-set).
 - **Start from PTQ.** With `strength: 1` (the default) the first step is the PTQ model. `scales: mse` starts from the PTQ with the lower weight error; that is not always the better model (in the measurements below it lowers the weight error by about 1% and leaves the KL to the bf16 model unchanged for NVFP4, slightly worse for MXFP4), so compare both with `pgs quantize` if the starting point matters. A ramp (`strength: {start: 0.0, end: 0.1}`) eases the switch for a model that is also learning a new task.
-- **Learning rate.** Lower than SFT. Adam moves every weight by about the learning rate per step whatever its gradient, and a latent weight that crosses a rounding boundary changes the quantised weight by a whole step: at 1e-5 a first run made no progress until the cosine schedule had brought the rate below about 5e-6. 3e-6 with a cosine to a tenth of it is the measured recipe (1000 steps of batch 8); `codes_changed` ended near 1.6% for MXFP4 in that run. A share that keeps growing while the held-out loss does not fall is noise, not recovery. Keep fp32 latent weights (`model.torch_dtype: float32`): bf16 weights round most such updates away.
-- **Judge on held-out data and on the task.** The training KD falling is not the recovery: it also falls when the model fits the training prompts at the expense of everything else. Measure the KL to the bf16 model on held-out text, on the answer tokens (the ones KD trains; prompt tokens are unconstrained and can get worse), and a task metric with the deployment's prompt format.
+- **Learning rate.** Lower than SFT. Adam moves every weight by about the learning rate per step whatever its gradient, and a latent weight that crosses a rounding boundary changes the quantised weight by a whole step: at a peak of 1e-5 the held-out KL did not improve until the cosine schedule had brought the rate below about 5e-6. 3e-6 with a cosine to a tenth of it is the measured recipe (1000 steps of batch 8); `codes_changed` ended near 1.6% for MXFP4 with it. A share that keeps growing while the held-out loss does not fall is noise, not recovery. Keep fp32 latent weights (`model.torch_dtype: float32`): bf16 weights round most such updates away.
+- **Judge on held-out data and on the task.** The training KD falling is not the recovery: it also falls when the model fits the training prompts at the expense of everything else. On the same model, 300 steps at 1e-5 on 2,400 rows (half of them one arithmetic template, the rest a few hundred prompts sampled several times) halved the training KD, left the held-out KL where PTQ had it and lowered GSM8K accuracy from 0.415 to 0.24 (NVFP4; MXFP4: 0.355 to 0.225), with the packed and the dequantized exports agreeing. Measure the KL to the bf16 model on held-out text, on the answer tokens (the ones KD trains; prompt tokens are unconstrained and can get worse), and a task metric with the deployment's prompt format.
 - **Freeze.** `freeze_scales_at: 0.9` fixes the scales (no moving average: computed once from the weights at that step), so the last steps settle the weights on the grid that is exported.
 - **On-policy distillation and RL.** The same plugin runs in `pgs distill` and `pgs rl` (`plugins: {custom: [...]}` in their configs): the rollout engine receives the quantised weights at every push, so the student samples from the model being trained. Start with off-policy KD in `pgs train`; OPD after it fixes what the quantised model does on its own samples.
 
-What to watch (`plugins/float_qat/*`, every `metrics_every` steps): `qerr_mean` / `qerr_max` (relative squared weight error per layer), `saturated_blocks` (share of blocks with a clipped value: high after a freeze means the weights moved past their frozen scales), `clip_mean` (`scales: mse | learned`), `act_amax_max` (NVFP4 activations). `codes_changed` (with `code_metrics: true`) is the share of quantised values whose code differs from the start. The distillation loss (`train/kd_loss`) should fall, but see the note above on what that does and does not show.
+### Making the self-generated set
+
+Sample the full-precision model's answers to your prompts with its chat template and write one `messages` row per
+answer (the default `data.messages_field`), for example with vLLM:
+
+```python
+import json
+
+from vllm import LLM, SamplingParams
+
+prompts = [json.loads(line)["prompt"] for line in open("prompts.jsonl")]  # thousands of distinct prompts
+llm = LLM("Qwen/Qwen3.5-0.8B")
+outputs = llm.chat(
+    [[{"role": "user", "content": p}] for p in prompts],
+    SamplingParams(temperature=0.8, top_p=0.95, max_tokens=1024),
+)
+with open("data/self_generated.jsonl", "w") as f:
+    for prompt, out in zip(prompts, outputs):
+        messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": out.outputs[0].text}]
+        f.write(json.dumps({"messages": messages}) + "\n")
+```
+
+Keep the prompts used for evaluation out of this set, and hold out a few hundred generated rows to measure the KL on.
+
+### What to watch
+
+The plugin logs `plugins/float_qat/*` every `metrics_every` steps: `qerr_mean` / `qerr_max` (relative squared weight error per layer), `saturated_blocks` (share of blocks with a clipped value: high after a freeze means the weights moved past their frozen scales), `clip_mean` (`scales: mse | learned`), `act_amax_max` (NVFP4 activations). `codes_changed` (with `code_metrics: true`) is the share of quantised values whose code differs from the start. The distillation loss (`train/kd_loss`) should fall, but see the note above on what that does and does not show.
 
 ### Measured
 
@@ -83,13 +110,13 @@ PTQ of Qwen3.5-0.8B (weight-only, `pgs quantize`), one A100 80GB, `scripts/gpu_c
 | `fp8`, `max` | 0.0092 | 0.946 | 0.530 | 0.00070 |
 | `fp8_block`, `max` | 0.0091 | 0.948 | 0.535 | 0.00070 |
 
-So on a model this small, FP4 PTQ is far from free (NVFP4 loses about 5 points of the proxy, MXFP4 about 16, and a fifth of the next-token choices change), FP8 PTQ is within noise, and the dequantized export computes exactly what the fake-quantised forward computes (maximum logit difference 0). The packed NVFP4 and MXFP4 checkpoints load in vLLM 0.26 on the A100 (accuracy 0.415 and 0.365, within noise of their dequantized twins' 0.455 and 0.350). Only 25% and 20% of the greedy answers were identical to the twins': answers of hundreds of tokens diverge at the first near-tie between two kernels, so that share says little. The check now compares what matters, the log-probability of every token of fixed texts between vLLM on the packed checkpoint and transformers on the twin, against the same statistic for one set of weights in the two engines.
+So on a model this small, FP4 PTQ is far from free (NVFP4 loses about 5 points of the proxy, MXFP4 about 16, and a fifth of the next-token choices change), FP8 PTQ is within noise, and the dequantized export computes exactly what the fake-quantised forward computes (maximum logit difference 0). The packed NVFP4 and MXFP4 checkpoints (`max` scales) load in vLLM 0.26 on the A100 (accuracy 0.415 and 0.365, within noise of their dequantized twins' 0.455 and 0.350). Identical greedy answers say little here (answers of hundreds of tokens diverge at the first near-tie between two kernels), so the check compares the log-probability of every token of fixed texts between vLLM on the packed checkpoint and transformers on the twin, against the same statistic for one set of weights in the two engines.
 
 The packed checkpoints compute what their dequantized twins compute: over 6593 tokens of 20 fixed texts, the log-probability vLLM gives each token with the packed checkpoint differs from the one transformers gives with the twin by 0.022 to 0.025 nats on average for all four formats, which is the difference between the two engines on one and the same set of weights (0.022 to 0.026), and well below what the quantisation itself changes (0.29 to 0.40 for FP4, 0.07 to 0.08 for FP8). FP8 and block FP8 weights load on the A100 through Marlin (accuracy 0.54 and 0.505 against 0.53 and 0.535 for their twins).
 
 ### QAT with the recipe above
 
-Same model, GPU and script. Training: 1000 steps of batch 8 at 3e-6 (cosine to 3e-7), forward KL to the bf16 model at temperature 1, `scales: mse`, scales frozen at 90%, on 8000 self-generated rows, each seen once: half answers to GSM8K **train** questions in the evaluation's prompt format, half answers to open questions (48 topics × 16 templates). Held-out text: other reasoning questions and other topics. KL on the answer tokens (the ones KD trains) and on all tokens; accuracy on 200 GSM8K test items (bf16: 0.51); the share of answers with a boxed result and the share cut at the 512-token limit.
+Same model, GPU and script, in a separate run of the check: its held-out text (below) is not the PTQ table's, so the PTQ starting points here differ from the table above (KL on another text; GSM8K 0.415 against 0.410 for NVFP4 `mse`, one item of 200). Training: 1000 steps of batch 8 at 3e-6 (cosine to 3e-7), forward KL to the bf16 model at temperature 1, `scales: mse`, scales frozen at 90%, on 8000 self-generated rows, each seen once: half answers to GSM8K **train** questions in the evaluation's prompt format, half answers to open questions (48 topics × 16 templates). Held-out text: other reasoning questions and other topics. KL on the answer tokens (the ones KD trains) and on all tokens; accuracy on 200 GSM8K test items (bf16: 0.51); the share of answers with a boxed result and the share cut at the 512-token limit.
 
 | | PTQ `mse` → QAT, `nvfp4` | PTQ `mse` → QAT, `mxfp4` |
 |---|---|---|
@@ -103,10 +130,6 @@ Same model, GPU and script. Training: 1000 steps of batch 8 at 3e-6 (cosine to 3
 Both formats meet the check's expectation (at least half of the PTQ model's held-out answer-token KL recovered, accuracy not lowered). MXFP4 gains the most: its QAT model is within noise of bf16 on the proxy, and about 1.6% of its quantised values changed code during the run. More answers finish with a boxed result inside the token limit, so part of the accuracy gain may be format rather than arithmetic.
 
 What this does not show: one model of 0.8B parameters, one seed, a 200-item proxy (one standard error ≈ 0.035, so NVFP4's +0.02 is not a measured gain, only "not lowered"), a training set that contains the evaluation's task family (train split, never the test items), weight-only quantisation, and no inference speed (fake quantisation in training; vLLM's weight-only kernels on the A100).
-
-### The first recipe: a lesson
-
-A first recipe, 300 steps at 1e-5 on 2400 rows of which half were answers to one arithmetic template and the rest a few hundred prompts sampled several times, halved the training KD (NVFP4 0.110 → 0.054), left the held-out all-token KL where PTQ had it (0.140 → 0.141) and lowered GSM8K accuracy from 0.415 to 0.24 (MXFP4: 0.355 → 0.225). The export was not at fault (vLLM on the packed checkpoint and transformers on the dequantized one agreed, and both scored 0.24): the run fitted its narrow prompts at a learning rate that changed quantised values faster than the data could constrain them. Hence the three rules of the recipe: many distinct prompts that cover the use, a learning rate well below SFT's, and a verdict from held-out KL and a task metric, never from the training loss.
 
 ## Formats
 
@@ -178,41 +201,22 @@ Layers whose shape the block does not divide stay in full precision (logged at s
 ## Hardware notes
 
 - **Training** needs no low-precision hardware: the forward fake-quantises in float32 and computes in bf16.
-- **Turing / Ampere** (compute capability 7.5 to 8.7: T4 is 7.5, A100 is 8.0; measured on an A100): no FP4 / FP8 matmuls. vLLM serves NVFP4 and MXFP4 weights (Marlin: 4-bit weights, bf16 activations; memory and bandwidth savings) and FP8 weights (W8A16, Marlin, which needs compute capability 7.5 or newer and takes the E4M3 weights `pgs quantize` writes). Weight-only formats leave activations, attention and the KV cache in bf16. FlashAttention 2 needs compute capability 8.0 or newer. For FP8 weights, use Marlin: vLLM 0.26's default FP8 weight kernel (Humming, compiled with NVRTC at the first forward) failed to compile on an A100 (`__nv_fp8_e8m0` is undefined), with or without an FP8 KV cache. Start the engine with `--linear-backend marlin` or `VLLM_DISABLED_KERNELS=HummingFP8ScaledMMLinearKernel`. The GPU check retries that way and reports which kernels served. An FP8 KV cache on these GPUs: [below](#fp8-kv-cache-on-ampere).
+- **Turing / Ampere** (compute capability 7.5 to 8.7: T4 is 7.5, A100 is 8.0; measured on an A100): no FP4 / FP8 matmuls. vLLM serves NVFP4 and MXFP4 weights (Marlin: 4-bit weights, bf16 activations; memory and bandwidth savings) and FP8 weights (W8A16, Marlin, which needs compute capability 7.5 or newer and takes the E4M3 weights `pgs quantize` writes). Weight-only formats leave activations, attention and the KV cache in bf16. FlashAttention 2 needs compute capability 8.0 or newer. For FP8 weights on these GPUs, see [Troubleshooting](#troubleshooting).
 - **Ada / Hopper** (compute capability 8.9 / 9.0; L40S, H100): FP8 W8A8 natively; FP4 weights through Marlin.
 - **Blackwell (B200, RTX 50)**: NVFP4 and MXFP4 W4A4 natively (CUTLASS).
 
 Rotations before quantisation (Hadamard transforms as in HALO, QuaRot or Quartet) spread outliers and help FP4 further, but the inference engine must apply the same rotation online; the checkpoints written here do not carry one, so the plugin does not rotate. Block scales of 16 / 32 values already isolate most outliers.
 
-### FP8 KV cache on Ampere
+## Troubleshooting
 
-`--kv-cache-dtype fp8` (E4M3 by default) stores the KV cache in FP8 independently of the weight format. On an A100 with vLLM 0.26, the attention backend decides whether it starts:
-
-| Attention backend | FP8 KV cache on an A100 |
-|---|---|
-| FlashAttention | refused at startup (`kv_cache_dtype not supported`) |
-| Triton | refused (native FP8 needs compute capability 8.9 or newer) |
-| FlashInfer | works; vLLM picks it automatically. It compiles kernels at startup, so `ninja` must be on `PATH`: activate the virtual environment rather than calling its `python` directly |
-
-vLLM 0.26 ignores the `VLLM_ATTENTION_BACKEND` environment variable (it logs "Unknown vLLM environment variable"); set the backend with `--attention-backend` (the `attention_backend` engine argument).
-
-```bash
-source .venv/bin/activate         # puts ninja on PATH for FlashInfer's startup compilation
-vllm serve final-fp8 --linear-backend marlin --kv-cache-dtype fp8
-```
-
-What it buys and costs, measured on an A100 with vLLM 0.26 on Qwen3.5-0.8B checkpoints from `pgs quantize` (KV-cache capacity at the same memory setting; drift over 8 Italian and English prompts, greedy, 256 tokens; uncalibrated FP8 scales, which vLLM warns may cost accuracy):
-
-| Weights | KV cache | KV-cache capacity (tokens) |
-|---|---|---|
-| bf16 | bf16 | 793k |
-| FP8 | bf16 | 820k (+3%) |
-| FP8 | FP8 | 1,307k (+65%) |
-
-- **Capacity.** FP8 weights free only about 0.8 GB on a 0.8B model. The FP8 cache gives +65%, not 2×, because only Qwen3.5's full-attention layers (about 1 in 4) keep a KV cache; the recurrent state of the linear-attention layers stays bf16.
-- **Drift.** Greedy outputs split early (1 of 8 identical). Before the first differing token, the median log-probability gap was about 0.001 in each comparison: FP8 weights against bf16, the FP8 cache against a bf16 cache on FP8 weights, and both together against bf16 (largest single gaps 0.2 to 0.5). On bf16 weights, in a separate run, the FP8 cache moved token probabilities about 5× more than switching the attention backend did (median gap 0.006 against 0.001). The one checkable arithmetic answer was unchanged. Eight prompts measure drift, not quality.
-
-Use an FP8 KV cache for long-context or high-concurrency serving, where +65% capacity matters, after checking it on a real evaluation with calibrated scales. For ordinary serving keep a bf16 cache.
+- **FP8 weights fail to load in vLLM on Ampere** (vLLM 0.26 on an A100: the default FP8 weight kernel, Humming,
+  compiled with NVRTC at the first forward, fails with `__nv_fp8_e8m0` undefined). Start the engine on Marlin:
+  `--linear-backend marlin` or `VLLM_DISABLED_KERNELS=HummingFP8ScaledMMLinearKernel`.
+  `scripts/gpu_checks/fp4_qat.sh` retries that way and reports which kernels served.
+- **`--kv-cache-dtype fp8` refused on Ampere.** The KV-cache dtype is independent of the weight format. With
+  vLLM 0.26 on an A100, the FlashAttention and Triton attention backends refuse an FP8 KV cache; FlashInfer serves it
+  (set it with `--attention-backend`; it compiles kernels at startup, so `ninja` must be on `PATH`). Check an FP8
+  KV cache on a real evaluation before using it.
 
 ## References
 

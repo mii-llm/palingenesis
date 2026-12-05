@@ -3,7 +3,7 @@
 *Train or distill a model whose weights are `alpha * {-1, 0, 1}`, choose each part of the quantiser in the config, and merge ternary models into a ternary model.*
 
 !!! tip "When to use this"
-    - You want a model for CPU kernels that add and subtract instead of multiplying (bitnet.cpp, llama.cpp `TQ1_0` / `TQ2_0`), at about 1.6 to 1.8 bits per weight.
+    - You want a ternary model, for example for CPU kernels that add and subtract instead of multiplying (bitnet.cpp, llama.cpp's `TQ1_0` / `TQ2_0` types, about 1.7 and 2.1 bits per weight). The export here is a checkpoint in the model's own layout whose values are ternary; converting it to those formats is done with their own tools.
     - You can afford training: rounding a trained model to ternary weights destroys it (see [Measured](#measured)), so every ternary model here is trained, with the full-precision model as the teacher.
     - For 4-bit and 8-bit floating-point formats served by vLLM, use [FP4 / FP8 QAT](qat.md).
 
@@ -14,7 +14,28 @@ pgs train --config configs/ternary_qat_qwen35_08b.yaml     # writes runs/ternary
 pgs merge ternary --check runs/ternary/final               # exit 0: every ternary tensor holds only -alpha, 0, alpha per group
 ```
 
-The config is the whole run: model, data, schedule, the distillation loss and the quantiser. Its plugin section:
+The config is the whole run: model, data, schedule, the distillation loss and the quantiser. Its data are two
+raw-text files with a `text` field, `data/corpus_en.jsonl` and `data/corpus_it.jsonl` (English and Italian web text,
+about 25M tokens together for the 888 steps). Point `data.sources` at your own text, or write the files from a public
+web corpus:
+
+```python
+import itertools
+import json
+
+from datasets import load_dataset
+
+for path, name, subset in [
+    ("data/corpus_en.jsonl", "HuggingFaceFW/fineweb-edu", "sample-10BT"),
+    ("data/corpus_it.jsonl", "HuggingFaceFW/fineweb-2", "ita_Latn"),
+]:
+    rows = load_dataset(name, subset, split="train", streaming=True)
+    with open(path, "w") as f:
+        for row in itertools.islice(rows, 20_000):
+            f.write(json.dumps({"text": row["text"]}) + "\n")
+```
+
+Its plugin section:
 
 ```yaml
 distill:
@@ -37,7 +58,13 @@ plugins:
         latent_eps: 1.0e-12
 ```
 
-The config differs from the plugin's defaults in two places, both from the measurements below: the scale scheme (`mse` instead of `absmean`) and a latent learning rate in units of each tensor's own scale.
+The config differs from the plugin's defaults in six arguments: the scale scheme (`scale: mse` instead of
+`absmean`), a latent learning rate in units of each tensor's own scale (`latent_lr: 0.016`,
+`latent_lr_relative: true`, `latent_eps: 1.0e-12`), and a ternary embedding and head (`quantize_embedding`,
+`quantize_head`: a fully ternary model). The first two choices come from the measurements below. The third has a
+price: on the small screening model, a ternary embedding and head raised the KL from 1.14 to 2.70 with `mse` scales
+([Measured](#measured)). Set both to `false` to keep them in full precision when the model need not be fully
+ternary.
 
 Every substituted layer keeps a full-precision **latent** weight (the same parameter under the same name). The forward computes with `alpha * code`; the gradient reaches the latent weight through a straight-through estimator. The export (`final/`) holds the ternary values in the model's own layout, plus `ternary_config.json` (which tensors are ternary, their group size, the quantiser).
 
@@ -59,7 +86,11 @@ Each is one argument of the plugin, and one function in a registry of `palingene
 | Export | `export`, `save_latent` | `folded` (ternary values), `latent`; `save_latent: true` also writes `final-latent/` |
 | Merge | `pgs merge ternary --method` | `requantize`, `vote`, `ties`, `consensus` |
 
-`frozen` and `learned` scales are stored next to each weight (`scale_alpha`, `scale_delta`, `log_scale`) and are single-process (not FSDP); the folded export drops them. The default (`absmean`, `dynamic`) runs under FSDP.
+`frozen` and `learned` scales are stored next to each weight (`scale_alpha`, `scale_delta`, `log_scale`) and are single-process (not FSDP); the folded export drops them. `dynamic` scales run under FSDP, except per-tensor scales (`group_size: 0`) with a scheme other than `absmean`.
+
+Two arguments set the cost of the plugin rather than the quantiser: `cache_quantized` (default `true`) quantises each
+weight once per optimizer step instead of once per forward (one process only; under FSDP or several ranks every
+forward quantises), and `metrics_every` (default 50) is the number of steps between the metrics below.
 
 ### Each variant, as a change to the baseline
 
@@ -93,7 +124,25 @@ distill: {enabled: false}                       # no teacher: cross-entropy only
 distill: {teachers: {fp: {model: Qwen/Qwen3.5-0.8B, cache: cache/q35_k64, top_k: 64}}}   # offline targets
 ```
 
-Offline targets are built once with `pgs distill-cache --config <the training config> --teacher fp`.
+Offline targets are built once with `pgs distill-cache --config <the training config> --teacher fp`, into the
+teacher's `cache:` directory (or `--out <dir>`).
+
+## What to watch
+
+`plugins/ternary_qat/*`:
+
+| Metric | Meaning |
+|---|---|
+| `strength` | the quantisation strength at this step (1 = ternary; below 1 during a `strength` ramp) |
+| `grid_reg` | the value of the `grid_weight` pull towards the grid |
+| `codes_changed` | share of ternary codes that differ from the start of the run (every `metrics_every` steps) |
+| `zero_share` | share of codes that are 0 |
+| `at_bound` | share of latent weights at the `clamp` bound |
+| `scale_mean` | mean scale alpha over the ternary weights |
+
+`at_bound` rising while `scale_mean` falls means the clamp is compressing the tensors: with `dynamic` scales the clamp
+cuts each group at `clamp` × alpha, the recomputed alpha falls, and the next clamp is tighter (see [Measured](#measured)).
+`codes_changed` shows how much of the ternary model training has moved; with distillation, `train/kd_loss` should fall.
 
 ## Merging ternary models
 
@@ -120,36 +169,38 @@ In Python: `palingenesis.qat.merge.merge_ternary(models, out, method=...)`, `mer
 
 ## Measured
 
-One A100, online distillation from the model's own full-precision weights (forward KL, temperature 1), raw web text in rows of about 890 tokens, 32 rows per step, cosine schedule, fp32 latent weights with bf16 autocast. Readout: KL(teacher ‖ student) per token on 64 × 512 held-out tokens of web text and of WikiText-2 test (mean of the two), perplexity, and zero-shot ARC-Easy (2,376 items; one standard error ≈ 0.01). Screening model: SmolLM2-135M, decoder linears ternary, 8M tokens (284 steps) per run, one seed unless stated. The numbers are small-budget screens: they say which choices matter early in training, not what a long run converges to.
+All runs used `pgs train` with this plugin (no script ships to repeat the screens). One A100, online distillation from the model's own full-precision weights (forward KL, temperature 1), raw web text in rows of about 890 tokens, 32 rows per step, cosine schedule, fp32 latent weights with bf16 autocast. Readout: KL(teacher ‖ student) per token on 64 × 512 held-out tokens of web text and of WikiText-2 test (mean of the two), perplexity, and zero-shot ARC-Easy (2,376 items; one standard error ≈ 0.01). Screening model: SmolLM2-135M, decoder linears ternary, 8M tokens (284 steps) per run, one seed unless stated. The numbers are small-budget screens: they say which choices matter early in training, not what a long run converges to.
 
 **Rounding without training does not work.** SmolLM2-135M rounded to ternary: KL 21.7 (`absmean`) and 13.2 (`mse`) nats per token, perplexity above 10⁶. Every model below starts from that point.
 
 **The scale scheme and the learning rate matter most.**
 
-| Change from the default (`absmean`, per 64, `dynamic`, `round`, `identity`, relative latent lr 0.016) | KL | Perplexity (web) | ARC-Easy |
+| Change from the screen's baseline (`absmean`, `group_size: 64`, `dynamic`, `round`, `identity`, relative latent lr 0.016) | KL | Perplexity (web) | ARC-Easy |
 |---|---|---|---|
-| default, three seeds | 2.73 to 2.78 | 183 to 190 | 0.30 to 0.31 |
+| baseline, three seeds | 2.73 to 2.78 | 183 to 190 | 0.30 to 0.31 |
 | `scale: mse`, three seeds | 1.14, 1.16, 1.89 | 46 to 82 | 0.34 to 0.39 |
 | `scale: absmax` | 1.15 | 48 | 0.39 |
 | `scale: twn` | 1.51 | 60 | 0.36 |
 | `scale: mse`, `scale_mode: learned` | 1.10 | 46 | 0.38 |
 | `scale: mse`, `scale_mode: frozen` | 1.16 | 49 | 0.39 |
 | relative latent lr 0.004 / 0.064 (`absmean`) | 3.26 / 3.16 | 325 / 298 | 0.30 / 0.29 |
-| relative latent lr 0.004 / 0.064 (`mse`) | 1.58 / 3.15 | | 0.36 / 0.29 |
+| relative latent lr 0.004 / 0.064 (`mse`) | 1.58 / 3.15 | – | 0.36 / 0.29 |
 | absolute latent lr 1e-4 | 3.94 | 736 | 0.28 |
 | `group_size: -1` / `0` (`absmean`) | 2.98 / 3.02 | 236 / 247 | 0.30 / 0.29 |
-| `clamp: 0` (`absmean` / `mse`) | 2.22 / 1.04 | 107 / | 0.33 / 0.40 |
+| `clamp: 0` (`absmean` / `mse`) | 2.22 / 1.04 | 107 / – | 0.33 / 0.40 |
 | `quantizer: stochastic` | 3.74 | 542 | 0.28 |
 | `ste: clipped` / `tanh` (`absmean`) | 2.67 / 2.83 | 172 / 200 | 0.31 / 0.30 |
-| `strength` ramp over 20% / late `grid_weight` / `latent_weight_decay: 0.1` | 2.76 / 2.92 / 2.76 | | |
-| `activation_bits: 8` (`absmean` / `mse`) | 2.74 / 1.20 | | 0.30 / 0.38 |
-| embedding and head ternary too (`absmean` / `mse`) | 2.90 / 2.70 | | 0.29 / 0.31 |
+| `strength` ramp over 20% / late `grid_weight` / `latent_weight_decay: 0.1` | 2.76 / 2.92 / 2.76 | – | – |
+| `activation_bits: 8` (`absmean` / `mse`) | 2.74 / 1.20 | – | 0.30 / 0.38 |
+| embedding and head ternary too (`absmean` / `mse`) | 2.90 / 2.70 | – | 0.29 / 0.31 |
 | (full-precision model) | 0 | 17.8 | 0.58 |
+
+– : not measured.
 
 - `mse` (or `absmax`) instead of `absmean` more than halves the KL, and still does at 32M tokens (0.68 against 1.21). With `absmean` and `dynamic` scales the default clamp also works against the run: the clamp cuts the tail of each group at 1.5 × mean |w|, the mean falls, and the next clamp is tighter.
 - The latent learning rate is best given in units of each tensor's mean |W| (`latent_lr_relative: true`): one value then suits every tensor. 0.016 was best here; four times lower or higher costs as much as a wrong scale scheme.
 - One of three `mse` seeds ended far from the other two, so differences of 0.1 to 0.2 between `mse` runs (learned scales, no clamp, hidden states) are not resolved by these runs.
-- Gradient-estimator variants, a strength ramp, weight decay, Adam eps and int8 activations changed little. Stochastic rounding and per-row or per-tensor scales were worse.
+- Gradient-estimator variants, a strength ramp, weight decay and int8 activations changed little. Stochastic rounding and per-row or per-tensor scales were worse.
 - A ternary embedding and head cost little with `absmean` and a lot with `mse` on this model (576-dimensional embeddings, 8M tokens).
 
 **Distillation loss.**
@@ -160,17 +211,17 @@ One A100, online distillation from the model's own full-precision weights (forwa
 | no teacher (cross-entropy only) | 2.88 | 1.26 |
 | KL + 0.5 cross-entropy | 2.80 | 1.23 |
 | `reverse_kl` / `jsd` / `tvd` | diverged (KL above 40) | 3.30 / – / – |
-| temperature 2 | 3.32 | |
+| temperature 2 | 3.32 | – |
 | hidden states of 5 layers (`nmse`) + KL | 2.27 | 1.00 |
-| last hidden state / lens KL of a middle layer + KL | 2.74 / 2.83 | |
-| teacher 2.7× larger (same vocabulary) | 2.79 | |
-| cached top-64 targets (offline) / + 0.1 cross-entropy | 2.80 / 2.81 | |
+| last hidden state / lens KL of a middle layer + KL | 2.74 / 2.83 | – |
+| teacher 2.7× larger (same vocabulary) | 2.79 | – |
+| cached top-64 targets (offline) / + 0.1 cross-entropy | 2.80 / 2.81 | – |
 
-Forward KL is the safe choice: mode-seeking divergences diverged or lost badly from a start this far from the teacher. The teacher run costs a third of the step time (232 s against 155 s without it); cached targets bring the step to 178 s but building the cache takes the same teacher pass (91 s), so a cache pays only when it is reused. A larger teacher did not help.
+Forward KL is the safe choice: mode-seeking divergences diverged or lost badly from a start this far from the teacher. The online teacher costs a third of the training time (232 s for a whole 8M-token screening run, against 155 s without a teacher); cached targets bring the run to 178 s, but building the cache takes the same teacher pass (91 s), so a cache pays only when it is reused. A larger teacher did not help.
 
 **Tokens.** SmolLM2-135M, `mse`: KL 4.51 at 2M tokens, 1.14 at 8M, 0.68 at 32M (perplexity 31 against 17.8 for the teacher; ARC-Easy 0.27, 0.38, 0.45 against 0.58).
 
-**A larger model, fully ternary.** Qwen3.5-0.8B with every decoder linear and the tied embedding / head ternary (`group_size: 128`, `scale: mse`, relative latent lr 0.016), 25M tokens of English and Italian web text (888 steps, 1.9 h at 3.8k tokens/s): WikiText-2 perplexity 42.0 (full precision 23.0), Italian web 40.9 (32.2), ARC-Easy 0.451 (0.615), ARC-Challenge 0.259 (0.374). The gap to the full-precision model is large at this budget; published ternary models of this size use billions of tokens.
+**A larger model, fully ternary.** Qwen3.5-0.8B with every decoder linear and the tied embedding / head ternary (`group_size: 128`, `scale: mse`, relative latent lr 0.016), 25M tokens of English and Italian web text (888 steps, 1.9 h at 3.8k tokens/s): WikiText-2 perplexity 42.0 (full precision 23.0), perplexity on held-out Italian web text 40.9 (32.2), ARC-Easy 0.451 (0.615), ARC-Challenge 0.259 (0.374). The gap to the full-precision model is large at this budget; published ternary models of this size use billions of tokens.
 
 **Merging.** SmolLM2-135M, `mse`, 8M tokens per expert; every merged model verified ternary.
 
@@ -183,7 +234,7 @@ Forward KL is the safe choice: mode-seeking divergences diverged or lost badly f
 | their merge: `requantize` (latent) / `vote` / `ties` / `ties --base` / `consensus` | 0.84 / 0.85 / 0.96 / 0.93 / 0.99 |
 | the start continued alone for the same 24M tokens | 0.69 |
 
-Experts that share a start almost never disagree on a sign (0.006% to 0.011% of the weights); they disagree on which weights are zero (11% to 13%). A vote or a latent average therefore gives a working ternary model, about as good as one expert, and never as good as one model trained on all the data for the same total compute.
+Experts that share a start almost never disagree on a sign (0.006% to 0.011% of the weights); they disagree on which weights are zero (11% to 13%). A vote or a latent average therefore gives a working ternary model, about as good as one expert; in these runs no merge was as good as one model trained on all the data for the same total compute.
 
 ## References
 

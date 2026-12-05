@@ -13,6 +13,8 @@ With `multimodal.enabled: true` the trainer loads the checkpoint in its multimod
 !!! abstract "Use it when"
     Your data has images (screenshots, documents, photos) and the model is a Qwen2-VL, Qwen2.5-VL, Qwen3-VL or Qwen3.5 checkpoint. Without it, such checkpoints train as text models: image parts in the data are ignored (a warning says so) and exports copy the vision tower unchanged.
 
+Image training is verified on tiny models on the CPU, not yet on a GPU with real checkpoints: see [What is verified](#what-is-verified) and [status](../reference/status.md).
+
 ## Minimal setup
 
 ```yaml
@@ -28,7 +30,7 @@ data:
   max_seq_length: 8192          # image tokens count against it
 ```
 
-Install the `multimodal` extra (`uv sync --extra multimodal`, or `pip install 'palingenesis[multimodal]'`): it adds `torchvision` (and pillow with it), which the image processors of transformers run on; on Linux it is the CUDA 12.9 build that matches torch, as in the `vllm` extra. Without torchvision the Qwen processor's pillow backend is used, with a warning: the token counts are the same, the pixels differ in the last bits of the interpolation.
+Install the `multimodal` extra (`uv sync --extra multimodal`, or `pip install 'palingenesis[multimodal]'`): it adds `torchvision` (and pillow with it), which the image processors of transformers run on. With `uv` on Linux, torchvision comes from the same CUDA 12.9 index as torch; with `pip`, install the torchvision build that matches your torch. Without torchvision the Qwen processor's pillow backend is used, with a warning: the token counts are the same, the pixels differ in the last bits of the interpolation.
 
 ## Data format
 
@@ -86,11 +88,11 @@ Image tokens are ordinary tokens for the language model, so `data.max_seq_length
 | Off-policy distillation, online teacher | Supported: the teacher is loaded in its multimodal architecture and must read images as the student's processor writes them (same image token, patch and merge sizes) |
 | Off-policy distillation, cached teacher | Refused: the cache is keyed by tokens, and the same tokens with other pixels have other targets |
 | Teacher views (context distillation) | Refused |
-| SeCO (`memory.seco`), and with it loop recovery and the unlikelihood terms | Refused: the chunked forward runs the language model on token ids |
+| SeCO (`memory.seco`), and with it the unlikelihood terms | Refused: the chunked forward runs the language model on token ids |
 | Context parallel | Refused: an image cannot be split across the ranks of a sequence |
 | Pretokenized cache (`data.pretokenize`) | Refused: it stores tokens, not pixels |
-| RL (`pgs rl`) | Supported with the `hf` and in-process `vllm` engines; see below |
-| On-policy distillation (`pgs distill`) | Refused |
+| RL (`pgs rl`) | Supported with the `hf` engine; the in-process `vllm` engine is wired but has not been run with images ([status](../reference/status.md)); see below |
+| On-policy distillation (`pgs distill`) | Not available: a prompt or trace with images raises an error |
 | Video | Refused |
 | Other families (Gemma 3, Llama 4, GLM-4.xV, Kimi-VL, ...) | Refused: their image layouts are not implemented |
 
@@ -190,11 +192,12 @@ Sequence-level objectives (`gspo`, the sequence mask) treat each segment as a se
 | `rollout.backend` | Images |
 |---|---|
 | `hf` | Supported and tested on CPU |
-| `vllm` (in-process) | Wired: images go as `multi_modal_data` next to un-expanded tokens and the processor bounds are passed as `mm_processor_kwargs`. Not yet run against vLLM |
+| `vllm` (in-process) | Wired: images go as `multi_modal_data` next to un-expanded tokens and the processor bounds are passed as `mm_processor_kwargs`; not yet run with images ([status](../reference/status.md)) |
 | `vllm_server` | Refused: the server is driven through `/v1/completions`, which takes no images |
 | `sglang`, `sglang_server` | Refused: the SGLang engines take token ids only |
+| `remote` | Refused |
 
-`loss.kl_ref` and `train.prompt_sharing: on` are refused with a multimodal policy.
+`loss.kl_ref`, `train.prompt_sharing: on` and a `train.packing` other than `padded` are refused with a multimodal policy.
 
 ## What is verified
 

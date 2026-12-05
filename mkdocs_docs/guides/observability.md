@@ -17,7 +17,7 @@ logging:
   dump_content: true      # false: counts, timings, rewards and flags only (no prompts, texts, arguments, results)
 ```
 
-The same three options exist in `pgs rl` (a group is a prompt's `rollout.group_size` rollouts; zero-variance groups are dumped too, marked `kept: false`) and in `pgs distill` (a group is a prompt with its rollouts; for agent traces, a trace with its regenerated turns). `dump_groups: 0` writes the whole batch, which is what `dump_trajectories` alone did before.
+The same three options exist in `pgs rl` (a group is a prompt's `rollout.group_size` rollouts; zero-variance groups are dumped too, marked `kept: false`) and in `pgs distill` (a group is a prompt with its rollouts; for agent traces, a trace with its regenerated turns). `dump_groups: 0` (the default) writes the whole batch.
 
 **Cost.** The trainer hands the writer references to the batch it already holds; serialisation, JSON encoding and compression run on one background thread. The queue holds at most 4 batches: when the disk falls behind, a batch is dropped instead of waiting, and `logging/dump_dropped` (in the step metrics) counts the dropped trajectories. A queued batch is written before the trainer exits, on SIGTERM too. Sampling with `dump_groups` keeps both the disk and the writer's CPU time small; a dump of every group of every step of a long agentic run can grow by gigabytes a day.
 
@@ -60,7 +60,7 @@ It reports the finish-reason shares, reward and component means, the zero-varian
 | `length_share` | 0.2 | episodes hit the token budget: rambling, loops, or a budget too small for the task |
 | `turns_share` | 0.2 | episodes hit the turn limit: the policy does not finish |
 | `error_share` | 0.02 | rollouts failed (environment, sandbox, parser): `info.error` in the dump says why |
-| `loop_share` | 0.1 | repetition loops (see the AGENTS.md decision tree) |
+| `loop_share` | 0.1 | repetition loops (see [Repetition loops](agentic-training.md#repetition-loops-and-runaway-episodes)) |
 | `tool_error_rate` | 0.3 | bad tool names or arguments, timeouts, a broken tool: the per-tool table says which |
 | `zero_variance_share` | 0.5 | most groups carry no gradient: tasks too easy or too hard for the policy |
 
@@ -94,8 +94,8 @@ class MyBackend:
 
 ### MLflow
 
-!!! warning "Untested recipe"
-    This backend is not part of palingenesis and has not been run against an MLflow server; it is written against MLflow 3's documented API. Install `mlflow-skinny` (the tracking client without the server, UI and SQL store) and point `MLFLOW_TRACKING_URI` at your server.
+!!! note
+    This backend is an example, not part of palingenesis, written against MLflow 3's documented API; it is not covered by the test suite (see [status](../reference/status.md)). Install `mlflow-skinny` (the tracking client without the server, UI and SQL store) and point `MLFLOW_TRACKING_URI` at your server.
 
 ```python
 # mlflow_tracker.py: logging.trackers: ["mlflow_tracker.py:MLflowTracker"]
@@ -138,8 +138,8 @@ class MLflowTracker:
 
 ### Registering an exported checkpoint in MLflow
 
-!!! warning "Untested recipe"
-    Written against MLflow 3's transformers flavour; the flavour loads the model on the CPU to log it.
+!!! note
+    An example written against MLflow 3's transformers flavour, not covered by the test suite (see [status](../reference/status.md)); the flavour loads the model on the CPU to log it.
 
 Every trainer exports a Hugging Face directory (`<output_dir>/final`). To log it to the run and register a version:
 
@@ -157,8 +157,7 @@ with mlflow.start_run(run_id=run_id):
 
 ## vLLM request tracing (OTLP)
 
-!!! warning "Untested recipe"
-    vLLM (0.26) emits OpenTelemetry traces of its requests (queue time, time to first token, end-to-end latency) when given an OTLP endpoint; OpenTelemetry already ships with vLLM, so nothing is installed. The pass-through below is how palingenesis hands options to vLLM; the traces themselves have not been checked with these trainers.
+vLLM emits OpenTelemetry traces of its requests (queue time, time to first token, end-to-end latency) when given an OTLP endpoint; OpenTelemetry ships with vLLM, so nothing is installed. palingenesis only passes the option through to vLLM; the traces have not been checked with these trainers (see [status](../reference/status.md)).
 
 Start a collector with a UI, for example Jaeger:
 

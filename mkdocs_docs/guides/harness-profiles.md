@@ -24,7 +24,7 @@ env:
 !!! abstract "When to use it"
     Your model will be run by users inside agent harnesses you do not control. Mix the profiles of those harnesses in RL (above), [evaluate under each profile](#evaluating-under-a-profile) on held-out tasks, and watch the per-profile reward curves (`env/metric/profile/<name>/reward`, [below](#how-a-profile-is-chosen-one-per-grpo-group)): a profile whose reward lags is a dialect the model has not learned. For a harness that is not built in, [write a profile](#writing-your-own-profile) or [record the real harness](#recording-a-real-harness-pgs-harness). Tasks and verifiers are set up as in [Harbor Environments](harbor.md); the trainer is [Reinforcement Learning](rl.md).
 
-`profile: opencode` runs a single profile. Without `profile`/`profiles`, HarborEnv behaves exactly as it always has (the `palingenesis-default@1` dialect, tested byte-identical). `pgs harness profiles` lists the built-in profiles with the sources each one was written from.
+`profile: opencode` runs a single profile. Without `profile`/`profiles`, HarborEnv uses its own prompt and tools (bash, read_file, write_file, str_replace, submit); the profile `palingenesis-default@1` reproduces exactly that dialect (tested byte-identical). The bare name `palingenesis-default`, as in the mix above, selects a different dialect, `@2` ([below](#palingenesis-default2-nanocode)). `pgs harness profiles` lists the built-in profiles with the sources each one was written from.
 
 ## How a profile is chosen: one per GRPO group
 
@@ -63,7 +63,7 @@ Profile names are validated when the environment is built, not mid-run.
 | `kimi-cli@1.52.0` | native | Shell, ReadFile, Glob, Grep, WriteFile, StrReplaceFile; `<system>` status tags | turn without a tool call | last text |
 | `terminus-2@harbor-0.24.0` | text: one JSON object {analysis, plan, commands[{keystrokes, duration}], task_complete} | keystrokes to a persistent tmux pane | task_complete twice in a row | none |
 
-A bare name selects the registered default version (`palingenesis-default` is `@2`, and stays `@2` so that runs and evaluations remain comparable). `name@version` pins one. Versions of one harness share a name, so a mix of `palingenesis-default@2` and `@3` logs both under `metric/profile/palingenesis-default`.
+A bare name selects the registered default version (`palingenesis-default` is `@2`, not `@1`, the no-profile dialect, and not the opt-in `@3`). `name@version` pins one. Versions of one harness share a name, so a mix of `palingenesis-default@2` and `@3` logs both under `env/metric/profile/palingenesis-default`.
 
 **What is exact and what is paraphrased.** Parameter schemas, tool names and order, result strings and error strings are exact wherever a recording or the source code shows them. System prompts and long tool descriptions are concise paraphrases, never the long upstream text. Real harnesses send much more, e.g. qwen-code about 11k tokens, OpenHands about 5k, kimi-cli about 4k. The profiles' first prompts are 0.5–2.7k tokens with the Qwen3.5 template. Strings seen in neither a recording nor the source are marked `approx.` in the code.
 
@@ -92,7 +92,7 @@ The default dialect: the smallest harness that works, modelled on nanocode, a mi
 
 ### palingenesis-default@3 (nanocode, no-op edits rejected)
 
-`@2` with two answers changed. A small agent that sends an edit whose old and new text are the same, and hears `ok`, tends to send it again; `@3` names the mistake instead. This is our change, not nanocode's, so it is opt-in by id: `palingenesis-default` alone still selects `@2`.
+`@2` with two answers changed. A small agent that sends an edit whose old and new text are the same, and hears `ok`, tends to send it again; `@3` names the mistake instead. This is palingenesis's change, not nanocode's, so it is opt-in by id: `palingenesis-default` alone still selects `@2`.
 
 - `edit` whose replacement leaves the file unchanged (old equal to new, with or without `all`): `error: old and new are identical, nothing changed`. A missing or non-unique `old` keeps `@2`'s errors, which are checked first.
 - `write` whose content is byte-identical to the current file: `error: content identical to the current file, nothing changed`. A new file, or any change (a CRLF file rewritten with LF included), is `ok`.
@@ -105,10 +105,10 @@ The default dialect: the smallest harness that works, modelled on nanocode, a mi
 - **pi** repairs `edit` arguments before validating them, as its `prepareEditArguments` does: `edits` sent as a JSON string is parsed (an array, or one `{oldText, newText}` object), a single object becomes a one-element list, and top-level `oldText`/`newText` is appended to `edits`. Arguments still invalid after that get `Edit tool input is invalid. edits must contain at least one replacement.`; real pi answers some of them (an unparseable string) with its schema validator's `Validation failed for tool "edit": ...` instead.
 - **OpenHands:** legacy and malformed names are repaired as in `normalize_tool_call` (bash → terminal, str_replace_editor → file_editor). Undo is single level, and the terminal cannot keep a process running between calls. task_tracker is left out.
 - **SWE-agent** expects one call per turn and drops rejected turns; here every call runs. Its submit runs `git add -A && git diff --cached` and asks for confirmation once (the review step).
-- **qwen-code and destructive actions:** its prompt asks for confirmation before destructive or hard-to-reverse actions *when the current interaction mode can receive it; otherwise stop and report the blocker*. It also says authorisation *stands for the scope specified*. Under Harbor the task instruction is the user's request, so a destructive action the task explicitly asks for (delete these files, stop that process) is in scope and is scored normally. Destructive actions beyond the request are what the verifiers' collateral checks penalise.
+- **qwen-code:** its prompt asks for confirmation before destructive actions when the interaction mode allows it. Under Harbor the task instruction is the user's request, so a destructive action the task asks for is in scope and scored normally.
 - **goose:** the developer extension's shell, write, edit and tree tools. Its toolshim is not emulated.
 - **hermes** tracks main (Harbor installs main) and is pinned to e6899c8. It uses a compact subset of the hermes-cli toolset with the advanced parameters left out, JSON result shapes following its result classes, and exact-match patching (no fuzzy strategies).
-- **kimi-cli 1.52.0** is the final, archived release. Its console entry point is deprecation-gated (every command prints a notice and exits), so Harbor 0.24's kimi-cli adapter no longer runs an agent. The profile emulates the 1.52.0 agent as recorded through `python -m kimi_cli.cli`. Its StrReplaceFile replaces the first occurrence of a non-unique string, and Grep skips `.env*` files.
+- **kimi-cli** (1.52.0, the final release) was recorded through `python -m kimi_cli.cli`, since Harbor 0.24's adapter no longer runs it. Its StrReplaceFile replaces the first occurrence of a non-unique string, and Grep skips `.env*` files.
 - **terminus-2** drives a persistent tmux pane, so the task image needs `tmux` (see below). Its parser (Harbor's, Apache-2.0) tolerates small-model JSON mistakes. Extra text is a warning. A missing closing brace, or an object inside prose, is auto-corrected with a warning. Anything else executes nothing and gets terminus's own feedback (*Previous response had parsing errors: ...*). Waits are deterministic: after the keystrokes, the pane is polled until its shell has no child process and the screen is stable, for at most `duration` (≤ 60) seconds.
 
 ### Images: tmux for terminus-2
@@ -171,7 +171,7 @@ The kwargs reach the episode through `episode_info["chat_template_kwargs"]`. Pre
 
 ## Unknown tools
 
-A call to a tool the episode does not expose is answered the way that harness answers it, through the environment's optional `unknown_tool(name, arguments)` hook:
+A call to a tool the episode does not expose is answered the way that harness answers it. Two hooks share the name: the RL environment's optional method `unknown_tool(name, arguments)`, which the trainer calls, and, inside `HarborEnv`, the profile's field `HarnessProfile.unknown_tool(name, tool_names, arguments)` ([below](#writing-your-own-profile)), which that method delegates to:
 
 | Profile | Answer, or repair |
 |---|---|
@@ -181,13 +181,18 @@ A call to a tool the episode does not expose is answered the way that harness an
 | pi | `Tool x not found` |
 | others | The harness's own message (see the source of each profile) |
 
-Environments without the hook keep the trainer's message: `Error: unknown tool 'x'. Available tools: ...`.
+Environments without the method keep the trainer's message: `Error: unknown tool 'x'. Available tools: ...`.
 
 ## Evaluating under a profile
 
 `palingenesis.rl.episodes.run_episodes` runs episodes outside training through the pipeline's own rollout loop (see [Harbor Environments](harbor.md#evaluating-and-calibrating-outside-training)):
 
 ```python
+from palingenesis.rl.envs.harbor import HarborEnv, harbor_rows
+from palingenesis.rl.episodes import run_episodes
+
+rows = harbor_rows("data/harbor_tasks")
+# engine, tok: a rollout engine and its tokenizer, as in the Harbor guide
 groups = run_episodes(engine, tok, rows, HarborEnv,
                       {"profiles": {"opencode": 1, "pi": 1, "mini-swe-agent": 1},
                        "images": {"my-base:1": "my-base:1-tmux"}},
@@ -283,11 +288,11 @@ A profile is only as good as its match to the real harness. `pgs harness` record
 pgs harness profiles
 pgs harness serve   --script turns.json --out requests.jsonl [--host 127.0.0.1] [--port 8000] [--model NAME]
 pgs harness capture <agent> --task <task_dir> --script turns.json --out <dir> \
-                    [--model NAME] [--harbor 0.24.0] [--host-ip IP] [--ak key=value ...] [--ae KEY=VALUE ...]
+                    [--model NAME] [--harbor 0.24.0] [--host-ip IP] [--ak key=value] [--ae KEY=VALUE]
 ```
 
 - **`serve`** is a stub OpenAI-compatible endpoint (`/v1/chat/completions`, streaming or not, plus `/v1/models`). It answers from a script and appends every request body, exactly as received, to a JSONL file.
-- **`capture`** starts the stub on the host, then runs the real agent once through the Harbor CLI against it (`uv run --with harbor==0.24.0 harbor run -p <task> -a <agent> ...`). The agent is installed in the task container, which needs network for the install: use a copy of the task in Harbor's `[[steps]]` layout with `allow_internet = true`. `--ak` and `--ae` pass extra agent kwargs and environment variables to Harbor. `<dir>` receives `requests.jsonl`, `command.json` and `harbor.log`.
+- **`capture`** starts the stub on the host, then runs the real agent once through the Harbor CLI against it (`uv run --with harbor==0.24.0 harbor run -p <task> -a <agent> ...`). The agent is installed in the task container, which needs network for the install: use a copy of the task in Harbor's `[[steps]]` layout with `allow_internet = true`. `--ak` and `--ae` pass an extra agent kwarg or environment variable to Harbor; repeat the flag for several. `<dir>` receives `requests.jsonl`, `command.json` and `harbor.log`.
 
 The stub points each agent at itself the way that agent accepts a custom model: opencode through a provider config (`@ai-sdk/openai-compatible`), pi with `model_api=openai-completions`, OpenHands through `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY`, and the rest through `OPENAI_BASE_URL` / `OPENAI_API_KEY` with `-m openai/<model>`.
 

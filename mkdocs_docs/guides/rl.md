@@ -101,14 +101,14 @@ rewards:
 | `equivalence` | A YES/NO judge: is the final answer equivalent to the reference? (free-form answers no rule can check) |
 | `whitespace` | -1 when a reply starts with one space or has a line indented by exactly one space, else 0 (reads `raw_contents`) |
 
-Add `whitespace` to every RL run, at weight 0.2:
+`whitespace` is not on by default; add it to a run's rewards, for example at weight 0.2:
 
 ```yaml
 rewards:
   whitespace: {fn: whitespace, weight: 0.2}
 ```
 
-The parser, the graders and the chat template all strip the text, so no other reward sees a reply that starts with a space (`" Hello!"`) or a stray space at a line start (`"\n def"`, which breaks pasted code). On a small model such a habit can drift in during RL and spread to every task and to thinking-mode answers; a 0.8B policy went from 0% to over 90% of its replies. The share of rollouts with a defect is logged on every run as `format/whitespace`; keep it under 0.02.
+The parser, the graders and the chat template all strip the text, so no other reward sees a reply that starts with a space (`" Hello!"`) or a stray space at a line start (`"\n def"`, which breaks pasted code). On a small model such a habit can drift in during RL and spread to every task and to thinking-mode answers. The share of rollouts with a defect is logged on every run as `format/whitespace`, with or without the reward; when it rises above about 0.02, add the reward.
 
 ## Code and the sandbox
 
@@ -264,7 +264,7 @@ $$
 where $r_{g,j}$ is the reward of rollout $j$ of group $g$, $\bar r_g$ the mean over the group and $\sigma_{\text{batch}}$ the standard deviation of the centred rewards $r_{g,j} - \bar r_g$ over the whole batch, all ranks included (`loss.advantage_std: batch`, the default; `group` divides by each group's own, `none` not at all). $\epsilon = 10^{-6}$.
 {: .pg-where }
 
- Groups whose rollouts all got the same reward carry no gradient, so they are replaced by fresh prompts before the step (`rollout.max_refill`).
+Groups whose rollouts all got the same reward carry no gradient, so they are replaced by fresh prompts before the step (`rollout.max_refill`).
 
 The default loss, `masked_is`, is a policy gradient anchored to the sampler's own log-probabilities: the importance ratio $\pi_\theta / \mu$ (trainer over sampler probability of each sampled token) covers both staleness and the numerical difference between vLLM and the trainer, capped at `loss.is_cap`, with PPO's asymmetric clip (`eps_low` 0.2, `eps_high` 0.28, i.e. the band $[1 - 0.2,\ 1 + 0.28]$) applied as a mask, and a sequence mask (`loss.seq_mask`) that drops a trajectory whose tokens drift too far. No reference model and no KL term, as in current recipes (DAPO, Magistral, ScaleRL, Olmo 3). `cispo`, `icepop` and `gspo` are one option away. Losses are aggregated per prompt by default (`loss.aggregation`).
 
@@ -286,7 +286,7 @@ With ρ = π_θ/μ the ratio of the trained policy to the sampler on a token, A 
 | `icepop` | S · ρ inside [`icepop_low`, `icepop_high`], zero outside | The sampler and the trainer disagree on a few tokens (MoE routing, quantized rollouts) | Ring-1T (2510.18855, Oct 2025) |
 | `gspo` | one ratio per sequence (geometric mean of ρ), clipped at 1 ± `gspo_eps` | Token ratios are too noisy (long sequences, MoE); aggregation is then fixed per sequence | GSPO (2507.18071, Jul 2025) |
 | `ipo` | S · min(ρ, `is_cap`) where \|π_θ - μ\| ≤ `ipo_eps`, zero outside | Stale or mismatched rollouts where a ratio mask misfires: it drops a rare token moving 0.01 → 0.06 and keeps a likely one falling 0.9 → 0.2. Newer and less tested than the rows above | prime-rl's IPO (its algorithm docs, Oct 2026), after DPPO (2602.04879, Feb 2026); the published form has no cap on ρ, `is_cap` is kept here because a bounded difference does not bound the ratio of a rare token |
-| `decoupled` | S · W(π_prox/μ) · (π_θ/π_prox) inside the clip on π_θ/π_prox, zero outside | Stale rollouts (`max_staleness` 4 to 8): staleness is a weight, the clip is centred on a proximal policy; with `proximal: step` the gradient is `cispo`'s. Tested on CPU; one GPU check gave no gain at this scale ([Asynchronous RL](#asynchronous-rl-at-high-staleness)) | AReaL (2505.24298, May 2025) |
+| `decoupled` | S · W(π_prox/μ) · (π_θ/π_prox) inside the clip on π_θ/π_prox, zero outside | Stale rollouts (`max_staleness` 4 to 8): staleness is a weight, the clip is centred on a proximal policy; with `proximal: step` the gradient is `cispo`'s. One GPU comparison found no gain over `masked_is` ([Asynchronous RL](#asynchronous-rl-at-high-staleness)) | AReaL (2505.24298, May 2025) |
 | `reinforce` | S · 1 | On-policy runs where you want the plain score-function estimator, e.g. as a baseline for the others | REINFORCE; with `loss.baseline: leave_one_out`, RLOO (2402.14740, Feb 2024) |
 
 `reinforce` has no ratio, so it is the policy gradient only on samples of the policy being trained. It is refused with `rollout.max_staleness > 0` (older versions sampled part of the batch; `cispo` is the same estimator with the ratio) and with `rollout.think_skip` (a forced token needs its importance weight), and warns with FP8 rollouts. With `max_staleness: 0` every batch is sampled by the weights that train on it, so what it leaves uncorrected is the numerical difference between vLLM and the trainer: `policy/mismatch_k3` still reports it and `loss.seq_mask` still drops the trajectories where it is large. On-policy the other token-level objectives reduce to the same gradient wherever ρ is 1; they differ in what they do with the mismatch. Unclipped REINFORCE on off-policy samples has been reported to collapse (2509.24203, Sep 2025), which is why staleness is an error here and not a warning.
@@ -305,7 +305,7 @@ Published recipes as options: DAPO is `masked_is` with `aggregation: token` and 
 
 Why the defaults: ScaleRL, the one large comparison across recipes, found that the loss, the aggregation and the normalisation mostly change how fast a run learns, not where it ends, and that zero-variance filtering, prompt retirement and fp32 logits matter as much. `masked_is` keeps the mask because it bounds the update on stale and mismatched tokens at no cost on-policy; move to `cispo` when `policy/clipped` stays high, and to `ipo` or `icepop` when `policy/mismatch_k3` grows during the run.
 
-What is verified: each objective's gradient is tested against a hand-computed value, and on samples of the policy itself all six give the exact policy gradient of the expected reward (`tests/test_rl.py`); the trainer runs end to end with each switch on CPU. `reinforce`, `ipo` and `leave_one_out` have no GPU benchmark behind them in this repository yet. Not implemented, because they need a second model or a different loop: learned or Monte Carlo value baselines (VinePPO 2410.01679: better credit assignment at 2 to 5 times the cost per step), a decoupled proximal policy for high staleness (AReaL 2505.24298), sequence-level tapered weights for offline data (TOPR 2503.14286).
+What is verified: each objective's gradient is tested against a hand-computed value; on samples of the policy itself `masked_is`, `cispo`, `icepop`, `gspo`, `ipo` and `reinforce` give the exact policy gradient of the expected reward (`tests/test_rl.py`), and `decoupled` is tested against its surrogate and, with `proximal: step`, against `cispo`'s gradient (`tests/test_rl_async.py`); the trainer runs end to end with each switch on CPU. Which options have no GPU run behind them is listed on the [status](../reference/status.md) page. Not implemented, because they need a second model or a different loop: learned or Monte Carlo value baselines (VinePPO 2410.01679: better credit assignment at 2 to 5 times the cost per step), sequence-level tapered weights for offline data (TOPR 2503.14286).
 
 Every step logs what to watch: `reward` and `rewards/*`, `policy/abs_ratio_dev` and `policy/mismatch_k3` (sampler/trainer agreement; a rise precedes collapse), `policy/clipped`, `policy/seq_masked`, `policy/entropy`, `groups/zero_variance`, `truncated`, `skipped`, and the time split (`time/rollout`, `time/train`). Rollout diagnostics: `engine/seqs_mean` (sequences decoding at once), `engine/tail_s` (time with under a quarter of the peak left), `engine/prefix_hit` and `engine/prefill_tokens`, `groups/continued`. `logging.dump_trajectories: N` writes every Nth batch (turns, tool calls and outputs, rewards and their components, advantages, per-turn and per-tool timing, zero-variance groups too; `logging.dump_groups` samples groups) and the engine's concurrency timeline to `<output_dir>/rollouts/`, on a background thread. Read it before tuning anything: `pgs rollouts --dir <output_dir>` reports finish reasons, tool errors and latency, loops and the worst trajectories ([Observability](observability.md)). `pgs monitor` and `pgs loss` read the step lines of the log; `logging.use_wandb`, `logging.use_trackio` and `logging.trackers` send the metrics to a tracker.
 
@@ -327,7 +327,7 @@ $$
 the mean best reward of the k-subsets of the group that contain it, times their share. The group mean of $r'$ is the unbiased estimate of the expected best of k samples (pass@k for 0 / 1 rewards), and $\sum_i r'_i \nabla \log \pi(y_i)$ is (n / k times) the unbiased estimate of its gradient: PKPO ([arXiv:2505.15201](https://arxiv.org/abs/2505.15201)). For 0 / 1 rewards with c successes it is the closed form of Pass@k Training ([arXiv:2508.10751](https://arxiv.org/abs/2508.10751)): a success scores 1 and a failure $1 - \binom{n-c-1}{k-1} / \binom{n-1}{k-1}$, so a failure next to successes costs less than under pass@1.
 {: .pg-where }
 
-The baseline, `advantage_std` and the aggregation then apply as usual. A group whose pass@k is certain (fewer than k failures) has equal $r'$ and carries no gradient, so dynamic sampling refills it; so does a group with at most k scored rollouts. Steps log `outcome/pass@<k>` (unbiased, at `data.success_threshold`) next to `outcome/pass@1`. Both papers report pass@k gains with pass@1 kept or improved when k is annealed back to 1 later in training: run a second stage with `pass_k: 1` (or resume with it). Neither the gain nor the schedule has been measured with this library yet; the transform is tested against brute force over subsets (`tests/test_evalstats.py`, `tests/test_rl_pass_k.py`). Not with a multi-role scenario.
+The baseline, `advantage_std` and the aggregation then apply as usual. A group whose pass@k is certain (fewer than k failures) has equal $r'$ and carries no gradient, so dynamic sampling refills it; so does a group with at most k scored rollouts. Steps log `outcome/pass@<k>` (unbiased, at `data.success_threshold`) next to `outcome/pass@1`. Both papers report pass@k gains with pass@1 kept or improved when k is annealed back to 1 later in training: run a second stage with `pass_k: 1` (or resume with it). The transform is tested against brute force over subsets (`tests/test_evalstats.py`, `tests/test_rl_pass_k.py`); its effect on training is not GPU-validated ([status](../reference/status.md)). Not with a multi-role scenario.
 
 ### Observation loss
 
@@ -337,7 +337,7 @@ loss:
   observation_exclude: ['\A\[hint\][^\n]*\n']   # optional: harness text in tool results, not a target
 ```
 
-With a multi-turn environment, the policy is also trained to predict what its actions return: the tool results' tokens in its own trajectories get a cross-entropy term, added to the policy loss of any `loss.type`. Per trajectory the term is the summed NLL of its targets divided by its observation length (all its tool-result tokens, targets or not), and the step adds λ × the mean over its trajectories that have observations: ECHO's $\mathcal{L}_{\text{GRPO}} + \lambda \mathcal{L}_{\text{Env}}$ ([arXiv:2605.24517](https://arxiv.org/abs/2605.24517); the paper does not state the batch average). The targets are the text of the tool results as the chat template renders it, never the template's markup or an image placeholder; the trainer's own messages (the answer to a malformed call, a format error), the truncation marker of `env.max_tool_output_tokens`, text the environment declares in `observation_notes` (HarborEnv: its harness profile's, e.g. terminus-2's warning prefix) and `loss.observation_exclude` matches count in the length but are not targets. Steps log `loss/observation` (mean NLL per target token) and `observation_tokens`. The paper reports gains from base models on terminal tasks and small ones from an SFT'd policy, at λ = 0.05 (0.01–0.05 worked, 0.1 degraded, 0.2 could collapse); nothing has been measured with it here. Details and the SFT counterpart: [Agentic training](agentic-training.md#observation-loss-include_observations).
+With a multi-turn environment, the policy is also trained to predict what its actions return: the tool results' tokens in its own trajectories get a cross-entropy term, added to the policy loss of any `loss.type`. Per trajectory the term is the summed NLL of its targets divided by its observation length (all its tool-result tokens, targets or not), and the step adds λ × the mean over its trajectories that have observations: ECHO's $\mathcal{L}_{\text{GRPO}} + \lambda \mathcal{L}_{\text{Env}}$ ([arXiv:2605.24517](https://arxiv.org/abs/2605.24517); the paper does not state the batch average). The targets are the text of the tool results as the chat template renders it, never the template's markup or an image placeholder; the trainer's own messages (the answer to a malformed call, a format error), the truncation marker of `env.max_tool_output_tokens`, text the environment declares in `observation_notes` (HarborEnv: its harness profile's, e.g. terminus-2's warning prefix) and `loss.observation_exclude` matches count in the length but are not targets. Steps log `loss/observation` (mean NLL per target token) and `observation_tokens`. The paper reports gains from base models on terminal tasks and small ones from an SFT'd policy, at λ = 0.05 (0.01–0.05 worked, 0.1 degraded, 0.2 could collapse); its effect is not GPU-validated in this library ([status](../reference/status.md)). Details and the SFT counterpart: [Agentic training](agentic-training.md#observation-loss-include_observations).
 
 ### Truncated sampling (top-p, top-k)
 
@@ -375,8 +375,7 @@ loss:
   score_centering_k: 8
 ```
 
-!!! warning "Unvalidated in palingenesis"
-    The math is tested on CPU (hand-computed values, TRL's formula, a zero-mean check); its effect on training has not been measured here. A/B it against `off` at equal steps before relying on it.
+The math is tested on CPU (hand-computed values, TRL's formula, a zero-mean check); its effect on training is not GPU-validated ([status](../reference/status.md)): compare it against `off` at equal steps before relying on it.
 
 Each objective above is $-A \cdot f(\rho_t)\, \nabla \log \pi_\theta(y_t)$, with $f(\rho) = \rho\, g(\rho)$ and $g$ the loss type's clip mask and cap. Under the sampler its expectation at a position is $\sum_v \pi_\theta(v)\, g(\rho_v)\, \nabla \log \pi_\theta(v)$, which is not 0 once ratios are clipped or capped: a constant advantage then still moves the policy, toward the sampler. Score centering ([arXiv:2609.20807](https://arxiv.org/abs/2609.20807), appendix A.2; TRL's `AsyncGRPOTrainer` default) subtracts that expectation, estimated over the sampler's `score_centering_k` most likely tokens $V_t$ and one ratio for the rest:
 
@@ -436,9 +435,9 @@ With `rollout.url` (a server you started) these options cannot reach the server:
 
 | | vLLM (`vllm`, `vllm_server`) | SGLang (`sglang`, `sglang_server`) |
 |---|---|---|
-| Sampling: temperature, `top_p`, `top_k`, `presence_penalty`, stop ids, per-turn budgets | yes | yes; a budget that would pass the context is cut to fit (SGLang refuses such a request, vLLM stops there: the same completion) |
+| Sampling: temperature, `top_p`, `top_k`, a presence penalty (OPD's `sampling_mix`), stop ids, per-turn budgets | yes | yes; a budget that would pass the context is cut to fit (SGLang refuses such a request, vLLM stops there: the same completion) |
 | Behaviour log-probs | after temperature and top-k / top-p (`processed_logprobs`) | after temperature; with top-k / top-p SGLang's renormalised `return_sampling_mask` log-probs (SGLang ≥ 0.5.12), else the untruncated ones, with a warning |
-| Truncated sampling in training (`rollout.top_p` / `top_k`) and `loss.score_centering` | the `top_k + 8` most likely tokens' processed log-probs; the finite ones are the support (ties at the k-th logit are kept, so it can exceed `top_k`) | the support SGLang sampled from, as ids (`return_sampling_mask`), with log-probs from `top_logprobs_num` renormalised by the engine's own normaliser. SGLang cuts the nucleus on the temperature-scaled probabilities as they are (not renormalised after top-k, so `top_p` can keep more tokens than vLLM's) and keeps at most `top_k` tokens; the trainer renormalises over the reported ids, so the ratios are exact under either convention, but a run does not sample from the same support on the two engines. Needs SGLang ≥ 0.5.12 (an error otherwise, at the first rollout). CPU-tested against SGLang 0.5.17's sampler; GPU validation pending |
+| Truncated sampling in training (`rollout.top_p` / `top_k`) and `loss.score_centering` | the `top_k + 8` most likely tokens' processed log-probs; the finite ones are the support (ties at the k-th logit are kept, so it can exceed `top_k`) | the support SGLang sampled from, as ids (`return_sampling_mask`), with log-probs from `top_logprobs_num` renormalised by the engine's own normaliser. SGLang cuts the nucleus on the temperature-scaled probabilities as they are (not renormalised after top-k, so `top_p` can keep more tokens than vLLM's) and keeps at most `top_k` tokens; the trainer renormalises over the reported ids, so the ratios are exact under either convention, but a run does not sample from the same support on the two engines. Needs SGLang ≥ 0.5.12 (an error otherwise, at the first rollout); [status](../reference/status.md) |
 | A group's identical prompts | one request with `n` samples (prefilled once) | `n` requests; the radix cache shares the prefill |
 | Continuous batching across turns | yes | yes (requests run as tasks on the engine's event loop while its scheduler decodes) |
 | Weight update | in place (`vllm`); CUDA IPC (`vllm_server`) | bucketed bf16 CUDA IPC (`sglang`); CUDA IPC, NCCL or disk (`sglang_server`) |
@@ -448,8 +447,8 @@ With `rollout.url` (a server you started) these options cannot reach the server:
 | `rollout.fp32_head` | `head_dtype` (vLLM ≥ 0.26) | `enable_fp32_lm_head` |
 | `rollout.ssm_state_dtype` (Qwen3.5, Qwen3-Next) | `mamba_ssm_cache_dtype` | `mamba_ssm_dtype` |
 | `rollout.kv_cache_dtype`, `rollout.quantization` | yes | yes (`fp8` is SGLang's `fp8_e4m3`) |
-| MoE routing replay (`rollout.routing_replay`) | `enable_return_routed_experts` (needs `prefix_caching`) | `enable_return_routed_experts`; SGLang returns every decoder layer, the MoE layers are kept. Not run on a GPU yet |
-| LoRA (`lora.rank`) | the folded weights after every step; named adapters on `remote` workers | the same; named adapters on `remote` workers through `load_lora_adapter` (not run on a GPU yet) |
+| MoE routing replay (`rollout.routing_replay`) | `enable_return_routed_experts` (needs `prefix_caching`) | `enable_return_routed_experts`; SGLang returns every decoder layer, the MoE layers are kept; [status](../reference/status.md) |
+| LoRA (`lora.rank`) | the folded weights after every step; named adapters on `remote` workers | the same; named adapters on `remote` workers through `load_lora_adapter`; [status](../reference/status.md) |
 | Images (`model.multimodal`) | `vllm` | no: the SGLang engines take token ids (refused at startup) |
 | Roles with their own adapter (scenarios) | `vllm_server` (one server per adapter) | no (refused: use `vllm_server`, `remote` or `hf`) |
 | torchrun, one engine per rank | `vllm` | `sglang` (the engine on each rank's GPU; checked on one GPU only) |
@@ -471,7 +470,7 @@ With `rollout.url` (a server you started) these options cannot reach the server:
 
 The trainer stops what it started when a run ends: the in-process engine's scheduler process (which holds the GPU memory), a launched server and its process group, the NCCL group of `distributed`, the last checkpoint of `disk`. If the trainer is killed outright, SGLang's scheduler ends itself (it asks the kernel to be killed with its parent) and a launched server receives SIGTERM.
 
-`weight_sync: distributed` joins the trainer (rank 0) and the server's ranks in an NCCL group of their own (SGLang's `init_weights_update_group`), then broadcasts each bucket while the server receives it. NCCL refuses two ranks on one GPU, so this is for a server on another GPU or node; on the trainer's own GPU use `tensor`. It has not run on a GPU yet (the GPU checks use one).
+`weight_sync: distributed` joins the trainer (rank 0) and the server's ranks in an NCCL group of their own (SGLang's `init_weights_update_group`), then broadcasts each bucket while the server receives it. NCCL refuses two ranks on one GPU, so this is for a server on another GPU or node; on the trainer's own GPU use `tensor`. Its GPU validation is tracked on the [status](../reference/status.md) page.
 
 The weight sync and memory patterns follow [slime](https://github.com/THUDM/slime) / [Miles](https://github.com/radixark/miles) and [verl](https://github.com/volcengine/verl) (all Apache-2.0), reimplemented against the engine protocol: bucketed CUDA IPC pushes into a colocated engine, release and resume of the engine's memory around each training step (weights resumed before the update, KV cache after it), and a dedicated NCCL group to a remote engine. The engine side is SGLang's RL API ([update_weights_from_tensor / from_distributed / from_disk, release / resume_memory_occupation](https://docs.sglang.ai/docs/advanced_features/sglang_for_rl)).
 
@@ -484,7 +483,7 @@ PGS_SRC=$PWD/src SGLANG_VENV=/scratch/sglang-venv WORKDIR=/scratch/sglang-checks
   VLLM_PYTHON=$PWD/.venv/bin/python bash scripts/gpu_checks/sglang.sh
 ```
 
-Status: the script passes on SGLang 0.5.17 with torch 2.11 + cu129 on one A100 80GB (both models: parity, weight updates colocated and through a server by `tensor` and `disk`, sleep / wake, the two 10-step runs, throughput), and the backends are tested on CPU against a scripted engine (`tests/test_sglang_rollout.py`). Not run on a GPU yet, as the table above says: `weight_sync: distributed`, MoE routing replay, named LoRA adapters on `remote` workers, and more than one engine under torchrun. Sleep mode preloads `torch_memory_saver`'s hook into the engine's scheduler; palingenesis starts that process with torch's own CUDA runtime first on `LD_LIBRARY_PATH`, since with a system CUDA toolkit's older `libcudart` on the loader's path torch would not import there (`undefined symbol: cudaGetDriverEntryPointByVersion`).
+Status: the script passes on SGLang 0.5.17 with torch 2.11 + cu129 on one A100 80GB (both models: parity, weight updates colocated and through a server by `tensor` and `disk`, sleep / wake, the two 10-step runs, throughput), and the backends are tested on CPU against a scripted engine (`tests/test_sglang_rollout.py`). The SGLang paths the script does not cover (`weight_sync: distributed`, MoE routing replay, named LoRA adapters on `remote` workers, more than one engine under torchrun) are listed on the [status](../reference/status.md) page.
 
 ## Speed
 
@@ -573,7 +572,8 @@ trajectory through it, so the expert loads and the balancing losses are those of
 replay only one routing, while the engine routed every rollout by itself.
 
 Measured on one A100 80GB (torch 2.11, flash-linear-attention and causal-conv1d installed; bf16; one optimizer step of 64
-trajectories, `micro_tokens` 16384; seconds per step, median of 3, with the exact trie, before short runs were copied):
+trajectories, `micro_tokens` 16384; seconds per step, median of 3; every shared run a segment of its own, without the
+2048-token copy threshold):
 
 | Model | Batch (raw / unique tokens) | `padded` | `varlen` | `tree` |
 |---|---|---|---|---|
@@ -589,11 +589,10 @@ times the difference between two padded layouts of the same batch in bf16; gradi
 gains 3 to 12% here (rows of similar lengths pad little); `tree` gains with the share of repeated tokens, 1.2 to 1.5x
 over `varlen` at a ratio of 1.7 and 1.8 to 2.1x at 3 (TRL's AsyncGRPOTrainer, whose trie packing this follows, reports
 2.8 to 3x at 3.4 on H100). The other end: a 20-step `pgs rl` run on Qwen3.5-0.8B with 8 x 8 rollouts of a one-line
-prompt trained in 0.44 s per step `padded`, 0.24 s `varlen` and 0.62 s `tree` with the exact trie, a deep tree of tiny
-segments. That measurement is why short runs are now copied (above), which makes such a batch a `varlen` row; the
-threshold comes from the per-level cost in these runs and has not been re-measured, and nothing was measured between
-that case and a ratio of 1.7. The default stays `padded`; `varlen` is the safe gain, `tree` the choice when prompts are
-long or turns branch.
+prompt took 0.44 s per step `padded`, 0.24 s `varlen` and 0.62 s `tree` without the copy threshold, a deep tree of tiny
+segments; the threshold (set from the per-level cost above) lays such a batch out as one `varlen` row. Batches between
+that case and a ratio of 1.7 were not measured. The default stays `padded`; `varlen` is the safe gain, `tree` the
+choice when prompts are long or turns branch.
 `scripts/gpu_checks/rl_packing.sh` measures equality on real models, step time, tokens/s and peak memory per mode, and runs
 a 20-step `pgs rl` smoke per mode:
 
@@ -631,16 +630,12 @@ goes to the engine with the most room under its cap. The controller follows TRL'
 are; pgs adds the cuts on a waiting queue and on preemptions, the raise sized from finished requests, and raises
 only while the cap binds.
 
-Measured once (A100, Qwen3-0.6B, vLLM server with a deliberately small KV cache of 74,704 tokens, bursts of 256
-requests of 128 prompt + 1024 completion tokens, `scripts/gpu_checks/rl_concurrency.py`): `fixed` 11.3k tokens/s
-with 317 preemptions; `kv` with the first version of the raise rule (x 1.25 per full turnover, from a cap of 18)
-7.3k tokens/s with none, its cap at 59 after 36 s. The raise rules above are the answer to that ramp and have not been
-measured yet. They do not close the gap on that workload: 64 requests of that length fill that cache, so a cap that
-avoids preemption runs fewer sequences at once than `fixed` does, and preempting a 1k-token sequence costs little.
-`kv` is for the opposite case, long contexts in a cache that holds few of them, where every preemption computes a
-whole context again. To trade some preemptions for throughput, raise the thresholds (`kv_usage_low: 0.8`,
-`kv_usage_high: 0.95`) and give `concurrency_request_tokens`; if `rollout/preemptions` stays near 0 under `fixed`,
-keep `fixed`.
+With short requests (about 1k tokens) `fixed` is usually faster: a cap that avoids preemption runs fewer sequences at
+once than `fixed` does, and preempting a short sequence costs little. `kv` is for the opposite case, long contexts in a
+cache that holds few of them, where every preemption computes a whole context again. To trade some preemptions for
+throughput, raise the thresholds (`kv_usage_low: 0.8`, `kv_usage_high: 0.95`) and give `concurrency_request_tokens`;
+if `rollout/preemptions` stays near 0 under `fixed`, keep `fixed`. `scripts/gpu_checks/rl_concurrency.py` measures
+both modes against a vLLM server on your GPU.
 
 At the gate, requests wait first come, first served per engine, and the later turns of an episode that is already
 running go before requests that start one: a running episode holds an environment and its engine's prefix cache, so a
@@ -675,12 +670,12 @@ ahead of the trainer in tokens rather than in policy versions. Any backend.
 
 ## How it is made fast
 
-Measured on Qwen3.5-0.8B, GSM8K, one A100 (32 prompts x 8 rollouts per step): 92 s per step in the first version, about 18 s now: 11 s of rollouts (15.5k generated tokens/s) and 6 s for the policy step, which runs at 44% MFU (bf16 peak, model FLOPs: no recompute, no padding). Its matrix multiplies run at about 80% of peak; the rest is Qwen3.5's linear-attention kernels, norms and activations.
+Measured on Qwen3.5-0.8B, GSM8K, one A100 (32 prompts x 8 rollouts per step): about 18 s per step, 11 s of rollouts (15.5k generated tokens/s) and 6 s for the policy step, which runs at 44% MFU (bf16 peak, model FLOPs: no recompute, no padding). Its matrix multiplies run at about 80% of peak; the rest is Qwen3.5's linear-attention kernels, norms and activations.
 
 - **Rollouts.** With the colocated vLLM engine, one engine thread adds every request to the running batch the moment it arrives and returns it the step it finishes: a multi-turn trajectory whose turn ended runs its tools and comes back while the others keep decoding (continuous batching across turns; separate blocking calls would pace every turn by its slowest sequence: 1.7x slower on agentic GSM8K). A group's identical prompts become one vLLM request with `n` samples: the prompt is prefilled once. Groups whose rewards would all be equal are anticipated: `missing / (1 - expected zero-variance rate)` groups are launched at once, instead of refilling in serial rounds that leave the engine half empty.
 - **Policy step.** The log-probabilities of the sampled tokens come from bf16 tensor-core GEMMs with fp32 logits, a slice of rows at a time: `[tokens, vocab]` logits are never materialized, and the backward recomputes each slice from a saved log-sum-exp. Everything else about a slice takes one pass over its logits (Triton): an online log-sum-exp yields the log-probs and the entropy together, and the backward writes the bf16 gradient directly, instead of separate max, exp, sum, gather, scatter and cast kernels over a 248k-wide vocabulary (34% → 40% MFU). On one GPU the model computes with bf16 parameters while AdamW steps fp32 master weights, and micro-batch gradients accumulate in fp32 (40% → 44%): fp32 weights under autocast would re-cast activations in every layer. Micro-batches hold a power-of-two number of rows, so Triton kernels (flash-linear-attention's included) autotune a handful of times instead of on every new batch size. Statistics stay on the GPU until one sync per step.
 - **Overlap.** `rollout.max_staleness: 1` generates, runs tools and scores step k+1 while step k trains. Groups still generating when a batch is full keep going and join the next batch (partial rollouts; new weights load between engine steps, and the importance ratio uses the log-probs each token was sampled with), so the engine does not drain waiting for a batch's slowest groups.
-- **Budgets decide multi-turn speed.** A group is complete when its slowest rollout is, so a batch waits for the longest serial chain of turns. Size `rollout.max_completion_tokens` from what successful trajectories use (a row may carry its own `max_turns`, `max_completion_tokens` and `max_new_tokens`, positive integers checked at load; set `max_completion_tokens` with a raised `max_turns`, or the turns share the default budget: a warning names rows left under 256 tokens a turn): on agentic GSM8K with Qwen3.5-0.8B, halving it (cutting 1% of correct trajectories) made steps 1.7x faster. Measured and not worth it there: MTP speculative decoding (`rollout.vllm_args: {speculative_config: ...}`, slower at ~130 sequences in flight), smaller prefill chunks (no change), a bf16 recurrent state (`rollout.ssm_state_dtype: bfloat16`: a few % faster, 2.5x the sampler/trainer mismatch), and 64 groups per batch instead of 32 (the same trajectories per second: decoding is saturated). A profiled Qwen3.5-0.8B decode step at 128 sequences is 10 ms, 95% GPU kernels: the linear-attention state update (3 ms), attention (1.9 ms), GEMMs (2 ms) and the vocabulary softmax (0.7 ms).
+- **Budgets decide multi-turn speed.** A group is complete when its slowest rollout is, so a batch waits for the longest serial chain of turns. Size `rollout.max_completion_tokens` from what successful trajectories use (a row may carry its own `max_turns`, `max_completion_tokens` and `max_new_tokens`, positive integers checked at load; set `max_completion_tokens` with a raised `max_turns`, or the turns share the default budget: a warning names rows left under 256 tokens a turn): on agentic GSM8K with Qwen3.5-0.8B, halving it (cutting 1% of correct trajectories) made steps 1.7x faster. On that workload, with about 130 sequences in flight, MTP speculative decoding was slower, a bf16 recurrent state (`rollout.ssm_state_dtype: bfloat16`) only a few % faster at 2.5x the sampler/trainer mismatch, and 64 groups per batch instead of 32 gave the same trajectories per second (decoding is saturated).
 - **FP8 rollouts.** `rollout.kv_cache_dtype: fp8` / `rollout.quantization: fp8` speed up generation; the importance weights and the sequence mask absorb the extra sampler/trainer mismatch (watch `policy/abs_ratio_dev`).
 
 ## Asynchronous RL at high staleness
@@ -688,9 +683,9 @@ Measured on Qwen3.5-0.8B, GSM8K, one A100 (32 prompts x 8 rollouts per step): 92
 `rollout.max_staleness: 1` overlaps one batch of rollouts with one optimizer step. With slow episodes (agents, tools,
 long reasoning) or engines on other GPUs, the trainer still waits for rollouts most of the time; staleness 4 to 8
 keeps both sides busy, and then four things decide whether the run stays stable and fast. Each is an option; the
-defaults are unchanged. Everything in this section is tested on CPU (`tests/test_rl_async.py`,
-`tests/test_rl_pool_safe.py`); the one GPU check so far is [at the end of this section](#measured-on-a-gpu)
-(`scripts/gpu_checks/async_rl.sh`).
+defaults are unchanged. The CPU tests are `tests/test_rl_async.py` and `tests/test_rl_pool_safe.py`; the one-GPU check
+is `scripts/gpu_checks/async_rl.sh` ([measured below](#measured-on-a-gpu)); what has no GPU run yet is on the
+[status](../reference/status.md) page.
 
 ### The decoupled objective
 
@@ -733,11 +728,10 @@ loss:
 Watch `policy/behaviour_weight` (mean capped ω: near 1 when the data is fresh), `policy/behaviour_capped` (share of
 tokens above `is_cap`), `policy/proximal_dev` (mean |u − 1|; 0 with `step`) and `policy/clipped`.
 
-Pre-registered check: decoupled at staleness 8 gains at least 1.2x the on-policy run's evaluation reward per
-minute and ends within 1 point of it; if `masked_is` at staleness 8 already does, the objective is not needed
-for that workload (`scripts/gpu_checks/async_rl.sh` reports which). The measurement is [below](#measured-on-a-gpu):
-**decoupled gave no gain at this scale, so it stays opt-in; use it only when you have measured that `masked_is`
-at your staleness falls short.**
+`scripts/gpu_checks/async_rl.sh` tells whether the objective is needed for a workload: it reports whether `decoupled`
+at staleness 8 gains at least 1.2x the on-policy run's evaluation reward per minute and ends within 1 point of it,
+and whether `masked_is` at staleness 8 already does. On the workload [below](#measured-on-a-gpu) **decoupled gave no
+gain, so it stays opt-in; use it only when you have measured that `masked_is` at your staleness falls short.**
 
 ### Generations in flight at an update
 
@@ -753,8 +747,9 @@ With `max_staleness > 0`, generations keep decoding while new weights are loaded
 In all three a token keeps the log-prob of the weights that sampled it, so its importance ratio is exact. What
 `continue` leaves behind is a context whose KV cache was computed by older weights than the token's, which the ratio
 cannot see; `resume` removes it. Per-token versions feed `policy/stale_tokens`, the `current` / `stale` mismatch
-buckets and `rollout.stale`. Backends `vllm` and `remote` (start the workers with `--inflight tag|resume`); the
-vLLM side (delta outputs, abort) has not run on a GPU yet.
+buckets and `rollout.stale`. Backends `vllm` and `remote` (start the workers with `--inflight tag|resume`). `tag` has
+run on one GPU with the in-process vLLM engine ([below](#measured-on-a-gpu)); for the other paths see the
+[status](../reference/status.md) page.
 
 `rollout.stale: mask` changes what happens past the bound. By default a group with a turn finished more than
 `max_staleness` versions ago is dropped whole, which selects against long episodes (they span more updates). With
@@ -776,14 +771,13 @@ One A100, Qwen3.5-0.8B on GSM8K, about 40 steps, a single seed per arm; the eval
 | on-policy `masked_is` | 0.0134 | 0.680 |
 | `masked_is`, staleness 8 | 0.0161 (1.20x) | 0.641 |
 | `decoupled` (proximal reference), staleness 8 | 0.0125 | 0.609 |
-| `rollout.inflight: tag`, staleness 8 | 0.0171 (1.27x) | 0.666 |
+| `rollout.inflight: tag` with `decoupled`, `rollout.stale: mask`, `rollout.sync: publish`, staleness 8 | 0.0171 (1.27x) | 0.666 |
 
 - Staleness 8 with `masked_is` reaches the 1.2x speed-up target, at a final evaluation 3.9 points below the
   on-policy run (about two standard errors). `inflight: tag` is a little faster and ends closer (1.4 points).
 - **`decoupled` gave no gain at this scale**: it was slower per minute than the on-policy run and ended lowest.
   Keep `loss.type: masked_is` as the default for asynchronous runs; `decoupled` stays opt-in.
-- The `vllm_server` arms did not fit on one GPU next to the other jobs on it, so the engine-in-another-process
-  path is unmeasured here.
+- The `vllm_server` arms (an engine in another process) were not measured.
 - One seed, one model and one task: this shows that staleness 8 pays for itself in wall-clock time on this
   workload, not that the arms differ from each other beyond noise.
 
@@ -795,7 +789,7 @@ options harden and speed that path (full-weight pushes):
 | Option | Effect |
 |---|---|
 | `rollout.push_verify: true` | The snapshot travels as checksummed buckets (`push_bucket_mb`). An engine applies a push only after every bucket arrived intact and the version is not older than its own; a rejected push is sent once more. If applying fails half-way, the worker loads the last applied push again (it keeps two host staging areas for this); on a first push there is nothing to restore and what it samples is tagged version −1, which is never trained. An engine is never left stopped or half-updated; three rejections in a row end the run (`pool/rejected`). |
-| `rollout.push_link: nccl` | GPU to GPU: buckets are packed on the trainer's device (one bf16 snapshot there, 2 bytes per parameter) and sent to each engine over its own two-rank NCCL group, never one group for all (a collective fails for every rank when one dies). An engine whose link cannot be built or fails is served over TCP from then on, starting with the push that failed (`pool/link_pushes`, `pool/link_failures`). Always verified. `gloo` is the same protocol on CPU tensors (tests). **Not run on a GPU yet.** |
+| `rollout.push_link: nccl` | GPU to GPU: buckets are packed on the trainer's device (one snapshot there at the push dtype: 2 bytes per parameter in bf16, 4 for fp32 masters without `push_dtype`) and sent to each engine over its own two-rank NCCL group, never one group for all (a collective fails for every rank when one dies). An engine whose link cannot be built or fails is served over TCP from then on, starting with the push that failed (`pool/link_pushes`, `pool/link_failures`). Always verified. `gloo` is the same protocol on CPU tensors (tests). Not GPU-validated: [status](../reference/status.md). |
 | `rollout.push_dtype: bfloat16` | Float weights are cast on the trainer's device before staging: half the bytes of fp32 masters on the wire and in staging. |
 
 `pool/push_mb_s` reports what the pushes moved per second, `pool/stage_s` the time a snapshot held the trainer.
@@ -808,14 +802,11 @@ the most room under its KV-sized cap. With `rollout.min_engines: n`, the run goe
 lost worker's requests are sent again to the others (its groups are not lost), it gets no more pushes, and its
 address is tried every `rollout.reconnect_s` seconds. A worker that answers there again is greeted as new, gets no
 request until a push has reached it, and then rejoins (`pool/lost`, `pool/rejoined`, `pool/engines`). With the
-default `min_engines: 0` a lost worker ends the run at the next update, as before.
+default `min_engines: 0` a lost worker ends the run at the next update.
 
-### What still needs more than one GPU or node
-
-- `push_link: nccl` itself (two GPUs at least; across nodes for InfiniBand / RoCE), and its speed against TCP.
-- Push throughput and `pool/lag` on a real network, and several engines per trainer rank under load.
-- A worker lost on another node (TCP keepalive timing), and `min_engines` under torchrun with FSDP.
-- `rollout.inflight tag / resume` on vLLM and the staleness × objective comparison need one GPU: `async_rl.sh`.
+The multi-GPU and multi-node parts of this section (`push_link: nccl`, push throughput and `pool/lag` on a real
+network, several engines per trainer rank, a worker lost on another node, `min_engines` under torchrun) are not
+GPU-validated: see the [status](../reference/status.md) page.
 
 ## Multi-GPU, clusters, and memory
 
@@ -824,17 +815,17 @@ torchrun --nproc_per_node 8 -m palingenesis.rl.trainer --config configs/rl_math.
 sbatch examples/rl/slurm.sbatch configs/rl_math.yaml                                    # Slurm, many nodes
 ```
 
-Every rank owns a GPU, its shard of the prompts and a colocated vLLM engine; the policy is sharded with FSDP2 (fp32 master weights, bf16 compute). The step is exact data parallelism: group baselines are rank-local, while the loss normalizers and the advantage std are all-reduced, so the gradient equals a single process's. Ranks run the same number of micro-batches (FSDP's gathers are collectives), and after each optimizer step the full weights are gathered one parameter at a time and loaded into every engine on the trainer thread. `rollout.batch_prompts` is the global batch. On `SIGUSR1`/`SIGTERM` (Slurm's warning before the time limit, preemption) every rank saves a resumable checkpoint at the same step and exits; `train.resume_from: auto` continues it.
+Every rank owns a GPU, its shard of the prompts and a colocated vLLM engine; the policy is sharded with FSDP2 (fp32 master weights, bf16 compute). The step is exact data parallelism: group baselines are rank-local, while the loss normalizers and the advantage std are all-reduced, so the gradient equals a single process's. Ranks run the same number of micro-batches (FSDP's gathers are collectives), and after each optimizer step the full weights are gathered one parameter at a time and loaded into every engine on the trainer thread. `rollout.batch_prompts` is the global batch. On `SIGUSR1`/`SIGTERM` (Slurm's warning before the time limit, preemption) every rank saves a resumable checkpoint at the same step and exits; re-running with `train.resume_from: auto` continues it.
 
 | Memory option | Effect |
 |---|---|
 | `model.gradient_checkpointing: selective` | Keeps matmul outputs, recomputes the cheap operations: most of the activation memory for a few % of compute (`full`: everything; the default `auto` is `full` with `train.cpu_offload`, else off) |
 | `train.micro_tokens` | Tokens per forward/backward micro-batch |
 | `train.fsdp` | Shards parameters, gradients and optimizer state over the ranks (automatic under torchrun) |
-| `lora.rank: 16` | Low-rank adapters on a frozen base instead of full weights: no gradients or optimizer state for the base, which is held in bf16 only. The engine gets the folded weights after every step; checkpoints are plain models plus `adapter/`. Tested on CPU only; validation on a GPU is pending ([LoRA in RL](lora.md#lora-in-rl)) |
+| `lora.rank: 16` | Low-rank adapters on a frozen base instead of full weights: no gradients or optimizer state for the base, which is held in bf16 only. The engine gets the folded weights after every step; checkpoints are plain models plus `adapter/` ([LoRA in RL](lora.md#lora-in-rl); [status](../reference/status.md)) |
 | `train.optimizer: adamw8bit` | bitsandbytes' 8-bit AdamW moments: 2 bytes per parameter instead of 8 (one GPU, without FSDP). `train.adam_eps` then defaults to 1e-8: 8-bit moments round small second moments to 0, and the fp32 default of 1e-15 would let those updates explode. Measured at lr 1e-6: within the fp32 noise floor, though eps 1e-8 moves rarely-updated embedding and tied-head rows much less ([measurement](../reference/optimizers.md#measured-at-rl-learning-rates)) |
 | `train.optimizer: adamw_bf16` | The bf16 parameters are stepped directly ([AdamW bf16](../reference/optimizers.md#adamw-bf16)): no fp32 master copy and no fp32 gradients, bf16 moments with a bf16 Kahan compensation buffer (`train.bf16_rounding: kahan`, the default here: at RL learning rates stochastic rounding's noise outgrows the update). About 10 bytes per parameter for weights, gradients and optimizer state instead of 18. Gradients accumulate over micro-batches in bf16. One GPU, without FSDP or adapters. Measured on a GPU against fp32 AdamW on fp32 masters at lr 1e-6: as close to it as two fp32 runs are to each other, in weights and in held-out KL ([measurement](../reference/optimizers.md#measured-at-rl-learning-rates)) |
-| `train.optimizer: actgra` | Adam on activation-fitted rank-128 projections of each decoder Linear's gradient ([ActGRA](../reference/optimizers.md#actgra-rl)): no dense weight gradient and no fp32 master, about 4 bytes per projected weight. Use adamw's learning rate. `train.actgra_train_embeddings: false` also freezes the embedding and head. One GPU, without FSDP or adapters. Measured on Qwen3.5 at 2B: 5.4 bytes per parameter (3.75 with frozen embeddings) against 8.0 for `adamw8bit`, peak 42.4 GiB (38.6) against 56.5; at 0.8B it matched `adamw8bit`'s held-out accuracy and kept IFEval and GSM8K within 0.015 |
+| `train.optimizer: actgra` | Adam on activation-fitted rank-128 projections of each decoder Linear's gradient ([ActGRA](../reference/optimizers.md#actgra-rl)): no dense weight gradient and no fp32 master, about 4 bytes per projected weight. Use adamw's learning rate. `train.actgra_train_embeddings: false` also freezes the embedding and head. One GPU, without FSDP or adapters. On Qwen3.5-2B: 5.4 bytes per parameter (3.75 with frozen embeddings) against 8.0 for `adamw8bit`, peak 42.4 GiB (38.6) against 56.5 ([measurement](../reference/optimizers.md#actgra-rl)) |
 | `train.cpu_offload` | FSDP2 offload: parameters, gradients and optimizer state in CPU memory (also on one GPU), for the largest model a GPU can train. Budget about 24 bytes of host RAM per parameter per node: 16 for the fp32 parameters, gradients and AdamW moments, plus pinned staging (a 4B policy on one GPU needs about 96 GB; tmpfs files count against it); the trainer warns at startup when it will not fit |
 
 **Host memory.** After each optimizer step the trainer calls glibc's `malloc_trim(0)` (Linux with glibc only) and logs the process's resident memory as `memory/host_rss_gb` (OPD trainers too). Agentic runs allocate large transient buffers (tool outputs, verifier copies, a batch's trajectories) on many threads, and glibc gives each thread its own heap arena, up to 8 per CPU, keeping their pages after the buffers are freed: without a limit the RSS ratchets up at every new peak. For RL runs with many concurrent containers launch with `MALLOC_ARENA_MAX=4` (e.g. `MALLOC_ARENA_MAX=4 python -m palingenesis.rl.trainer --config ...`); a `memory/host_rss_gb` that keeps climbing after the first steps is worth a look.
@@ -855,4 +846,4 @@ See also: [Multi-Agent RL](multi-agent.md) for episodes with several roles, [Har
 
 ## Resuming
 
-`train.save_steps` writes resumable checkpoints: the policy in Hugging Face format (with `lora.rank`: the folded policy, and its adapter in `adapter/`, which is what a resume loads on top of `model.policy`), the optimizer (sharded with DCP under FSDP), every rank's prompt sampler with its retired prompts, and the random states. `train.resume_from: auto` continues from the newest one, so the same command starts and resumes a run (with the same number of ranks).
+`train.save_steps` writes resumable checkpoints: the policy in Hugging Face format (with `lora.rank`: the folded policy, and its adapter in `adapter/`, which is what a resume loads on top of `model.policy`), the optimizer (sharded with DCP under FSDP), every rank's prompt sampler with its retired prompts, and the random states. `pgs rl` does not resume on its own: `train.resume_from` is empty by default, which starts from scratch. Set it to a `step_*` directory, or to `auto` to continue from the newest complete checkpoint in `train.output_dir` (none there: a fresh start), so the same command starts and resumes a run (with the same number of ranks).

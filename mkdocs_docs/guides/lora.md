@@ -62,7 +62,7 @@ LoRA is the better tool when:
 - **You need many adapters on one base.** You train one adapter per task or customer, then store and serve them side by side (an adapter is megabytes, the base is shared).
 - **The model does not fit with gradients and optimizer state for every weight.** Examples are a large model on one GPU, or a fine-tune next to other jobs.
 - **You want less forgetting.** In "LoRA Learns Less and Forgets Less" ([arXiv:2405.09673](https://arxiv.org/abs/2405.09673)), LoRA kept more of the base model's abilities than full fine-tuning did, and learned less of the target domain. This is not automatic. "An Illusion of Equivalence" ([arXiv:2410.21228](https://arxiv.org/abs/2410.21228)) finds LoRA-specific "intruder dimensions" that can make LoRA forget more when rank, alpha or learning rate are poorly chosen.
-- **You are doing RL.** Policy-gradient RL carries little information per episode. "LoRA Without Regret" (Thinking Machines, 2025) reports that rank 1 matched full fine-tuning there. See [LoRA in RL](#lora-in-rl); nothing has been measured with it here yet.
+- **You are doing RL.** Policy-gradient RL carries little information per episode. "LoRA Without Regret" (Thinking Machines, 2025) reports that rank 1 matched full fine-tuning there. See [LoRA in RL](#lora-in-rl).
 
 Full fine-tuning is better when:
 
@@ -105,7 +105,7 @@ LoRA removes the base weights' **gradients and optimizer state**. With AdamW tha
 
 LoRA does **not** shrink activations. Each adapted layer still keeps its input for the backward, because `A` needs it. A long sequence costs about what it costs with full fine-tuning. For that, use `train.gradient_checkpointing`, `memory.seco` ([Long Sequences](long-sequences.md)) or `pgs fit`.
 
-Measured on an H100 with Qwen3.5-0.8B on agentic traces of up to 16,384 tokens (one row per micro-batch, rank 16 on every projection, bf16), steady-state throughput and peak allocated memory:
+Measured on one H100 with Qwen3.5-0.8B on agentic traces of up to 16,384 tokens (one row per micro-batch, rank 16 on every projection, bf16), steady-state throughput and peak allocated memory:
 
 | | Checkpointing | Tokens/s | Peak |
 |---|---|:---:|:---:|
@@ -170,14 +170,16 @@ Resume checkpoints carry the adapters as ordinary model weights: `train.resume_f
 - **`train.freeze_non_attention`:** freezing only freezes. The base stays frozen and the adapters inside linear-attention layers freeze too, so only the attention layers' adapters train.
 - **Refused at startup:** `train.optimizer: muon`, `train.hyperball`, `train.mona`, `train.base_merge` and `memory.float8_training`. They act on full weight matrices and are not defined for low-rank factors on a frozen base.
 - **`lr_ratio` with `train.llrd_decay`:** also refused, since one rate for every `B` would override the per-layer rates. Plain LoRA with LLRD works.
-- **DPO:** the reference model is loaded separately and is the base. With LoRA the policy is the same base plus adapters, so a run with adapters disabled could serve as the reference and skip the second copy. The trainer does not do this yet.
+- **DPO:** the reference model is loaded separately and is the base. With LoRA the policy is the same base plus adapters, but the trainer still loads the reference as a second copy of the base (the policy with its adapters disabled is not used as the reference in `pgs train`).
 - **The config warning for DPO / SeCO with a bf16 model** does not apply to the adapters, which are fp32.
 - **FSDP:** adapters are sharded with their layer. Only trainable parameters must share a dtype under FSDP2, and every adapter is fp32. Under `train.bf16` FSDP computes them in bf16 and reduces gradients in fp32.
 - **DoRA cost:** each forward builds a weight-sized fp32 temporary per adapted layer for the row norm (no gradient), so it costs more compute and transient memory than plain LoRA.
 
 ## LoRA in RL
 
-`pgs rl` trains adapters instead of the full weights when its config sets `lora.rank`. It uses this page's adapted layer, fold and export; the RL config has no `plugins:` section, so the options live in a section of their own.
+`pgs rl` trains adapters instead of the full weights when its config sets `lora.rank`. It uses this page's adapted
+layer, fold and export, configured in a `lora:` section of its own (the RL config's `plugins.custom` runs on
+full-weight RL only and is refused together with `lora.rank`).
 
 ```yaml
 # rl.yaml
@@ -187,7 +189,7 @@ lora:
   rank: 16
   alpha: 32
 train:
-  learning_rate: 2.0e-5        # a starting point, not measured here
+  learning_rate: 2.0e-5        # a starting point; tune it for your task
 ```
 
 | Option | Default | Meaning |
@@ -205,17 +207,23 @@ There is no `dropout` option: the trainer must score the policy the engine sampl
 What a run with adapters does differently:
 
 - **Optimizer.** It steps the adapters only. The adapters stay float32 parameters (megabytes), so nothing trained is rounded in the module; on one GPU the frozen base is held in bf16 alone. With `train.weight_decay`, `A` and `B` are decayed as configured (the delta shrinks towards the base) and DoRA's magnitudes are not. The log line `lora: N trainable parameters of M` is printed before the first step.
-- **Rollouts.** After every optimizer step the engine receives the folded weights $W + sBA$ through the same weight push as full-weight RL (in place for the in-process engine, over CUDA IPC for `vllm_server`). vLLM's own LoRA support is not used: the engine serves a plain model at its usual speed, and nothing depends on adapter hot-reloading. The fold builds new tensors from the parameters the trainer computes with, so the trainer's weights are never written. The in-process engine copies one folded weight at a time; a `vllm_server` push keeps every tensor until the server has loaded them, which is one extra bf16 copy of the adapted weights on the GPU for the time of the push.
+- **Rollouts.** After every optimizer step the engine receives the folded weights $W + sBA$ through the same weight push as full-weight RL (in place for the in-process engine, over CUDA IPC for `vllm_server`): the engine serves a plain model at its usual speed. With `rollout.backend: remote` (engine workers on other GPUs or nodes), `rollout.push` chooses what travels: `full` (folded weights), `fold` (the adapters' factors, folded into the base by each engine; the frozen base is sent once) or `native` (the adapters loaded as named LoRA adapters through vLLM's LoRA serving; not with `lora.dora`); `auto`, the default, is `native` when roles have adapters of their own and `fold` otherwise. The fold builds new tensors from the parameters the trainer computes with, so the trainer's weights are never written. The in-process engine copies one folded weight at a time; a `vllm_server` push keeps every tensor until the server has loaded them, which is one extra bf16 copy of the adapted weights on the GPU for the time of the push.
 - **Precision of the push.** The engine's weights are bf16. The part of the delta below half an ulp of its weight is rounded away in the engine, while the trainer computes with the adapters next to the unchanged base. The importance ratio treats this like any other sampler/trainer difference. `lora/push_survival` reports the share of the delta the pushed weights carry (1 = all of it), measured every 50 pushes; watch it together with `policy/mismatch_k3`. Early in a run, while the delta is tiny, a low value is expected: the engine then still samples close to the base while the trainer scores the adapted policy. A warning is logged once if the share is still below 0.5 after 50 pushes; the remedies are a higher `train.learning_rate` or `lora.alpha`, or `lora.rslora`.
 - **KL reference.** With `loss.kl_ref: start` the reference is the policy with its adapters switched off, since the frozen base is the starting policy. No second copy of the model is loaded. A different checkpoint as reference, or `loss.kl_ref_reset`, keeps the frozen copy (a reset loads the folded policy into it).
 - **Checkpoints.** Every checkpoint (`step_*`, `final`) holds the folded model in float32 (4 bytes per parameter, as a full-weight RL checkpoint; set `train.keep_checkpoints` accordingly), which is a plain checkpoint of the policy's architecture that loads anywhere the base does and works with the [merging tools](merging.md), and `adapter/` in the PEFT layout. A bf16 base plus the fp32 delta is exact in float32, so nothing is lost in the fold. `train.resume_from` loads `model.policy` as the base and the checkpoint's adapter on top; a checkpoint saved with another `lora.rank`, `alpha`, `rslora`, `dora`, targets or `model.policy`, or by a full-weight run, is refused.
 - **Metrics.** `lora/trainable_params`, `lora/trainable_share`, `lora/delta_rel`, `lora/magnitude_change` (DoRA), `lora/push_survival`. Every other RL metric is unchanged.
 
-Supported: one GPU and FSDP (`train.fsdp`, `train.cpu_offload`, torchrun), every `loss.type`, `model.gradient_checkpointing`, `train.prompt_sharing`, the Qwen3.5 hybrid (attention, MLP and Gated DeltaNet projections by default).
+Supported: one GPU, FSDP (`train.fsdp`, `train.cpu_offload`, torchrun), `train.replicate_base` under torchrun (every
+rank holds the whole frozen base and its own adapters; only the adapters' gradients are summed across ranks; not with
+FSDP), every `loss.type`, `model.gradient_checkpointing`, `train.prompt_sharing`, the Qwen3.5 hybrid (attention, MLP
+and Gated DeltaNet projections by default). On an MoE policy the routers and expert weights that are not `nn.Linear`
+layers stay frozen, and a warning says so.
 
-Refused at startup: `train.optimizer: muon`, `model.multimodal`, `cmr.enabled`, and `lora.lr_ratio` or `lora.dora` under FSDP.
+Refused at startup: `train.optimizer: muon`, `actgra` or `adamw_bf16`, `plugins.custom`, `model.multimodal`,
+`cmr.enabled`, `lora.lr_ratio` or `lora.dora` under FSDP, and `rollout.push: fold | native` under FSDP.
 
-Not verified: any run on a GPU, and so the vLLM weight push and the bf16 base next to float32 adapters under autocast (the tests run on CPU with tiny models and the `hf` backend; `tests/test_rl_lora.py`), FSDP on more than one rank, the 8-bit optimizers, and MoE policies, where the routers stay frozen and a warning is logged.
+LoRA in RL is tested on CPU with tiny models (`tests/test_rl_lora.py`); see [status](../reference/status.md) for
+its GPU validation.
 
 ## Variants shipped and left out
 
@@ -251,11 +259,14 @@ Verified on CPU (`tests/test_lora.py`, tiny Llama and Qwen3.5 hybrid models):
 - full and selective activation checkpointing give the same adapter gradients as the plain forward
 - `freeze_non_attention` and the Gated DeltaNet layers work as described above
 - a DPO run completes
-- on one GPU under bf16 autocast (Qwen3.5-0.8B, 16k-token rows, LoRA and DoRA, every checkpointing mode): the loss falls as with full fine-tuning; the numbers above
 - PEFT loads the exported adapter and reproduces the merged model (when peft is installed)
+
+On one H100 under bf16 autocast (Qwen3.5-0.8B, 16k-token rows, LoRA and DoRA, every checkpointing mode), the loss
+falls as with full fine-tuning; the throughput and memory are in the [table above](#memory-what-lora-saves-and-what-it-does-not).
 
 Not verified:
 
 - runs with `model.compile`, `memory.seco`, context parallel or FSDP across several ranks
-- quality on real models and datasets: the learning-rate guidance above comes from the cited studies, not from our own runs
-- the RL and on-policy distillation trainers do not load trainer plugins, so LoRA is not available there yet
+- quality on real models and datasets: the learning-rate guidance above comes from the cited studies
+- on-policy distillation (`pgs distill`): its `plugins:` section loads trainer plugins, but the LoRA plugin is not
+  tested there; RL has its own `lora:` section ([above](#lora-in-rl))

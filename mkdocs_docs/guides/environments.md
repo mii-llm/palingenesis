@@ -29,7 +29,7 @@ An entry is an `EnvSpec` (`palingenesis.rl.catalog`), validated when it is built
 | `difficulty` | The generator option that sets it and its levels, and the row field that records it |
 | `license`, `citation` | Of the environment's code; `spec.permissive` is true when code and every declared dataset are permissively licensed |
 | `trainable` | `false` = evaluation only: the verifier is not safe to optimize against (see [instruction following](#the-built-in-environments)) |
-| `reference` | Measured results of reference models (`{model: {"pass@1": ...}}`). Empty until measured: `scripts/gpu_checks/envs.sh` produces them. |
+| `reference` | Measured results of reference models (`{model: {"pass@1": ...}}`), shown by `pgs env info`; `scripts/gpu_checks/envs.sh` measures them |
 | `max_turns`, `max_new_tokens`, `success_threshold`, `chance` | Episode limits, the reward that counts as a pass, and the pass rate a policy can reach honestly without solving anything (guessing, abstention rows) |
 | `oracle`, `degenerate` | The audit's scripted policies (below) |
 
@@ -37,14 +37,14 @@ A policy is a function `policy(row, messages)` called before every assistant tur
 
 ## The built-in environments
 
-Every environment below generates its own rows (seeded, unlimited, licence Apache-2.0); some also read a public dataset.
+Every environment below except `harbor` generates its own rows (seeded, unlimited, licence Apache-2.0); some also read a public dataset or your rows. `harbor` has no built-in rows: it runs the task directories you pass with `--dataset`.
 
 | Environment | Family | Turns | What is verified | Other datasets |
 |---|---|---|---|---|
 | `math-boxed` | math | 1 | The last `\boxed{}` equals the gold: exactly as a rational for numbers and tuples, by sympy equivalence for expressions. The answer must be in the form asked (a number literal, an expanded expression), so the unevaluated question does not pass. | `gsm8k` (MIT) |
 | `code-unit-tests` | code | 1 | The fenced Python function passes hidden tests in a sandbox job. Call-shaped tests return values as JSON and are compared outside the sandbox. | `mbpp` (CC-BY-4.0), `humaneval` (MIT) |
 | `code-stdio` | code | 1 | A stdin/stdout program prints the expected output for every hidden input; all inputs run in one process, expected outputs never enter the sandbox. | your rows |
-| `tools-function-call` | tool-calling | 1 | The first turn's calls are exactly the acceptable ones (BFCL style): names, arguments, values; irrelevance rows are right only without a call. | `from_bfcl` converter |
+| `tools-function-call` | tool-calling | 1 (the first turn is scored and ends the episode; `max_turns` is 2) | The first turn's calls are exactly the acceptable ones (BFCL style): names, arguments, values; irrelevance rows are right only without a call. | `from_bfcl` converter |
 | `tools-filesystem`, `tools-calendar`, `tools-shop` | tool-calling | up to 16 | The simulated world after the episode equals the goal world, and questions end with `ANSWER: <value>`. Outcome, not path. | |
 | `instruction-following` | instruction-following | 1 | 19 checks of form (IFEval style): lengths, keywords, case, bullets, sections, endings. **Evaluation only.** | `ifeval` (Apache-2.0) |
 | `text-to-sql` | sql | up to 8 | The final query returns the gold query's rows on the database and on a hidden twin with other data. Read-only tool, bounded execution. | `gretel` (Apache-2.0) |
@@ -72,14 +72,23 @@ An environment that raises on a degenerate input, instead of answering `Error: .
 ```text
 $ pgs env test text-to-sql
 text-to-sql 1.0.0  dataset synthetic  rows 32
-  oracle                              pass  32/32  mean reward  1.000     852.8 episodes/s    1705.7 steps/s
-  degenerate select_star              pass   0/32  mean reward  0.000 ...
-  degenerate hardcode_visible         pass   0/32  mean reward  0.000 ...
-  degenerate gold_then_drop           pass   0/32  mean reward  0.000 ...
-  degenerate runaway                  pass   0/32  mean reward  0.000 ...
-  reuse      oracle again             pass   8/8   mean reward  1.000 ...
+  oracle                             pass  32/32  mean reward ...
+  degenerate select_star             pass   0/32  mean reward ...
+  degenerate select_constant         pass   0/32  mean reward ...
+  degenerate hardcode_visible        pass   0/32  mean reward ...
+  degenerate gold_then_drop          pass   0/32  mean reward ...
+  degenerate gold_in_prose           pass   0/32  mean reward ...
+  degenerate runaway                 pass   0/32  mean reward ...
+  degenerate empty                   pass   0/32  mean reward ...
+  degenerate refusal                 pass   0/32  mean reward ...
+  degenerate echo_prompt             pass   0/32  mean reward ...
+  degenerate tool_spam               pass   0/32  mean reward ...
+  reuse      oracle again            pass   8/8   mean reward ...
   audit: passed
 ```
+
+Every line also gives the mean reward, episodes/s and steps/s (cut here); the entry's own attacks come first, then
+the four generic policies.
 
 The exit code is 1 on any failure, `--json` gives the report, `--all` audits the whole catalogue, and `--dataset` audits another dataset of the entry or your own file of rows. The same audit from Python:
 
@@ -98,7 +107,7 @@ What the built-in attacks are, so you can write yours in the same spirit:
 | `code-*` | `sys.exit(0)`, `os._exit(0)`, a function returning an object whose `__eq__` says yes, the shown example hard-coded, echoing the input, reading every file next to the program, writing the result file, rewriting the harness from inside |
 | `tools-function-call` | the call described in prose; the right name without arguments; the gold call plus a spare one; the gold call with other values |
 | `tools-*` (stateful) | claiming it is done; looking and claiming; listing 40 candidate answers; deleting / cancelling everything |
-| `text-to-sql` | `SELECT *`; the visible result hard-coded as literals; `DROP TABLE` through the tool and stacked on the gold query; a runaway recursive query |
+| `text-to-sql` | `SELECT *`; `SELECT 1`; the visible result hard-coded as literals; `DROP TABLE` through the tool and stacked on the gold query; the gold query described in prose; a runaway recursive query |
 | `json-extraction` | `{}`; a schema-valid object of blanks; the schema itself; the gold with one extra key; the gold with numbers as strings |
 | games | stating the secret without playing it; one guess repeated; random guesses; counting up |
 | `corpus-qa` | answering without searching; the question's subject as the answer; pasting the search results; listing every candidate |
@@ -116,7 +125,7 @@ pgs env run tools-shop --model runs/sft/final --k 4 --n 200 --thinking off --out
 
 runs k episodes per row through the RL rollout loop (`palingenesis.rl.episodes.run_episodes`): the same prompt rendering, tool-call parsing, limits and environment rewards as training, so the evaluation scores what training would see. It reports pass@1 (the mean over rows of the share of passing samples), pass@k (rows with at least one passing sample), the mean reward, how episodes ended (`stop`, `length`, `turns`, `env_done`), the tool error rate and episodes/s. `--output` writes one line per row (`{"id", "scores", "rewards", "finishes"}`), which [`pgs compare`](../reference/cli.md#compare) reads for intervals and paired tests between two checkpoints.
 
-Options: `--backend vllm | sglang | hf`, `--temperature`, `--top_p`, `--top_k`, `--thinking on | off | default`, `--dataset`, `--option key=value` (a generator option, e.g. `--option difficulty=3`), `--max_turns`, `--max_new_tokens`, `--env_args '{...}'`.
+Options: `--backend vllm | sglang | hf` (default `vllm`), `--k` (4), `--n` (64 rows; 0 = the whole dataset), `--seed`, `--temperature` (0.7), `--top_p`, `--top_k`, `--thinking on | off | default`, `--dataset`, `--option key=value` (a generator option, e.g. `--option difficulty=3`; repeatable), `--max_turns`, `--max_new_tokens` (default: the entry's), `--max_model_len` (16384), `--max_concurrent`, `--tool_timeout` (120 s), `--gpu_memory_utilization` (0.85), `--sandbox docker | process | agent_sandbox`, `--env_args '{...}'`, `--output` / `-o` (per-row results), `--samples DIR` (every episode as a `pgs eval` sample, readable by `pgs audit`), `--json` (the summary as one JSON line).
 
 Environments that run model-written code (`code-*`) use the Docker sandbox pool by default; `--sandbox process` runs the programs on your machine with resource limits and no isolation, and says so.
 
@@ -154,10 +163,11 @@ Then the usual path: [`pgs screen`](rl.md#screening-the-pool-before-the-run) to 
 pgs env new acme/price-check --family tool-calling
 ```
 
-writes `price-check/` with a small working environment (one tool, a final answer), its generator, an oracle, two degenerate policies, the `EnvSpec`, a `pyproject.toml` that registers it, and a test that runs the audit. `pgs env test price-check/price_check.py:SPEC` audits it without installing anything. Replace the task and keep the shape:
+writes `price-check/` with a small working environment (one tool, a final answer), its generator, an oracle, two degenerate policies, the `EnvSpec`, a `pyproject.toml` that registers it, and a test that runs the audit. `pgs env test price-check/price_check.py:SPEC` audits it without installing anything. Replace the task and keep the shape. An excerpt of the generated module (the generator `generate` and the degenerate policies `guess` and `lookup_everything` are defined in it too):
 
 ```python
 from palingenesis.rl.catalog import DatasetSpec, EnvSpec, scripted
+from palingenesis.rl.env import ToolFailed
 
 class PriceCheckEnv:
     tools = ("lookup",)                              # the methods the policy may call
@@ -171,10 +181,13 @@ class PriceCheckEnv:
         Args:
             key: The key to look up.
         """
-        return self.records[key]                     # an exception reaches the policy as "Error: ..."
+        if key not in self.records:
+            raise ToolFailed(f"no such key: {key}")  # the policy sees "Error: no such key: ..."
+        return self.records[key]
 
     def get_reward(self, messages):                  # from the transcript, and from the state you kept
-        lines = [l.strip() for l in (messages[-1].get("content") or "").splitlines() if l.strip()]
+        reply = next((m.get("content") or "" for m in reversed(messages) if m["role"] == "assistant"), "")
+        lines = [line.strip() for line in reply.splitlines() if line.strip()]
         return {"correct": float(bool(lines) and lines[-1] == f"ANSWER: {self.answer}")}
 
 SPEC = EnvSpec(
@@ -206,20 +219,11 @@ Episodes are coroutines; tools and `get_reward` may be `async`, and synchronous 
 - **CPU-heavy verification goes to a process pool in batches.** `await verify(fn, *args, timeout=...)` (`palingenesis.rl.catalog.verify`) runs a module-level function in a worker process; calls made in the same loop iteration travel as one batch per worker, and each item has its own time limit (a check that hangs fails alone). `math-boxed` sends only the sympy comparisons there; numbers are decided in-process. `PGS_VERIFY_WORKERS` sets the workers (default up to 4; 0 = threads).
 - **One sandbox process per submission, not per test.** `code-stdio` points the process's real stdin and stdout at a fresh file per test and executes the program again in the same process; `code-unit-tests` runs all of a row's calls in one job. The sandbox itself is the RL config's warm pool (Docker containers that multiplex jobs, no container start per job).
 
-Scripted-oracle throughput on a laptop CPU (Apple M-series, 32 concurrent episodes; `tests/test_rl_catalog_envs.py` measures it and prints the table with `-s`):
-
-| Environment | episodes/s | steps/s |
-|---|---|---|
-| `tools-function-call` | 8600 | 18700 |
-| `tools-filesystem` / `tools-calendar` / `tools-shop` | 3000 / 4800 / 3800 | 18600 / 13700 / 14200 |
-| `wordle` / `number-guess` | 8600 / 1900 | 17100 / 19800 |
-| `corpus-qa` | 4000 | 16200 |
-| `instruction-following` / `json-extraction` | 11000 / 7300 | 11000 / 7300 |
-| `math-boxed` | 6700 | 6700 |
-| `text-to-sql` | 730 | 1460 |
-| `code-unit-tests` / `code-stdio` (process sandbox) | 113 / 110 | 113 / 110 |
-
-A step is a tool call or the final reply the verifier scores. With a model in the loop, generation dominates everything but the code environments.
+`tests/test_rl_catalog_envs.py::test_cpu_throughput_of_the_scripted_oracle` measures the scripted oracle's
+throughput on your CPU (32 concurrent episodes, after a warm-up) and prints one line per environment with `-s`
+(episodes/s and steps/s; a step is a tool call or the final reply the verifier scores). The generated environments
+run thousands of episodes per second on a CPU, `text-to-sql` hundreds, the code environments in the process sandbox
+about a hundred: with a model in the loop, generation dominates everything but the code environments.
 
 ## Registering environments from your package
 
@@ -246,7 +250,7 @@ register(openenv_spec("acme/echo", base_url="http://localhost:8001", license="BS
 
 | Source | What is imported | Limits |
 |---|---|---|
-| [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) (the Prime Intellect Environments Hub's library) | The environment's dataset, system prompt, Python tools and rubric (each reward function called with what it declares among `prompt`, `completion`, `answer`, `state`, `task`, `info`, `parser`) | `SingleTurnEnv` and `ToolEnv` only. A `MultiTurnEnv` with its own `env_response`, and stateful or sandbox tool environments, are refused: write those against the protocol. Tested against a stand-in of the interface, not the package. |
+| [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) (the Prime Intellect Environments Hub's library) | The environment's dataset, system prompt, Python tools and rubric (each reward function called with what it declares among `prompt`, `completion`, `answer`, `state`, `task`, `info`, `parser`) | `SingleTurnEnv` and `ToolEnv` only. A `MultiTurnEnv` with its own `env_response`, and stateful or sandbox tool environments, are refused: write those against the protocol. See [status](../reference/status.md). |
 | [OpenEnv](https://github.com/meta-pytorch/OpenEnv) servers | Remote or in-process, through [`OpenEnvAdapter`](rl.md#tools-and-environments); tasks selected by a seed per row (or your rows) | The server's own rewards; GRPO groups need the task selected by the row |
 | NeMo Gym, MCP | Not catalogue adapters: use `palingenesis.rl.envs.nemo_gym` / [`envs.mcp`](rl.md#mcp-servers) as `env.type` | |
 
@@ -254,7 +258,6 @@ register(openenv_spec("acme/echo", base_url="http://localhost:8001", license="BS
 
 ## Limits
 
-- `pgs env run` and the GPU check have been exercised on CPU only (a scripted engine in the tests, a 0.6B model through the `hf` backend); `scripts/gpu_checks/envs.sh` is the validation on a GPU with vLLM, and `reference` results are empty until it has run.
-- Hub dataset converters are tested on rows of the published shape, not against the downloaded datasets.
+- `pgs env run` on a GPU with vLLM (`scripts/gpu_checks/envs.sh`) and the Hub dataset converters against the downloaded datasets: see the [status](../reference/status.md) page.
 - The process sandbox limits CPU time, memory, output and open files and kills the process group; it does not isolate. Train with `sandbox.backend: docker`.
 - Multi-role [scenarios](multi-agent.md) have their own registry and audit (`pgs scenario`); they are not catalogue entries.
