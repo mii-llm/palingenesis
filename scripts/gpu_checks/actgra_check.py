@@ -1,4 +1,4 @@
-"""GPU checks of train.optimizer actgra (palingenesis.actgra); see actgra.sh. One check per process:
+"""GPU checks of train.optimizer actgra (palingenesis.actgra). One check per process:
 
     python scripts/gpu_checks/actgra_check.py grads|memory|learn [--model Qwen/Qwen3.5-0.8B]
 

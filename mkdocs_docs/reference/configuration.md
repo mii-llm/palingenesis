@@ -119,7 +119,7 @@ never generates; generated evaluations choose their thinking modes in [`eval_tas
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `output_dir` | str | `./checkpoints` | Where checkpoints and the final model are saved. Must be on a shared filesystem for multi-node runs. |
-| `resume_from` | str\|null | `auto` | `auto`: resume from the newest complete checkpoint in `output_dir` (logged as `resuming from <checkpoint> (step N)`), or start from scratch when there is none, so re-running the same command continues a run. A checkpoint path: resume from it. `null`: start from scratch even when `output_dir` holds checkpoints. |
+| `resume_from` | str\|null | `auto` | `auto`: resume from the newest complete checkpoint in `output_dir` (the log names the checkpoint), or start from scratch when there is none, so re-running the same command continues a run. A checkpoint path: resume from it. `null`: start from scratch even when `output_dir` holds checkpoints. |
 | `epochs` | int | `1` | Number of training epochs. |
 | `max_steps` | int | `-1` | Maximum optimizer steps. Overrides epochs if positive. When unset, the LR-schedule horizon (warmup + decay) is estimated from the data's row counts and a sample of rows through the pipeline (a few seconds; streaming included), so training starts at once; see the data guide's "Run length and streaming". A Hub stream without published sizes, or a `ga_ramp_start`, needs `max_steps`. |
 | `exact_steps` | bool | `false` | Scan the whole assembled pipeline once to count the steps exactly instead of estimating them (an extra pass over the data before training; not possible when streaming). |
@@ -645,7 +645,7 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 | `eval_temperature` | float | `0.0` | Sampling temperature of the held-out evaluation. |
 | `save_steps` | int | `0` | Resumable `step_*` checkpoint every N steps (0 = none). |
 | `keep_checkpoints` | int | `2` | Resumable checkpoints kept (0 = all). |
-| `resume_from` | str | `""` | Empty: start from scratch. A `step_*` directory, or `auto`: the newest complete one in `output_dir` (from scratch when there is none). |
+| `resume_from` | str\|null | `auto` | `auto`: the newest complete `step_*` checkpoint in `output_dir`, or from scratch when there is none, so re-running the same command continues a run. A `step_*` directory: resume from it. `null` or empty: start from scratch even when checkpoints exist. |
 | `save_final` | bool | `true` | Export the trained policy at the end. |
 
 ### lora
@@ -866,7 +866,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `tree_chunk_size` | int | `8192` | agent_traces: tokens per chunk of a trace's shared context (activation memory). |
 | `tree_branch_tokens` | int | `8192` | agent_traces: padded tokens per batched forward of regenerated turns (0 = one at a time). |
 | `tree_min_gap` | int | `1024` | agent_traces: the context is cut at a turn only this far past the previous cut; turns in between re-read the gap in their batched forward (fewer, larger passes; exact). |
-| `resume_from` | str | `""` | Empty: start from scratch. A `step_*` checkpoint dir, or `auto`: the newest complete one in `output_dir`, starting from scratch if there is none. |
+| `resume_from` | str\|null | `auto` | `auto`: the newest complete `step_*` checkpoint in `output_dir`, or from scratch when there is none, so re-running the same command continues a run. A `step_*` directory: resume from it. `null` or empty: start from scratch even when checkpoints exist. |
 | `stop_at` | int | `0` | Stop after this step (0 = run to `steps`). The LR schedule stays the one of `steps`, so a run can be done in chunks (`stop_at: 50`, then `resume_from: auto` with `stop_at: 100`, …) and follow one schedule; the stop step is evaluated and saved as a resumable `step_<stop_at>`, and `final` is written only at `steps`. |
 
 ### logging

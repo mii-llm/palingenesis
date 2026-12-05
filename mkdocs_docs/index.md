@@ -382,7 +382,7 @@ wandb and trackio with grad norm, spike and clip counters, gradient noise scale,
 
 ### Resumable
 
-Re-running the same `pgs train` command resumes from the last complete checkpoint in `train.output_dir`, in the same tracker run; `train.resume_from: null` starts from scratch. `pgs rl` and `pgs distill` resume with `train.resume_from: auto`.
+Re-running the same `pgs train` command resumes from the last complete checkpoint in `train.output_dir`, in the same tracker run; `train.resume_from: null` starts from scratch. `pgs rl` and `pgs distill` do the same.
 
 </div>
 

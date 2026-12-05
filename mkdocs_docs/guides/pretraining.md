@@ -401,7 +401,7 @@ pgs loss --log_file train.log                 # the whole curve
 
 ## Resuming
 
-Long runs get interrupted. `train.resume_from` defaults to `auto`: running the same command again resumes from the newest complete `step-N/` checkpoint in `train.output_dir` (the log says `resuming from <checkpoint> (step N)`), or starts fresh if there is none. `train.resume_from: null` starts from scratch even when checkpoints exist:
+Long runs get interrupted. `train.resume_from` defaults to `auto`: running the same command again resumes from the newest complete `step-N/` checkpoint in `train.output_dir` (the log names the checkpoint), or starts fresh if there is none. `train.resume_from: null` starts from scratch even when checkpoints exist:
 
 - Model, optimizer, LR schedule and position in the data are restored, and the metrics continue in the same tracker run. Pass an explicit `step-N` path to `resume_from` to resume from another checkpoint.
 - **Mid-epoch, the data before the saved position is read again and skipped** (not trained), so the restart of a long epoch takes time proportional to how far into it the run was. A [pre-tokenized cache](data.md#pre-tokenized-cache) makes that a read of tensors.

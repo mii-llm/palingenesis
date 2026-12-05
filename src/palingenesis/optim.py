@@ -51,8 +51,8 @@ def build_optimizer(
         accumulate; `seed` keys its rounding
       - "muon": Muon on hidden matrices (Gram Newton-Schulz, Moonlight RMS matching: same LR and weight decay as
         AdamW) + AdamW on embeddings / head / norms / thin matrices (palingenesis.muon); `muon` = its options
-      - "adamw8bit": bitsandbytes 8-bit AdamW (6 bytes/param)
-      - "lion8bit": bitsandbytes 8-bit Lion (4 bytes/param, sign-based)
+      - "adamw8bit": bitsandbytes 8-bit AdamW (two 8-bit moments: about 2 bytes/param of optimizer state)
+      - "lion8bit": bitsandbytes 8-bit Lion (one 8-bit momentum: about 1 byte/param of optimizer state, sign-based)
       - "paged_adamw8bit": 8-bit AdamW whose states page to CPU memory under pressure
     """
     if optimizer_name not in OPTIMIZERS:

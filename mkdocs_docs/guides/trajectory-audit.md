@@ -286,7 +286,8 @@ A new trackio run named `audit-<group>-<date>-<time>` in the group `--trackio-gr
 directory's name), stored locally like any trackio run (`TRACKIO_DIR`); trackio's own `TRACKIO_SPACE_ID` or
 `TRACKIO_SERVER_URL` send it elsewhere. It holds:
 
-- one trace per trajectory the cases show, under `audit/traces/<reason>`, at the trajectory's training step. Its
+- one trace per trajectory the cases show, under `audit/traces` (the reason is in its metadata), at the trajectory's
+  training step. Its
   messages are the conversation in OpenAI style: the prompt, each assistant turn with `reasoning_content` and
   `tool_calls`, a `tool` message per result (`is_error` on a failed call), a `user` message for an observation that
   answered no call. Its metadata says why it is there and what was found: `reason`, `title`, `why`, `also`, `flags`,

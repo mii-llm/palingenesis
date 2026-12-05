@@ -59,7 +59,7 @@ torchrun --standalone --nproc_per_node=8 -m palingenesis.train --config configs/
 ```
 
 Re-running the same command resumes from the last complete checkpoint in `train.output_dir` (`train.resume_from`
-defaults to `auto`) and logs `resuming from <checkpoint> (step N)`; `train.resume_from: null` in the config starts
+defaults to `auto`) and logs the checkpoint it resumes from; `train.resume_from: null` in the config starts
 from scratch even when checkpoints exist. See the [configuration reference](configuration.md#train).
 
 LoRA is a trainer plugin of `pgs train`, not a separate command: `pgs init lora`, then `pgs train --config lora.yaml` ([LoRA guide](../guides/lora.md)). In `pgs rl` it is the config's `lora:` section ([LoRA in RL](../guides/lora.md#lora-in-rl)).

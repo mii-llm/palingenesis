@@ -8,7 +8,7 @@
 #   ./scripts/train_multi_gpu.sh configs/qwen35_4b/a100_80gb_multigpu.yaml
 #   NGPUS=4 ./scripts/train_multi_gpu.sh configs/qwen35_4b/a100_80gb_multigpu.yaml
 #
-# FSDP2 shards model across GPUs. Supports models up to 35B on 8× A100-80GB.
+# FSDP2 shards the model across GPUs. Per-GPU memory for a config: pgs profile --config <config> --world_size N.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 set -euo pipefail

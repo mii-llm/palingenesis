@@ -78,7 +78,7 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
   multiple choice with one prefill per question; `pgs compare` gives paired tests between two checkpoints.
 - **Resumable.** Re-running the same `pgs train` command resumes from the last complete checkpoint in
   `train.output_dir`, in the same tracker run (`train.resume_from: null` starts from scratch); `pgs rl` and
-  `pgs distill` resume with `train.resume_from: auto`.
+  `pgs distill` do the same.
 - **Scale out.** FSDP across GPUs, multi-node SLURM with sharded checkpoints, and a container image for Kubernetes.
 - **Research options, one line each.** DEFT / DFT / InfoSFT token weighting, Hyperball, power-decay schedules: implemented to
   their papers' definitions; the benefits are as reported by the papers, not reproduced here.
