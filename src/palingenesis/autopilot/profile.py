@@ -111,7 +111,6 @@ def auto_config(
     config = {
         "train.per_device_batch_size": recommended_batch,
         "train.gradient_accumulation_steps": grad_accum,
-        "memory.loss_num_chunks": num_chunks,
         "memory.chunked_loss": num_chunks > 1,
         "memory.float8_training": use_float8,
         "memory.gradient_release": False,  # experimental; it also disables global clipping

@@ -483,7 +483,6 @@ def _build_config(
     cfg.parallel.context_parallel = recommended.get("parallel.context_parallel", False)
 
     cfg.memory.chunked_loss = recommended.get("memory.chunked_loss", True)
-    cfg.memory.loss_num_chunks = recommended.get("memory.loss_num_chunks", 8)
     cfg.memory.float8_training = recommended.get("memory.float8_training", False)
     cfg.memory.selective_diff = True  # Always beneficial
 

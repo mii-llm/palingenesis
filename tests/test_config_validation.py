@@ -230,6 +230,36 @@ def test_yaml_removed_option_explains_why(tmp_path):
         Config.from_yaml(_yaml(tmp_path, "data:\n  seq_len_curriculum: true\n"))
 
 
+def test_ignored_options_still_load_and_warn_once(tmp_path, monkeypatch, caplog):
+    """memory.loss_num_chunks and logging.log_grad_norm are read by nothing: old configs load, with one warning."""
+    import logging
+
+    from palingenesis import config as config_module
+
+    monkeypatch.setattr(config_module, "_warned_ignored_options", set())
+    text = "memory:\n  loss_num_chunks: 16\nlogging:\n  log_grad_norm: false\n"
+    with caplog.at_level(logging.WARNING, logger="palingenesis.config"):
+        c = Config.from_yaml(_yaml(tmp_path, text))
+        Config.from_yaml(_yaml(tmp_path, text))
+        Config.from_cli(["--memory.loss_num_chunks", "4"])
+    assert c.memory.loss_num_chunks == 16 and c.logging.log_grad_norm is False
+    messages = [r.getMessage() for r in caplog.records if "has no effect" in r.getMessage()]
+    assert len(messages) == 2
+    assert any("memory.loss_num_chunks has no effect" in m for m in messages)
+    assert any("logging.log_grad_norm has no effect" in m for m in messages)
+
+
+def test_ignored_options_are_silent_when_unset(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from palingenesis import config as config_module
+
+    monkeypatch.setattr(config_module, "_warned_ignored_options", set())
+    with caplog.at_level(logging.WARNING, logger="palingenesis.config"):
+        Config.from_yaml(_yaml(tmp_path, "memory:\n  chunked_loss: true\n"))
+    assert not [r for r in caplog.records if "has no effect" in r.getMessage()]
+
+
 def test_yaml_values_are_coerced(tmp_path):
     from palingenesis.config import Config
 
