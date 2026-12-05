@@ -1,11 +1,11 @@
 # Data Preparation
 
-*`pgs prepare` cleans a dataset before training: it removes the rows training would drop and exact duplicates, holds out an eval set that shares no prompt with the training data, caps sources, and reports every row it removed and why. It can also score every row with the model; nothing selected by that score has beaten a random subset.*
+*`pgs prepare` cleans a dataset before training: it removes the rows training would drop and exact duplicates, holds out an eval set that shares no prompt with the training data, caps sources, and reports every row it removed and why. It can also score every row with the model (experimental).*
 
 ---
 
 !!! abstract "What this page covers"
-    - **Cleaning** with `pgs prepare`: [what it does](#what-preparation-does), [the pipeline](#the-pipeline), [scoring with the model](#scoring-with-the-model-experimental) (experimental) and [what the measurements say](#what-the-measurements-say) (short version: nothing selected by the score beat a random subset).
+    - **Cleaning** with `pgs prepare`: [what it does](#what-preparation-does), [the pipeline](#the-pipeline), [scoring with the model](#scoring-with-the-model-experimental) (experimental) and [what the measurements say](#what-the-measurements-say).
     - **Mixing sources** (`data.sources`): [multi-source mixing](#multi-source-mixing).
     - **What gets loss**: [SFT masking](#what-gets-loss-sft-masking), [reasoning fields and tags](#reasoning-in-the-data-fields-baked-blocks-tags); agent traces and tool calls are in the [agentic guide](agentic-training.md).
     - **Run length, streaming and the [pre-tokenized cache](#pre-tokenized-cache)**.
@@ -39,7 +39,7 @@ Read the report before training. A large `no_trained_turn_fits` or cut count mea
 ### When not to use it
 
 - **To pick the "best" samples.** There is no setting here that finds them. See [Scoring with the model](#scoring-with-the-model-experimental).
-- **To fix forgetting or a regression.** In the [measurements](#what-the-measurements-say) the source of the responses and the learning rate moved results; selection did not.
+- **To fix forgetting or a regression.** In the [measurements](#what-the-measurements-say), where the responses came from and the learning rate changed the results; selection did not.
 - **To judge correctness.** Nothing here checks that an answer is right or that a trajectory solved its task. Filter on outcomes (tests passed, verifier reward) before preparing; for tool calls, `validate_data.validate_dataset` checks names and arguments against the declared tools.
 - **For `data.sources` mixes** use `pgs prepare-multi` (below), or prepare each source and point `data.sources` at the outputs.
 
@@ -82,7 +82,7 @@ Read the report before training. A large `no_trained_turn_fits` or cut count mea
 
 Lengths and masks are the trainer's: a row's `_score_length` is the number of tokens it will occupy in a batch, and its trained tokens are the ones that get loss with your `data` options (`train_on_reasoning`, `include_observations`, `last_turn_only`, `think_tags`, `chat_template_kwargs`, per-message `loss: false`).
 
-Cost: rendering and tokenizing on one CPU core. Measured on a laptop: under 20 ms per row for agent traces of about 2,000 tokens, most of them cut to fit, so about half an hour per 100,000 such rows; longer rows cost proportionally more. The rows are held in memory.
+Cost: rendering and tokenizing on the CPU, in `num_workers` processes; the time grows with the number and length of the rows. The rows are held in memory.
 
 ---
 
@@ -156,7 +156,7 @@ Scoring also runs when an option needs it: `min_ppl` / `max_ppl` above 0, `hes`,
 
 **What the evidence says.** Selecting or ordering training data by this score has not beaten a random subset of the same size:
 
-- Our [measurements](#what-the-measurements-say) on Qwen3.5-0.8B: no strategy beat random, the J-shaped mix was worse, and the score had no correlation with whether the model solves the problem.
+- A controlled comparison on Qwen3.5-0.8B, [summarised below](#what-the-measurements-say).
 - arXiv:2410.09335 (Oct 2024) re-ran loss-, perplexity- and gradient-based selectors on pools of 0.4M–1M instruction examples for Llama3-8B and Qwen2-7B: most fell inside the range of five random draws, and perplexity scores tracked response length. arXiv:2410.15225 (Oct 2024) and arXiv:2503.01807 (Mar 2025, pools up to 5.8M) report that selectors often fail to beat random across sources, budgets and pool sizes.
 - Easy-to-hard ordering: arXiv:2012.03107 found curricula help little outside short training budgets and noisy labels; the LLM instruction-tuning papers that report gains report small ones (about one point) and none orders by the model's own perplexity.
 - HES (arXiv:2605.22389, May 2026) reports top-20% selection matching the full set on long math/STEM reasoning for one base model; its authors did not test agentic or tool-use data.
@@ -166,41 +166,36 @@ So use the score to **look** at a dataset (per-source perplexity in `prepared_me
 | Option | What it does | Status |
 |--------|--------------|--------|
 | `min_ppl` / `max_ppl` | Drop rows whose response perplexity is below / above the bound (0 = off, the default) | Absolute perplexity depends on model, domain and language; short tool calls and templated answers score very low. Read the distribution first. |
-| `strategy: optimal` | J-shaped mix: 20% familiar / 50% typical / 25% unfamiliar / 5% most unfamiliar above 10K samples; 25/50/20/5 from 2K to 10K; 35/50/15/0 below 2K | A heuristic of ours. **Measured below `random`.** |
+| `strategy: optimal` | J-shaped mix: 20% familiar / 50% typical / 25% unfamiliar / 5% most unfamiliar above 10K samples; 25/50/20/5 from 2K to 10K; 35/50/15/0 below 2K | A fixed heuristic. **Measured below `random`.** |
 | `strategy: flow` | The lowest-perplexity samples | Named after FLOW (arXiv:2502.02797), which *re-weights* the loss by exp(−loss/τ) to reduce forgetting and reports slightly lower target accuracy; palingenesis records that weight as `_score_flow_weight`, training does not use it. Measured: no gain over random. |
 | `strategy: curriculum` | A random subset stored familiar→unfamiliar; training keeps that order (no shuffling, no length grouping) in every epoch | Not measured. Batches stop being a random draw of the data, and the run ends on its highest-perplexity rows. |
 | `strategy: balanced` / `medium_focus` / `hard_focus` | Equal thirds / closest to the median / highest perplexity | Not measured. |
 | `hes` | Also writes `_score_hes` (sum of the top `hes_top_k_pct`% token entropies of the response, from the same forward) and `_score_hes_mean` | No strategy reads it. The sum grows with response length; compare rows of different length with the mean. |
 
-Every strategy other than `random` logs a warning. Within a bucket samples are drawn at random, never in file order. Cost of scoring: 20,000 math conversations (10M tokens) took 7 minutes for Qwen3.5-0.8B on one A100; time grows with model size and token count, so 100,000 traces of 8K tokens are hours on a 4B model. A run that stops halfway starts over.
+Every strategy other than `random` logs a warning. Within a bucket samples are drawn at random, never in file order. Scoring costs one forward pass over every token of the data; the time grows with model size and token count, so a large agentic dataset on a multi-billion-parameter model takes hours. A run that stops halfway starts over.
 
 ## What the measurements say
 
-One controlled study, so read it as evidence for one setting, not as a law: **Qwen3.5-0.8B** (the post-trained hybrid checkpoint, non-thinking), fine-tuned on **4,000 math conversations** for 2 epochs (LR 1e-5 cosine, 32 conversations/step, full fine-tuning); only the data changes between runs. Evaluated with sampling on GSM8K, MATH-500, IFEval, MMLU-Pro, HumanEval+, MBPP+ and a chat sanity check; differences are paired per item against the untouched model.
+One controlled comparison, evidence for one setting rather than a rule: Qwen3.5-0.8B (the post-trained checkpoint,
+non-thinking mode) fine-tuned on 4,000 math conversations for 2 epochs (learning rate 1e-5, cosine, full fine-tuning),
+with only the data changing between runs, evaluated on GSM8K, MATH-500, IFEval, MMLU-Pro and HumanEval+ against the
+untouched model.
 
-| Data (4,000 conversations) | GSM8K | MATH-500 | IFEval | MMLU-Pro | HumanEval+ |
-|---|---|---|---|---|---|
-| untouched model | 56.3 | 40.8 | 56.7 | 31.8 | 28.7 |
-| random subset, dataset (GPT-4o) solutions | −1.7 | −6.3 | −23.2 | −1.0 | −10.4 |
-| `optimal` (J-mix) subset | −4.2 | −8.3 | −25.9 | −1.2 | −14.3 |
-| most familiar 20% (≈ `flow`) | +0.5 | −8.4 | −23.1 | +1.2 | −8.8 |
-| same prompts, dataset solutions | −0.5 | −6.8 | −28.5 | −1.6 | −5.8 |
-| same prompts, **the model's own verified solutions** | +1.4 | +1.8 | −17.5 | +1.1 | −3.0 |
-| random subset at LR 2e-6 instead of 1e-5 | −3.7 | −3.8 | −11.3 | −3.1 | −7.9 |
-| random subset + 4,000 general chat conversations | −3.4 | −6.7 | −18.9 | −3.4 | −11.9 |
-| random subset + the same 4,000 chat prompts **answered by the model itself** | −2.9 | −6.6 | −10.2 | +2.4 | −1.8 |
+- **Selection by perplexity did not help.** No strategy beat a random subset of the same size on the target skill, and
+  `optimal` was worse than random. Hence `random` is the default and scoring is off unless asked for.
+- **The score is not difficulty.** The model's pass rate on a problem and the perplexity of the reference solution
+  were uncorrelated.
+- **Where the responses come from mattered more than which rows were picked.** On the same prompts, the model's own
+  verified solutions (several samples, a correct one kept) forgot less than the dataset's shorter solutions, but did
+  not raise math above the untouched model.
+- **Forgetting was the main effect.** Every run lost instruction following (IFEval). A lower learning rate reduced the
+  loss; mixing in general prompts answered by the model itself reduced it more than mixing in a dataset's answers to
+  general prompts. To do this, generate the answers (for example with vLLM) and add them as a second `data.sources`
+  entry.
 
-Standard errors of a single cell are about 1.3 (GSM8K, MMLU-Pro), 2.1 (MATH-500), 2.4 (IFEval) and 3.5 (HumanEval+); two training seeds of the same data differ by up to 3 points. Every row averages two seeds except the LR 2e-6 row and the last row (one seed each).
-
-What this supports:
-
-- **Selection by perplexity did not help.** No strategy beat a random subset on the target skill, and `optimal` was worse than random on GSM8K (−2.4 ± 1.1) and HumanEval+ (−4.0 ± 1.8), consistently across both seeds. Hence `random` is the default and scoring is off unless asked for.
-- **The score is not difficulty.** On 20,000 NuminaMath problems, the Spearman correlation between the model's pass rate (4 samples) and the response perplexity of the reference solution was 0.009. Selecting the problems the model solves sometimes (pass rate between 0 and 1) did not help either.
-- **Where the responses come from matters more than which samples you pick.** On identical prompts, the model's own verified solutions (sample 4 answers, keep a correct one) beat the dataset's solutions by +8.6 ± 1.7 on MATH-500, +11.0 ± 1.8 on IFEval and +2.7 ± 1.1 on MMLU-Pro (two seeds each). They did not *raise* math above the untouched model, though: at this scale they preserve the skill rather than improve it. The dataset solutions are much shorter than what the model writes, and the model learns that: its MATH-500 answers shrink from ~1,250 to ~460 tokens and its accuracy drops. The price: the model keeps its habit of long answers that sometimes never terminate (chat sanity −7.5 ± 1.6 and MBPP+ −3.4 ± 1.8 vs dataset solutions).
-- **Forgetting is the main effect, and data selection does not fix it.** Every run lost 11–29 points of IFEval. A 5× lower learning rate halved the IFEval loss (−11.3 vs −23.2) but still gave no math gain; mixing in an equal amount of general chat data recovered only +4.3 ± 1.7, because that chat data itself costs IFEval when trained alone (−20.9).
-- **Replay the model's own answers, not a dataset's.** Answering the same 4,000 general prompts with the model itself (sampled once, unfinished answers dropped) and mixing them in instead of the dataset's answers kept +8.7 ± 2.3 IFEval, +6.2 ± 1.4 MMLU-Pro and +9.1 ± 3.4 HumanEval+ more (one seed). It does not protect the target skill: that depends on where the target responses come from (above). To do this in palingenesis, generate the answers with vLLM and add them as a second `data.sources` entry; `pretrain_replay_dataset` replays raw text, which we did not test.
-
-What it does not show: other model sizes, thinking mode, base (non-instruct) models, larger budgets, or skills other than math. On base models the cited papers find harder data more useful as the budget grows (2605.12906). Before relying on any selection, run the same comparison against `random` on your own model and eval battery.
+What it does not show: other model sizes, thinking mode, base models, larger budgets, or skills other than math. On
+base models, harder data has been reported to help more as the budget grows (arXiv:2605.12906). Before relying on any
+selection, run the same comparison against `random` on your own model and evaluation tasks.
 
 ---
 
@@ -239,7 +234,7 @@ How the mix behaves in training (`data.sources`):
 - **An epoch is as many rows as the sources hold together**, drawn by weight (`data.mix_epoch: total`). A conversation is one row and one training sequence; a raw-text document split into several chunks counts once, when its last chunk is drawn. `weight` is a relative **per-sequence** sampling probability, not a token share: a source of long conversations contributes more tokens than its weight suggests. `data.mix_weights: tokens` makes the weights shares of the tokens instead (each source is drawn in proportion to its weight divided by the mean length of its sequences; every source then needs a weight).
 - **A source without a weight gets its share of the rows**, so a mix without weights is one shuffled concatenation of its sources, one pass per epoch. A source weighted above its share is repeated (a new order every pass); one weighted below it contributes a fresh random subset every epoch.
 - The log gives every source's share, rows and passes per epoch at startup, e.g. `mix math: 50.0% of sequences, 20,000 rows, 2.50 passes/epoch (upsampled)` (`of rows` when no source has a weight, `of tokens` with `mix_weights: tokens`).
-- `data.mix_epoch: first_exhausted` ends the epoch when a source runs out instead (the former rule; also what happens when a source's size cannot be read from its metadata). Replay (`pretrain_replay_dataset`) is drawn alongside one pass over the target data's rows.
+- `data.mix_epoch: first_exhausted` ends the epoch when a source runs out instead (also what happens when a source's size cannot be read from its metadata). Replay (`pretrain_replay_dataset`) is drawn alongside one pass over the target data's rows.
 
 !!! warning "`data.msft_tracking` has no effect yet"
     `msft.AdaptiveSourceTracker` (per-source weight decay when a source's validation loss rises, after mSFT, arXiv:2603.21606) exists but is not wired into the training loop. Setting `msft_tracking: true` logs a warning and the weights stay fixed. Watch per-source losses with `eval_sources` instead.
@@ -309,7 +304,7 @@ Training starts at once, streaming included: the LR schedule's horizon (the numb
 - **Sequential.** Rows are drawn in rounds until the reported error reaches 0.5% (`PALINGENESIS_SIZE_PRECISION`; 2,000 rows a round, `PALINGENESIS_SIZE_SAMPLE`), without sampling more than a quarter of a dataset; a dataset smaller than a round is read whole (exact).
 - **Packing** is sized as $\text{tokens} / (\texttt{max\_seq\_length} \times \text{fill rate})$, the fill rate being the packer's: the tokens from the stratified estimate, only the fill rate (a stable ratio, ±0.03%) from running the real packer on a synthetic stream.
 
-Measured: 60,000 conversations with packing, 1,895 micro-batches estimated in 3 s against 1,894 counted in 28 s (reported ±0.1%). Preference pairs with 12–30% dropped: errors of about ±0.5% (1 sigma, and the reported error matches it), against ±1.2% for a plain random sample. The log reports the estimate and its error, and at each epoch's end how many micro-batches it actually had. If the data outlasts the estimate the LR stays at its floor; if it ends a little sooner the decay stops a little early. `train.exact_steps: true` scans the whole pipeline instead; `train.max_steps` skips both.
+The log reports the estimate and its error, and at each epoch's end how many micro-batches it actually had. If the data outlasts the estimate the LR stays at its floor; if it ends a little sooner the decay stops a little early. `train.exact_steps: true` scans the whole pipeline instead; `train.max_steps` skips both.
 
 `data.streaming: true` reads local JSONL and parquet files as many shards (byte ranges, row groups) that ranks and DataLoader workers read in parallel: without that, `datasets` streams a single file through one worker while the others stop, and every rank reads the whole file. Write parquet with several row groups (`pyarrow` `row_group_size`) so it can be split. A Hub dataset without published split sizes cannot be sized from metadata: set `train.max_steps`.
 
@@ -333,13 +328,13 @@ What you get:
 - **Exact step count for free** — the cache's row count is its number of training sequences, read from the parquet footer.
 - **Automatic invalidation** — a fingerprint over the tokenizer, chat template, `max_seq_length`, `packing`, every source (path + size + mtime + weight + mode + fields + `last_turn_only`), `train_on_reasoning`, `turn_scaling`, `include_observations`, `seed` and replay is stored in `pretokenized_meta.json`. Change any of them and the cache is rebuilt — you can never silently train on a stale tokenization.
 
-The cache is a **static** stream, so `msft_tracking` (which adjusts per-source weights *during* training) is rejected at validation time with a clear error. Disable one of the two to proceed. Under multi-GPU, rank 0 builds the cache once and the other ranks wait on a barrier, then each rank reads a disjoint shard.
+The cache is a **static** stream, so `msft_tracking` (meant to change per-source weights during training; [not wired yet](#multi-source-mixing)) is rejected together with it at validation time. Under multi-GPU, rank 0 builds the cache once and the other ranks wait on a barrier, then each rank reads a disjoint shard.
 
 ---
 
 ## Validation data
 
-Always, always, always have validation data. The simplest form is a single held-out set:
+Keep validation data. The simplest form is a single held-out set:
 
 ```yaml
 data:
@@ -349,14 +344,9 @@ data:
   eval_every: 50
 ```
 
-Without it:
-
-- No best-model tracking (you get the last checkpoint, which may be overtrained)
-- No early stopping signal
-- No MSFT source-level monitoring
-- No RL-readiness entropy tracking
-
-With it: palingenesis continuously evaluates and saves the best checkpoint. The cost is negligible (200 samples, no gradient, every 50 steps ≈ 2 seconds of overhead per hour of training).
+Without it there is no `eval/loss` and no best-model tracking: you get the last checkpoint, which may be overtrained.
+With it, palingenesis evaluates every `eval_every` optimizer steps on a fixed subset of `eval_samples` rows (forward
+passes only) and keeps the checkpoint with the lowest eval loss in `<output_dir>/best/`.
 
 ### Per-capability eval (`eval_sources`)
 

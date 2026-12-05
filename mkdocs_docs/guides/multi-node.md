@@ -6,16 +6,14 @@
 
 ## When you need multiple nodes
 
-Single-node multi-GPU (the [previous guide](multi-gpu.md)) handles models up to ~35B on 8× A100-80GB. Beyond that — or when you need more throughput than 8 GPUs provide — you cross the node boundary.
+How large a model one node of GPUs ([Multi-GPU](multi-gpu.md)) can train depends on the model, the optimizer, the sequence length and the memory options: check it with `pgs profile --config <cfg> --world_size 8`. Beyond that, or when you need more throughput than one node provides, you cross the node boundary.
 
-The physics change. Inside a node, GPUs communicate via NVLink (600-900 GB/s, ~5 μs latency). Between nodes, communication goes over InfiniBand (200-400 Gbps, ~1-5 μs) or worse, Ethernet (10-100 Gbps, ~50 μs). This 10-100× bandwidth difference means:
+The interconnect changes. Inside a node, GPUs communicate over NVLink (600-900 GB/s per GPU on A100 / H100). Between nodes, communication goes over InfiniBand (200-400 Gb/s, that is 25-50 GB/s) or Ethernet (10-100 Gb/s). An order of magnitude or more less bandwidth means:
 
 - All-gathers that were "free" (hidden behind compute) now become visible
 - A straggler on one node blocks all other nodes
 - A single network hiccup can timeout the entire job
 - Checkpoint saving must go to a shared filesystem (which has its own latency)
-
-Multi-node training works well when you understand these constraints.
 
 Two layouts keep the heavy traffic inside the node (see
 [Tensor and pipeline parallelism](multi-gpu.md#tensor-and-pipeline-parallelism)): `parallel.tp_degree` up to the
@@ -46,7 +44,7 @@ sbatch --nodes=4 --gpus-per-node=4 scripts/train_slurm.sh configs/qwen35_4b/a100
 Arguments after the config are config overrides:
 
 ```bash
-sbatch scripts/train_slurm.sh my_config.yaml --train.resume_from auto
+sbatch scripts/train_slurm.sh my_config.yaml --train.learning_rate 1e-5
 ```
 
 ### Before you submit
@@ -184,14 +182,15 @@ Without a scheduler nothing stops the other nodes when one node's processes fail
 
 ### Job hangs at startup
 
-**Symptom**: all nodes print "Initializing process group" and then nothing for 5+ minutes.
+**Symptom**: the job starts on every node, but the trainer logs nothing for minutes, and torchrun eventually reports a rendezvous timeout.
 
 **Cause**: one node can't reach `MASTER_ADDR:MASTER_PORT`. Firewall, wrong interface, DNS resolution failure.
 
 **Fix**:
 ```bash
-# On every node, verify connectivity:
-nc -zv $MASTER_ADDR 29500
+# On every node, verify connectivity to the rendezvous port: under SLURM, 20000 + job id % 20000
+# (scripts/train_slurm.sh prints it as "Master: <addr>:<port>"); with scripts/train_multi_node.sh, 29500
+nc -zv $MASTER_ADDR $MASTER_PORT
 ```
 If this fails, check: firewall rules, `NCCL_SOCKET_IFNAME` (might need to specify the IB interface), DNS resolution of the master hostname.
 
@@ -260,7 +259,7 @@ export NCCL_NET_GDR_LEVEL=5             # Enable GPU Direct RDMA (if supported)
 Intermediate checkpoints use **sharded DCP** (Distributed Checkpoint). Each rank saves only its own shard to disk. Zero gathering, zero extra memory, works at any model size.
 
 ```
-output/step-500/
+<output_dir>/step-500/
 ├── dcp/
 │   ├── __0_0.distcp             # Rank 0's shard
 │   ├── __1_0.distcp             # Rank 1's shard
@@ -277,16 +276,16 @@ On resume, each rank loads only what it needs. No central bottleneck. Scales to 
 
 A sharded checkpoint resumes on another number of ranks (2 or more): DCP re-shards the model and optimizer state, and the position in the epoch is rescaled. The ranks then read other shards of the data than before, and the effective batch size (`per_device_batch_size × data-parallel ranks × gradient_accumulation_steps`) changes with the rank count unless you adjust `gradient_accumulation_steps`. A sharded checkpoint does not resume in a single process, nor a single-process checkpoint on several ranks: the trainer refuses both.
 
-The **final export** (`output/final/`) gathers the full model to rank 0 in CPU RAM and saves as standard HuggingFace safetensors. This requires 2× model size in CPU RAM on node 0 (e.g., 140 GB for a 35B model in bf16). Plan node 0's memory accordingly.
+The **final export** (`<output_dir>/final/`) gathers the full model to rank 0 in CPU RAM and saves as standard HuggingFace safetensors. This requires 2× model size in CPU RAM on node 0 (e.g., 140 GB for a 35B model in bf16). Plan node 0's memory accordingly.
 
 ---
 
 ## Fault tolerance
 
-- **Auto-resume**: `train.resume_from: auto` in your config (or `--train.resume_from auto` after the config on the `sbatch` line). If a node dies, resubmit the same `sbatch` — rank 0 finds the last complete checkpoint and every rank continues from it. With `#SBATCH --requeue`, Slurm resubmits a preempted job by itself.
+- **Auto-resume**: `train.resume_from` defaults to `auto` in `pgs train`. If a node dies, resubmit the same `sbatch`: rank 0 finds the last complete checkpoint in `train.output_dir`, every rank continues from it, and the log says `resuming from <checkpoint> (step N)`. `train.resume_from: null` starts from scratch even when checkpoints exist. With `#SBATCH --requeue`, Slurm resubmits a preempted job by itself.
 - **Checkpoint validity**: only directories with a `training_meta.json` (written last, after every rank's shard) are considered complete. Half-written checkpoints from node failures are automatically ignored.
 - **Preemption and time limits**: `pgs train` does not save on `SIGTERM`. What a preempted run loses is the work since the last `train.save_steps` checkpoint: choose `save_steps` so that this is minutes, not hours. (The RL trainer does save on `SIGUSR1` / `SIGTERM`: see `examples/rl/slurm.sbatch`.)
-- **Auto-purge**: keeps the last 5 checkpoints and deletes older ones. Even on multi-day runs, disk usage stays bounded.
+- **Auto-purge**: `train.keep_checkpoints` (default 5; 0 keeps all) step checkpoints are kept and older ones deleted; `best/` and `final/` are never purged. Even on multi-day runs, disk usage stays bounded.
 
 ---
 
@@ -307,11 +306,13 @@ The **final export** (`output/final/`) gathers the full model to rank 0 in CPU R
 sbatch --nodes=4 scripts/train_slurm.sh configs/qwen35_35b_moe/a100_80gb_multigpu.yaml
 ```
 
-Total GPUs: 32. Memory per GPU:
+Total GPUs: 32. Before submitting, compute what one rank holds (weights, optimizer state, gradients, the gathered
+layer and activations) under the config's sharding:
 
-- Model shard: 70 GB / 32 = ~2.2 GB
-- Optimizer shard: ~0.3 GB
-- Activations (selective AC): ~8 GB
-- Headroom: ~70 GB free per GPU
+```bash
+pgs profile --config configs/qwen35_35b_moe/a100_80gb_multigpu.yaml --world_size 32
+```
 
-This is *luxurious*. You could increase batch size significantly, or extend sequence length to 16K+, or enable Context Parallel for 128K sequences.
+The optimizer matters: `freeze_non_attention` freezes only the linear-attention layers, so the experts train and
+their optimizer state (Muon for this config) is part of each rank's share. Use the headroom the profile reports to raise the batch size or the
+sequence length, or enable Context Parallel for long sequences.

@@ -1,6 +1,6 @@
 # Single GPU
 
-*How a 4-billion parameter model fine-tunes in about 16 GiB — and what each technique contributes.*
+*Where the memory of a training step goes on one GPU, what each memory technique saves and costs, and how to find the fastest setting that fits.*
 
 !!! abstract "Use this guide when"
     You train on one GPU and want to know what fits, which memory setting is the fastest that still fits, and what each memory technique costs. For sequences of 32k tokens and more, read [Long Sequences (SeCO)](long-sequences.md) next; for several GPUs, [Multi-GPU](multi-gpu.md).
@@ -19,11 +19,9 @@ A config that already fits needs nothing else. The rest of this page explains wh
 
 ## The problem
 
-A 4B parameter model in bf16 is 8 GB. AdamW stores two fp32 states per parameter: that's 32 GB for the optimizer alone. Add gradients (8 GB) and activations (12 GB), and you need 60 GB just to begin a training step.
+A 4B parameter model in bf16 is 8 GB. AdamW stores two fp32 states per parameter: 32 GB for the optimizer alone. Add gradients (8 GB) and activations (about 12 GB at a few thousand tokens per batch), and a full fine-tune with AdamW needs about 60 GB.
 
-That's why most people reach for LoRA. But LoRA is a compromise — you're training a low-rank shadow of the model, not the model itself. The representations it can learn are fundamentally limited. (When adapters are the right tool, see the [LoRA guide](lora.md).)
-
-Palingenesis takes a different path: eliminate the waste.
+There are three ways down: train fewer parameters (LoRA, see the [LoRA guide](lora.md), or freeze part of the model), store less per trained parameter (a smaller optimizer state, no stored gradients), and keep fewer activations. The table below is the `qwen35_4b/a100_40gb.yaml` config, which uses all three: about 16 GiB, but it is **not a full fine-tune**. `train.freeze_non_attention` freezes the linear-attention layers of the hybrid Qwen3.5 model, so only about 36% of the weights train (the full-attention layers, the embeddings and the head).
 
 ---
 
@@ -101,7 +99,14 @@ What moves, per `train.gradient_checkpointing`:
 | `selective` | each layer's input, plus the outputs the selective policy keeps (attention, every other matmul) on torch versions whose checkpoint routes them through saved-tensor hooks (`respect_saved_tensors_hooks`); older torch: the layer inputs only (logged) | the recomputed rest |
 | `full` | each layer's input, the only thing full checkpointing saves | one layer's recompute |
 
-The schedule works per transformer layer, as Megatron-LM's offloading does: in the forward the copies of a layer may still run while the next `activation_offload_in_flight` layers compute (each of those keeps its activations on the GPU until its copies finish); in the backward, reaching layer *i* fetches the saved tensors of layers *i-1* ... *i-*`activation_offload_prefetch` while layer *i*'s backward runs. The last layer is never offloaded (its backward comes first), nor are tensors saved outside the layers (embeddings, final norm, loss), parameters and their casts, or tensors below `activation_offload_min_bytes` (1 MiB). A tensor saved by several ops is copied once, and a dense permuted tensor keeps its strides, so the copies are plain `memcpy`s and the backward sees the same layout. The values come back bit-identical: the gradients are those of a run without offload, bit for bit on CPU and within the run-to-run difference of two identical runs on a GPU, whose kernels are not deterministic (`tests/test_activation_offload.py`: equal gradients on tiny Qwen3 and Qwen3.5 models under every checkpointing mode, packed rows, SeCO chunks, gradient accumulation, `retain_graph` and compiled layers; the trainer's loss equal with and without).
+The schedule works per transformer layer, as Megatron-LM's offloading does:
+
+- **Forward.** A layer's copies may still run while the next `activation_offload_in_flight` layers compute; each of those keeps its activations on the GPU until its copies finish.
+- **Backward.** Reaching layer *i* fetches the saved tensors of layers *i-1* ... *i-*`activation_offload_prefetch` while layer *i*'s backward runs.
+- **Not offloaded:** the last layer (its backward comes first), tensors saved outside the layers (embeddings, final norm, loss), parameters and their casts, and tensors below `activation_offload_min_bytes` (1 MiB).
+- **Layout.** A tensor saved by several ops is copied once, and a dense permuted tensor keeps its strides, so the copies are plain `memcpy`s and the backward sees the same layout.
+
+The values come back bit-identical. The gradients are those of a run without offload: bit for bit on CPU, and within the run-to-run difference of two identical runs on a GPU, whose kernels are not deterministic. `tests/test_activation_offload.py` checks equal gradients on tiny Qwen3 and Qwen3.5 models under every checkpointing mode, packed rows, SeCO chunks, gradient accumulation, `retain_graph` and compiled layers, and an equal trainer loss with and without offload.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -113,11 +118,17 @@ The schedule works per transformer layer, as Megatron-LM's offloading does: in t
 
 **Host memory.** The offloaded tensors live in pinned memory carved from 256 MiB chunks that every step reuses (torch's caching host allocator would round each tensor up to a power of two). The arena is bounded by 40% of the machine's RAM, split between the GPUs of the node, and it does not add a chunk that would leave less than a tenth of the RAM available (other processes, files in `/dev/shm` and the page cache the run needs count against it; pinned pages cannot be swapped, and a process that pins past what is available is killed by the kernel). Past either bound the step stops with an error naming the options that move less (checkpointing, `boundaries_only`, a shorter sequence). `pgs profile` reports the estimate (`Offloaded activations: ... GiB [host memory]`), and the log line has `memory/offload_gb` (moved per micro-batch) and `memory/offload_host_gb` (the arena).
 
-**Composes with** (tested, CPU) the three checkpointing modes, packing, the chunked loss (it runs outside the layers), gradient accumulation, SeCO (each chunk's forward and backward are one offload pass; with `seco_kv_offload` both stream over PCIe, and the config warns) and compiled layers. With `model.compile` the layer-boundary hooks run eagerly: a graph break before and after each compiled layer, the layer body stays one graph; `scripts/gpu_checks/offload_fused_optim.sh` measures the step time and gradients with and without. Nothing in the design is specific to one process (each FSDP2 rank offloads its own activations, the host budget is split between a node's ranks), but FSDP2 on several GPUs, context parallel, gradient release, DPO and off-policy distillation have not been run with it yet. Tensor and pipeline parallelism (`parallel.tp_degree` / `pp_degree` > 1) are refused by the config: the layer hooks have not been run on sequence-parallel activations or under a pipeline schedule's backward.
+**Composes with** (tested on CPU):
+
+- the three checkpointing modes, packing, gradient accumulation, and the chunked loss (it runs outside the layers);
+- SeCO: each chunk's forward and backward are one offload pass. With `seco_kv_offload` both stream over PCIe, and the config warns;
+- compiled layers. With `model.compile` the layer-boundary hooks run eagerly: there is a graph break before and after each compiled layer, and the layer body stays one graph. `scripts/gpu_checks/offload_fused_optim.sh` measures the step time and gradients with and without.
+
+Each FSDP2 rank offloads its own activations and the host budget is split between a node's ranks, but FSDP2 on several GPUs, context parallel, gradient release, DPO and off-policy distillation have not been run with it ([status](../reference/status.md)). Tensor and pipeline parallelism (`parallel.tp_degree` / `pp_degree` > 1) are refused by the config.
 
 **When it pays.** Offload costs PCIe bandwidth (about 25 GB/s each way on PCIe 4.0): it is free when a layer's copies take less time than the next layer's compute, which favours long sequences and large hidden sizes, and it is most useful where recompute is the expensive alternative. `pgs fit` measures it next to the checkpointing modes and SeCO and picks the fastest setting that fits; the GPU check script above reports peak memory and step time against no checkpointing and selective checkpointing on Qwen3.5-2B at 4k and 16k tokens.
 
-**Measured** (Qwen3.5-2B, one A100 80GB PCIe, torch 2.11, one row, forward + backward; one run of the script):
+**Measured** with that script (Qwen3.5-2B, one A100 80GB PCIe, torch 2.11, one row, forward + backward, one run):
 
 | 4,096 tokens | Peak GPU memory | Time | Moved to host |
 |---|---|---|---|
@@ -128,7 +139,14 @@ The schedule works per transformer layer, as Megatron-LM's offloading does: in t
 | `full` | 9.4 GiB | 0.46 s | |
 | `full` + offload | 9.0 GiB | 0.47 s (1.02x) | 0.36 GiB, 23 tensors |
 
-At this size offloading every activation (`none`) halves the peak but takes three times as long, and full checkpointing alone is both smaller and faster: recompute beats PCIe here. On top of full checkpointing offload is nearly free and saves what the layer inputs weigh: 4% of the peak at 4k, and in the trainer at 16,384 tokens (full checkpointing, `adamw_bf16` on the multi-tensor kernels) 19.1 GiB against 17.7 GiB (7%) at the same throughput (10,188 against 10,145 tokens/s). The 16k forward + backward without checkpointing peaks at 58.6 GiB; offloading all of it has not been measured: it would pin about 51 GiB, over that machine's 47 GiB bound. Gradients with and without offload differed by 2.5e-3 relative L2 at 4k under each mode, the same as two runs without offload (2.5e-3). With compiled layers (Qwen3-0.6B, selective, 4k): 0.195 s against 0.236 s with offload (1.21x), no new graph breaks.
+What the table shows:
+
+- **Offloading everything is slow here.** Without checkpointing, offload halves the peak but takes three times as long, and full checkpointing alone is both smaller and faster: recompute beats PCIe at this size.
+- **On top of full checkpointing, offload is nearly free.** It saves what the layer inputs weigh: 4% of the peak at 4k. In the trainer at 16,384 tokens (full checkpointing, `adamw_bf16` on the multi-tensor kernels) the peak went from 19.1 GiB to 17.7 GiB (7%) at the same throughput (about 10,150 tokens/s either way).
+- **Gradients are unchanged.** With and without offload they differed by 2.5e-3 relative L2 at 4k under each mode, the same as two runs without offload.
+- **Compiled layers** (Qwen3-0.6B, selective, 4k): 0.236 s per step with offload against 0.195 s without (1.21x), and no new graph breaks.
+
+The 16k forward + backward without checkpointing peaks at 58.6 GiB; offloading all of it would pin about 51 GiB of host memory and was not measured.
 
 After torchtune's `OffloadActivations` (BSD-3) and the layer-wise CPU offload of Megatron-LM / Transformer Engine (Apache-2.0); re-implemented, no code copied.
 
@@ -136,7 +154,7 @@ After torchtune's `OffloadActivations` (BSD-3) and the layer-wise CPU offload of
 
 ## The optimization stack
 
-### Gradient release (FORGE, June 2026)
+### Gradient release (FORGE, [arXiv:2606.22932](https://arxiv.org/abs/2606.22932))
 
 The standard training loop:
 
@@ -145,11 +163,11 @@ The standard training loop:
 3. Optimizer step: read all gradients, update all weights
 4. Zero gradients
 
-Step 2 is the waste. Why store all gradients at once when the optimizer processes them one at a time?
+Step 2 holds every gradient at once, although the optimizer processes them one tensor at a time.
 
 Gradient release registers a hook on each parameter. The moment a gradient is computed during backward, the hook fires: it runs the optimizer step for that parameter, then frees the gradient. By the time backward finishes, all weights are updated and all gradients are gone.
 
-Peak gradient memory: one tensor (the largest single parameter, typically ~500 MB) instead of all tensors (8 GB for 4B).
+Peak gradient memory: about one tensor (the largest trained parameter; for Qwen3.5-4B the embedding matrix, about 1.3 GB in bf16) instead of all of them (8 GB for 4B).
 
 ```yaml
 memory:
@@ -164,7 +182,7 @@ train:
 
 ### Lion 8-bit
 
-AdamW needs two fp32 buffers (momentum + variance): 16 bytes per parameter. Lion uses one buffer (momentum only, sign-based update): 4 bytes. With bitsandbytes 8-bit quantization: even less.
+AdamW keeps two fp32 buffers (momentum and variance): 8 bytes per parameter. Lion keeps one (momentum only, sign-based update): 4 bytes. With bitsandbytes 8-bit quantization (`lion8bit`): 1 byte.
 
 The catch: every Lion update element has magnitude 1, so at the same learning rate Lion moves the weights more than AdamW. The [Lion paper](https://arxiv.org/abs/2302.06675) recommends a learning rate 3–10× *smaller* than AdamW's. `learning_rate` is passed to the optimizer as is.
 
@@ -174,9 +192,9 @@ train:
   learning_rate: 3.0e-6   # vs ~1e-5 to 2e-5 for AdamW fine-tuning
 ```
 
-### Hyperball (Stanford, June 2026)
+### Hyperball ([arXiv:2606.16899](https://arxiv.org/abs/2606.16899))
 
-Here's a subtle insight: in a Transformer, every weight matrix that sits between two normalization layers is *scale-invariant* — the loss doesn't care about its magnitude, only its direction. Weight decay's real job isn't regularization; it's indirectly controlling the *angular* learning rate.
+In a Transformer, a weight matrix that sits between two normalization layers is *scale-invariant*: the loss depends on its direction, not its magnitude. Weight decay then acts mainly as an indirect control of the *angular* learning rate.
 
 Hyperball makes this explicit. Each attention/MLP matrix is kept at its initial Frobenius norm $R$. The base optimizer only supplies a *direction* $u$, and every step moves the matrix by a fixed fraction of its norm:
 
@@ -189,7 +207,7 @@ where $R$ is the matrix's norm at the first step, $u$ the base optimizer's updat
 
 $\eta$ is an **angular** step. The optimizer's scale and the gradient scale drop out, and weight decay is replaced by the constraint. See the [optimizer reference](../reference/optimizers.md#hyperball) for details.
 
-The paper reports a 20–30% token-equivalent speedup at 1B+ scale, measured in pretraining with Muon (arxiv:2606.16899). It is experimental and not independently reproduced. It also reports better LR transfer across scales. Memory cost: one snapshot bucket (≤1 GiB).
+The paper reports a 20–30% token-equivalent speedup at 1B+ scale, measured in pretraining with Muon. It is experimental and not independently reproduced. It also reports better LR transfer across scales. Memory cost: one snapshot bucket (≤1 GiB).
 
 ```yaml
 train:
@@ -199,7 +217,7 @@ train:
 
 ### Power-decay scheduler
 
-The theory (Li et al., February 2026) derives LR schedules from functional scaling laws. In its model of pretraining, for capacity exponent $\beta > 3$, cosine saturates and power decay with $\gamma \approx 2\beta - 1 \approx 4$ does better (the schedule is in the [optimizer reference](../reference/optimizers.md#power_decay)). It has not been benchmarked here for fine-tuning; cosine is the library default and the baseline to compare against.
+[arXiv:2602.06797](https://arxiv.org/abs/2602.06797) derives LR schedules from functional scaling laws. In its model of pretraining, for capacity exponent $\beta > 3$, cosine saturates and power decay with $\gamma \approx 2\beta - 1 \approx 4$ does better (the schedule is in the [optimizer reference](../reference/optimizers.md#power_decay)). It has not been benchmarked in palingenesis for fine-tuning; cosine is the library default and the baseline to compare against.
 
 ```yaml
 train:
@@ -222,7 +240,7 @@ On one GPU this runs FSDP2 over a process group of one rank (started for you, no
 
 ### Attention kernels on Hopper and Blackwell
 
-With `attn_implementation: sdpa` (the default) every attention call, packed variable-length rows and SeCO chunks included, runs torch's built-in FlashAttention-2 kernel. On Hopper (H100, H200) FlashAttention-3 and on Blackwell (B200, B300) FlashAttention-4 are faster at long sequences (their papers report 1.5-2x the forward of FlashAttention-2 on H100 for FA3, and the Halo framework reports 1.2-3x for FA4 over FA2 on B300 at 32k-128k tokens under context parallelism; not measured here yet). torch can put either behind the same ops, so nothing else in the trainer changes:
+With `attn_implementation: sdpa` (the default) every attention call, packed variable-length rows and SeCO chunks included, runs torch's built-in FlashAttention-2 kernel. On Hopper (H100, H200) FlashAttention-3 and on Blackwell (B200, B300) FlashAttention-4 are faster at long sequences (the FlashAttention-3 paper, [arXiv:2407.08608](https://arxiv.org/abs/2407.08608), reports 1.5-2x the forward speed of FlashAttention-2 on H100; palingenesis has not measured either). torch can put either behind the same ops, so nothing else in the trainer changes:
 
 ```yaml
 model:
@@ -245,13 +263,12 @@ python scripts/bench_attention.py --model <model> --e2e --seq 16384          # t
 
 | GPU | VRAM | Config | Batch × sequence |
 |-----|------|--------|-------------|
-| RTX 3090/4090 | 24 GB | `qwen35_4b/a100_40gb.yaml` | 2 × 2048 |
 | A100-40GB | 40 GB | `qwen35_4b/a100_40gb.yaml` | 2 × 2048 |
 | A100-80GB | 80 GB | `qwen35_4b/a100_80gb.yaml` | 4 × 4096 |
 | H100-80GB | 80 GB | `qwen35_4b/h100_80gb.yaml` | 8 × 8192, FP8 |
 | B200 | 192 GB | `qwen35_4b/b200.yaml` | 32 × 8192 |
 
-Check any of them on your GPU with `pgs profile --config <config> --measure` before a long run.
+Check any of them on your GPU with `pgs profile --config <config> --measure` before a long run. For a GPU not in the table (a 24 GB card, say), start from the closest config and let `pgs fit --config <config> --gpu 24` find the setting that fits.
 
 ---
 
@@ -277,13 +294,15 @@ torchrun --standalone --nproc_per_node=1 -m palingenesis.train --config configs/
 Console output:
 
 ```
-step=50  loss=2.34 lr=4.5e-05 tok/s=6102 grad_norm=0.41 dt=1.2s
-step=100 loss=1.89 lr=4.5e-05 tok/s=6234 grad_norm=0.33 dt=1.2s eval=1.92
-step=150 loss=1.67 lr=4.4e-05 tok/s=6180 grad_norm=0.29 dt=1.2s
+step=50 loss=2.3412 lr=4.50e-05 tok/s=6102 grad_norm=1.412 dt=1.20s
+step=100 loss=1.8931 lr=4.50e-05 tok/s=6234 grad_norm=1.127 dt=1.20s eval=1.9204
+step=150 loss=1.6705 lr=4.40e-05 tok/s=6180 grad_norm=0.981 dt=1.20s
 ```
 
+(illustrative values; other fields, such as `ce=`, `entropy=` or `moe[...]`, appear when the features that produce them are on)
+
 - `tok/s` — training throughput (tokens processed per second)
-- `grad_norm` — gradient norm before clipping. Its scale depends on the model and the loss (5–30 at the start of a fine-tune is common); judge it against the run's own recent values. `pgs monitor` does that.
+- `grad_norm` — gradient norm before clipping. Its scale depends on the model and the loss; judge it against the run's own recent values. `pgs monitor` does that.
 - `eval` — validation loss (appears every `eval_every` steps, and once as `step=0 eval=... (before training)`)
 - `eval_sources=name:loss,...` — with per-source eval sets (`data.eval_sources`), each source's loss follows the composite `eval`, so a regression on one source shows in the plain log ([per-capability eval](data.md#per-capability-eval-eval_sources))
 - `dt` — wall-clock per step. Should be stable; spikes indicate GC stalls.
@@ -300,7 +319,7 @@ Healthy training: loss decreases smoothly, grad_norm is stable, tok/s is constan
 | Loss decreases then spikes | Bad batch hit | Normal (<1% of steps). If >5%, filter data. |
 | Loss flat for 100+ steps early on | LR too low or all data is easy | Increase LR 2× (a slow decrease after the initial drop is normal) |
 | OOM crash | Batch too big or seq too long | Reduce `per_device_batch_size` by 1, or run `pgs fit` for the fastest setting that fits |
-| Very slow (~1K tok/s) | Compile disabled | Set `model.compile: true` |
+| Throughput far below expectations | No compilation, no packing, or data loading | `model.compile: true`, `data.packing: true`, more `data.num_workers` |
 | "SPIKE SKIPPED" in logs | Anomalous gradient detected | Palingenesis handled it. Investigate if frequent. |
 
 !!! tip "The best debugging tool"

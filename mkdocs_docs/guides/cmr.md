@@ -20,13 +20,13 @@ cmr:
   decision_token: "<tool_call>"
 ```
 
-The full option list is under [Configuration](#configuration).
+Every option is under [Configuration](#configuration).
 
 ## The problem it targets
 
 Agentic RL changes when a model calls tools, and the change tends to move along one axis. Needed calls and unneeded
-calls go up together, or both go down. On a 0.8B model, an agentic RL run cut When2Call calls-when-needed from .83 to
-.54 while hallucinated calls fell from .24 to .09. Preference tuning and weight interpolation slid along the same line.
+calls go up together, or both go down: a run that makes a model call tools less where no call is needed often also
+makes it call less where a call is needed. Preference tuning and weight interpolation can slide along the same line.
 
 Anchors that penalize distance from the start (KL, L2) cannot prevent this. Their gradient is zero at the start, so
 they act only after the drift has happened.
@@ -79,19 +79,27 @@ cmr:
     fc: data/twins_fc.jsonl      # {"pos": {"messages": [...], "tools": [...]}, "neg": {...}} per line
     w2c: data/twins_w2c.jsonl
   decision_token: "<tool_call>"  # must be a single token of the student's tokenizer
+  decision_tokens: {}            # per-family override, e.g. {cont: "<|im_end|>"}
+  pos_only: []                   # families held on the positive side's margin only
   pairs_per_refresh: 16          # twins per family per direction estimate
-  refresh_every: 1               # steps between direction estimates
+  micro_pairs: 4                 # twins per forward / backward inside a refresh (activation memory)
+  refresh_every: 1               # optimizer steps between direction estimates
   mode: hold                     # or target, with target: {fc: 0.0} and gain: 0.1
+  min_residual: 0.05             # drop a family whose direction lies (nearly) inside the others' for that refresh
+  chat_template_kwargs: {enable_thinking: false}   # thinking twins are refused
+  seed: 0                        # which twins each refresh samples
 ```
 
 Each step logs `cmr/component/<family>` (the update's raw common-mode component), `cmr/correction/<family>`,
-`cmr/common/<family>` (the mean common margin of the refresh batch) and `cmr/u_norm/<family>`.
+`cmr/residual/<family>` (what is left along $u_f$ after the correction, minus the intended `target` move),
+`cmr/common/<family>` (the mean common margin of the refresh batch) and `cmr/u_norm/<family>`. A family dropped by
+`min_residual` logs a warning and is not corrected at that step.
 
 ## Check that it worked
 
 - With `mode: hold`, `cmr/common/<family>` stays near its starting value while the run trains; with `mode: target` it
   moves toward the target.
-- `cmr/residual/<family>` (what is left of the step along $u_f$ after the correction) stays near 0 with `mode: hold`;
+- `cmr/residual/<family>` stays near 0;
   `cmr/component/<family>` shows how much common-mode change the optimizer tried to make.
 - On held-out twins and on your decision benchmark, the needed and the unneeded rate no longer move together.
 
@@ -104,14 +112,16 @@ Each step logs `cmr/component/<family>` (the update's raw common-mode component)
 
 ## Cost and limits
 
-- **Cost:** one forward and backward per family per refresh, on the twins' prompts, using the last position only. The
-  model also keeps one fp32 copy of the parameters per family, about 3 GB per family at 0.8B.
+- **Cost:** per family and refresh, `pairs_per_refresh / micro_pairs` forward and backward passes (rounded up), each
+  over `micro_pairs` twins (both sides, or the positive side for `pos_only`), reading the margin at one position. With
+  the defaults (16 twins, 4 per pass, a refresh every step) that is 4 passes per family per optimizer step: raise
+  `refresh_every` to spend less. The model also keeps one fp32 copy of the parameters per family, about 3 GB per family
+  at 0.8B.
 - **Single GPU only:** CMR is refused with FSDP.
 - **Non-thinking twins only:** with thinking on, the first assistant token is inside the think block.
 - **First-token decision:** the margin is read at the first assistant token. If your model writes text before its tool
   calls, check how often its sampled calls open with the decision token before relying on the margin.
-- **Status:** experimental. The mechanism (gradient projection) is old; the common / differential split of twin
-  margins as a training constraint is, as far as we know, new. Evaluate it on your own decision benchmarks.
+- **Status:** experimental ([status](../reference/status.md)). Evaluate it on your own decision benchmarks.
 
 The twin format is shared with [Margin Surgery](surgery.md) (`pgs surgery margins` measures common and differential
 margins of any checkpoint). The surrounding run is configured as in [Reinforcement Learning](rl.md) or

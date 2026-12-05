@@ -8,7 +8,7 @@
 
 Adding GPUs gives you two things: more memory (model sharding) and more throughput (data parallelism). But it costs you communication time — every forward and backward now involves all-gathers and reduce-scatters across a PCIe/NVLink fabric.
 
-The question isn't "will it be faster?" (yes, always). The question is: what's the most efficient configuration for *your* model, *your* hardware, and *your* convergence target?
+More GPUs usually raise throughput, but not in proportion, and for a small model on a slow interconnect the communication can eat most of the gain. The question is which configuration is the most efficient for *your* model, *your* hardware and *your* convergence target.
 
 ---
 
@@ -22,12 +22,13 @@ The key insight: if you wrap the *entire model* as one FSDP unit, all parameters
 - Communication for layer N overlaps with computation of layer N-1
 - Peak memory = model/N + one full layer + activations
 
-This is why we say "communication overlaps with compute" — it's not magic, it's careful scheduling. Each layer being independent means the allgather for the next layer can start while the current layer is still computing.
+This is how communication overlaps with compute: each layer is an independent unit, so the all-gather for the next layer can start while the current layer is still computing.
 
 ```yaml
 parallel:
   fsdp: true
-  reshard_after_forward: true  # Trade memory for less communication
+  reshard_after_forward: true  # the default: free each layer's gathered weights after its forward (less memory,
+                               # one more all-gather in the backward); false keeps them (more memory, less traffic)
 ```
 
 ---
@@ -36,9 +37,9 @@ parallel:
 
 On a single GPU with gradient release, memory is the constraint. You use Lion8bit (minimal state) and fuse the step into backward (zero gradient memory).
 
-With FSDP, memory is *abundant* — the model is split across N GPUs. So the constraint shifts from memory to *convergence speed*. Now you want the fastest optimizer per step:
+With FSDP the model state is split across N GPUs, so memory is often less tight and the constraint can shift to *convergence speed*. Optimizers that aim at more progress per step become an option:
 
-**Muon** — steepest descent under the spectral norm. Instead of treating each parameter as an independent scalar (like AdamW), Muon treats entire weight matrices as geometric objects. It applies a Newton-Schulz iteration (5 steps of a cubic recurrence) to find the polar decomposition of the momentum, then updates in the direction of the matrix sign. Reported faster than AdamW per step in pretraining; not benchmarked here for fine-tuning.
+**Muon** — steepest descent under the spectral norm. Instead of treating each parameter as an independent scalar (like AdamW), Muon treats entire weight matrices as geometric objects. It orthogonalizes the momentum with five Newton-Schulz iterations of an odd quintic polynomial (Polar Express coefficients; rectangular matrices iterate on their Gram matrix), an approximation of the polar factor $UV^\top$ of its SVD, and updates in that direction. Reported faster than AdamW per step in pretraining; not benchmarked in palingenesis for fine-tuning.
 
 **+ MONA** — before Muon orthogonalizes the momentum, MONA enriches it with curvature information. The gradient difference $G_k - G_{k-1}$ is approximately $H\,\Delta\theta$ — the Hessian times the parameter change. This points *away from sharp minima*. MONA accumulates these differences as an EMA and adds them to the gradient before orthogonalization.
 
@@ -91,7 +92,7 @@ Scaling is sublinear. Where the overhead goes:
 2. **Reduce-scatter**: sending gradient shards back after backward
 3. **Synchronization**: all ranks must finish each micro-batch before the next starts. The slowest rank (stochastic — depends on data) gates everyone.
 
-You can reduce #3 by increasing batch size per GPU (more compute per communication event = better ratio). The configs already do this — multi-GPU configs use batch=8 vs single-GPU batch=4.
+You can reduce #3 by increasing the batch size per GPU (more compute per communication event). The A100 80 GB configs do this: `qwen35_4b/a100_80gb_multigpu.yaml` uses `per_device_batch_size: 8` against 4 in the single-GPU `a100_80gb.yaml`.
 
 ---
 
@@ -124,13 +125,14 @@ FSDP gathers every layer's weights on every rank, and in a MoE model most of the
 
 ## Context Parallel
 
-Context parallelism helps when one sequence's activations do not fit on one GPU (more than about 32K tokens on 80 GB). It splits every sequence over a group of GPUs:
+Context parallelism helps when one sequence's activations do not fit on one GPU even with full activation checkpointing (`pgs fit` tells you where that limit is for your model). It splits every sequence over a group of GPUs:
 
 ```yaml
 parallel:
   fsdp: true             # required: FSDP sums the gradients of the GPUs that split a sequence
   context_parallel: true
-  cp_degree: 4           # GPUs per sequence; 0 (default) = min(world_size, 8)
+  cp_degree: 4           # GPUs per sequence; 0 (default): min(ranks, 8) when that divides the ranks,
+                         # else all of them (ranks: the processes divided by tp_degree x pp_degree)
 ```
 
 With 8 GPUs and `cp_degree: 4` the mesh is 2 (data) x 4 (context). Each group of 4 GPUs reads the same rows and holds a quarter of each. FSDP shards the parameters over all 8.
@@ -281,7 +283,7 @@ Gated DeltaNet: [arXiv:2412.06464](https://arxiv.org/abs/2412.06464); the chunkw
 
 A runtime check backs up the startup checks. Under context parallelism every decoder layer must have run its sequence mixer through it in each forward (attention, or both the convolution and the delta rule of a Gated DeltaNet layer), or the step raises. A model whose layers bypass transformers' attention interface therefore fails loudly instead of silently attending within one GPU's slice.
 
-**Cost.** Per attention layer, the forward all-gathers K/V, and the backward does one all-gather plus a reduce-scatter. Keep the context-parallel group within a node (NVLink): the default `cp_degree` caps it at 8. Communication is not overlapped with the attention kernels.
+**Cost.** Per attention layer, the forward all-gathers K/V, and the backward does one all-gather plus a reduce-scatter. Keep the context-parallel group within a node (NVLink). The default `cp_degree` gives groups of 8 when 8 divides the number of ranks (after tensor and pipeline parallelism), and otherwise one group over all of them, which then spans nodes: with GPUs per node other than 8, set `cp_degree` to a divisor of the GPUs per node. Communication is not overlapped with the attention kernels.
 
 For a single GPU, use [SeCO](long-sequences.md) instead: it trains sequences of any length chunk by chunk.
 
@@ -306,6 +308,11 @@ parallel:
 The mesh is pp x dp x cp x tp, outermost first: a tensor-parallel group is consecutive ranks (one node's
 NVLink), pipeline stages cross nodes. `tp_degree x pp_degree (x cp_degree)` must divide the number of
 processes; the rest is data parallel.
+
+**Supported models.** Tensor parallelism: Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5 and Gemma, Gemma 2,
+Gemma 3 (`model_type` `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `gemma`, `gemma2`, `gemma3`
+and their text-only variants). Pipeline parallelism: the same without Gemma and Gemma 2 (their backbones rescale
+the embeddings in a way every stage would repeat). Other models are refused at startup with the list.
 
 **Tensor parallelism** (`palingenesis.tensor_parallel`, on `torch.distributed.tensor.parallel`):
 
@@ -347,9 +354,7 @@ processes; the rest is data parallel.
   to fill them). Gradient accumulation works as usual; each accumulation step runs the whole schedule, and the
   gradients are reduced at its end.
 - Evaluation walks the stages forward only (any schedule).
-- torch 2.11's and later pipelining APIs are both supported. One difference shows on the CPU only: with torch
-  2.11, zbv / dualpipev (two neighbouring stages on a rank) run on NCCL but not on gloo, so the CPU tests of
-  those two schedules need a later torch.
+- torch 2.11 and later are supported.
 - Stage layers stay gathered between micro-batches (FSDP `reshard_after_forward: false` for them, as
   torchtitan): one all-gather per step instead of one per micro-batch.
 
@@ -390,36 +395,22 @@ the split layout.
 `tp_degree` / `pp_degree` (weights, optimizer and gradients split; activations divided by tp and held for the
 micro-batches a stage keeps in flight).
 
-**Checking and measuring.** `scripts/gpu_checks/tp_pp.sh` checks the plans against the plain model, loss and
-every gradient: tensor parallel on a one-rank mesh, a two-stage V-pipeline on one rank and compile on one GPU's
-CUDA kernels, and a real `tp_degree: 2` split on two CPU processes (NCCL refuses two ranks on one GPU; the same
-split over gloo on the GPU runs only when a probe shows this gloo build moves CUDA tensors). Each check runs
-twice. In float32 (TF32 off) it is the correctness check, with tight tolerances; the plain model is also run
-whole and row by row, and a parameter may differ by three times that reference-against-reference noise on top
-(on CUDA the Gated DeltaNet decay parameters, A_log / dt_bias / in_proj_a, move by ~1% between a pipelined or
-compiled run and the plain one in float32, while the pure-torch path on the CPU agrees to 1e-6: the line
-reports how much of it the kernels' own noise explains). In bf16 (as deployed) a backward is only
-accurate to a few percent per parameter, and to 5-15% for some norm weights (q_norm / k_norm, the layer norms:
-their gradient is a sum of ~10^4 cancelling terms accumulated in bf16; the plain Qwen3-0.6B model's bf16
-gradient of q_norm is up to 13% from its float32 one). Any change in the order of operations (pipeline
-micro-batches, a compiled graph) moves them by that much, with or without parallelism, so the bf16 pass judges
-each parameter against the float32 gradient next to the plain bf16 model's own distance from it, and every
-line names the parameters that differ most. `scripts/bench_parallel.py` measures tokens/s, MFU and peak memory
-of FSDP, TP and PP layouts on a multi-GPU node (random weights from the model's config: 8B to 72B without
-downloads).
+**Checking and measuring.** `scripts/gpu_checks/tp_pp.sh` checks the tensor-parallel and pipeline plans against
+the plain model (loss and every parameter's gradient), in float32 with tight tolerances and in bf16 against the
+plain bf16 model's own distance from float32. `scripts/bench_parallel.py` measures tokens/s, MFU and peak memory of
+FSDP, TP and PP layouts on a multi-GPU node (random weights from the model's config: 8B to 72B without downloads).
 
 **Use `model.compile: true` with tensor parallelism.** Eagerly, every operation on a split tensor goes through
 DTensor's Python dispatch: a fixed cost per layer, which a small model feels most (Qwen3-0.6B, 2 x 512 tokens,
 one A100, one-rank mesh: 3.5k tokens/s against 13.2k for the plain model; the compiled tensor-parallel layers
 run at 15.6k). The trainer warns when `tp_degree > 1` runs without it.
 
-**Expected gains (estimates, not measured yet).** On one node of 8 x 80 GB, FSDP alone is the fastest layout
-up to ~8B at 4-8K tokens. TP 2-4 pays off when FSDP runs out of memory for activations (long sequences, 32B+)
-or when its all-gathers stop overlapping: expect 1.3-2x the tokens/s of FSDP with full checkpointing on 32B at
-8K tokens, mostly from lighter checkpointing that the freed memory allows. TP 8 inside an NVLink node costs
-~10-20% in communication. PP across nodes over InfiniBand avoids the per-layer all-gathers of FSDP over the
-slower links: with enough micro-batches (`pp_microbatches >= 4 x pp_degree`) the 1F1B bubble is
-`(pp - 1) / (microbatches + pp - 1)`, ~10-20%, and zero-bubble schedules remove most of it.
+**When to use which.** Start with FSDP alone. Tensor parallelism is for layers or activations that FSDP alone
+cannot fit, or all-gathers that stop overlapping with compute; pipeline parallelism avoids FSDP's per-layer
+all-gathers over slower links between nodes. The 1F1B pipeline bubble is `(pp - 1) / (microbatches + pp - 1)` of
+the step, so use enough micro-batches (`pp_microbatches` several times `pp_degree`); zero-bubble schedules remove
+most of it. None of these layouts has been benchmarked against the others for this release: measure yours with
+`scripts/bench_parallel.py`.
 
 Design sources: Megatron-LM tensor parallelism (Shoeybi et al., [arXiv:1909.08053](https://arxiv.org/abs/1909.08053))
 and sequence parallelism (Korthikanti et al., [arXiv:2205.05198](https://arxiv.org/abs/2205.05198)); GPipe

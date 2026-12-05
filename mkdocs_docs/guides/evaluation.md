@@ -20,14 +20,11 @@ pgs eval --config eval.yaml
 pgs eval --list                      # the built-in tasks and suites
 ```
 
-```text
-┌───────┬───────┬───────┬─────────────────┬────────────────┬─────────────────┬────────┬───────┬───────┬─────────┬───────┬───────┐
-│ task  │ mode  │ items │           score │         95% CI │          pass@k │ tokens │ trunc │ loops │ items/s │ tok/s │  time │
-├───────┼───────┼───────┼─────────────────┼────────────────┼─────────────────┼────────┼───────┼───────┼─────────┼───────┼───────┤
-│ gsm8k │ plain │  1319 │ 0.xxxx ± 0.xxxx │ [0.xxx, 0.xxx] │ 0.xxxx (k=4)    │    ... │  ...% │  ...% │     ... │   ... │  ...s │
-```
+The console prints one row per task and mode: `task`, `mode`, `items`, `score` (the mean over items ± its standard
+error), `95% CI`, `pass@k`, `tokens`, `trunc` (share of samples cut at `max_tokens`), `loops`, `items/s`, `tok/s` and
+`time`.
 
-The table's score is the mean over items with its standard error; `report.md` and `summary.json` in the output directory hold the same, with per-category scores (`--categories` prints them too). `--push_to_hub me/eval-results` uploads the directory to a private dataset repository.
+The score is the mean over items with its standard error; `report.md` and `summary.json` in the output directory hold the same, with per-category scores (`--categories` prints them too). `--push_to_hub me/eval-results` uploads the directory to a private dataset repository.
 
 The engine is vLLM in-process by default (`--backend sglang` or `hf` otherwise; `hf` is `model.generate`, for CPU tests and tiny models). One engine serves every task and mode of a run.
 
@@ -92,7 +89,8 @@ A scorer is an RL reward function: it declares the arguments it wants (`completi
 | `function_call` | the final message's tool calls are the expected ones: `[{name: {argument: [accepted values]}}]`, `""` among the values makes an argument optional, unlisted arguments fail, `[]` expects no call | `field`, `ordered` |
 | `ifeval` | the response follows every instruction of an IFEval item | `loose`, `level` (`prompt` / `instruction`), `checker` |
 | `code` | the last fenced Python block passes the row's hidden tests in the sandbox (`sandbox:` section, as in RL) | `field`, `timeout`, `max_tests`, `partial` |
-| `judge`, `equivalence` | an LLM judge behind an OpenAI-compatible endpoint | `url`, `model`, `template`, `field` |
+| `judge` | an LLM judge behind an OpenAI-compatible endpoint scores the response (its score ÷ `max_score`) | `url`, `model`, `template`, `reference_field` (a column shown to the judge as the reference answer), `max_score`, `api_key`, `timeout` |
+| `equivalence` | an LLM judge says the response's final answer equals the reference | `url`, `model`, `field` (default `answer`), `template`, `api_key`, `timeout` |
 | `module:function`, `path/to/file.py:function` | your reward function | its arguments |
 
 Any other RL reward works by name (`exact`, `choice`, `boxed_choice`, `qa_match`, ...). Several weighted rewards go under `rewards:` exactly as in an RL config, instead of `scorer`. A sample passes (pass@k) at or above `threshold` (0.5).
@@ -140,6 +138,9 @@ Every task file starts with a comment that states the prompt format, the license
 | `quick` | 200 items each of `gsm8k`, `math500`, `mmlu_pro`, `ifeval` |
 | `multilingual` | `mmmlu_it` (2,000), `belebele_it` |
 | `loglikelihood` | `mmlu`, `mmlu_pro_mc` |
+
+`mmmlu_it` and `belebele_it` are the multilingual part of `core`, in Italian. For another language, copy their task
+files and change `subset` and the prompt (each file's header names the subsets); to leave them out, run your own suite.
 
 A suite is a YAML file with a `tasks:` list (`--suite my_suite.yaml`); limits are fixed-seed samples, the same items for every checkpoint.
 
@@ -202,8 +203,8 @@ One extension: `fewshot_config.group_by: <column>` takes a question's examples f
 
 Each summary has `seconds`, `items_per_second`, `tokens_per_second`, `time_to_first_result`, `engine_requests`, `cache_hits` and, where `nvidia-smi` is present, `gpu_util_mean` / `gpu_util_max` / `gpu_memory_max_gb`. If `gpu_util_mean` is well under 90% on a small model, raise `--replicas`.
 
-!!! note "Measured where?"
-    The comparison with lm-evaluation-harness and lighteval is `scripts/gpu_checks/eval_bench.sh` (same model, tasks, sampling, GPU and vLLM build; pre-registered targets in its header). Numbers belong in this guide only once that script has produced them on your hardware.
+To compare speed and accuracy with lm-evaluation-harness and lighteval on your own GPU, run
+`scripts/gpu_checks/eval_bench.sh` (same model, tasks, sampling and vLLM build in all three; usage in its header).
 
 ## Contamination
 
@@ -356,7 +357,7 @@ eval_tasks:
 | On the training thread | a copy of the weights into one pinned host staging area on rank 0. Under FSDP, `pgs train` first gathers the full weights to rank 0, as a final save does (`pgs rl` gathers them for its rollout engine anyway). Logged as `eval/async/snapshot_seconds` | a lease file per evaluated checkpoint |
 | Host memory on rank 0 | 2 bytes per parameter, pinned (refused above half of the available memory: use `checkpoint`); FSDP `pgs train` also holds the gathered state while it is copied | none |
 | Cadence | any `every` | a multiple of `train.save_steps` |
-| Large models (70B: 140 GB of staging) | | the transport to use |
+| Large models (70B: 140 GB of staging) | only with that much pinned host memory to spare | the transport to use |
 
 A due step whose previous push is still on its way is skipped before anything is gathered or copied (`eval/async/push_skipped`): the evaluator always gets the newest weights it can take. With `checkpoint`, `backlog: latest` evaluates the newest checkpoint not evaluated yet and records the older ones as skipped, and `backlog: all` evaluates every one. A checkpoint waiting for the evaluator is not purged by `train.keep_checkpoints` (for at most two hours). `push_gbps` caps the send rate where the link also carries the training's NCCL traffic.
 
