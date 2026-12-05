@@ -2154,7 +2154,7 @@ def _eval_subset(rows: list[dict], k: int, seed: int) -> list[dict]:
     return [rows[i] for i in keep]
 
 
-def _resolve_resume(resume_from: str, output_dir: str) -> str | None:
+def _resolve_resume(resume_from: str | None, output_dir: str) -> str | None:
     """None to start fresh; "auto": the newest complete step_* checkpoint in output_dir, if any."""
     if not resume_from:
         return None
@@ -2162,7 +2162,9 @@ def _resolve_resume(resume_from: str, output_dir: str) -> str | None:
         found = checkpoint_steps(output_dir)
         if not found:
             logger.info("resume_from auto: no checkpoint in %s, starting fresh", output_dir)
-        return found[-1] if found else None
+            return None
+        logger.info("resuming from %s (train.resume_from: auto, the default; set it to null to start fresh)", found[-1])
+        return found[-1]
     if not os.path.exists(os.path.join(resume_from, TRAINER_STATE_FILE)):
         raise RLConfigError(
             f"train.resume_from: {resume_from} is not a complete checkpoint "

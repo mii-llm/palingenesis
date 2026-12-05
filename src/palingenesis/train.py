@@ -2400,9 +2400,11 @@ def _resolve_resume(config: Config) -> str | None:
     if resume_path == "auto" and is_main():
         resume_path = find_latest_checkpoint(config.train.output_dir)
         if resume_path:
-            logger.info(f"Auto-resume: found checkpoint at {resume_path}")
+            logger.info(
+                f"Resuming from {resume_path} (train.resume_from: auto, the default; set it to null to start fresh)"
+            )
         else:
-            logger.info("Auto-resume: no checkpoint found, starting fresh")
+            logger.info("train.resume_from: auto: no checkpoint in train.output_dir, starting fresh")
     resume_path = main_value(resume_path) or None
     if resume_path:
         seen = rank_values((Path(resume_path) / TRAINING_META_FILE).exists())

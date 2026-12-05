@@ -1,6 +1,6 @@
 """The audit in trackio: one audit run whose Traces page holds the cases, next to the training run's project.
 
-  traces      one per trajectory the cases show, under audit/traces/<reason>, at the trajectory's training step: its
+  traces      one per trajectory the cases show, under audit/traces, at the trajectory's training step: its
               OpenAI-style messages (palingenesis.audit.messages.to_messages: the prompt, every turn with its
               reasoning and tool calls, each result; a failed call's result is marked) and, as metadata, why the audit
               picked it and what it found (reason, title, why, flags, evidence, reward and its components, step,
@@ -69,7 +69,9 @@ def export(
                 messages=to_messages(side.trajectory, LIMITS), metadata=shared.trace_metadata(item, side)
             )
             step = side.trajectory.step if side.trajectory.step is not None else 0
-            by_step.setdefault(step, {}).setdefault(f"audit/traces/{item.case.kind}", []).append(trace)
+            # one key for every reason: trackio numbers a step's traces within their key, and its trace list shows
+            # <log entry>:<index>, so per-reason keys would show several traces under the same short id
+            by_step.setdefault(step, {}).setdefault("audit/traces", []).append(trace)
     tables = {
         "audit/cases": (shared.CASE_COLUMNS, [shared.case_row(item) for item in exported]),
         "audit/hypotheses": (shared.HYPOTHESIS_COLUMNS, shared.hypothesis_rows(result)),

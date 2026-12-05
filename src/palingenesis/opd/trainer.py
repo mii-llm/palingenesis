@@ -1204,7 +1204,7 @@ def prunable_checkpoints(output_dir: str, keep: int) -> list[str]:
     ]
 
 
-def resolve_resume(resume_from: str, output_dir: str) -> str | None:
+def resolve_resume(resume_from: str | None, output_dir: str) -> str | None:
     """The checkpoint to resume from: None to start fresh.
 
     "auto" picks the newest complete step_* checkpoint in output_dir, and starts
@@ -1216,6 +1216,7 @@ def resolve_resume(resume_from: str, output_dir: str) -> str | None:
         if not found:
             logger.info("resume_from: auto: no checkpoint in %s, starting fresh", output_dir)
             return None
+        logger.info("resuming from %s (train.resume_from: auto, the default; set it to null to start fresh)", found[-1])
         return found[-1]
     if not os.path.exists(os.path.join(resume_from, TRAINER_STATE_FILE)):
         raise OPDConfigError(
