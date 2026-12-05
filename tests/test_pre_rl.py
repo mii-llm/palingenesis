@@ -77,7 +77,9 @@ def test_pre_rl_reference_is_the_starting_model_on_the_same_batch(tmp_path, monk
     for batch, ref in zip(batches, refs):
         with torch.no_grad():
             expected = base(input_ids=batch["input_ids"], attention_mask=batch.get("attention_mask")).logits
-        torch.testing.assert_close(ref, expected, rtol=1e-4, atol=1e-4)
+        scored = batch["labels"] != -100  # the tokens the loss reads (padding logits depend on the mask layout)
+        assert scored.any()
+        torch.testing.assert_close(ref[scored], expected[scored], rtol=1e-4, atol=1e-4)
     # the model trains away from the reference: by the last micro-batch the two differ
     assert torch.equal(refs[0], currents[0])
     assert not torch.allclose(refs[-1], currents[-1], atol=1e-4)
