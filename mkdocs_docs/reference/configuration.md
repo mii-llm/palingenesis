@@ -374,7 +374,7 @@ Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3
 | `rl_entropy_floor` | float | `1.0` | Warning threshold: alert when the mean entropy drops below this. |
 
 !!! info "Tracker behavior (automatic, no config)"
-    - **Crash-resume continues the same run; fresh runs get a new one.** The wandb run id is persisted to `{output_dir}/tracker_run_id.json`. Resuming from a checkpoint (`train.resume_from`) appends to the existing wandb run; starting from scratch in the same `output_dir` creates a new run id (reattaching to the old run would make wandb drop every row below the old history step).
+    - **Crash-resume continues the same run; fresh runs get a new one.** The wandb run id is persisted to `{output_dir}/tracker_run_id.json`. Resuming from a checkpoint (`train.resume_from`) appends to the existing wandb run; starting from scratch in the same `output_dir` creates a new run id (reattaching to the old run would make wandb drop every row below the old history step). trackio continues runs by name: without `logging.run_name`, the name carries the same run id (`sft-<model>-<id>`), so a resume continues its trackio run and a new run of the same model starts its own.
     - **Metrics are logged without an explicit wandb step**; the x-axis is the `train/global_step` value inside each payload (via `define_metric`), so rows are never dropped for being out of order.
     - **A broken tracker never stops training.** Both backends are wrapped: init or log failures degrade to a warning and training continues.
     - **All metrics share one x-axis.** `train/*`, `eval/*`, and `health/*` are aligned on `train/global_step`, across restarts.

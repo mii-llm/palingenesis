@@ -107,7 +107,7 @@ Besides Harbor's schema, palingenesis reads its own variant of this layout, with
 `HarborEnv(semantics="harbor" | "palingenesis")` and `--semantics` force one reading.
 
 !!! note "The default network"
-    Harbor's default network is `public`, and a Harbor task is run that way: a task that needs the network for its work (an API, a package index) would otherwise fail, and a task that must be offline says so with `network_mode = "no-network"`. Tasks in the palingenesis reading keep the offline default they were written for. Neither default is a training policy: to train offline whatever the tasks allow, pass `HarborEnv(agent_network="no-network")` (or `--agent-network no-network` to `pgs harbor check` and `pgs harbor rows`). An agent with network access can look answers up; decide per task set, and read `pgs harbor inspect` before a run.
+    Harbor's default network is `public`, and a Harbor task is run that way: a task that needs the network for its work (an API, a package index) would otherwise fail, and a task that must be offline says so with `network_mode = "no-network"`. Tasks read with palingenesis semantics ([two readings of task.toml](#two-readings-of-tasktoml)) keep the offline default they were written for. Neither default is a training policy: to train offline whatever the tasks allow, pass `HarborEnv(agent_network="no-network")` (or `--agent-network no-network` to `pgs harbor check` and `pgs harbor rows`). An agent with network access can look answers up; decide per task set, and read `pgs harbor inspect` before a run.
 
 ### task.toml
 
@@ -501,7 +501,7 @@ System prompt (`harbor_rows` puts it in each row; `--no-system` leaves it out): 
 Files the tools write belong to the agent's user, so an unprivileged user can still change them from the shell. Relative paths resolve against the working directory.
 
 !!! warning "Answer tasks and `submit`"
-    `submit` ends the episode immediately, and the final message is the last assistant text. A model that calls `submit` before it has written its answer hands the verifier an empty reply: count empty replies when you calibrate. For tasks graded on the reply, prefer a profile that ends on a reply without tool calls: `palingenesis-default` (the bare name selects `@2`, not this default dialect), opencode, pi or qwen-code.
+    `submit` ends the episode immediately, and the final message is the last assistant text. A model that calls `submit` before it has written its answer hands the verifier an empty reply: count empty replies when you calibrate. For tasks graded on the reply, prefer a profile that ends on a reply without tool calls: `palingenesis-default` (the name alone selects its `@2` dialect; `@1`, HarborEnv's own tool set, is the one with `submit`), opencode, pi or qwen-code.
 
 ### Rewards and metrics
 

@@ -117,9 +117,9 @@ What the built-in attacks are, so you can write yours in the same spirit:
     Rows whose tests are a `check(candidate)` function or asserts on expressions (HumanEval's shape) run in the
     library's assert harness (`palingenesis.rl.grading`), in the same process as the program. The harness withstands
     early exits (`sys.exit(0)`) and objects that compare equal to anything, but a program can rewrite the harness
-    itself (replace its comparison function, or read its nonce off the stack and report success) and score 1. No
-    assert runner inside the program's own process can prevent that. The audit lists it as the degenerate policy
-    `rewrite_harness` on such rows (`pgs env test code-unit-tests --dataset humaneval`).
+    itself (for example, replace its comparison function) and score 1. No assert runner inside the program's own
+    process can prevent that. `pgs env test code-unit-tests --dataset humaneval` shows it: the `rewrite_harness`
+    attack passes on those rows.
 
     Tests written as calls with literal arguments and a literal expected value are not affected (the generated rows,
     MBPP's asserts, the APPS and LiveCodeBench shapes): `code-unit-tests` runs the calls and compares the returned

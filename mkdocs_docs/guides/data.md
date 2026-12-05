@@ -237,7 +237,7 @@ How the mix behaves in training (`data.sources`):
 - `data.mix_epoch: first_exhausted` ends the epoch when a source runs out instead (also what happens when a source's size cannot be read from its metadata). Replay (`pretrain_replay_dataset`) is drawn alongside one pass over the target data's rows.
 
 !!! warning "`data.msft_tracking` has no effect yet"
-    `msft.AdaptiveSourceTracker` (per-source weight decay when a source's validation loss rises, after mSFT, arXiv:2603.21606) exists but is not wired into the training loop. Setting `msft_tracking: true` logs a warning and the weights stay fixed. Watch per-source losses with `eval_sources` instead.
+    The option is meant to lower a source's mixing weight when its validation loss rises (mSFT, arXiv:2603.21606), but training does not apply it yet: setting `msft_tracking: true` logs a warning and the weights stay as configured. To watch each source, use `eval_sources`, which logs a validation loss per source.
 
 ---
 
@@ -249,7 +249,7 @@ A sample is one of two shapes, and each is scored differently:
 - **`{"messages": [...]}` (SFT / chat):** only **assistant** tokens get loss; system and user turns are masked out. Selected with `mode: sft` (the default) + `messages_field`.
 
 !!! warning "Don't feed a rendered conversation as `text`"
-    A full ChatML string (`<|im_start|>user…assistant…`) shoved into a `text` field trains on the *entire prompt* — question included — because pretrain mode masks nothing. For "loss only on the answer," use `messages` + `mode: sft`.
+    A full ChatML string (`<|im_start|>user…assistant…`) in a `text` field trains on the *entire prompt*, the question included, because pretrain mode masks nothing. For loss only on the answer, use `messages` with `mode: sft`.
 
 ### How assistant tokens are located
 
