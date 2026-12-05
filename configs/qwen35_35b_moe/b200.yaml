@@ -9,7 +9,7 @@
 # On multi-B200: FSDP with massive batches for fastest possible convergence.
 
 model:
-  name_or_path: Qwen/Qwen3.5-35B-A22B
+  name_or_path: Qwen/Qwen3.5-35B-A3B
   trust_remote_code: true
   torch_dtype: bfloat16
   attn_implementation: flash_attention_2

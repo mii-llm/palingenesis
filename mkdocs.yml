@@ -1,5 +1,5 @@
 site_name: palingenesis
-site_description: Fire-and-forget LLM fine-tuning with state-of-the-art defaults.
+site_description: "Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging."
 site_url: https://mii-llm.github.io/palingenesis/
 
 repo_name: mii-llm/palingenesis
@@ -110,6 +110,7 @@ nav:
     - Installation: getting-started/install.md
     - AMD GPUs: getting-started/amd.md
     - DGX Spark: getting-started/dgx-spark.md
+    - Containers & Kubernetes: getting-started/containers.md
     - Quickstart: getting-started/quickstart.md
     - How Training Works: getting-started/how-training-works.md
     - Your First Training: getting-started/first-training.md

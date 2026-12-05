@@ -1,6 +1,6 @@
 # Qwen3.5-35B-MoE │ A100-80GB │ Single GPU
 # ─────────────────────────────────────────────────────────────────────────────
-# 35B total params, ~8B active per token (MoE with top-k routing).
+# 35B total params, ~3B active per token (MoE with top-k routing).
 # On single A100-80GB this is VERY tight. Requires aggressive memory optimization.
 #
 # Memory budget:
@@ -16,7 +16,7 @@
 # Hyperball: YES — zero memory overhead, helps convergence on any scale.
 
 model:
-  name_or_path: Qwen/Qwen3.5-35B-A22B
+  name_or_path: Qwen/Qwen3.5-35B-A3B
   trust_remote_code: true
   torch_dtype: bfloat16
   attn_implementation: flash_attention_2

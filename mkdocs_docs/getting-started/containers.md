@@ -1,7 +1,7 @@
 # Containers and Kubernetes training
 
 The application is a batch training CLI, so deploy it as a Kubernetes Job.
-The image contains the installed application, diagnostics and the `train` extra;
+The image ([`Dockerfile`](https://github.com/mii-llm/palingenesis/blob/main/Dockerfile)) contains the installed application, diagnostics and the `train` extra;
 models, datasets, credentials and checkpoints stay outside the image.
 
 ## Build and publish
@@ -18,7 +18,8 @@ docker run --rm --gpus all --shm-size=8g \
 ```
 
 Create these host directories first and make `outputs` and `cache` writable by
-UID/GID 10001. Create `configs/train.yaml` using the ConfigMap's `train.yaml` example.
+UID/GID 10001. Create `configs/train.yaml` from the `train.yaml` example in
+[`deploy/kubernetes/configmap.yaml`](https://github.com/mii-llm/palingenesis/blob/main/deploy/kubernetes/configmap.yaml).
 The YAML must use container paths, not host paths.
 
 `.github/workflows/container.yaml` runs Python/YAML/Dockerfile lint, formatting, configuration/deployment
@@ -57,7 +58,7 @@ kubectl create secret generic palingenesis-credentials --from-file=HF_TOKEN=/sec
 
 For private images create `ghcr-pull` in the Job's namespace using a GitHub personal
 access token (classic) with `read:packages`, package access and any required SSO
-authorization. Uncomment `imagePullSecrets` in `job.yaml`. Public packages can be
+authorization. Uncomment `imagePullSecrets` in `deploy/kubernetes/job.yaml`. Public packages can be
 pulled without authentication. A newly published GHCR package may need its visibility
 or repository access configured in GitHub's package settings.
 
@@ -66,7 +67,7 @@ or repository access configured in GitHub's package settings.
 1. Install the NVIDIA driver, NVIDIA Container Toolkit and Kubernetes NVIDIA device
    plugin on GPU nodes. The image supplies user-space CUDA libraries, not a driver.
    Use a CUDA 12.9-compatible driver (the project's documented baseline is >=575).
-2. Edit `storage.yaml` for your storage class, capacity and access modes. The sample
+2. Edit `deploy/kubernetes/storage.yaml` for your storage class, capacity and access modes. The sample
    uses ReadWriteOnce and one trainer Pod; concurrent runs and multiple nodes need
    suitable storage and separate output directories.
 3. Apply `storage.yaml`, then populate `palingenesis-data` with `train.jsonl` using a
@@ -77,7 +78,7 @@ or repository access configured in GitHub's package settings.
    {"messages":[{"role":"user","content":"What is 2+2?"},{"role":"assistant","content":"4"}]}
    ```
 
-4. Edit `configmap.yaml` for the model, dataset and run ID. A Hugging Face dataset
+4. Edit `deploy/kubernetes/configmap.yaml` for the model, dataset and run ID. A Hugging Face dataset
    identifier can replace the local path; set its `dataset_split` as needed. For an
    offline model, set `model.name_or_path: /data/models/my-model`, stage all artifacts
    and set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` in the Job.
@@ -105,8 +106,8 @@ Network access to Hugging Face is required unless all artifacts are staged offli
 Logs go to stdout/stderr and can be collected by the cluster logging system. To run
 post-training log diagnostics, save `kubectl logs job/palingenesis-train` to a file
 and invoke `pgs loss --log_file <file>` or the post-mode diagnostic.
-The Job has no automatic retries. `resume_from: auto` reloads the latest checkpoint
-from `/outputs/run-001` when you explicitly submit another run. Use a new run ID for
+The Job has no automatic retries. Submitting the Job again resumes from the latest complete checkpoint in
+`/outputs/run-001` (`train.resume_from: auto`, set in the sample ConfigMap and the default of `pgs train`). Use a new run ID for
 unrelated experiments. Termination does not guarantee an emergency checkpoint;
 recovery starts from the last saved checkpoint.
 
@@ -125,7 +126,8 @@ keep the same lockfile. `hybrid` (causal-conv1d) and FlashAttention need a CUDA 
 build environment and are not supported by this slim build. Qwen3.5 packing needs
 the hybrid extension. Use SDPA and disable packing for those models in this image.
 Harbor/Docker environments and Kubernetes Agent Sandbox have additional runtime
-requirements and need separate deployment designs.
+requirements and need separate deployment designs. For AMD GPUs, `Dockerfile.rocm` builds a ROCm image:
+see [Training on AMD GPUs](amd.md#container).
 
 ## Quality checks
 
@@ -137,7 +139,7 @@ pytest -q tests/test_container_contract.py tests/test_config_validation.py
 
 CI deliberately runs a CPU regression subset that does not download models. GPU
 kernels, real model masking and memory capacity must be checked on the target
-hardware with the diagnostic tools described in `AGENTS.md`.
+hardware with the diagnostic tools described in [`AGENTS.md`](https://github.com/mii-llm/palingenesis/blob/main/AGENTS.md) and the [CLI reference](../reference/cli.md).
 
 References: [GitHub image publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images),
 [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry),

@@ -2,8 +2,6 @@
 
 palingenesis runs on AMD Instinct GPUs through PyTorch's ROCm build. That build exposes AMD GPUs through the CUDA API (`torch.cuda.*`, `device="cuda"`, the `nccl` backend, which is RCCL on AMD), so configs and commands are the same as on NVIDIA. The library itself only changes the few decisions that depend on the GPU: FP8, the Cut Cross-Entropy kernel, the quack Muon kernels and attention backends (see [What works](#what-works)).
 
----
-
 ## Install
 
 Install PyTorch's ROCm build **first**, then palingenesis and its extras with plain `pip`, in the same environment. pip keeps the ROCm torch because it already satisfies `torch>=2.11`.
@@ -25,7 +23,7 @@ python -c "import torch; print(torch.__version__, torch.version.hip)"           
 - **ROCm index:** `rocm7.2` has torch 2.11 and 2.12 for Python 3.12 (check [download.pytorch.org/whl/rocm7.2/torch](https://download.pytorch.org/whl/rocm7.2/torch/) for newer ones). The older `rocm6.x` indexes stop before torch 2.11. Liger and flash-linear-attention document the same index.
 - **bitsandbytes** ships ROCm builds in its PyPI wheel for gfx90a, gfx942 and gfx950 ([installation guide](https://huggingface.co/docs/bitsandbytes/main/en/installation#rocm)), so the 8-bit optimizers are available.
 - **flash-linear-attention** (Qwen3.5 / Qwen3-Next linear-attention layers) has a `rocm` extra that does not pin a Triton build ([README](https://github.com/fla-org/flash-linear-attention#installation)).
-- **causal-conv1d** (the `hybrid` extra) is compiled against your torch; it is untested here on ROCm. Without it Qwen3.5 trains with transformers' slower convolution and cannot use `data.packing`.
+- **causal-conv1d** (the `hybrid` extra) is compiled against your torch; it has not been run on ROCm. Without it Qwen3.5 trains with transformers' slower convolution and cannot use `data.packing`.
 - **kernels** (only for Hub attention kernels such as aiter) must match transformers: transformers 5.22 accepts `kernels>=0.17.2,<0.18` and treats newer releases as not installed, and transformers 5.12.x fails at `import transformers.activations` (`ValueError: Either a revision or a version must be specified`) once a current `kernels` is installed, which stops every model load. Hence both pins above.
 - **transformers 5.22 is outside the range palingenesis pins (5.12.x).** pip reports the conflict after the last install; it is expected. On that release SeCO (`memory.seco`) and RL prompt sharing refuse to run, `train.prompt_sharing: auto` falls back to plain batches, and everything else runs as on CUDA (palingenesis.compat: SeCO's gradients are only checked on the pinned release, and on transformers 5.15 to 5.25 they were wrong without an error). Without the aiter kernels, leave the `transformers>=5.22 kernels` line out and keep the pinned release. `PGS_ALLOW_UNTESTED_TRANSFORMERS=1` lifts the refusal at your own risk.
 
@@ -41,7 +39,7 @@ docker run --rm -it --device=/dev/kfd --device=/dev/dri --ipc=host --shm-size=16
   palingenesis:rocm train --config /config/train.yaml
 ```
 
-The image runs as UID 10001 like the [NVIDIA image](https://github.com/mii-llm/palingenesis/blob/main/docs/containers.md): `--group-add` with the host's `video` and `render` group ids lets that user open `/dev/kfd` and `/dev/dri`.
+`configs/train.yaml` is your training config with container paths (`train.output_dir` under `/outputs`), written as for the [NVIDIA image](containers.md). The image runs as UID 10001 like that one: `--group-add` with the host's `video` and `render` group ids lets that user open `/dev/kfd` and `/dev/dri`.
 
 ### Verify
 
@@ -61,22 +59,22 @@ snapshot_download("Qwen/Qwen3-0.6B")
 snapshot_download("kernels-community/aiter-flash-attn", repo_type="kernel", revision="v2")
 ```
 
----
-
 ## What works
+
+The library has been run on MI250 (gfx90a): SFT, DPO, OPD and RL on one GCD, SFT, DPO and RL on 2 and 8 GCDs, OPD with its teacher on a second GCD, with `sdpa`, `flash_attention_2` (a ROCm flash-attn build) and vLLM 0.26.0 rollouts. Entries marked † follow from the code and the vendors' documentation but have not been run on that GPU ([status](../reference/status.md)).
 
 | | MI250 / MI250X (gfx90a) | MI300 (gfx942) | MI350 (gfx950) |
 |---|---|---|---|
-| bf16 SFT, DPO, OPD, RL (`rollout.backend: hf`) | yes | yes | yes |
-| FSDP2 / multi-GPU (RCCL via `nccl`) | yes (SFT, DPO, RL on 2 and 8 GCDs; OPD teacher on a second GCD, measured) | yes | yes |
-| `attn_implementation: sdpa` | yes (torch's ROCm SDPA) | yes | yes |
-| `attn_implementation: kernels-community/aiter-flash-attn@v2` | **no**: aiter ships no Triton configs for gfx90a, refused | untested | untested |
-| `attn_implementation: flash_attention_2` | yes with a ROCm flash-attn build (SFT 2.6x sdpa, measured) | only with a ROCm flash-attn build installed | same |
-| Cut Cross-Entropy | chunked CE instead (see below) | yes | chunked CE instead |
-| FP8 (`memory.float8_training`) | **no**: no FP8 hardware, refused | opt-in (torchao uses e4m3fnuz) | opt-in |
+| bf16 SFT, DPO, OPD, RL (`rollout.backend: hf`) | yes | yes † | yes † |
+| FSDP2 / multi-GPU (RCCL via `nccl`) | yes (SFT, DPO, RL; OPD with its teacher on a second GCD) | yes † | yes † |
+| `attn_implementation: sdpa` | yes (torch's ROCm SDPA) | yes † | yes † |
+| `attn_implementation: kernels-community/aiter-flash-attn@v2` | **no**: aiter ships no Triton configs for gfx90a, refused | yes † | yes † |
+| `attn_implementation: flash_attention_2` | yes with a ROCm flash-attn build | with a ROCm flash-attn build † | same † |
+| Cut Cross-Entropy | chunked CE instead (see below) | yes † | chunked CE instead |
+| FP8 (`memory.float8_training`) | **no**: no FP8 hardware, refused | opt-in (torchao uses e4m3fnuz) † | opt-in † |
 | Muon (`train.optimizer: muon`) | torch backend | torch backend | torch backend |
-| vLLM rollouts (`rollout.backend: vllm`) | yes with vLLM's ROCm build (0.26.0: OPD and RL, measured) | needs vLLM's ROCm build, untested | same |
-| `rollout.backend: vllm_server` | untested, warns | untested, warns | untested, warns |
+| vLLM rollouts (`rollout.backend: vllm`) | yes with vLLM's ROCm build (0.26.0: OPD and RL) | with vLLM's ROCm build † | same † |
+| `rollout.backend: vllm_server` | runs with a warning † | runs with a warning † | runs with a warning † |
 
 **Attention.** `sdpa` works everywhere. For flash attention on MI300 / MI350 use AMD's aiter kernel from the Hugging Face Hub, as [TRL recommends](https://github.com/huggingface/trl/blob/main/docs/source/amd_gpus.md); transformers loads Hub kernels given as `org/repo[@revision]` through the [`kernels`](https://github.com/huggingface/kernels) package. aiter reads a per-GPU Triton config at its first call and ships them only for gfx942, gfx950, gfx1150, gfx1151 and gfx1250, so on MI250 (gfx90a) training stops before loading the model with a config error; there use `flash_attention_2` with a ROCm flash-attn build, or `sdpa`:
 
@@ -99,9 +97,7 @@ transformers runs it through its flash-attention path, so `data.packing` flatten
 uv pip install vllm --extra-index-url https://wheels.vllm.ai/rocm/
 ```
 
-vLLM supports MI200 (gfx90a), MI300 (gfx942) and MI350 (gfx950, ROCm ≥ 7.0) ([vLLM GPU install guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)). `rollout.backend: vllm` (in-process, colocated) needs nothing special. `vllm_server` pushes weights to the server through torch's CUDA IPC handles, which are HIP IPC on AMD; it runs but logs that it is untested: check that rollouts follow the updated policy (`policy/abs_ratio_dev` near 0 in RL).
-
----
+vLLM supports MI200 (gfx90a), MI300 (gfx942) and MI350 (gfx950, ROCm ≥ 7.0) ([vLLM GPU install guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)). `rollout.backend: vllm` (in-process, colocated) needs nothing special. `vllm_server` pushes weights to the server through torch's CUDA IPC handles, which are HIP IPC on AMD; it runs with a warning: check that rollouts follow the updated policy (`policy/abs_ratio_dev` near 0 in RL).
 
 ## Environment variables
 
@@ -111,8 +107,6 @@ vLLM supports MI200 (gfx90a), MI300 (gfx942) and MI350 (gfx950, ROCm ≥ 7.0) ([
 | `ROCR_VISIBLE_DEVICES` | Same, one level lower (the ROCr runtime); applies before `HIP_VISIBLE_DEVICES`, which then indexes into what it leaves. SLURM sites often set it. |
 | `CUDA_VISIBLE_DEVICES` | Also honoured on ROCm. If it and `HIP_VISIBLE_DEVICES` are both set and differ, palingenesis stops at start-up (vLLM's ROCm platform refuses the same). An empty `CUDA_VISIBLE_DEVICES` does not hide GPUs while `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set ([TRL #7685](https://github.com/huggingface/trl/pull/7685)). |
 | `PYTORCH_CUDA_ALLOC_CONF` | Allocator options, read on ROCm too. palingenesis sets `expandable_segments:True` unless it or `PYTORCH_ALLOC_CONF` is set. |
-
----
 
 ## Acceptance script
 

@@ -22,7 +22,8 @@ BANNER = rf"""
 """
 
 HELP = f"""{BANNER}
-  Fire-and-forget LLM fine-tuning with state-of-the-art defaults.
+  Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments,
+  on-policy distillation, DPO and merging.
 
   Alias: pgs (short form)
 

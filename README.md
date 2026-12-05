@@ -5,7 +5,7 @@
 </p>
 
 **Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and
-merging, with state-of-the-art defaults.**
+merging.**
 
 [Documentation](https://mii-llm.github.io/palingenesis/) · [Quickstart](https://mii-llm.github.io/palingenesis/getting-started/quickstart/) · [Configs](https://github.com/mii-llm/palingenesis/tree/main/configs)
 
@@ -47,6 +47,7 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
 | **Preference optimization**: DPO, IPO, SLiC-HF, robust and length-normalised DPO, SFT anchor | `pgs train --config configs/dpo_qwen35_08b.yaml` | [DPO](https://mii-llm.github.io/palingenesis/guides/dpo/) |
 | **FP4 / FP8 quantisation-aware training** (plugin): NVFP4, MXFP4, FP8 fake quantisation while distilling from the bf16 model (SFT, KD, OPD, RL); packed checkpoints vLLM serves; `pgs quantize` for PTQ | `pgs train --config configs/qat_nvfp4_qwen35_08b.yaml` | [QAT](https://mii-llm.github.io/palingenesis/guides/qat/) |
 | **LoRA** (plugin): frozen base, rank-r adapters (rsLoRA, DoRA, LoRA+), merged export and PEFT adapter; full fine-tuning stays the default | `pgs init lora && pgs train --config lora.yaml` | [LoRA](https://mii-llm.github.io/palingenesis/guides/lora/) |
+| **Continued pretraining**: raw text with a loss on every token (a domain, a language, a corpus), from the base model, merged into the instruct model afterwards | `pgs train --config cpt.yaml` (written in the guide) | [Pretraining](https://mii-llm.github.io/palingenesis/guides/pretraining/) |
 | **Model merging**: interpolation, soups, task arithmetic | `pgs merge interpolate START END --lam 0.3 -o OUT` | [Merging](https://mii-llm.github.io/palingenesis/guides/merging/) |
 | **Data preparation**: drop broken rows and duplicates, hold out an eval set, with the same config you train with | `pgs prepare --config configs/qwen35_4b/a100_80gb.yaml` | [Data](https://mii-llm.github.io/palingenesis/guides/data/) |
 | **Autopilot**: profiles the GPU, sweeps the learning rate, trains to completion | `pgs autopilot --model Qwen/Qwen3.5-4B --dataset data.jsonl` | [Autopilot](https://mii-llm.github.io/palingenesis/guides/autopilot/) |
@@ -63,18 +64,21 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
   release, 8-bit optimizers. A Qwen3.5-4B fine-tune (attention pathway, 36% of the weights) fits in about 16 GiB.
   `pgs fit` measures which memory settings are the fastest that fit your GPU.
 - **Long sequences on one GPU (SeCO).** Chunk-by-chunk training with a cache gives the exact gradient, verified against full
-  backpropagation on 23 architectures, including the Qwen3.5 and Qwen3-Next hybrids.
+  backpropagation on tiny models of 29 architectures, including the Qwen3.5 and Qwen3-Next hybrids; a model whose
+  chunked forward does not match its full forward is refused.
 - **Mixture-of-Experts models.** Routers are balanced in every trainer (load-balancing loss with the expert load measured
   over the global batch, router z-loss, DeepSeek-V3's selection-bias update), with per-layer load and entropy in the log;
   RL replays the experts the rollout engine chose. Gradients tested against the written-out losses on five families.
 - **Training you can inspect.** wandb and trackio with grad norm, spike and clip counters, gradient noise scale, entropy and
   the generalisation gap on one step axis; best-checkpoint tracking on eval loss.
 - **Evaluation that agrees with training.** `pgs eval --model X --suite core` runs tasks defined in YAML (GSM8K,
-  MATH-500, MMLU, MMLU-Pro, IFEval, BBH, HumanEval, MBPP, function calling, Italian sets, your own, agentic
-  environments, or task files of lm-evaluation-harness as they are) with the trainer's own prompt rendering, tool
-  parsing and rewards, in each thinking mode: one engine per run, scoring next to generation, multiple choice with
-  one prefill per question; `pgs compare` gives paired tests between two checkpoints.
-- **Crash-safe.** Re-run the same command to resume from the last complete checkpoint, in the same tracker run.
+  MATH-500, MMLU, MMLU-Pro, IFEval, BBH, HumanEval, MBPP, function calling, Italian-language tasks (Belebele,
+  MMMLU), your own, agentic environments, or task files of lm-evaluation-harness as they are) with the trainer's own
+  prompt rendering, tool parsing and rewards, in each thinking mode: one engine per run, scoring next to generation,
+  multiple choice with one prefill per question; `pgs compare` gives paired tests between two checkpoints.
+- **Resumable.** Re-running the same `pgs train` command resumes from the last complete checkpoint in
+  `train.output_dir`, in the same tracker run (`train.resume_from: null` starts from scratch); `pgs rl` and
+  `pgs distill` resume with `train.resume_from: auto`.
 - **Scale out.** FSDP across GPUs, multi-node SLURM with sharded checkpoints, and a container image for Kubernetes.
 - **Research options, one line each.** DEFT / DFT / InfoSFT token weighting, Hyperball, power-decay schedules: implemented to
   their papers' definitions; the benefits are as reported by the papers, not reproduced here.
@@ -86,14 +90,14 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
 | A100 40 GB | Qwen3.5-4B, attention pathway (36% of weights) | `configs/qwen35_4b/a100_40gb.yaml` |
 | A100 80 GB | Qwen3.5-4B, batch 4 | `configs/qwen35_4b/a100_80gb.yaml` |
 | H100 80 GB | Qwen3.5-4B, FP8 | `configs/qwen35_4b/h100_80gb.yaml` |
-| 8× A100 80 GB | Qwen3.5-35B MoE | `configs/qwen35_35b_moe/a100_80gb_multigpu.yaml` |
+| 8× A100 80 GB | Qwen3.5-35B-A3B (MoE) | `configs/qwen35_35b_moe/a100_80gb_multigpu.yaml` |
 
 ```bash
 ./scripts/train_multi_gpu.sh configs/qwen35_4b/a100_80gb_multigpu.yaml           # one node, all GPUs
 sbatch scripts/train_slurm.sh configs/qwen35_35b_moe/a100_80gb_multigpu.yaml     # SLURM
 ```
 
-Containers and Kubernetes: [docs/containers.md](https://github.com/mii-llm/palingenesis/blob/main/docs/containers.md).
+Containers and Kubernetes: [Containers](https://mii-llm.github.io/palingenesis/getting-started/containers/).
 
 ## Development
 

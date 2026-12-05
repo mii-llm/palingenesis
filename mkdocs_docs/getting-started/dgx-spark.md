@@ -1,7 +1,6 @@
 # Training on NVIDIA DGX Spark
 
-!!! warning "Not tested on hardware"
-    No palingenesis run has been made on a DGX Spark. This page is put together from NVIDIA's and PyTorch's documentation, the packages' published wheels and the library's own code; the unit tests cover the Spark-specific code paths with a simulated GB10. Sentences marked *expected* are inferences. If you run it, please [report](https://github.com/mii-llm/palingenesis/issues) what you see.
+palingenesis has not been run on a DGX Spark ([status](../reference/status.md)): this page is based on NVIDIA's and PyTorch's documentation, the packages' published wheels and the library's code, whose Spark-specific paths the unit tests cover with a simulated GB10. Reports are welcome as [issues](https://github.com/mii-llm/palingenesis/issues).
 
 DGX Spark is a desktop machine built on the GB10 chip: a 20-core Arm CPU and a Blackwell GPU that share 128 GB of LPDDR5x memory (273 GB/s) ([hardware overview](https://docs.nvidia.com/dgx/dgx-spark/hardware.html)). Three things differ from a server with an A100 or H100:
 
@@ -13,11 +12,9 @@ DGX Spark is a desktop machine built on the GB10 chip: a 20-core Arm CPU and a B
 
 The system ships DGX OS 7 with NVIDIA driver 580 and the CUDA 13.0 toolkit ([release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html)).
 
----
-
 ## Install
 
-The standard install from source is *expected* to work unchanged:
+The standard install from source should work unchanged:
 
 ```bash
 git clone https://github.com/mii-llm/palingenesis.git
@@ -25,7 +22,7 @@ cd palingenesis
 uv sync --extra train --extra logging
 source .venv/bin/activate
 pgs version
-#   GPU: 1x NVIDIA GB10 (122 GB, shared with the host), CUDA 12.9, arch sm_121     (expected)
+#   GPU: 1x NVIDIA GB10 (122 GB, shared with the host), CUDA 12.9, arch sm_121
 ```
 
 Why it should:
@@ -35,7 +32,7 @@ Why it should:
 - **Triton kernels** (Liger Kernel, flash-linear-attention, Cut Cross-Entropy, palingenesis's own). All four are pure-Python packages that compile at first use through Triton, and Triton 3.6.0 has an aarch64 wheel in the lock.
 - **bitsandbytes** (8-bit optimizers) publishes aarch64 wheels with `sm120` targets, and `sm121` in its CUDA 13 build ([installation guide](https://huggingface.co/docs/bitsandbytes/main/en/installation)).
 
-With pip instead of uv, install torch first, as on any Linux machine ([Installation](install.md)). Either CUDA build is *expected* to work:
+With pip instead of uv, install torch first, as on any Linux machine ([Installation](install.md)). Either CUDA build should work:
 
 ```bash
 pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129   # the tested version set
@@ -45,13 +42,11 @@ pip install "palingenesis[train,logging]"
 
 ### Known rough edges
 
-- **Triton and `ptxas`.** Triton compiles with the `ptxas` it bundles, and older bundles reject the Spark's target with `Value 'sm_121a' is not defined for option 'gpu-name'` ([NVIDIA forum](https://forums.developer.nvidia.com/t/running-llama-3-1-8b-fp4-get-triton-error-value-sm-121a-is-not-defined-for-option-gpu-name/348808)). If a kernel fails that way, point Triton at the system's CUDA 13 assembler: `export TRITON_PTXAS_PATH="$(which ptxas)"`. Whether Triton 3.6.0 still needs this was not verified.
-- **causal-conv1d** (the `hybrid` extra, for Qwen3.5 / Qwen3-Next) has no wheels: it is compiled on the machine with `nvcc` against the installed torch. The Spark's `nvcc` is CUDA 13, so build it against a `cu130` torch rather than the locked `cu129` one (*expected*; mixing the two is untested). People have built it on a Spark for torch 2.11 + cu130 ([example](https://huggingface.co/N8Programs/dgx-causal-conv1d-wheel)). Without it Qwen3.5 trains with transformers' slower convolution and cannot use `data.packing`.
+- **Triton and `ptxas`.** Triton compiles with the `ptxas` it bundles, and older bundles reject the Spark's target with `Value 'sm_121a' is not defined for option 'gpu-name'` ([NVIDIA forum](https://forums.developer.nvidia.com/t/running-llama-3-1-8b-fp4-get-triton-error-value-sm-121a-is-not-defined-for-option-gpu-name/348808)). If a kernel fails that way, point Triton at the system's CUDA 13 assembler: `export TRITON_PTXAS_PATH="$(which ptxas)"`. Newer Triton releases (the lock has 3.6.0) may not need it.
+- **causal-conv1d** (the `hybrid` extra, for Qwen3.5 / Qwen3-Next) has no wheels: it is compiled on the machine with `nvcc` against the installed torch. The Spark's `nvcc` is CUDA 13, so build it against a `cu130` torch rather than the locked `cu129` one. People have built it on a Spark for torch 2.11 + cu130 ([example](https://huggingface.co/N8Programs/dgx-causal-conv1d-wheel)). Without it Qwen3.5 trains with transformers' slower convolution and cannot use `data.packing`.
 - **vLLM** (the `vllm` extra: rollouts for RL and on-policy distillation). The locked `vllm 0.26.0+cu129` has an aarch64 wheel. vLLM documents aarch64 builds for Grace-Blackwell systems and needs compute capability ≥ 7.5 ([vLLM installation](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)); on the Spark specifically, earlier releases needed `enforce_eager` for correct output and some FP8/FP4 kernels had no `sm_12x` variant ([NVIDIA forum](https://forums.developer.nvidia.com/t/dgx-spark-sm121-software-support-is-severely-lacking-official-roadmap-needed/357663)). If rollouts look wrong, set `rollout.enforce_eager: true` first.
 - **Float8 training** (`memory.float8_training`). GB10 passes PyTorch's capability test for FP8 matmuls, but no palingenesis run has validated it there. It is therefore never switched on automatically (autopilot), and when a config asks for it the run warns and goes on: compare the loss with a bf16 run.
 - **`nvidia-smi`** prints `Memory-Usage: Not Supported` on the Spark; NVIDIA lists this as expected for an integrated GPU ([known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)). The helper scripts in `scripts/` print the GPU's memory from `nvidia-smi` and will show `[N/A]`; training does not parse `nvidia-smi`.
-
----
 
 ## Unified memory
 
@@ -71,16 +66,14 @@ What stays as it is:
 - **`train.cpu_offload`** (RL) moves optimizer state to host RAM, which is the same memory here. The trainer warns; turn it off.
 - If a job that fitted yesterday does not fit today, check what else holds memory (`free -h`). NVIDIA's workaround for a full page cache is `sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'` ([known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)).
 
----
-
 ## What to expect
 
 The Spark has more memory than an 80 GB A100 or H100 and much less speed: one GPU, LPDDR5x at 273 GB/s where datacenter GPUs use HBM. Plan it as a machine for jobs that need memory more than throughput. Throughput on palingenesis has not been measured; third-party numbers give the order of magnitude:
 
-- NVIDIA reports, at 2048 tokens: full fine-tuning of Llama 3.2 3B, LoRA on Llama 3.1 8B and QLoRA on Llama 3.3 70B. The article's table gives 13.5k, 7.0k and 0.76k tokens/s; its text gives figures about six times higher for the same runs ([NVIDIA blog](https://developer.nvidia.com/blog/how-nvidia-dgx-sparks-performance-enables-intensive-ai-tasks)).
+- NVIDIA reports, at 2048 tokens, 13.5k tokens/s for full fine-tuning of Llama 3.2 3B, 7.0k for LoRA on Llama 3.1 8B and 0.76k for QLoRA on Llama 3.3 70B ([NVIDIA blog](https://developer.nvidia.com/blog/how-nvidia-dgx-sparks-performance-enables-intensive-ai-tasks), table).
 - PyTorch's blog reports a full fine-tune of Llama 3.1 8B in bf16 at 16k tokens and batch size 16 with torchtune: about 80% of memory at the peak and about 8 hours per epoch over 11k conversations ([PyTorch blog](https://pytorch.org/blog/unlock-reasoning-in-llama-3-1-8b-via-full-fine-tuning-on-nvidia-dgx-spark/)).
 
-| Method | On a Spark (*expected*) |
+| Method | On a Spark |
 |---|---|
 | Full fine-tuning (SFT) | Small models (≤ 4B) with room to spare, long sequences included. 7–8B is at the edge: measure with `pgs fit`, and use an [8-bit optimizer](../reference/optimizers.md) or LoRA if it does not fit. |
 | [LoRA](../guides/lora.md) | The practical route above 8B. The frozen base still has to fit in bf16 (2 bytes per parameter): a 30B-class model does, a 70B one (140 GB) does not. |

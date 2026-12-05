@@ -4,8 +4,6 @@ Every trainer is a plain Python object, so a Jupyter notebook (or any script) ca
 Multi-GPU training needs one process per GPU, which a notebook kernel cannot provide: launch it with `torchrun`
 (see the end of this page).
 
----
-
 ## Setup
 
 Install into the environment the kernel runs (on Linux, the CUDA build of torch first: see [Installation](install.md)):
@@ -22,8 +20,6 @@ from palingenesis.examples import write_example
 
 write_example("sft", "sft.yaml", force=True)   # also: "dpo", "distill", "kd", "lora", "rl" (pgs init --list)
 ```
-
----
 
 ## SFT and DPO
 
@@ -61,10 +57,12 @@ What `train()` guarantees in-process:
 
 - **Interrupting is safe.** Stopping the cell (KeyboardInterrupt) or an error closes the wandb / trackio run (marked
   failed) and tears down the process group, so the next `train()` call in the same kernel starts clean. Checkpoints
-  saved so far stay on disk; re-running with the same `output_dir` resumes from the last complete one.
+  saved so far stay on disk; calling `train()` again with the same `train.output_dir` resumes from the last complete
+  one (`train.resume_from` is `"auto"` by default; set `config.train.resume_from = None` to start from scratch).
 - **The result** has `output_dir`, `global_step`, `total_time_s`, `tokens_total`, `metrics` (the last value of every
   logged scalar, e.g. `train/loss`, `eval/loss`) and `best_eval_loss` / `best_step` when an eval set is configured.
-- **No GPU, clear error.** Without a usable CUDA GPU it raises `RuntimeError("No usable CUDA GPU ...")` with the fix.
+- **No GPU, clear error.** Without a usable GPU it raises a `RuntimeError` that says why (a CPU-only torch build, a
+  driver too old for the CUDA build, or on AMD the device permissions and visible-device variables) and how to fix it.
 
 The model and optimizer are freed when `train()` returns. To give the memory back to other cells right away:
 
@@ -72,8 +70,6 @@ The model and optimizer are freed when `train()` returns. To give the memory bac
 import gc, torch
 gc.collect(); torch.cuda.empty_cache()
 ```
-
----
 
 ## RL and on-policy distillation
 
@@ -106,16 +102,14 @@ OPDTrainer(config).train()
 With `rollout.backend: vllm`, vLLM runs inside the kernel and holds part of the GPU (`rollout.gpu_memory_utilization`).
 Restart the kernel to release it completely before a different kind of run.
 
----
-
 ## Multi-GPU
 
-FSDP, context parallelism and multi-GPU RL need one process per GPU. From a notebook cell, launch them as a
-subprocess:
+FSDP, context parallelism and multi-GPU RL need one process per GPU. Launch them with `torchrun` from a terminal, or
+from a notebook cell as a subprocess by putting `!` in front of the command:
 
 ```bash
-!torchrun --standalone --nproc_per_node=4 -m palingenesis.train --config sft.yaml
-!torchrun --standalone --nproc_per_node=4 -m palingenesis.rl.trainer --config rl.yaml
+torchrun --standalone --nproc_per_node=4 -m palingenesis.train --config sft.yaml
+torchrun --standalone --nproc_per_node=4 -m palingenesis.rl.trainer --config rl.yaml
 ```
 
 See [Multi-GPU](../guides/multi-gpu.md).

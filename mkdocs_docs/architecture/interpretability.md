@@ -26,7 +26,7 @@ design decision.*
 | Patching between minimal twins, logit-difference metric, single layers, denoise and noise | Gaussian-noise corruption creates spurious effects; probabilities saturate; windows inflate | Zhang & Nanda 2023; Heimersheim & Nanda 2024 |
 | Probe as a reward only through a frozen scorer, with warnings; labels and gates preferred | RL against a detector learns to evade it | Bailey et al. 2024; Cundy & Gleave 2025; Taufeeque et al. 2026 |
 | Tuned lens: residual affine translators at zero init, KL to final, chat-distribution data | identity start, weight decay toward the logit lens; post-trained models are used in chat format | Belrose et al. 2023; tuned-lens code |
-| No SAEs, no CCS, no attribution patching in v1 | see [Out of scope](#out-of-scope) | |
+| No SAEs, no CCS, no attribution patching in `palingenesis.internals` | see [Out of scope](#out-of-scope) | |
 
 ---
 

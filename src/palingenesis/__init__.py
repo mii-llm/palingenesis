@@ -1,7 +1,7 @@
 """
-palingenesis — Boutique multi-GPU/multi-node SFT trainer for agentic LLM loops.
+palingenesis: post-train LLMs and agents from one config.
 
-Ultra-optimized for long sequences. Trains like a bliss.
+SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging.
 """
 
 import os
