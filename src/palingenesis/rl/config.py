@@ -560,7 +560,9 @@ class RLTrainConfig:
     eval_temperature: float = 0.0
     save_steps: int = 0
     keep_checkpoints: int = 2  # resumable step_* checkpoints kept (0 = all)
-    resume_from: str = ""  # a step_* dir, or "auto" (newest complete one in output_dir)
+    # "auto" (the default): the newest complete step_* checkpoint in output_dir, or a fresh start when there is none;
+    # a step_* dir; null or "": start fresh even when checkpoints exist
+    resume_from: str | None = "auto"
     save_final: bool = True  # export the trained policy at the end (off: benchmarks, dry runs)
 
 

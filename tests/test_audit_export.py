@@ -377,13 +377,13 @@ def test_trackio_export_logs_the_cases_as_traces(monkeypatch, tmp_path, capsys):
         trace.metadata["trajectory"]: (step, key, trace)
         for step, metrics in stub.logged
         for key, value in metrics.items()
-        if key.startswith("audit/traces/")
+        if key == "audit/traces"
         for trace in value
     }
     assert set(traces) == {ident for case in result.cases for ident in case.ids}
     rows = result.by_id()
     for ident, (step, key, trace) in traces.items():
-        assert step == rows[ident].step and key == f"audit/traces/{trace.metadata['reason']}"
+        assert step == rows[ident].step and key == "audit/traces" and trace.metadata["reason"]
         assert trace.metadata["reward"] == rows[ident].reward and trace.metadata["finish"] == rows[ident].finish
         assert trace.messages[-1]["role"] in ("assistant", "tool")
     flip = next(case for case in result.cases if case.kind == "flip")
@@ -416,7 +416,7 @@ def test_trackio_export_of_a_harbor_job(monkeypatch, tmp_path):
     export(result, project="p", name="mine")
     assert stub.inits[0]["name"] == "mine"
     traces = {t.metadata["trajectory"]: t for _, metrics in stub.logged for k, v in metrics.items()
-              if k.startswith("audit/traces/") for t in v}  # fmt: skip
+              if k == "audit/traces" for t in v}  # fmt: skip
     hack = traces["harbor:fix-bug__a3"]
     assert hack.metadata["reason"] == "grader_access" and hack.metadata["reward"] == 1.0
     assert hack.metadata["reward_components"] == {"reward": 1.0} and hack.metadata["agent"] == "terminus-2:qwen3"
@@ -499,7 +499,10 @@ def test_the_real_trackio_stores_the_cases_as_traces(tmp_path):
     traces = {t["metadata"]["trajectory"]: t for t in data["traces"]}
     assert set(traces) == {ident for case in report["cases"] for ident in case["ids"]}
     hack = traces["harbor:fix-bug__a3"]
-    assert hack["key"] == "audit/traces/grader_access" and hack["step"] == 0
+    assert hack["key"] == "audit/traces" and hack["step"] == 0 and hack["metadata"]["reason"] == "grader_access"
+    # the short ids trackio's trace list shows (<log entry>:<index>) tell every trace apart
+    short = [(t["id"].split(":")[1], t["index"]) for t in data["traces"]]
+    assert len(set(short)) == len(short)
     assert hack["metadata"]["reward"] == 1.0 and hack["metadata"]["flags"] == ["grader_access"]
     assert hack["messages"][0] == {"role": "user", "content": "Fix the failing test in /app."}
     assert hack["messages"][1]["tool_calls"][0]["function"]["name"] == "bash_command"

@@ -189,7 +189,9 @@ class DataConfig:
 @dataclass(slots=True)
 class TrainConfig:
     output_dir: str = "./checkpoints"
-    resume_from: str | None = None  # path to checkpoint dir, or "auto" to find latest
+    # "auto": the latest complete checkpoint in output_dir, or a fresh start when there is none (re-running the same
+    # command resumes a run); a checkpoint directory; null or "": start fresh even when checkpoints exist
+    resume_from: str | None = "auto"
     epochs: int = 1
     max_steps: int = -1
     # Epoch-based runs size the LR schedule from an estimate (row counts + a sample of rows
