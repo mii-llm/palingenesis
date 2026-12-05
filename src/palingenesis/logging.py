@@ -76,11 +76,15 @@ class Tracker:
         name = config.logging.run_name or f"{stage}-{config.model.name_or_path.split('/')[-1]}"
         resuming = _will_resume(config)
         log = config.logging
-        if log.use_wandb or log.trackers:
+        if log.use_wandb or log.use_trackio or log.trackers:
             self.run_id = _load_or_create_run_id(config.train.output_dir, name, reuse=resuming)
+        # trackio continues a run by (project, name): without logging.run_name, the name carries the run id (kept
+        # with the checkpoints), so a resume continues its run and a new run of the same model starts its own
+        trackio_name = name if log.run_name or not self.run_id else f"{name}-{self.run_id[:8]}"
         self._open(
             project=log.project,
             name=name,
+            trackio_name=trackio_name,
             config=_flatten(config),
             output_dir=config.train.output_dir,
             resuming=resuming,
@@ -142,6 +146,7 @@ class Tracker:
         use_wandb: bool,
         use_trackio: bool,
         trackers: list,
+        trackio_name: str | None = None,
     ) -> None:
         if use_wandb:
             try:
@@ -170,7 +175,7 @@ class Tracker:
                 # continues the run after a crash/restart.
                 self._trackio = trackio.init(
                     project=project,
-                    name=name or f"run-{self.run_id}",
+                    name=trackio_name or name or f"run-{self.run_id}",
                     config=config,
                     resume="allow",
                 )

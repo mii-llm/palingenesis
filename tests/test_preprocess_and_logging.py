@@ -368,6 +368,34 @@ def test_tracker_disabled_backends_noop():
     print("✓ test_tracker_disabled_backends_noop PASSED")
 
 
+def test_trackio_run_name_is_per_run(monkeypatch):
+    """Without logging.run_name, two fresh runs of one model get two trackio runs (trackio continues a run by its
+    name); a resume keeps its run's name; an explicit run_name is used as given."""
+    import types
+
+    from palingenesis.config import Config
+    from palingenesis.logging import Tracker
+
+    names = []
+    fake = types.SimpleNamespace(init=lambda **kw: names.append(kw["name"]) or object(), finish=lambda: None)
+    monkeypatch.setitem(sys.modules, "trackio", fake)
+    monkeypatch.setattr("palingenesis.logging._will_resume", lambda config: config.train.resume_from == "keep")
+
+    def open_run(output_dir, resume=None, run_name=""):
+        cfg = Config()
+        cfg.model.name_or_path = "org/model-x"
+        cfg.logging.use_wandb, cfg.logging.use_trackio, cfg.logging.run_name = False, True, run_name
+        cfg.train.output_dir, cfg.train.resume_from = output_dir, resume
+        Tracker(cfg, is_main=True)
+        return names[-1]
+
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        first, second = open_run(a), open_run(b)
+        assert first.startswith("sft-model-x-") and second.startswith("sft-model-x-") and first != second
+        assert open_run(a, resume="keep") == first  # a resume continues the same trackio run
+        assert open_run(a, run_name="mine") == "mine"
+
+
 def test_tracker_run_id_persistence():
     from palingenesis.logging import _load_or_create_run_id
 
