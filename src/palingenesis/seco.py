@@ -347,9 +347,12 @@ def chunkwise_forward_backward(
     """Accumulate d(loss)/d(params) into `.grad`, chunk by chunk; the caller must
     NOT call `.backward()` afterwards. See `_chunkwise` for the arguments."""
     from palingenesis.compat import require_tested_transformers
+    from palingenesis.fast_gated_deltanet import patched as fast_gated_deltanet
 
     require_tested_transformers("SeCO (memory.seco)")  # before the model's attention is patched
-    with _chunk_attention(model), differentiable_decode(model):
+    # Gated DeltaNet layers continue a chunk from the cached conv context without copying the chunk
+    # (palingenesis.fast_gated_deltanet; only on the transformers source it was made from)
+    with _chunk_attention(model), differentiable_decode(model), fast_gated_deltanet(model):
         return _chunkwise(model, input_ids, labels, **kwargs)
 
 
@@ -455,6 +458,19 @@ def _chunkwise(
         """The chunk loss of one sweep's rows. view(t): their part of a [B, S] tensor (shifted labels,
         unlikelihood targets). spans: per row, (its first token in loss_fn's coordinates, its length),
         when the rows are documents of packed rows; None: the rows are the batch's own."""
+        # The trained positions of these rows, found once (one wait for the GPU) instead of by every chunk's loss
+        # (chunked_cross_entropy_loss's nonzero(), a wait per chunk); each chunk's indices are built on the CPU and
+        # sent from pinned memory without waiting
+        trained = None
+        if loss_fn is None:
+            trained = torch.nonzero(view(shifted) != IGNORE_INDEX).cpu()  # [n, 2]: (row, column)
+
+        def chunk_rows(lo: int, hi: int, device) -> torch.Tensor:
+            inside = trained[(trained[:, 1] >= lo) & (trained[:, 1] < hi)]
+            flat = inside[:, 0] * (hi - lo) + (inside[:, 1] - lo)
+            if device.type == "cuda":
+                return flat.pin_memory().to(device, non_blocking=True)
+            return flat.to(device)
 
         def chunk_loss(hidden, lo, hi, weight=1.0, with_repeat=True):
             # The weight goes into the denominator: chunked CE computes lm_head's
@@ -469,6 +485,7 @@ def _chunkwise(
                     weights=view(shifted_weights)[:, lo:hi] if shifted_weights is not None else None,
                     stable=stable_softmax,
                     compiled=compiled_loss,
+                    rows=chunk_rows(lo, hi, hidden.device),
                 )
             elif spans is None:
                 loss = loss_fn(hidden, lo, hi, denom / weight)

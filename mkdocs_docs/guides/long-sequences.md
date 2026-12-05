@@ -158,7 +158,18 @@ Dropout and router jitter are replayed: each chunk's RNG state is saved in stage
 - **The prefix is never copied.** Each full-attention layer keeps the whole sequence's K/V in one buffer. A chunk attends to it block by block, and to its own tokens causally; the parts are merged by their log-sum-exp, the exact combination flash and ring attention use internally. Backward runs per block from the merged output, so the gradients are exact and land straight in the prefix's gradient buffer. Memory that grows with length is then the K/V plus its gradient, 2x the K/V, instead of 4x.
 - **`memory.seco_kv_offload`.** The same block-by-block reads let the K/V (and the recurrent start states) live in pinned CPU memory, streamed to the GPU one block at a time. Only the gradient buffer stays resident: 1x the K/V. It costs PCIe transfers (1.2x to 2.5x slower in the tables below), needs about the K/V size in host RAM, and needs `model.attn_implementation: sdpa`.
 
-    !!! warning "Offloading is bounded by host RAM, not GPU memory"
+    !!! note "Qwen3.5's Gated DeltaNet layers under SeCO"
+    A Gated DeltaNet layer continues a chunk from the convolution context the previous chunk left in the cache.
+    transformers puts that context in front of the chunk with `torch.cat` and slices it off after the convolution: a
+    copy of the chunk's projections, and its mirror in the backward. SeCO runs these layers with
+    `palingenesis.fast_gated_deltanet` instead, which hands the context to causal-conv1d as the kernel's initial state:
+    the same outputs, gradients and cache, without the copy (Qwen3.5-0.8B, 4 x 32k-token rows, A100: about 6% faster).
+    It replaces the layer's forward only when that forward is exactly the transformers source it was copied from
+    (the 5.12.1 release, Qwen3.5 and Qwen3.5-MoE) and causal-conv1d is installed; otherwise the layers run
+    transformers' own code, and the log says so once. `tests/test_fast_gated_deltanet.py` fails on a transformers
+    whose source differs, which is the signal to re-copy the forward and re-run its GPU test.
+
+!!! warning "Offloading is bounded by host RAM, not GPU memory"
         The stores are pinned, so the host cannot swap them. palingenesis refuses up front to hold more than 40% of the machine's RAM in K/V and says how much it would need: pinning much more than that can leave the host unusable and the GPU waiting on page faults.
 - **Grouped-query attention.** K/V heads go to the kernel as they are, never expanded to all query heads.
 - **Cache precision.** K/V are cached in the autocast dtype, exactly as attention consumes them.

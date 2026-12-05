@@ -120,3 +120,21 @@ def test_checkpointed_layers_are_compiled_inside_their_wrapper(monkeypatch):
         inner = [getattr(layer, "_checkpoint_wrapped_module", layer) for layer in layers]
         assert compiled == inner, mode  # the decoder layers themselves, never the checkpoint wrappers
         assert all(type(m).__name__ == "LlamaDecoderLayer" for m in compiled)
+
+
+def test_precomputed_rows_give_the_same_loss_and_gradients():
+    torch.manual_seed(0)
+    hidden = torch.randn(2, 9, 16, device=DEVICE)
+    head = torch.nn.Linear(16, 50, bias=False).to(DEVICE)
+    labels = torch.randint(0, 50, (2, 9), device=DEVICE)
+    labels[:, :4] = IGNORE_INDEX
+    rows = torch.nonzero(labels.reshape(-1) != IGNORE_INDEX).flatten()
+    results = []
+    for given in (None, rows):
+        h = hidden.clone().requires_grad_(True)
+        head.zero_grad()
+        loss = chunked_cross_entropy_loss(h, labels, head, num_chunks=3, global_valid_tokens=10.0, rows=given)
+        loss.backward()
+        results.append((loss.detach(), h.grad.clone(), head.weight.grad.clone()))
+    for a, b in zip(*results):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)

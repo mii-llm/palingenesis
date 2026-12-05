@@ -242,6 +242,16 @@ def phase_of(frames: list[str], ancestors: list[str]) -> str:
     return "forward"
 
 
+def operation_of(op: str, ancestors: list[str]) -> str:
+    """The operation a kernel belongs to, as the code wrote it: the outermost aten operation above it (aten::reshape
+    for the copy a reshape makes, not aten::copy_), or in the backward the autograd node (SplitWithSizesBackward0)."""
+    for a in ancestors:
+        if a.startswith("autograd::engine::evaluate_function: "):
+            return a.split(": ", 1)[1]
+    aten = [a for a in [op, *ancestors] if a.startswith("aten::")]
+    return aten[-1] if aten else op
+
+
 def attribute(records: list[dict], steps: int, top: int = 15) -> dict:
     """GPU time per step by code site, by palingenesis call site, by phase, and the code sites behind each kind of
     kernel, from records {"us": kernel time, "name": kernel name, "frames": [...], "ancestors": [...]} of the
@@ -255,10 +265,12 @@ def attribute(records: list[dict], steps: int, top: int = 15) -> dict:
         phase = phase_of(r["frames"], r["ancestors"])
         site = code_site(r["frames"])
         kind = kernel_kind(r.get("name", ""))
-        entry = sites.setdefault(site, {"us": 0.0, "phases": {}, "kinds": {}})
+        entry = sites.setdefault(site, {"us": 0.0, "phases": {}, "kinds": {}, "ops": {}})
         entry["us"] += r["us"]
         entry["phases"][phase] = entry["phases"].get(phase, 0.0) + r["us"]
         entry["kinds"][kind] = entry["kinds"].get(kind, 0.0) + r["us"]
+        op = f"{operation_of(r.get('op', ''), r['ancestors'])} ({kind})"
+        entry["ops"][op] = entry["ops"].get(op, 0.0) + r["us"]
         caller = own_site(r["frames"]) or "(outside palingenesis)"
         own[caller] = own.get(caller, 0.0) + r["us"]
         phases[phase] = phases.get(phase, 0.0) + r["us"]
@@ -279,6 +291,7 @@ def attribute(records: list[dict], steps: int, top: int = 15) -> dict:
                 "share": e["us"] / total,
                 "phases_ms_per_step": {k: v / 1e3 / per for k, v in sorted(e["phases"].items(), key=lambda kv: -kv[1])},
                 "kinds_ms_per_step": {k: v / 1e3 / per for k, v in sorted(e["kinds"].items(), key=lambda kv: -kv[1])},
+                "ops_ms_per_step": {k: v / 1e3 / per for k, v in sorted(e["ops"].items(), key=lambda kv: -kv[1])[:6]},
             }
             for s, e in sorted(sites.items(), key=lambda kv: -kv[1]["us"])[:top]
         ],  # fmt: skip
@@ -674,7 +687,15 @@ def _meter_plugin(
                         syncs.append({"op": e.name, "us": e.cpu_time_total, "frames": frames})
                     for k in e.kernels:
                         if not k.name.startswith(RANGE_PREFIXES):
-                            records.append({"us": k.duration, "name": k.name, "frames": frames, "ancestors": ancestors})
+                            records.append(
+                                {
+                                    "us": k.duration,
+                                    "name": k.name,
+                                    "op": e.name,
+                                    "frames": frames,
+                                    "ancestors": ancestors,
+                                }
+                            )
             self.attribution = attribute(records, steps)
             self.sync = sync_points(syncs, steps)
 
@@ -949,9 +970,12 @@ def _code_sections(s: dict) -> list[str]:
             f"  GPU time per step by phase (ms): {phases}",
             "  GPU time per step by function (file:line where it starts; ms, share, phases):",
         ]
-        for site in attr["sites"]:
+        for i, site in enumerate(attr["sites"]):
             ph = " ".join(f"{k[:3]} {v:.1f}" for k, v in site["phases_ms_per_step"].items())
             lines.append(f"    {site['ms_per_step']:>8.1f} {site['share']:>5.0%}  {site['site'][:78]}  [{ph}]")
+            if i < 6:  # the operations inside the largest functions
+                ops = site.get("ops_ms_per_step") or {}
+                lines.append("             " + "; ".join(f"{k} {v:.0f}" for k, v in list(ops.items())[:5]))
         lines.append("  by the palingenesis function that asked for it:")
         for c in attr["callers"][:8]:
             lines.append(f"    {c['ms_per_step']:>8.1f} {c['share']:>5.0%}  {c['site'][:90]}")

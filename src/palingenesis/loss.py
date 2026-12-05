@@ -261,6 +261,7 @@ def chunked_cross_entropy_loss(
     weights: torch.Tensor | None = None,
     stable: bool = False,
     compiled: bool = False,
+    rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FSDP2-compatible chunked cross-entropy loss over the trained positions.
 
@@ -285,6 +286,9 @@ def chunked_cross_entropy_loss(
         global_valid_tokens: Denominator for loss normalization
         stable: palingenesis.stable_softmax's cross-entropy instead of PyTorch's
         compiled: each slice through precise_cross_entropy's fused kernels (no float32 copy of the slice's logits)
+        rows: the flat indices (into labels.reshape(-1)) of the trained positions, when the caller knows them
+            (SeCO computes them once for all its chunks); None: found here with nonzero(), which makes the CPU wait
+            for the GPU (a data-dependent size)
     """
     from torch.distributed._composable.fsdp import FSDPModule
 
@@ -295,7 +299,8 @@ def chunked_cross_entropy_loss(
 
     flat = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
     flat_labels = labels.reshape(-1)
-    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+    if rows is None:
+        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
     scale = 1.0
     if rows.numel() == 0:
         # Nothing trained in this batch: one position at zero weight, so the head still takes part
@@ -307,9 +312,11 @@ def chunked_cross_entropy_loss(
     row_weights = weights.reshape(-1).index_select(0, rows) if weights is not None else None
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))
 
-    # Gradient of the hidden states, filled slice by slice (zero at untrained positions)
+    # Gradient of the hidden states, filled slice by slice (zero at untrained positions). In the hidden states' dtype:
+    # every row is written once (no sum), and a slice's gradient already has that dtype, so a float32 buffer only
+    # added two casts of the whole buffer
     precision = loss_dtype(hidden_states.dtype)
-    grad_buffer = torch.zeros_like(flat, dtype=precision) if requires_grad else None
+    grad_buffer = torch.zeros_like(flat) if requires_grad else None
 
     total_loss = torch.zeros((), device=hidden_states.device, dtype=precision)
 
@@ -354,7 +361,7 @@ def chunked_cross_entropy_loss(
         # Per-slice backward: frees logits immediately
         if requires_grad:
             scaled_loss.backward()
-            grad_buffer.index_copy_(0, idx, h_slice.grad.to(precision))
+            grad_buffer.index_copy_(0, idx, h_slice.grad)
 
     # === Restore FSDP state ===
     if fsdp_enabled:
@@ -367,5 +374,5 @@ def chunked_cross_entropy_loss(
         return total_loss
 
     # Bridge: connect accumulated gradient back to decoder's autograd graph
-    accumulated_grad = grad_buffer.view_as(hidden_states).to(hidden_states.dtype)
+    accumulated_grad = grad_buffer.view_as(hidden_states)
     return _BackwardBridge.apply(hidden_states, accumulated_grad, total_loss)

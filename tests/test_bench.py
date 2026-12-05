@@ -279,3 +279,16 @@ def test_annotations_are_not_kernels():
     assert "seco.stage2.forward".startswith(RANGE_PREFIXES) and "ProfilerStep#3".startswith(RANGE_PREFIXES)
     assert not "ampere_bf16_s16816gemm".startswith(RANGE_PREFIXES)
     assert is_meter([METER, TRAIN, RUN_ONE]) and not is_meter([LOSS, TRAIN, RUN_ONE])
+
+
+def test_operation_of_a_kernel():
+    from palingenesis.agent_tooling.bench import operation_of
+
+    assert operation_of("aten::copy_", ["aten::clone", "aten::reshape"]) == "aten::reshape"
+    assert (
+        operation_of(
+            "aten::cat", ["SplitWithSizesBackward0", "autograd::engine::evaluate_function: SplitWithSizesBackward0"]
+        )
+        == "SplitWithSizesBackward0"
+    )
+    assert operation_of("cudaMemcpyAsync", []) == "cudaMemcpyAsync"
