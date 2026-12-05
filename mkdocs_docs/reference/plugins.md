@@ -1,6 +1,6 @@
 # Plugins
 
-*Opt-in training enhancements. Each backed by a specific paper. All compose with torch.compile.*
+*Opt-in training objectives and regularisers, each after a specific paper, and your own trainer plugins.*
 
 This page has two parts: the built-in switches under `plugins:` (DEFT, SymNoise, Pre-RL, DFT / CADFT / InfoSFT, Schedule-Free), and [trainer plugins](#trainer-plugins), your own code (or a shipped plugin) inside `pgs train` (and, with [some hooks](#in-pgs-distill-and-pgs-rl), `pgs distill` and `pgs rl`). Three trainer plugins ship with the library:
 
@@ -25,12 +25,12 @@ plugins:
 
 ## SymNoise (NEFTune++)
 
-Adds symmetric noise to embedding vectors during forward. Acts as regularization — prevents overfitting to surface-level token patterns, forces the model to learn robust representations.
+Adds symmetric noise to the input embeddings during the forward pass, a regulariser in the family of NEFTune.
 
 ```yaml
 plugins:
   sym_noise: true
-  sym_noise_alpha: 5.0   # Higher = stronger regularization (try 7.0 for small models)
+  sym_noise_alpha: 5.0   # noise magnitude; higher = stronger regularization
 ```
 
 "Symmetric" refers to the noise distribution: each embedding coordinate gets $\pm\alpha/\sqrt{L d}$ with equal probability, with $\alpha$ = `sym_noise_alpha`, $L$ the sequence length and $d$ the embedding width (Bernoulli, where NEFTune uses uniform noise). Noise is added only in training mode; evaluation and inference see clean embeddings.
@@ -39,20 +39,20 @@ plugins:
 
 ## Pre-RL mode
 
-If your SFT model will undergo GRPO/DPO/PPO afterward, this plugin preserves the output diversity that RL needs:
-
-- Entropy bonus: prevents the model from becoming too confident
-- KL anchor: penalizes drift from the base model distribution
+For an SFT stage before RL: tokens with high predictive entropy or a large KL to a reference get no cross-entropy, but
+an entropy bonus and a KL penalty instead, to keep the output diversity RL explores with. The reference is a copy of
+the model's own logits, refreshed every 10 optimizer steps (not the base model). Details:
+[Loss Functions](loss.md#pre-rl).
 
 ```yaml
 plugins:
   pre_rl: true
-  pre_rl_entropy_coeff: 0.1   # Strength of entropy preservation
-  pre_rl_kl_coeff: 0.5        # Strength of KL anchor to base
+  pre_rl_entropy_coeff: 0.1   # weight of the entropy bonus
+  pre_rl_kl_coeff: 0.5        # weight of the KL penalty
 ```
 
 !!! warning "Loss objectives don't stack"
-    One objective per run: enabling more than one of `deft`, `dft`, `cadft`, `info_sft`, `pre_rl` is a configuration error. DEFT, DFT, CADFT and InfoSFT run chunked under `memory.chunked_loss` (never the full logits); `pre_rl` compares full logits with a reference snapshot, so it materializes them whatever `chunked_loss` says.
+    One objective per run: enabling more than one of `deft`, `dft`, `cadft`, `info_sft`, `pre_rl` is a configuration error. DEFT, DFT, CADFT and InfoSFT run chunked under `memory.chunked_loss` (never the full logits); `pre_rl` compares full logits with a reference copy, so it forms them whatever `chunked_loss` says.
 
 See [SFT → RL Transition](../guides/sft-to-rl.md) for the full guide.
 
@@ -60,29 +60,33 @@ See [SFT → RL Transition](../guides/sft-to-rl.md) for the full guide.
 
 ## DFT / CADFT / InfoSFT
 
-Other token-weighting schemes. DEFT contains DFT as its confident-token limit; InfoSFT and CADFT weight differently. All run chunked under `memory.chunked_loss`, and exactly one objective can be enabled.
+Other token-weighting schemes. DEFT contains DFT as its confident-token limit; InfoSFT and CADFT weight differently. All run chunked under `memory.chunked_loss`, and at most one objective can be enabled. Formulas: [Loss Functions](loss.md#dft).
 
-| Plugin | Mechanism | When to use |
-|--------|-----------|-------------|
-| `dft` | Weight $= p_\theta(y_t)$ (model confidence) | Comparing against DEFT |
-| `cadft` | DFT + sample-level compatibility score | Multi-domain data |
-| `info_sft` | Weight = information content relative to calibration | Research comparison |
+| Plugin | Token weight | Option |
+|--------|--------------|--------|
+| `dft` | $p_\theta(y_t)$, the model's probability of the target | |
+| `cadft` | DFT's weight times a per-row weight that shrinks rows whose mean NLL is far above the batch's | `cadft_beta` (1.0) |
+| `info_sft` | $q\,[\operatorname{logit}(\bar p) - \operatorname{logit}(q)]_+$, $q = p_\theta(y_t)$, normalized to mean 1 | `info_sft_pbar` (0.93) |
 
 ---
 
 ## Schedule-Free
 
-Replaces the LR scheduler entirely with iterate averaging (Defazio et al., NeurIPS 2024). No schedule to configure, anytime stopping works.
+Schedule-Free AdamW (Defazio et al., NeurIPS 2024): iterate averaging instead of a learning-rate schedule.
 
 ```yaml
 plugins:
   schedule_free: true
 ```
 
-Requires `pip install schedulefree`. Mutually exclusive with `lr_scheduler` config.
+It replaces **both** the optimizer and the scheduler: `train.optimizer` and `train.lr_scheduler` are ignored, and
+the run uses `schedulefree.AdamWScheduleFree` (betas 0.9 / 0.95, `train.learning_rate`, `train.weight_decay`, no
+weight decay on biases, norms and embeddings, warmup of `train.warmup_ratio` of the steps). Requires
+`pip install "palingenesis[optim]"` (or `pip install schedulefree`). Refused with `optimizer: adamw_bf16`,
+`train.hyperball`, `train.mona` and `train.fused_optimizer`.
 
-!!! note
-    Not yet validated with Muon optimizer. Use with AdamW.
+The trainer does not switch the optimizer to its averaged weights (`optimizer.eval()`) before evaluation or export:
+evaluations and saved checkpoints hold the point the gradients are taken at, not the average.
 
 ---
 
@@ -188,13 +192,13 @@ entries as `plugins.custom` here), with the hooks that make sense there:
 | `on_forward_start` | once per optimizer step, before its forwards, with an empty batch | same |
 | `export_state_dict`, `on_export_saved` | the `final` export | the `final` export |
 | `rollout_weights(named, ctx)` | every weight push to a vLLM engine | every weight push (FSDP: gathered, every rank) |
-| `param_groups`, `on_before_optimizer_step`, `on_after_optimizer_step` | yes | refused (the optimizer steps fp32 masters) |
+| `param_groups`, `on_before_optimizer_step`, `on_after_optimizer_step` | yes | refused at startup |
 | `loss`, `transform_targets`, `feature_requests` | refused | refused |
 
 `rollout_weights` returns the (name, tensor) pairs the engine loads: a plugin whose forward differs from the plain
 architecture (fake quantisation) returns what its forward computes with, so the engine samples from the model being
 trained. The engine also receives them before the first rollout. Resume checkpoints (`step_*`) hold the architecture's
 tensors only; what a plugin adds lives in `plugins.pt` through its `state_dict`. Plugins are refused with `lora.rank`
-in `pgs rl`. Two hooks are new for every trainer: `on_export_saved(path, ctx)` runs after an export is written (rank
-0; `palingenesis.qat:FloatQAT` writes the packed checkpoint next to it) and `rollout_weights`.
+in `pgs rl`. `on_export_saved(path, ctx)` runs after an export is written (rank 0; `palingenesis.qat:FloatQAT` writes
+the packed checkpoint next to it).
 

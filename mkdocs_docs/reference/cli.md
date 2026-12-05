@@ -1,8 +1,12 @@
 # CLI Reference
 
-*All commands available through the `palingenesis` entry point.*
+*All commands of the `palingenesis` entry point (alias `pgs`). `pgs --help` lists them.*
 
-`pgs train`, `pgs fit`, `pgs prepare` and `pgs distill` take overrides of single options as `--section.option value` (for example `--train.learning_rate 1e-5`); the options are in the [configuration reference](configuration.md).
+Commands that read a training config take overrides of single options as `--section.option value` (for example
+`--train.learning_rate 1e-5`), applied after the YAML: `pgs train`, `pgs fit`, `pgs prepare` (with `--config`) and
+`pgs distill-cache` (the `pgs train` config); `pgs rl` and `pgs screen` (the RL config); `pgs distill` and
+`pgs distill-score` (the distillation config); `pgs eval` (the evaluation config). The options are in the
+[configuration reference](configuration.md).
 
 | I want to | Command |
 |---|---|
@@ -19,6 +23,10 @@
 | find, audit or run an RL / evaluation environment | [`pgs env`](#env) |
 | build or check contrastive twin preference pairs | [`pgs pairs`](#pairs) |
 | on-policy distillation / RL | [`pgs distill`](#distill), [`pgs rl`](#rl) |
+| multi-role RL data, audits and cluster layouts | [`pgs scenario`](#scenario) |
+| audit an RL / distillation run's trajectories | [`pgs audit`](#audit) |
+| check gradient flow on one batch | [`pgs gradients`](#gradients) |
+| merge, quantise or edit checkpoints | [`pgs merge`](#merge), [`pgs quantize`](#quantize), [`pgs surgery`](#surgery) |
 
 ---
 
@@ -36,18 +44,23 @@ pgs init rl my_rl.yaml       # another file name (--force overwrites)
 
 ### train
 
-The main training command. Usually launched via `torchrun` for proper distributed setup.
+SFT, DPO (`dpo.enabled`) and off-policy distillation (`distill.enabled`). The config file is `--config file.yaml` or a
+bare `file.yaml`; `--section.option value` overrides follow.
 
 ```bash
-pgs train --config configs/quickstart.yaml
+pgs train --config configs/quickstart.yaml                 # one process, one GPU
+pgs train configs/quickstart.yaml --train.learning_rate 1e-5
 ```
 
-Equivalent to:
+`pgs train` runs in the calling process. For several GPUs, launch the same module with `torchrun`:
+
 ```bash
-torchrun --standalone --nproc_per_node=1 -m palingenesis.train --config configs/quickstart.yaml
+torchrun --standalone --nproc_per_node=8 -m palingenesis.train --config configs/qwen35_4b/a100_80gb_multigpu.yaml
 ```
 
-`pgs scenario` validates, generates, audits and exports multi-role RL data and plans a cluster layout (`pgs scenario patterns | check | list | generate | audit | export | plan`; [Multi-Agent RL](../guides/multi-agent.md)); training on a scenario is `pgs rl` with a `scenario:` section. `pgs scenario patterns` lists the patterns that run on an ordinary RL dataset with their row fields and options; `pgs scenario check --config rl.yaml [--n N] [--json]` checks that dataset against the config's pattern (fields, rewards, one rendered prompt per role) and runs the audit on its rows (exit 1 on a failure).
+Re-running the same command resumes from the last complete checkpoint in `train.output_dir` (`train.resume_from`
+defaults to `auto`) and logs `resuming from <checkpoint> (step N)`; `train.resume_from: null` in the config starts
+from scratch even when checkpoints exist. See the [configuration reference](configuration.md#train).
 
 LoRA is a trainer plugin of `pgs train`, not a separate command: `pgs init lora`, then `pgs train --config lora.yaml` ([LoRA guide](../guides/lora.md)). In `pgs rl` it is the config's `lora:` section ([LoRA in RL](../guides/lora.md#lora-in-rl)).
 
@@ -76,11 +89,12 @@ torchrun --nproc_per_node 8 -m palingenesis.distill.build --config kd.yaml --tea
 pgs distill-cache --config kd.yaml --teacher big --backend vllm --tensor_parallel_size 4
 ```
 
-Options: `--teacher` (a name in `distill.teachers` with a `model`), `--out` (default: the teacher's `cache`), `--backend hf|vllm`, `--top_k`, `--temperature` (hf), `--max_batch_tokens`, `--max_docs`, `--lp_dtype float16|float32`, `--gpu_memory_utilization` and `--tensor_parallel_size` (vllm), and `--section.option value` overrides of the config.
+Options: `--teacher` (a name in `distill.teachers` with a `model`), `--out` (default: the teacher's `cache`), `--backend hf|vllm`, `--top_k`, `--temperature` (hf), `--max_batch_tokens`, `--max_docs`, `--lp_dtype float16|float32`, `--gpu_memory_utilization`, `--tensor_parallel_size`, `--max_model_len`, `--max_num_seqs` and
+`--max_num_batched_tokens` (vllm), and `--section.option value` overrides of the config.
 
 ### distill-score
 
-Annotate a multiple-choice pool with its teacher's own answers (`teacher_answer`, `teacher_correct`) so you can filter or reweight before training — pure KL distills the teacher's errors too. One batched forward per row, no generation. Scores the first `mcqa` source (or `--source NAME`) with that source's teacher; accepts the same overrides as `distill`.
+Annotate a multiple-choice pool with its teacher's own answers (`teacher_answer`, `teacher_correct`) so you can filter or reweight before training — pure KL distills the teacher's errors too. One batched forward per row, no generation. Scores the first `mcqa` source (or `--source NAME`) with that source's teacher; `--batch-size` (48), `--limit N` (only the first N rows); accepts the same overrides as `distill`.
 
 ```bash
 pgs distill-score --config configs/distill_opd.yaml --out data/prompts_scored.jsonl
@@ -92,7 +106,30 @@ Reinforcement learning: groups of rollouts scored by rewards (checked answers, t
 
 ```bash
 pgs rl --config configs/rl_harbor.yaml
+torchrun --nproc_per_node 8 -m palingenesis.rl.trainer --config configs/rl_math.yaml     # several GPUs
 ```
+
+### scenario
+
+Multi-role RL: patterns over your own RL dataset, generated scenarios, their audits, exports of a run's episodes and
+cluster layouts. Training on a scenario is `pgs rl` with a `scenario:` section. See [Multi-Agent RL](../guides/multi-agent.md);
+multi-role RL is not yet validated on a GPU ([status](status.md)).
+
+```bash
+pgs scenario patterns [--json]                         # the patterns over your RL dataset: roles, row fields, options
+pgs scenario check --config rl.yaml [--n N] [--seed 0] [--json]   # the rows against the config's pattern, then the audit
+pgs scenario list                                      # the built-in scenarios and their roles
+pgs scenario generate take_away --n 2000 --seed 0 --out data/take_away.jsonl [--params '{...}']
+pgs scenario audit take_away [--n 500] [--seed 0] [--args '{...}'] [--json]
+pgs scenario export runs/x/rollouts --format sft --out sft.jsonl [--roles lead] [--min-reward 1]
+pgs scenario export runs/x/rollouts --format dpo --out pairs.jsonl [--margin 0.5]    # also --format traces
+pgs scenario plan --config rl.yaml --params-b 0.8 --nodes 2 --gpus-per-node 8 [--gpu-memory-gb 80]
+          [--engine-gpus 8] [--engine-tp 1] [--hosts n1,n2] [--link-gbps 25]
+```
+
+`check` validates the dataset against the config's pattern (fields, rewards, one rendered prompt per role) and runs
+the audit on its rows (default 200 rows; 5 for `plan_execute`). `audit` plays the scripted partners through the
+verifier: oracle partners must earn the reward, degenerate ones must not. Both exit 1 on a failure.
 
 ### env
 
@@ -101,16 +138,16 @@ The environment catalogue: built-in environments and those other packages regist
 ```bash
 pgs env list [--family tool-calling] [--trainable | --eval-only] [--permissive] [--json]
 pgs env info text-to-sql [--json]                      # data, tools, verifier, sandbox, licence, an example prompt, RL config lines
-pgs env test text-to-sql [--n 32] [--seed 0] [--dataset D] [--json]     # or several names, or --all; exit 1 on a failure
-pgs env run  text-to-sql --model runs/sft/final --k 4 [--n 64] [--output results.jsonl] [--json]
+pgs env test text-to-sql [--n 32] [--seed 0] [--dataset D] [--concurrency 32] [--json]   # or several names, or --all
+pgs env run  text-to-sql --model runs/sft/final --k 4 [--n 64] [--output results.jsonl] [--samples DIR] [--json]
 pgs env rows text-to-sql --n 2000 --seed 1 -o rows.jsonl [--option difficulty=3]
 pgs env new  acme/my-env [--dir .] [--family other]
 ```
 
 A name is a registered environment, or `module:SPEC` / `path/to/file.py:SPEC` for one under development.
 
-- `test` is the audit: the entry's oracle policy must pass every row, its degenerate policies (plus an empty reply, a refusal, the prompt repeated and tool spam) no more than the entry's chance level, and the oracle again on reused instances. Reward-hacking holes are listed with the policy and the first row it passes. No model, no GPU.
-- `run` plays k episodes per row with a model through the RL rollout loop and reports pass@1, pass@k, the mean reward, finish reasons, the tool error rate and episodes/s. Options: `--backend vllm | sglang | hf`, `--temperature` (0.7), `--top_p`, `--top_k`, `--thinking on | off | default`, `--dataset` (a dataset of the entry or a file of rows), `--option key=value` (generator options), `--max_turns`, `--max_new_tokens`, `--max_model_len`, `--max_concurrent`, `--tool_timeout`, `--gpu_memory_utilization`, `--env_args '{...}'`, `--sandbox docker | process | agent_sandbox` (code environments; default docker). `--output` writes per-row results that [`pgs compare`](#compare) reads.
+- `test` is the audit (exit 1 on a failure): the entry's oracle policy must pass every row, its degenerate policies (plus an empty reply, a refusal, the prompt repeated and tool spam) no more than the entry's chance level, and the oracle again on reused instances. Reward-hacking holes are listed with the policy and the first row it passes. No model, no GPU.
+- `run` plays k episodes per row with a model through the RL rollout loop and reports pass@1, pass@k, the mean reward, finish reasons, the tool error rate and episodes/s. Options: `--backend vllm | sglang | hf`, `--temperature` (0.7), `--top_p`, `--top_k`, `--thinking on | off | default`, `--dataset` (a dataset of the entry or a file of rows), `--option key=value` (generator options), `--max_turns`, `--max_new_tokens`, `--max_model_len`, `--max_concurrent`, `--tool_timeout`, `--gpu_memory_utilization`, `--env_args '{...}'`, `--sandbox docker | process | agent_sandbox` (code environments; default docker). `--output` writes per-row results that [`pgs compare`](#compare) reads; `--samples DIR` writes every episode as a `pgs eval` sample (`<DIR>/<name>.<mode>.samples.jsonl`), which [`pgs audit`](#audit) reads.
 - `rows` writes rows for `pgs rl` and prints the `env:` / `data:` / `rollout:` lines of the config. Evaluation-only entries are refused unless `--allow-eval-only`.
 - `new` writes a package skeleton: the environment, its `EnvSpec`, the entry point, and a test that runs the audit.
 
@@ -119,16 +156,17 @@ A name is a registered environment, or `module:SPEC` / `path/to/file.py:SPEC` fo
 Harbor task directories (one Docker environment with tests per task). See [Harbor Environments](../guides/harbor.md).
 
 ```bash
-pgs harbor check data/harbor_tasks [--workers 8] [--json] [--workdir /app]   # oracle must pass, nop must not; exit 1 if any task is invalid
-          [--max-image-gb 8] [--cleanup-images] [--agent-network no-network] [--shared-verifier isolated] [--allow-gpus]
+pgs harbor check data/harbor_tasks [--workers 8] [--json] [--workdir /app] \
+    [--max-image-gb 8] [--cleanup-images] [--agent-network no-network] [--shared-verifier isolated] [--allow-gpus]
+                                     # oracle must pass, nop must not; exit 1 if any task is invalid
 pgs harbor rows  data/harbor_tasks data/harbor_rows.jsonl [--no-system] [--agent-network no-network] [--for eval]   # rows {task_dir, messages}
 pgs harbor inspect data/harbor_tasks/<task>                                  # reading, network per phase, users, verifier (no Docker)
 pgs harbor fetch hub:ORG/NAME[@REF] --out DIR                               # Harbor Hub dataset or task (tag, revision, sha256:digest)
 pgs harbor fetch path/to/dataset.toml --out DIR                             # tasks pinned by digest, from the Hub
 pgs harbor fetch registry:NAME[@VERSION] --out DIR [--registry-path F | --registry-url U]   # a registry.json dataset
 pgs harbor fetch git:URL[@REF] --out DIR [--path tasks | --name DATASET[@V] [--registry-path P]]   # a Git repository
-pgs harbor fetch harness-hub/UltraTerminal --out data/ut [--pool P] [--per-pool N] [--filter K=V]   # a Hub inventory
-          [--for train|eval] [--require-pinned] [--id ID] [--limit N] [--workers 4] [--json]
+pgs harbor fetch harness-hub/UltraTerminal --out data/ut [--pool P] [--per-pool N] [--filter K=V] \
+    [--for train|eval] [--require-pinned] [--id ID] [--limit N] [--workers 4] [--json]      # a Hub inventory
 ```
 
 Tasks whose source or files say they are not for training (`training_admissible = false`, a restricted `usage`, a benchmark canary in any file) are left out unless `--for eval` (older spelling: `--include-restricted`), which keeps them marked so that `pgs harbor rows` (unless `--for eval`) and `HarborEnv` (unless `allow_restricted`) refuse them for training; `OUT/fetch.json` lists the exact versions fetched (Hub digests, Git commits) and what each rule excluded. `HARBOR_API_KEY` (read from the environment only) opens private Hub packages.
@@ -170,11 +208,19 @@ pgs merge task-arithmetic --base BASE A:1 B:0.3 -o OUT    # BASE + sum l_i (W_i 
 pgs merge model-stock --base BASE A B C -o OUT            # BASE + t (mean - BASE), t per tensor from agreement
 pgs merge ram --base BASE A B -o OUT                      # unique changes kept whole, shared ones averaged
 pgs merge materialize CKPT --template EXPORT -o OUT       # complete a partial checkpoint
+pgs merge ternary A B C --method vote -o OUT              # ternary models into a ternary model
+pgs merge ternary --check OUT                             # only verify that OUT's ternary tensors are ternary
 ```
 
 Common options: `--template` (tensor set, layout, dtype and files of the output), `--missing {error,template}`,
 `--dtype {bf16,fp16,fp32}`, `--rounding {nearest,stochastic}` and `--seed` (stochastic rounding keeps edits below
 one bf16 ulp; see [Precision of small edits](../guides/merging.md#precision-of-small-edits)), `--overwrite`.
+`model-stock --filter-wise` takes one `t` per output row; `ram --eps` sets what counts as a change.
+
+`ternary` (methods `requantize`, `vote` (default), `ties`, `consensus`) projects the merge back onto ternary codes
+and verifies the result: `--base` (required by `consensus`, optional for `ties`), `--group-size`, `--scale`, `--tie
+zero|sign` and `--min-share` (vote), `--density` and `--lam` (ties), `--min-agree` (consensus), `--no-refit`,
+`--dtype`, `--overwrite`. See [Ternary QAT: merging](../guides/ternary-qat.md#merging-ternary-models).
 
 ### surgery
 
@@ -215,11 +261,25 @@ commands take `--json`.
 
 ### autopilot
 
-Zero-config autonomous training. Profiles hardware, sweeps LR, trains to completion.
+Training with little configuration: profiles the hardware and picks batch, accumulation and memory settings, sweeps
+the learning rate, trains, and writes a report. Resumable: re-run the same command to continue. See
+[Autopilot](../guides/autopilot.md).
 
 ```bash
 pgs autopilot --model Qwen/Qwen3.5-4B --dataset my_data.jsonl --output ./out
 ```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--dataset` | required | Hugging Face dataset or local file |
+| `--model` | `meta-llama/Llama-3.1-8B-Instruct` | model id or path |
+| `--dataset_split` | `train_sft` | training split |
+| `--val_dataset`, `--val_split` | none, `test_sft` | validation data (default: a fixed subset of the training split) |
+| `--output` | `./autopilot-output` | output directory (also holds the state that makes it resumable) |
+| `--max_steps` | `5000` | steps of the final run |
+| `--seq_length` | `4096` | maximum sequence length |
+| `--lr_sweep_steps` | `100` | steps per learning-rate trial |
+| `--ablate` | off | also run data / config ablations at the chosen learning rate |
 
 ### prepare
 
@@ -286,17 +346,35 @@ Prepares each source of a sources file on its own and writes `manifest.json` wit
 pgs prepare-multi --model Qwen/Qwen3.5-4B --sources sources.yaml --output prepared/
 ```
 
+### s0-tune
+
+S0 Tuning for hybrid recurrent-attention models (Qwen3.5 Gated DeltaNet, FalconH1 Mamba-2): the weights stay frozen
+and a learned initial recurrent state per layer is trained on chat data, then saved to a file.
+
+```bash
+pgs s0-tune --model Qwen/Qwen3.5-4B --data train.jsonl --output s0_states.pt
+```
+
+Options: `--model`, `--data` (JSONL or JSON with `messages`; required), `--output` (`./s0_states.pt`), `--alpha`
+(state scale, `0.07`; 0.65 for FalconH1), `--lr` (`1e-3`), `--weight_decay` (`1e-4`), `--epochs` (`50`),
+`--batch_size` (`4`), `--max_seq_length` (`4096`), `--messages_field` (`messages`).
+
 ### diagnose
 
-Run pre/post-training health checks.
+Pre- and post-training health checks: memory estimate, masking and config sanity (`pre`), the loss curve of a log
+(`post`), or both (`full`). Exit code 1 when the overall status is not healthy.
 
 ```bash
 pgs diagnose --config config.yaml --mode pre --json
+pgs diagnose --config config.yaml --mode post --log_file outputs/train.log
 ```
+
+Options: `--config` (required), `--mode pre|post|full` (default `pre`), `--log_file` (post and full), `--gpu_memory_gb`
+(default 80), `--json`.
 
 ### inspect
 
-Show tokenization and masking for sample data.
+Show tokenization and masking for sample data (`--num_samples`, default 3). Exit code 1 on a critical masking issue.
 
 ```bash
 pgs inspect --config config.yaml --num_samples 5
@@ -304,7 +382,7 @@ pgs inspect --config config.yaml --num_samples 5
 
 ### validate
 
-Validate masking correctness across many samples.
+Validate masking correctness across many samples (`--num_samples`, default 100). Exit code 1 on a critical issue.
 
 ```bash
 pgs validate --config config.yaml --num_samples 200
@@ -312,12 +390,15 @@ pgs validate --config config.yaml --num_samples 200
 
 ### profile
 
-Memory for a config: parameters, optimizer states and gradients exactly, activations roughly. `--measure` runs two real optimizer steps on the GPU and reports the true peak.
+Memory for a config: parameters, optimizer states and gradients exactly, activations roughly. `--measure` runs two real optimizer steps on the GPU and reports the true peak. Exit code 1 when it does not fit.
 
 ```bash
 pgs profile --config config.yaml --gpu 80
+pgs profile --config config.yaml --world_size 16    # one rank's share under FSDP / tp_degree / pp_degree
 pgs profile --config config.yaml --measure
 ```
+
+Options: `--config` (required), `--gpu` / `--gpu_memory_gb` (GiB, default 80), `--world_size`, `--measure`.
 
 ### fit
 
@@ -341,18 +422,25 @@ What it measures and how to read it: [Single GPU: trading speed for memory](../g
 
 ### monitor
 
-Check status of a running training from its log file (`pgs train`, `pgs rl` and `pgs distill` logs alike).
+Check status of a running training from its log file (`pgs train`, `pgs rl` and `pgs distill` logs alike). Exit code 1
+when the run is not healthy.
 
 ```bash
 pgs monitor --log_file outputs/train.log --brief
+pgs monitor --log_file outputs/train.log --max_steps 5000
 ```
+
+Options: `--log_file` (required), `--brief` (one line), `--last N` (only the last N steps), `--max_steps` (total
+expected steps, for progress), `--config` (takes `--max_steps` from `train.max_steps`).
 
 ### loss
 
-Analyze a training loss curve.
+Analyze a training loss curve. Exit code 1 when the curve is not healthy or nothing could be read.
 
 ```bash
 pgs loss --log_file outputs/train.log
+grep "loss=" outputs/train.log | pgs loss --stdin
+pgs loss --wandb_run user/project/run_id            # needs wandb
 ```
 
 ### rollouts
@@ -362,6 +450,32 @@ Read the trajectory dumps of `pgs rl` / `pgs distill` (`logging.dump_trajectorie
 ```bash
 pgs rollouts --dir outputs/rl --since 200 --json
 ```
+
+Options: `--dir` (the run's `output_dir` or its `rollouts/` directory; required), `--since N`, `--step N`
+(repeatable), `--top N` (rows in each slowest / worst list, default 5), `--threshold name=value`, `--json`.
+
+### audit
+
+Audit the trajectories of an RL or distillation run, or of `pgs eval` outputs given as checkpoints in order: behaviour
+signals over steps, the cases to read (flips, suspicious successes, loops, failures, a control sample) and
+hypotheses. Needs `logging.dump_trajectories` (`pgs rl`, `pgs distill`), `eval_tasks` results or `pgs eval` samples.
+See [Trajectory audit](../guides/trajectory-audit.md).
+
+```bash
+pgs audit outputs/rl                                   # report; exit 1 on findings
+pgs audit outputs/rl --out outputs/rl/audit            # + the audit packet (index.md, cases/, AGENT_AUDIT.md)
+pgs audit eval/ckpt_a eval/ckpt_b --out audit/         # pgs eval outputs as checkpoints, in this order
+pgs audit outputs/rl --since 200 --per-kind 8 --json
+pgs audit outputs/rl --out outputs/rl/audit --wandb my-project    # the cases as a wandb table
+pgs audit outputs/rl --trackio my-project [--trackio-group my-run] # the cases as trackio traces
+```
+
+Options: `--out DIR`, `--since N`, `--until N`, `--per-kind N` (cases per reason, default 5), `--seed`,
+`--success-reward` / `--failure-reward` (default: automatic), `--set PART.KEY=VALUE` (a signal's or selector's
+setting), `--plugin` (a module or `.py` file registering more parts), `--json`, `--wandb PROJECT` (+ `--wandb-group`,
+`--wandb-entity`), `--trackio PROJECT` (+ `--trackio-group`; default group: the first path's directory name),
+`--list` (the signals, selectors, rules and sources). Exit codes: 0 no findings, 1 findings, 2 a usage error or a
+failed wandb / trackio export (the report is printed first).
 
 ### eval
 
@@ -398,6 +512,8 @@ pgs eval --list                              # built-in tasks and suites
 | `--resume` | keep the items already in the result files |
 | `--no_samples` | do not write the per-sample files |
 | `--json` | print the run summary as JSON |
+| `--config` | an evaluation config (model, engine, run, sampling, modes, tasks) |
+| `--list` | list the built-in tasks and suites, then exit |
 | `--section.option value` | any option of the [evaluation config](configuration.md#evaluation-config-pgs-eval): `--run.chunk 256`, `--engine.gpu_memory_utilization 0.4` |
 
 Writes `<task>.<mode>.jsonl` (per item: `id`, `scores`, `cluster`), `<task>.<mode>.samples.jsonl`, `<task>.<mode>.summary.json`, `report.md` and `summary.json` (mean score, unbiased pass@k, bootstrap and Wilson intervals, tokens, truncation and loop shares). Exit code 1 on a config error or when nothing could be scored.
@@ -406,9 +522,27 @@ Writes `<task>.<mode>.jsonl` (per item: `id`, `scores`, `cluster`), `<task>.<mod
 pgs compare eval/base/gsm8k.think.jsonl eval/sft/gsm8k.think.jsonl --require not_worse --margin 0.02
 ```
 
+The built-in tasks are the files in `configs/eval/` (`pgs eval --list`).
+
+`pgs eval watch` and `pgs eval serve` run the asynchronous evaluator of a training run's `eval_tasks`
+(`eval_tasks.placement: async`; see [Asynchronous evaluation](../guides/evaluation.md#asynchronous-evaluation-on-gpus-of-its-own)):
+
+```bash
+pgs eval watch runs/sft [--backlog latest|all] [--poll 30] [--once] [--spec_timeout 0]   # its checkpoints as they are saved
+pgs eval serve --dir runs/rl [--host 0.0.0.0] [--port 0] [--idle_timeout 300] [--spec_timeout 0]   # the weights it pushes
+```
+
+`watch` evaluates the checkpoints `train.save_steps` writes (`eval_tasks.transport: checkpoint`; `--once`: what is
+there, then exit); `serve` receives the trainer's weights over TCP (`transport: push`; `--port 0` picks a free port,
+written to `<dir>/eval_tasks/service.json`).
+
 ### compare
 
 Score an evaluation with intervals, or compare two checkpoints on the same items. Input: JSONL result files ([`pgs eval`](#eval) writes them; any harness can), one row per item with an `id` and its samples' scores (`scores: [1, 0, 1]`, or one `correct` / `score` / `reward`), optionally a `cluster` (items that are not independent: paraphrases, translations, one task's variants resample together).
+
+Options: `--k` (default `1,2,4,8,16,32,64`), `--threshold` (a passing score, default 0.5), `--resamples` (10000),
+`--confidence` (0.95), `--seed`, `--id_field` (`id`), `--cluster_field` (`cluster`), `--strict`, `--require
+better|not_worse`, `--margin` (default 0.01), `--json`.
 
 ```bash
 pgs compare results_a.jsonl                                   # mean score and pass@k with bootstrap intervals
@@ -426,6 +560,10 @@ Difficulty screening of an RL prompt pool: k rollouts per row with the RL config
 pgs screen --config configs/rl_math.yaml --k 8 --output pool_screened.jsonl
 ```
 
+Options: `--config`, `--output` (required), `--k` (8), `--model` (default: the config's), `--temperature`,
+`--min_rate` (0), `--max_rate` (1), `--split train|eval|all`, `--rows N` (0 = all), `--chunk` (256), `--json`, and
+`--section.option value` overrides of the RL config.
+
 ### pairs
 
 Contrastive twin pairs for preference training: prompts that differ by a small edit and need different answers, each pair's rejected side being the sibling's answer, in both directions. `check` reports identical sides, contradictions, duplicates, twin pairs and their direction balance in any DPO file. See [Contrastive twin pairs](../guides/dpo.md#contrastive-twin-pairs).
@@ -433,6 +571,15 @@ Contrastive twin pairs for preference training: prompts that differ by a small e
 ```bash
 pgs pairs build twins.jsonl -o twin_pairs.jsonl [--prediction_field model_answer --only_misread]
 pgs pairs check dpo_rows.jsonl --require_balanced
+```
+
+### gradients
+
+One forward and backward pass with the training config: gradient norms per layer, vanishing or exploding gradients,
+parameters that get no gradient. Needs a GPU for real models. Exit code 1 when an issue is found.
+
+```bash
+pgs gradients --config config.yaml
 ```
 
 ### version

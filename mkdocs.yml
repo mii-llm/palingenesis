@@ -151,6 +151,7 @@ nav:
     - Plugins: reference/plugins.md
     - Health Monitoring: reference/health.md
     - CLI: reference/cli.md
+    - Validation Status: reference/status.md
   - Architecture:
     - Overview: architecture/overview.md
     - Philosophy: architecture/philosophy.md
