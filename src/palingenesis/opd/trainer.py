@@ -37,7 +37,7 @@ from palingenesis.kernels import apply_liger_kernel, model_type_of
 from palingenesis.logging import Tracker
 from palingenesis.logits import final_hidden_states, output_head, verify_output_head
 from palingenesis.memory import trim_host_memory
-from palingenesis.moe import RouterBalancer
+from palingenesis.moe import RouterBalancer, checkpoint_contexts
 from palingenesis.opd import fused_rkl, losses
 from palingenesis.opd.align import ByteChunkAligner, SharedVocabAligner
 from palingenesis.opd.config import OPDConfig, OPDConfigError, TeacherConfig, rollout_max_num_seqs
@@ -234,7 +234,12 @@ class OPDTrainer:
         self.router_balancer = RouterBalancer.attach(self.student, config.moe)
         self._moe_micro_batches = 1
         if config.model.gradient_checkpointing:
-            self.student.gradient_checkpointing_enable()
+            # MoE students: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts,
+            # which needs the non-reentrant checkpoint); others keep transformers' default
+            moe_kwargs = {"use_reentrant": False, "context_fn": checkpoint_contexts}
+            self.student.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs=moe_kwargs if self.router_balancer is not None else None
+            )
         self.head = output_head(self.student)
         verify_output_head(self.student, self.head)
         use_chunk_attention(self.student)  # fused attention under autocast (fp32 master weights)

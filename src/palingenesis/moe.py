@@ -77,6 +77,44 @@ _WINDOW: contextvars.ContextVar[tuple[int, int, float] | None] = contextvars.Con
 _ACTIVE: contextvars.ContextVar["RouterBalancer | None"] = contextvars.ContextVar("pgs_moe_active", default=None)
 
 
+# The balancer whose layers a checkpoint is recomputing on this thread (checkpoint_contexts)
+_RECOMPUTING = threading.local()
+
+
+def checkpoint_contexts():
+    """torch.utils.checkpoint's context_fn for layers with MoE blocks: (the context of the original forward, the
+    context of its recomputation).
+
+    The recomputation runs inside the backward, and on a GPU autograd runs the backward on its own device thread: the
+    balancer's hooks, which only act on the thread that trains (a rollout thread may run the same model), skipped the
+    recomputed routing, and the context variables of the forward (the active balancer, the token window) are not set
+    there. The recomputation then routed differently from the forward (no routing replay, no injected router
+    gradient), and torch.utils.checkpoint stopped with "a different number of tensors was saved". This captures the
+    forward's routing context and restores it while that layer is recomputed, on whichever thread does it.
+    """
+    state: dict = {}
+
+    @contextlib.contextmanager
+    def forward():
+        state["active"], state["window"] = _ACTIVE.get(), _WINDOW.get()
+        yield
+
+    @contextlib.contextmanager
+    def recompute():
+        active = state.get("active")
+        tokens = (_ACTIVE.set(active), _WINDOW.set(state.get("window")))
+        previous = getattr(_RECOMPUTING, "balancer", None)
+        _RECOMPUTING.balancer = active
+        try:
+            yield
+        finally:
+            _RECOMPUTING.balancer = previous
+            _WINDOW.reset(tokens[1])
+            _ACTIVE.reset(tokens[0])
+
+    return forward(), recompute()
+
+
 @contextlib.contextmanager
 def token_window(lo: int, hi: int, weight: float = 1.0):
     """The forward inside covers columns [lo, hi) of the micro-batch (a SeCO chunk)."""
@@ -479,9 +517,14 @@ class RouterBalancer:
             self._warned.add(key)
             logger.warning(message)
 
+    def _routes_here(self) -> bool:
+        """The forward being run is this balancer's: on the thread that trains, or a checkpointed layer's
+        recomputation of it (checkpoint_contexts), on autograd's thread."""
+        return threading.get_ident() == self._thread or getattr(_RECOMPUTING, "balancer", None) is self
+
     def _router_hook(self, layer: MoELayer):
         def hook(module, args, output):
-            if self._active and threading.get_ident() == self._thread:
+            if self._active and self._routes_here():
                 self._logits[layer.index] = output[0] if isinstance(output, (tuple, list)) else output
 
         # under model.compile the hooks stay Python (a graph break): they keep state between calls
@@ -530,7 +573,7 @@ class RouterBalancer:
     def _experts_hook(self, layer: MoELayer):
         def hook(module, args):
             # only the thread that trains: a rollout thread may run the same model between micro-batches
-            if not self._active or threading.get_ident() != self._thread or len(args) < 3:
+            if not self._active or not self._routes_here() or len(args) < 3:
                 return None
             logits = self._logits.pop(layer.index, None)
             if logits is None:

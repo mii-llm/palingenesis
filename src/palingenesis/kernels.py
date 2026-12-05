@@ -5,6 +5,7 @@ Two orthogonal optimizations that compose well:
 2. Selective AC: Save expensive ops (attention, matmuls), recompute cheap ones (norms, activations)
 """
 
+import contextlib
 import logging
 
 import torch
@@ -175,6 +176,10 @@ def apply_activation_checkpointing(
     sac_hooks = {}
     if respect_saved_tensors_hooks is not None and sac_routes_saved_tensors_hooks():
         sac_hooks["respect_saved_tensors_hooks"] = respect_saved_tensors_hooks
+    from palingenesis.moe import checkpoint_contexts, find_moe_layers
+
+    # MoE layers: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts)
+    moe = bool(find_moe_layers(model))
     for layer_id, layer_module in layers:
         if not any(True for _ in layer_module.parameters()):  # a layer of another pipeline stage: nothing to save
             continue
@@ -182,11 +187,14 @@ def apply_activation_checkpointing(
             wrapped = ptd_checkpoint_wrapper(
                 layer_module,
                 preserve_rng_state=True,
+                **({"context_fn": checkpoint_contexts} if moe else {}),
             )
         elif mode == "selective":
             wrapped = ptd_checkpoint_wrapper(
                 layer_module,
-                context_fn=lambda: create_selective_checkpoint_contexts(_selective_policy()),
+                context_fn=lambda: _combined_contexts(
+                    create_selective_checkpoint_contexts(_selective_policy()), checkpoint_contexts() if moe else None
+                ),
                 preserve_rng_state=True,
                 **sac_hooks,
             )
@@ -197,6 +205,19 @@ def apply_activation_checkpointing(
         _replace_layer(model, layer_id, wrapped)
 
     logger.info(f"Applied {mode} activation checkpointing to {len(layers)} layers")
+
+
+def _combined_contexts(first: tuple, second: tuple | None) -> tuple:
+    """Two (forward, recomputation) context pairs of torch.utils.checkpoint's context_fn entered together."""
+    if second is None:
+        return first
+
+    @contextlib.contextmanager
+    def both(a, b):
+        with a, b:
+            yield
+
+    return both(first[0], second[0]), both(first[1], second[1])
 
 
 def _selective_policy():
