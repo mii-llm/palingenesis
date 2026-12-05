@@ -14,8 +14,8 @@ model:
   stop_tokens: ["<|end_of_text|>"]
 
 teachers:
-  nesso3b:
-    model: Coloss/nesso-3B
+  llama3b:
+    model: meta-llama/Llama-3.2-3B-Instruct   # gated: accept its licence on the Hub first
     eos_map:
       "<|im_end|>": "<|eot_id|>"
 

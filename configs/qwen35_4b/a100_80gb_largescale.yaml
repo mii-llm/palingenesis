@@ -69,7 +69,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   float32_matmul_precision: high
   gradient_release: true
   selective_diff: true

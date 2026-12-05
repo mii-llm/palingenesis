@@ -70,7 +70,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   gradient_release: false        # Muon incompatible with gradient release
   selective_diff: true
 

@@ -28,7 +28,6 @@ data:
       save_steps: 200
     memory:
       chunked_loss: true
-      loss_num_chunks: 4
     logging:
       use_wandb: false
       use_trackio: false

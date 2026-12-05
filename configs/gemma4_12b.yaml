@@ -75,7 +75,6 @@ memory:
   chunked_loss: true
   # 262K vocab is HUGE: full logits = 1*8192*262144*4 = 8.6 GB per sample!
   # Need aggressive chunking
-  loss_num_chunks: 16
   float32_matmul_precision: high
   float8_training: false  # Gemma 4 architecture not yet validated with float8
 
@@ -92,4 +91,3 @@ logging:
   run_name: gemma4-12b-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

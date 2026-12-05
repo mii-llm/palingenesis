@@ -85,7 +85,6 @@ parallel:
 memory:
   chunked_loss: true
   # 151K vocab * 2048 seq * batch8 = 9.4 GB -> chunk
-  loss_num_chunks: 4
   float32_matmul_precision: high
   float8_training: false
 
@@ -102,4 +101,3 @@ logging:
   run_name: qwen3-06b-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

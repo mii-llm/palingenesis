@@ -106,7 +106,6 @@ memory:
   # With CCE: ~0 GB. With chunks=8: ~0.5 GB peak
   chunked_loss: true
   # 8 chunks: each chunk handles 262K × 512 = safe peak
-  loss_num_chunks: 8
   float32_matmul_precision: high
   # FP8: A100 does NOT support FP8 (needs H100 SM89+)
   float8_training: false
@@ -125,4 +124,3 @@ logging:
   run_name: gemma4-e4b-optimal-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

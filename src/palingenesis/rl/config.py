@@ -232,7 +232,7 @@ class RLRolloutConfig:
     # dora): the adapters as named LoRA adapters of the engine (vLLM's LoRA serving; several roles' adapters, and
     # the bare base, in one engine). "auto": full without lora, native with roles that have their own adapter or
     # play the frozen base (partner: base), else fold. The first fold or native update also sends the frozen base.
-    # A worker that goes away ends the run at the next update (restart it, resume from the last checkpoint).
+    # A worker that goes away ends the run at the next update unless rollout.min_engines lets it go on (below).
     engines: list = field(default_factory=list)
     push: str = "auto"
     # remote, how full weights travel and how a push is made safe:

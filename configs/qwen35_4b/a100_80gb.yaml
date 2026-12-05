@@ -71,7 +71,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   float32_matmul_precision: high
   gradient_release: true         # fuse optimizer into backward (saves ~8GB)
   selective_diff: true           # skip activation saving for frozen layers

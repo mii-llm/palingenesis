@@ -52,7 +52,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 2
   gradient_release: false  # GA=2 so can't use gradient release
   selective_diff: true
 

@@ -54,7 +54,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 16     # More chunks for very long sequences
   float32_matmul_precision: high
 
 logging:
@@ -62,4 +61,3 @@ logging:
   run_name: llama3-8b-longctx-64k
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

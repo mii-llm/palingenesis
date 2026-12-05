@@ -67,7 +67,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8
   float32_matmul_precision: high
   float8_training: false
 
@@ -82,4 +81,3 @@ logging:
   run_name: mixed-agentic-antiforgetting
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

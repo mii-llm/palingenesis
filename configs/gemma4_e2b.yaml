@@ -98,7 +98,6 @@ memory:
   chunked_loss: true
   # 262K vocab: logits = 4 * 2048 * 262144 * 4 = 8.6 GB -> MUST chunk
   # 4 chunks: each chunk ~2.1 GB peak
-  loss_num_chunks: 4
   float32_matmul_precision: high
   float8_training: false  # Gemma 4 PLE not validated with float8
 
@@ -118,4 +117,3 @@ logging:
   run_name: gemma4-e2b-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

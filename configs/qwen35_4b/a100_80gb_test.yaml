@@ -140,7 +140,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   float32_matmul_precision: high
   gradient_release: false         # keep OFF: grad_cosine_sim and gw_ratio
                                   # telemetry is worth ~8GB on an 80GB card

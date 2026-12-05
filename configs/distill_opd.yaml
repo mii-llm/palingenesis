@@ -1,6 +1,6 @@
 # On-policy distillation on a multiple-choice pool, in a benchmark's exact prompt format.
-# Worked example: nesso-0.4B-agentic (ChatML) <- nesso-3B (Llama-3 template): the two
-# share Llama 3's base vocabulary, so the loss is the exact full-vocabulary reverse KL.
+# Worked example: nesso-0.4B-agentic (ChatML) <- Llama-3.2-3B-Instruct (Llama-3 template): the
+# two share Llama 3's base vocabulary, so the loss is the exact full-vocabulary reverse KL.
 #
 #   pgs distill --config configs/distill_opd.yaml
 #   pgs distill --config configs/distill_opd.yaml --train.learning_rate 5e-6
@@ -16,8 +16,8 @@ model:
   stop_tokens: ["<|end_of_text|>"]
 
 teachers:
-  nesso3b:
-    model: Coloss/nesso-3B
+  llama3b:
+    model: meta-llama/Llama-3.2-3B-Instruct   # gated: accept its licence on the Hub first
     # device: "cuda:1"            # uncomment on a multi-GPU node
     # Student <|im_end|> and teacher <|eot_id|> both mean "end of turn": the
     # student's probability mass on <|im_end|> is scored against the teacher's

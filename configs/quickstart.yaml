@@ -47,7 +47,6 @@ train:
 
 memory:
   chunked_loss: true               # Never OOMs on large vocab
-  loss_num_chunks: 4
 
 logging:
   use_wandb: false                 # Set to true if you have wandb configured

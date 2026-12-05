@@ -82,7 +82,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   gradient_release: true
   selective_diff: true
 

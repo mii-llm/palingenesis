@@ -64,7 +64,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8
   gradient_release: false    # GA=16 so incompatible
   selective_diff: true
 

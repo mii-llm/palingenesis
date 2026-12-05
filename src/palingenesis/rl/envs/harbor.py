@@ -1733,7 +1733,7 @@ class HarborEnv:
     the task's tests as the reward. Rows carry "task_dir". Synchronous (the pipeline runs sync methods in worker threads),
     so other environments can compose it; the container stops when the episode is released (close).
 
-    profile / profiles={name: weight}: harness profiles (palingenesis.rl.envs.harness, docs/harness_profiles.md), the
+    profile / profiles={name: weight}: harness profiles (palingenesis.rl.envs.harness, mkdocs_docs/guides/harness-profiles.md), the
     prompt, tools, protocol, stop and answer rules of a real agent harness, one per GRPO group; without them the
     behaviour is HarborEnv's own (the palingenesis-default@1 profile).
 

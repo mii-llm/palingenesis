@@ -134,7 +134,6 @@ parallel:
 memory:
   # CCE for zero logit memory (152K vocab × 4096 seq = 2.4GB saved without this)
   chunked_loss: true
-  loss_num_chunks: 4
   float32_matmul_precision: high
   float8_training: false  # A100 doesn't support FP8
   # ═══ MEMORY OPTIMIZATIONS (NEW) ═══
@@ -160,7 +159,6 @@ logging:
   run_name: qwen35-4b-optimal-v2
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MEMORY COMPARISON (this config vs naive)

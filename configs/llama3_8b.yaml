@@ -45,7 +45,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8
   float32_matmul_precision: high
 
 logging:
@@ -53,4 +52,3 @@ logging:
   run_name: llama3-8b-sft
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

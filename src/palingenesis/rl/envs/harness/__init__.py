@@ -11,7 +11,7 @@ its text variant, opencode, pi, openhands-sdk.
       args: {profiles: {palingenesis-default: 1, opencode: 1, pi: 1, mini-swe-agent: 1, openhands-sdk: 1}}
 
 One profile per GRPO group (HarborEnv.episode_group, set by the trainer), varied across groups; logged as
-metric/profile/<name> (and metric/profile/<name>/reward) and in the rollout's info. See docs/harness_profiles.md.
+metric/profile/<name> (and metric/profile/<name>/reward) and in the rollout's info. See mkdocs_docs/guides/harness-profiles.md.
 """
 
 from palingenesis.rl.envs.harness.profile import (

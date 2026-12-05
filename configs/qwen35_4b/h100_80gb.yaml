@@ -67,7 +67,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
   float32_matmul_precision: high
   float8_training: true          # H100 SM89+: 1.5× throughput boost
   gradient_release: true

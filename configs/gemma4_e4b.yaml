@@ -73,7 +73,6 @@ parallel:
 memory:
   chunked_loss: true
   # 262K vocab: logits = 2 * 4096 * 262144 * 4 = 8.6 GB -> MUST chunk
-  loss_num_chunks: 8
   float32_matmul_precision: high
   float8_training: false
 
@@ -90,4 +89,3 @@ logging:
   run_name: gemma4-e4b-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

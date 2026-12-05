@@ -199,7 +199,7 @@ class RLTrainer:
         rank, world = self.parallel.rank, self.parallel.world
         self.device = self.parallel.device
         # trainer plugins (palingenesis.hooks.PolicyPlugins), e.g. quantisation-aware training; no optimizer-step
-        # hooks or parameter groups: the optimizer steps fp32 masters (or FSDP shards), not the module's parameters
+        # hooks or parameter groups: with fp32 masters or FSDP shards the optimizer does not step the module's parameters
         self.plugins = PolicyPlugins(
             config.plugins.custom,
             config,

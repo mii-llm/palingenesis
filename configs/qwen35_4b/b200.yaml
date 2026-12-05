@@ -64,7 +64,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 2
   float8_training: true
   gradient_release: false        # Muon incompatible; also irrelevant on 192GB
   selective_diff: true

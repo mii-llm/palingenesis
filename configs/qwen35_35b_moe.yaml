@@ -23,7 +23,7 @@
 # Recommended hardware: 8x A100-80GB or 4x H100-80GB minimum
 
 model:
-  name_or_path: Qwen/Qwen3.5-35B-A3B-Instruct
+  name_or_path: Qwen/Qwen3.5-35B-A3B
   trust_remote_code: true
   torch_dtype: bfloat16
   attn_implementation: flash_attention_2
@@ -75,7 +75,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8      # 151K vocab * 8192 seq = big logits
   float32_matmul_precision: high
   float8_training: false   # MoE + float8 interaction untested, stay safe
 
@@ -99,4 +98,3 @@ logging:
   run_name: qwen35-35b-moe-agentic
   use_wandb: true
   use_trackio: true
-  log_grad_norm: true

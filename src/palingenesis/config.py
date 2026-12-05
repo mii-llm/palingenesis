@@ -521,7 +521,7 @@ class PreprocessConfig:
 
 @dataclass(slots=True)
 class DPOConfig:
-    """Preference optimisation (DPO and variants) — see docs/dpo.md.
+    """Preference optimisation (DPO and variants): the DPO guide (mkdocs_docs/guides/dpo.md).
 
     When enabled, `data.dataset` (and `data.eval_dataset`) hold preference pairs
     instead of SFT conversations; everything else (optimizer, schedule, FSDP,

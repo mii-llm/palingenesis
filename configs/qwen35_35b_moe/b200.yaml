@@ -59,7 +59,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8
   float8_training: true
   gradient_release: false  # Muon + GA > 1
   selective_diff: true

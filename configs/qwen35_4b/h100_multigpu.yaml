@@ -68,7 +68,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 2             # fewer chunks needed with large memory
   float32_matmul_precision: high
   float8_training: true
   gradient_release: false

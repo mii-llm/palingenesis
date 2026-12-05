@@ -10,7 +10,7 @@
 #   pgs rl --config configs/rl_scenario_solve_check.yaml
 #
 # The single-agent control on the same rows and reward is configs/rl_math.yaml: run it next to this one.
-# CPU-tested only (hf backend); not yet run on a GPU.
+# Multi-role RL is not yet validated on a GPU: see mkdocs_docs/reference/status.md.
 
 model:
   policy: Qwen/Qwen3.5-0.8B

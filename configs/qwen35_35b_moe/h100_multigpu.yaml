@@ -64,7 +64,6 @@ parallel:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 8
   float8_training: true   # H100: 1.5× throughput on MoE expert FFNs
   gradient_release: false
   selective_diff: true

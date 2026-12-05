@@ -672,7 +672,7 @@ class PolicyPlugins:
             if names:
                 raise PluginError(
                     f"{command}: plugins {sorted(set(names))} use optimizer-step hooks, which this trainer cannot "
-                    "run (its optimizer steps fp32 master copies, not the module's parameters)"
+                    "run (with fp32 master weights or FSDP shards its optimizer does not step the module's parameters)"
                 )
         if self.mgr:
             logger.info(f"{command} plugins: {', '.join(PluginManager._name(p) for p in self.mgr)}")

@@ -1,6 +1,6 @@
 """Benchmark Muon's orthogonalization on a model's real matrix shapes, per Newton-Schulz variant and GEMM backend.
 
-Run it on each machine (A100, H100, B200/B300, ...) to pick the fastest setting and to keep docs/performance.md
+Run it on each machine (A100, H100, B200/B300, ...) to pick the fastest setting and to keep the optimizer reference (mkdocs_docs/reference/optimizers.md)
 measured, not estimated:
 
     python scripts/bench_muon.py --model Qwen/Qwen3.5-0.8B [--iters 20] [--json out.jsonl]
