@@ -1027,9 +1027,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # ── Loss computation setup ──────────────────────────────────────────────
     use_chunked_loss = config.memory.chunked_loss
     use_cce = False  # Cut Cross-Entropy (Apple, ICLR 2025)
-    # the cross-entropy through torch.compile's fused kernels (loss.precise_cross_entropy) when the model is compiled;
-    # not over tensor-parallel logits (DTensors)
-    _compiled_loss = config.model.compile and config.parallel.tp_degree <= 1
+    # the cross-entropy through torch.compile's fused kernels (loss.precise_cross_entropy: no float32 copy of the
+    # logits, the same float32 arithmetic) on CUDA, whether or not the model is compiled (a small function of its own;
+    # it falls back to the eager computation if compiling fails); not over tensor-parallel logits (DTensors)
+    _compiled_loss = torch.cuda.is_available() and config.parallel.tp_degree <= 1
     lm_head = None
 
     # Determine which loss backend to use:
@@ -1793,6 +1794,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         weights=batch.get("loss_weights"),  # unshifted, like the labels
                         num_loss_chunks=lambda n: _dynamic_num_chunks(n, _loss_vocab_size),
                         stable_softmax=config.train.stable_softmax,
+                        compiled_loss=_compiled_loss,
                         position_ids=position_ids,  # packed rows: every document on its own
                         unlikely=[
                             (batch.get("repeat_targets"), config.data.repeat_unlikelihood),

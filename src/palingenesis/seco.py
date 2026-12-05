@@ -398,6 +398,7 @@ def _chunkwise(
     stable_softmax: bool = False,
     position_ids: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
+    compiled_loss: bool = False,
 ) -> ChunkwiseResult:
     """Accumulate d(loss)/d(params) into `.grad`, chunk by chunk; the caller must
     NOT call `.backward()` afterwards.
@@ -467,6 +468,7 @@ def _chunkwise(
                     global_valid_tokens=denom / weight,
                     weights=view(shifted_weights)[:, lo:hi] if shifted_weights is not None else None,
                     stable=stable_softmax,
+                    compiled=compiled_loss,
                 )
             elif spans is None:
                 loss = loss_fn(hidden, lo, hi, denom / weight)
@@ -616,6 +618,9 @@ def _sweep(
     rng_states = []  # RNG state each chunk of stage 1 starts from (dropout replay)
     devices = [input_ids.device] if input_ids.device.type == "cuda" else []
     logged = 0.0
+    # the loss to report, summed on the GPU: a float() per chunk made the CPU wait for every chunk (one sync point
+    # per chunk), so the next chunk's work was queued only after the GPU had caught up
+    logged_gpu = None
 
     with torch.no_grad():
         for lo, hi in bounds:
@@ -629,7 +634,8 @@ def _sweep(
             with token_window(lo, hi), torch.profiler.record_function("seco.stage1"):
                 hidden = _run(backbone, input_ids[:, lo:hi], cache)
             if sparse:  # skipped chunks are not recomputed; report their loss from here
-                logged += float(chunk_loss(hidden, lo, hi, with_repeat=False))
+                value = chunk_loss(hidden, lo, hi, with_repeat=False).detach()
+                logged_gpu = value if logged_gpu is None else logged_gpu + value
             del hidden
     # Append-only checkpoints: ONE leaf per layer holding the K/V of every chunk stage 1 ran.
     # A chunk's prefix is a view of it (no copy), and every chunk's gradient
@@ -714,11 +720,11 @@ def _sweep(
             with torch.profiler.record_function("seco.stage2.backward"):
                 torch.autograd.backward(roots, grads)
         if not sparse:
-            logged += float(loss.detach())
+            logged_gpu = loss.detach() if logged_gpu is None else logged_gpu + loss.detach()
 
         next_leaves, next_chunk = leaves, i
         del cache, hidden, loss, roots, grads, before
-    return logged, k, len(order)
+    return logged + (float(logged_gpu) if logged_gpu is not None else 0.0), k, len(order)
 
 
 def _repeat_unlikelihood(hidden: torch.Tensor, targets: torch.Tensor, lm_head: nn.Module, scale: float, stats: list):

@@ -461,13 +461,15 @@ process's peak as `nvidia-smi` shows it. With `--profile N` it adds, after the t
   optimizer, copies and casts, host transfers, communication; the share of the step the GPU is busy (overlapping
   kernels counted once); the top kernels; the time inside named ranges (SeCO marks `seco.stage1`,
   `seco.stage2.forward`, `seco.stage2.loss`, `seco.stage2.backward`).
-- **GPU time by code**: N more steps with Python stacks give the time per code site (the innermost line of
-  palingenesis, transformers or a kernel package whose work it is), per palingenesis call site, and per phase
-  (forward, backward, recompute by activation checkpointing, optimizer); and the **sync points**, the operations that
-  made the CPU wait for the GPU (`item()` / `float()`, `nonzero()`, synchronize), by the line that called them.
+- **GPU time by code**: N more steps with Python stacks give the time per function (the innermost function of
+  palingenesis, transformers or a kernel package whose work it is, shown as its file and the line where it starts:
+  the profiler records functions, not lines), per palingenesis function that asked for it, and per phase (forward,
+  backward, recompute by activation checkpointing, optimizer), with the functions behind each kind of work (the
+  copies, the eager elementwise operations); and the **sync points**, the operations that made the CPU wait for the
+  GPU (`item()` / `float()`, `nonzero()`, synchronize), by the function that called them.
 - **Memory at the peak of a step**: torch's allocation history over one steady step, replayed to the peak: what is
-  held between steps (weights, optimizer state, gradients kept) and what the step allocates, by the code that
-  allocated it. With `--trace`, the snapshot opens at [pytorch.org/memory_viz](https://pytorch.org/memory_viz).
+  held between steps (weights, optimizer state, gradients kept) and what the step allocates, by the line that
+  allocated it (allocation records carry the executing line). With `--trace`, the snapshot opens at [pytorch.org/memory_viz](https://pytorch.org/memory_viz).
 - **torch.compile**: graph breaks grouped by cause, compiled graphs.
 - **Findings**: the observations these numbers support, such as GPU idle time and the sync points behind it, time
   outside compiled code, the recompute share, gradients held between steps, the largest allocation at the peak.

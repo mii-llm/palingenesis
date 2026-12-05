@@ -37,9 +37,8 @@ pip install "palingenesis[loss]"   # or: pip install cut-cross-entropy
 It is used, in place of chunked cross-entropy, when all of these hold:
 
 - `memory.chunked_loss: true` (the default) and the package imports;
-- `model.compile: false`. With compile on, the chunked cross-entropy runs through compiled kernels that read the
-  logits in bf16 and compute in float32, which was faster on a Qwen3.5-2B run on an A100 (10.1k against 9.1k
-  tokens/s; peak 17.5 against 16.8 GiB): CCE is then the memory option, not the speed one, and is not used;
+- `model.compile: false`. With compile on, the chunked cross-entropy is used instead: on a Qwen3.5-2B run on an A100
+  it was faster (10.1k against 9.1k tokens/s; peak 17.5 against 16.8 GiB), so CCE is the memory option there;
 - no token-weighting objective is enabled (they need the probabilities) and `train.stable_softmax` is false;
 - the model's output head has no logit transform (Cohere's `logit_scale`, Gemma's final soft-capping: these use
   chunked cross-entropy);
@@ -48,6 +47,13 @@ It is used, in place of chunked cross-entropy, when all of these hold:
   (tf32 Triton dots): chunked cross-entropy is used with a warning, and `float32_matmul_precision: highest` lets it run.
 
 The log says `Using Cut Cross-Entropy (Apple): zero logit materialization` when it is active.
+
+On CUDA, the chunked cross-entropy (and the full-logits path, and SeCO's chunk loss) computes each slice through
+torch.compile'd kernels that read the logits in their own dtype and compute in float32, whether or not
+`model.compile` is on: the same float32 arithmetic without a float32 copy of the logits. On SeCO with Qwen3.5-0.8B
+and 32k-token rows on an A100, this took the loss's kernels from 651 to 280 ms per step and the peak from 33.9 to
+30.0 GiB. The first step compiles it (seconds); if compiling fails, a warning says so and the loss is computed
+eagerly.
 
 ---
 

@@ -25,9 +25,10 @@ each one:
                counted once), the most expensive kernels, and the time inside named ranges (SeCO's stages are
                marked: seco.stage1, seco.stage2.forward, seco.stage2.loss, seco.stage2.backward).
   the code     with --profile, also (each can be turned off):
-               - N more steps with Python stacks: GPU time per step by code site (the innermost frame of
-                 palingenesis, transformers or a kernel package: the line whose work it is), by the palingenesis
-                 code that asked for it, and by phase (forward, backward, recompute: activation checkpointing
+               - N more steps with Python stacks: GPU time per step by function (the innermost function of
+                 palingenesis, transformers or a kernel package whose work it is, shown as the file and the line
+                 where the function starts: the profiler records functions, not lines), by the palingenesis
+                 function that asked for it, by phase (forward, backward, recompute: activation checkpointing
                  redoing a forward, optimizer); and the sync points, the operations that made the CPU wait for
                  the GPU (item() / float(), nonzero(), synchronize), by the line that called them;
                - the memory at the peak of a step: torch's allocation history over one step after the others,
@@ -405,7 +406,7 @@ def findings(s: dict) -> list[str]:
             out.append(f"activation recompute: {rec / attr['gpu_ms_per_step']:.0%} of GPU time ({rec:.0f} ms per "
                        "step): the price of checkpointing (selective / none trade it for memory)")  # fmt: skip
         for site in attr["sites"][:3]:
-            out.append(f"{site['share']:.0%} of GPU time at {site['site']} ({site['ms_per_step']:.1f} ms per step)")
+            out.append(f"{site['share']:.0%} of GPU time in {site['site']} ({site['ms_per_step']:.1f} ms per step)")
     if comp and comp["graph_breaks"]:
         reason = comp["graph_break_reasons"][0]["reason"] if comp["graph_break_reasons"] else ""
         out.append(f"torch.compile: {comp['graph_breaks']} graph breaks; the most frequent: {reason[:160]}")
@@ -946,17 +947,17 @@ def _code_sections(s: dict) -> list[str]:
         phases = ", ".join(f"{k} {v:.1f}" for k, v in attr["phases_ms_per_step"].items())
         lines += [
             f"  GPU time per step by phase (ms): {phases}",
-            "  GPU time per step by code site (ms, share, phases):",
+            "  GPU time per step by function (file:line where it starts; ms, share, phases):",
         ]
         for site in attr["sites"]:
             ph = " ".join(f"{k[:3]} {v:.1f}" for k, v in site["phases_ms_per_step"].items())
             lines.append(f"    {site['ms_per_step']:>8.1f} {site['share']:>5.0%}  {site['site'][:78]}  [{ph}]")
-        lines.append("  by the palingenesis code that asked for it:")
+        lines.append("  by the palingenesis function that asked for it:")
         for c in attr["callers"][:8]:
             lines.append(f"    {c['ms_per_step']:>8.1f} {c['share']:>5.0%}  {c['site'][:90]}")
         total = attr["gpu_ms_per_step"] or 1.0
         lines.append(
-            "  the code behind each kind of GPU work (other than matmul and attention, over 3% of GPU time; ms per step):"
+            "  the functions behind each kind of GPU work (not matmul or attention; over 3% of GPU time; ms per step):"
         )
         for kind, sites in attr.get("kinds_by_site", {}).items():
             ms = sum(x["ms_per_step"] for x in sites)
@@ -964,7 +965,7 @@ def _code_sections(s: dict) -> list[str]:
                 continue
             lines.append(f"    {kind}: " + "; ".join(f"{x['site'][:60]} {x['ms_per_step']:.0f}" for x in sites[:3]))
     if sync:
-        lines.append(f"  Sync points (the CPU waits for the GPU): {sync['per_step']:.0f} per step, "
+        lines.append(f"  Sync points (the CPU waits for the GPU), by calling function: {sync['per_step']:.0f} per step, "
                      f"{sync['cpu_ms_per_step']:.1f} ms per step")  # fmt: skip
         for x in sync["sites"][:8]:
             lines.append(
