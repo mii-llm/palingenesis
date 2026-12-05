@@ -37,6 +37,9 @@ pip install "palingenesis[loss]"   # or: pip install cut-cross-entropy
 It is used, in place of chunked cross-entropy, when all of these hold:
 
 - `memory.chunked_loss: true` (the default) and the package imports;
+- `model.compile: false`. With compile on, the chunked cross-entropy runs through compiled kernels that read the
+  logits in bf16 and compute in float32, which was faster on a Qwen3.5-2B run on an A100 (10.1k against 9.1k
+  tokens/s; peak 17.5 against 16.8 GiB): CCE is then the memory option, not the speed one, and is not used;
 - no token-weighting objective is enabled (they need the probabilities) and `train.stable_softmax` is false;
 - the model's output head has no logit transform (Cohere's `logit_scale`, Gemma's final soft-capping: these use
   chunked cross-entropy);

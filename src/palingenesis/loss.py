@@ -12,6 +12,7 @@ Both sum reduction + explicit valid-token normalization for correct gradients
 across ranks with unbalanced masking (different # of valid tokens per rank).
 """
 
+import logging
 import math
 
 import torch
@@ -21,6 +22,8 @@ import torch.nn.functional as F
 from palingenesis import stable_softmax
 
 IGNORE_INDEX = -100
+
+logger = logging.getLogger(__name__)
 
 # Try importing Cut Cross-Entropy (optional dependency)
 _CCE_AVAILABLE = False
@@ -103,27 +106,63 @@ def loss_dtype(dtype: torch.dtype) -> torch.dtype:
     return torch.promote_types(dtype, torch.float32)
 
 
+def _cross_entropy_in(
+    logits: torch.Tensor, targets: torch.Tensor, precision: torch.dtype, reduction: str
+) -> torch.Tensor:
+    return F.cross_entropy(logits.to(precision), targets, reduction=reduction, ignore_index=IGNORE_INDEX)
+
+
+_compiled_cross_entropy = None
+_compile_failed = False
+
+
+def precise_cross_entropy(
+    logits: torch.Tensor, targets: torch.Tensor, reduction: str = "sum", compiled: bool = False
+) -> torch.Tensor:
+    """F.cross_entropy of [N, V] logits computed in loss_dtype(logits.dtype) (float32 for bf16 logits).
+
+    compiled: through torch.compile, which fuses the upcast, the log-sum-exp and the gradient into kernels that read
+    the logits in their own dtype, instead of materialising a float32 copy of them and running float32 log-softmax
+    forward and backward over it: the same float32 arithmetic, less memory and time (Qwen3.5-2B on an A100, 16 rows
+    of 600 tokens, chunked loss: 9.6k to 10.1k tokens/s). The first call compiles (seconds);
+    when compiling fails, it warns once and computes eagerly from then on.
+    """
+    global _compiled_cross_entropy, _compile_failed
+    precision = loss_dtype(logits.dtype)
+    if compiled and not _compile_failed:
+        try:
+            if _compiled_cross_entropy is None:
+                _compiled_cross_entropy = torch.compile(_cross_entropy_in, dynamic=True)
+            return _compiled_cross_entropy(logits, targets, precision, reduction)
+        except Exception as error:  # noqa: BLE001 — the eager computation is the same loss
+            _compile_failed = True
+            logger.warning(f"compiled cross-entropy unavailable ({type(error).__name__}: {error}); computing eagerly")
+    return _cross_entropy_in(logits, targets, precision, reduction)
+
+
 def cross_entropy_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
     global_valid_tokens: float = 1.0,
     weights: torch.Tensor | None = None,
     stable: bool = False,
+    compiled: bool = False,
 ) -> torch.Tensor:
     """Cross-entropy with sum reduction / global_valid_tokens normalization.
 
     This gives correct gradients across distributed ranks when each rank
     has different numbers of valid (non-masked) tokens. `weights` ([B, S], shifted
     like the labels) scale each token's term (per-turn scaling). `stable`: palingenesis.stable_softmax.
+    `compiled`: precise_cross_entropy's fused kernels (no float32 copy of the logits).
     """
     if stable:
         loss = stable_softmax.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1), IGNORE_INDEX)
         return _weighted_sum(loss, weights) / global_valid_tokens
-    loss = F.cross_entropy(
-        logits.view(-1, logits.size(-1)).to(loss_dtype(logits.dtype)),
+    loss = precise_cross_entropy(
+        logits.view(-1, logits.size(-1)),
         labels.view(-1),
         reduction="none" if weights is not None else "sum",
-        ignore_index=IGNORE_INDEX,
+        compiled=compiled,
     )
     return _weighted_sum(loss, weights) / global_valid_tokens
 
@@ -221,6 +260,7 @@ def chunked_cross_entropy_loss(
     global_valid_tokens: float = 1.0,
     weights: torch.Tensor | None = None,
     stable: bool = False,
+    compiled: bool = False,
 ) -> torch.Tensor:
     """FSDP2-compatible chunked cross-entropy loss over the trained positions.
 
@@ -244,6 +284,7 @@ def chunked_cross_entropy_loss(
         num_chunks: Bounds a slice at ceil(B*S / num_chunks) positions (the logits of one slice)
         global_valid_tokens: Denominator for loss normalization
         stable: palingenesis.stable_softmax's cross-entropy instead of PyTorch's
+        compiled: each slice through precise_cross_entropy's fused kernels (no float32 copy of the slice's logits)
     """
     from torch.distributed._composable.fsdp import FSDPModule
 
@@ -300,8 +341,8 @@ def chunked_cross_entropy_loss(
         if stable:
             per_token = stable_softmax.cross_entropy(logits, slice_targets)
         else:
-            per_token = F.cross_entropy(
-                logits.to(precision), slice_targets, reduction="none" if row_weights is not None else "sum"
+            per_token = precise_cross_entropy(
+                logits, slice_targets, reduction="none" if row_weights is not None else "sum", compiled=compiled
             )
         slice_loss = _weighted_sum(
             per_token,

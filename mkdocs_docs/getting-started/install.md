@@ -110,7 +110,7 @@ From a source checkout:
 | (SGLang) | not an extra: `pip install sglang==0.5.17` in an environment of its own (it pins torch and transformers), then palingenesis there | `rollout.backend: sglang` / `sglang_server` ([Rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang)) |
 | `multimodal` | torchvision (and pillow), the build matching your torch | Image training ([multimodal guide](../guides/multimodal.md)) |
 | `logging` | wandb, trackio | You want experiment tracking dashboards |
-| `loss` | Cut Cross-Entropy (Triton kernel) | Training models with 256K+ vocabulary (Gemma) |
+| `loss` | Cut Cross-Entropy (Triton kernel) | Training with `model.compile: false` and a 256K+ vocabulary (Gemma); with compile on, the compiled chunked loss is used |
 | `optim` | ScheduleFree | Using schedule-free mode |
 | `prepare` | sentence-transformers | The standalone `palingenesis.tfp` ordering utility (not used by `pgs prepare`) |
 | `all` | `train`, `float8`, `logging`, `loss`, `optim`, `prepare`, `rl`, `mcp`, `multimodal` | Development; not `hybrid`, `vllm`, `vllm-server` or `agent-sandbox` |

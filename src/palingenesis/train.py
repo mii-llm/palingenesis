@@ -1027,6 +1027,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # ── Loss computation setup ──────────────────────────────────────────────
     use_chunked_loss = config.memory.chunked_loss
     use_cce = False  # Cut Cross-Entropy (Apple, ICLR 2025)
+    # the cross-entropy through torch.compile's fused kernels (loss.precise_cross_entropy) when the model is compiled;
+    # not over tensor-parallel logits (DTensors)
+    _compiled_loss = config.model.compile and config.parallel.tp_degree <= 1
     lm_head = None
 
     # Determine which loss backend to use:
@@ -1129,11 +1132,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             use_chunked_loss = False
         elif (
             cce_available()
+            and not config.model.compile
             and not _needs_logits
             and not isinstance(lm_head, PostProcessedHead)
             and _cce_supported(config.memory.float32_matmul_precision)
         ):
-            # CCE: zero-memory CE, replaces chunked when no plugin needs full logits
+            # CCE: zero-memory CE, replaces chunked when no plugin needs full logits. Not with model.compile: the
+            # compiled chunked loss is faster (Qwen3.5-2B on an A100: 10.1k against 9.1k tokens/s, 0.7 GiB more)
             use_cce = True
             use_chunked_loss = False
             logger.info("Using Cut Cross-Entropy (Apple): zero logit materialization")
@@ -1917,6 +1922,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         global_valid_tokens=loss_denom,
                         weights=loss_weights,
                         stable=config.train.stable_softmax,
+                        compiled=_compiled_loss,
                     )
                 elif config.plugins.cadft:
                     outputs = model(**fwd_kwargs)
@@ -1959,7 +1965,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     outputs = model(**fwd_kwargs)
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
                     loss = cross_entropy_loss(
-                        logits, labels, loss_denom, weights=loss_weights, stable=config.train.stable_softmax
+                        logits,
+                        labels,
+                        loss_denom,
+                        weights=loss_weights,
+                        stable=config.train.stable_softmax,
+                        compiled=_compiled_loss,
                     )
 
             PACKED_VARLEN.reset(_varlen)
@@ -2664,7 +2675,12 @@ def _compile_layers(model: torch.nn.Module, backend: str = "inductor", mode: str
             for part in attr_path.split("."):
                 obj = getattr(obj, part)
             for layer in obj:
-                layer.compile(**compile_kwargs)
+                # A checkpointed layer is compiled inside its checkpoint wrapper, so the recomputation runs outside
+                # the compiled code. Compiling the wrapper puts torch.utils.checkpoint in the graph, and one graph
+                # break inside it (Qwen3.5's causal-conv1d call) sends the whole layer back to eager: no fusion at all.
+                # Measured on an A100: Qwen3.5-2B +11% tokens/s with full checkpointing, +4% and 6.5 GiB less with
+                # selective; Qwen3-0.6B (dense) the same either way.
+                getattr(layer, "_checkpoint_wrapped_module", layer).compile(**compile_kwargs)
             return
         except (AttributeError, TypeError):
             continue
