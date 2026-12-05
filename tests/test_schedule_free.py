@@ -32,19 +32,18 @@ def _config(tmp_path, steps):
 def _weights(path):
     from safetensors.torch import load_file
 
-    return load_file(str(next(Path(path).glob("*.safetensors"))))
+    return load_file(str(Path(path) / "model.safetensors"))
 
 
 def test_schedule_free_trains_evaluates_and_saves_averaged_weights(tmp_path):
     result = H.run_cpu(_config(tmp_path, steps=4))
     assert result.global_step == 4
     out = Path(tmp_path / "out")
-    final, last = _weights(out / "final"), _weights(out / "step-4")
+    final, last = _weights(out / "final"), _weights(out / "step-4" / "model")
     start = _weights(tmp_path / "student")
     # the saved model is the averaged one (x), the same in the last checkpoint and the final save
-    shared = [name for name in final if name in last]  # a checkpoint leaves out a tied output head
-    assert shared
-    for name in shared:
+    assert final.keys() == last.keys()
+    for name in final:
         torch.testing.assert_close(final[name], last[name])
     assert any(not torch.equal(final[name], start[name]) for name in final if name in start)
 
