@@ -1,14 +1,10 @@
 # Installation
 
----
-
 ## Prerequisites
 
 1. **Linux with an NVIDIA GPU.** The default install targets CUDA 12.9, which needs an NVIDIA driver ≥ 575 (`nvidia-smi` shows the driver version). AMD Instinct GPUs (ROCm) install differently: see [Training on AMD GPUs](amd.md). NVIDIA DGX Spark (Arm CPU, memory shared between CPU and GPU): see [Training on NVIDIA DGX Spark](dgx-spark.md).
 2. **[uv](https://docs.astral.sh/uv/)** (recommended): `curl -LsSf https://astral.sh/uv/install.sh | sh`
 3. **Python 3.11 or 3.12.** uv downloads one if needed.
-
----
 
 ## Install
 
@@ -81,15 +77,6 @@
 !!! warning "`cannot import name 'ScalingType' from 'torch.nn.functional'`"
     torchao (from the `float8` extra) is newer than your torch. transformers imports torchao whenever it's installed, so model creation fails. Upgrade torch as above rather than pinning an old one, or uninstall torchao if you don't train in float8.
 
-Verify:
-
-```bash
-python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-# e.g. 2.11.0+cu129 True NVIDIA A100-SXM4-80GB
-```
-
----
-
 ## Optional extras
 
 | Extra | What it adds | Install when... |
@@ -97,15 +84,18 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 | `train` | Liger Kernel, flash-linear-attention (Linux), bitsandbytes | Always (core training dependencies) |
 | `hybrid` | causal-conv1d (compiled against your torch: a few minutes, needs `nvcc`) | Qwen3.5 / Qwen3-Next: ~25% faster, and required for `data.packing` on these models |
 | `float8` | torchao | Float8 training (`memory.float8_training`) on H100/B200 |
-| `vllm` | vLLM 0.26 (CUDA 12.9 build) with the matching torchvision, torchaudio and torchcodec (Linux) | Fast rollouts and vLLM teachers in [`pgs distill`](../guides/distillation.md). The server rollout backend (`rollout.backend: vllm_server`, experimental) also needs `uv pip install ray`: vLLM 0.26's CUDA IPC weight transfer imports it |
+| `vllm` | vLLM 0.26 (CUDA 12.9 build) with the matching torchvision, torchaudio and torchcodec (Linux) | Fast rollouts in [`pgs rl`](../guides/rl.md) and rollouts and vLLM teachers in [`pgs distill`](../guides/distillation.md) |
+| `vllm-server` | the `vllm` extra and ray (vLLM 0.26's CUDA IPC weight transfer imports it) | The server rollout backend, `rollout.backend: vllm_server` (experimental) |
+| `rl` | math-verify | Symbolic answer checking for the math reward of `pgs rl` |
+| `mcp` | the MCP client | MCP servers as RL environments |
+| `agent-sandbox` | the Kubernetes Agent Sandbox client | Sandboxed RL environments on Kubernetes |
 | (SGLang) | not an extra: `pip install sglang==0.5.17` in an environment of its own (it pins torch and transformers), then palingenesis there | `rollout.backend: sglang` / `sglang_server` ([Rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang)) |
 | `multimodal` | torchvision (and pillow), the build matching your torch | Image training ([multimodal guide](../guides/multimodal.md)) |
 | `logging` | wandb, trackio | You want experiment tracking dashboards |
 | `loss` | Cut Cross-Entropy (Triton kernel) | Training models with 256K+ vocabulary (Gemma) |
 | `optim` | ScheduleFree | Using schedule-free mode |
 | `prepare` | sentence-transformers | The standalone `palingenesis.tfp` ordering utility (not used by `pgs prepare`) |
-
----
+| `all` | `train`, `float8`, `logging`, `loss`, `optim`, `prepare`, `rl`, `mcp`, `multimodal` | Development; not `hybrid`, `vllm`, `vllm-server` or `agent-sandbox` |
 
 ## Verify
 
@@ -123,26 +113,22 @@ palingenesis 0.3.1
   Liger Kernel: installed
 ```
 
-If you see `GPU: not available (torch built for CPU)`, your PyTorch installation doesn't have CUDA support. Reinstall PyTorch from the [official instructions](https://pytorch.org/get-started/locally/).
-
----
+If the GPU line says torch sees no GPU, your PyTorch build has no CUDA support or needs a newer driver: install torch from a CUDA index your driver supports, as above.
 
 ## Supported models
 
-Any HuggingFace causal language model works. Tested and optimized for:
+Any model loadable with `AutoModelForCausalLM.from_pretrained()` can be trained; chat SFT also needs a chat template.
+The repository ships configs for these models:
 
-| Family | Models | Notes |
-|--------|--------|-------|
-| Qwen 3.5 | 0.8B, 4B, 35B-MoE | Hybrid attention-recurrent. Use `freeze_non_attention: true`. |
-| Qwen 3 | 0.8B, 4B | Standard Transformer. |
-| Qwen 2.5 | 1.5B, 3B, 7B, 14B, 72B | Standard Transformer. |
-| Llama 3 | 8B, 70B | Standard Transformer. |
-| Gemma 4 | 2B, 4B, 12B | 262K vocabulary — use `cut-cross-entropy` or chunked loss. |
-| Mistral | 7B, 8x7B MoE | Standard Transformer. |
+| Family | Models (Hub id) | Configs | Notes |
+|--------|-----------------|---------|-------|
+| Qwen3.5 | `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `Qwen/Qwen3.5-35B-A3B` (MoE) | `configs/qwen35_08b*`, `configs/qwen35_4b*`, `configs/qwen35_35b_moe/` | Hybrid: linear-attention (Gated DeltaNet) and attention layers. All layers train by default; `train.freeze_non_attention: true` trains only the attention pathway to save memory. The `hybrid` extra makes the linear-attention layers faster and is needed to pack. |
+| Qwen3 | `Qwen/Qwen3-0.6B` | `configs/quickstart.yaml`, `configs/qwen3_08b.yaml` | |
+| Llama 3.1 | `meta-llama/Llama-3.1-8B-Instruct` | `configs/llama3_8b.yaml` | |
+| Gemma 4 | `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`, `google/gemma-4-12B-it` | `configs/gemma4_*.yaml` | 262K vocabulary: keep the chunked loss (`memory.chunked_loss`, the default) or use Cut Cross-Entropy (the `loss` extra). |
 
-Any model loadable with `AutoModelForCausalLM.from_pretrained()` and supporting a chat template works. Palingenesis detects the architecture and applies appropriate optimizations (Liger kernels, activation checkpointing patterns, compile compatibility).
-
----
+The test suite runs tiny random models of many more architectures (Llama, Mistral, Qwen2, Qwen3-MoE, Gemma 2 and 3,
+GPT-OSS, Phi-3, OLMo 2 and 3, Mixtral, GLM-4, Jamba, Falcon-H1, Nemotron-H and others: `tests/seco_archs.py`).
 
 ## Supported data formats
 
@@ -158,12 +144,9 @@ Your training data must be in one of:
   pgs train --config config.yaml  # config points to HF dataset name
   ```
 
-Multi-turn conversations (any number of user/assistant/system turns) are fully supported. Tool-calling traces with `tool` and `observation` roles work too — enable `include_observations: true` to also train on tool outputs (an auxiliary loss, weight `observation_weight`).
+Multi-turn conversations (any number of user/assistant/system turns) are supported. Tool-calling traces with `tool` and `observation` roles work too: `data.include_observations: true` also trains on tool outputs (an auxiliary loss, weight `data.observation_weight`).
 
----
+## Without a GPU
 
-## What if I don't have a GPU?
-
-Data preparation (`pgs prepare`) runs on CPU; only its optional model scoring wants a GPU. Training requires a GPU — there's no CPU training mode because it would take weeks and produce an inferior result.
-
-For GPU access without buying hardware: [Lambda Cloud](https://lambdalabs.com/), [RunPod](https://www.runpod.io/), or [Vast.ai](https://vast.ai/) offer A100/H100 instances at $1-3/hour.
+Data preparation (`pgs prepare`) runs on CPU; only its optional model scoring wants a GPU. Training needs a GPU
+(NVIDIA, or AMD with ROCm): there is no CPU training mode.

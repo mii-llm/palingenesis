@@ -1,6 +1,6 @@
 ---
 template: home.html
-description: Post-train LLMs and agents from one config. SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging, with state-of-the-art defaults.
+description: Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging.
 hide:
   - navigation
   - toc
@@ -96,6 +96,34 @@ pgs train --config configs/dpo_qwen35_08b.yaml
 
 </div>
 
+<div class="pg-recipe" data-group="Train" data-keys="qat fp4 fp8 nvfp4 mxfp4 quantisation quantization quantize ptq" markdown>
+
+### FP4 / FP8 quantisation-aware training
+
+A plugin: NVFP4, MXFP4 and FP8 fake quantisation while distilling from the bf16 model (SFT, KD, OPD, RL); packed checkpoints vLLM serves; `pgs quantize` for PTQ.
+
+```bash
+pgs train --config configs/qat_nvfp4_qwen35_08b.yaml
+```
+
+<p class="pg-more" markdown>[QAT](guides/qat.md) [Ternary QAT](guides/ternary-qat.md)</p>
+
+</div>
+
+<div class="pg-recipe" data-group="Train" data-keys="lora adapters peft dora rslora low-rank" markdown>
+
+### LoRA
+
+A plugin: frozen base, rank-r adapters (rsLoRA, DoRA, LoRA+), merged export and PEFT adapter; full fine-tuning stays the default.
+
+```bash
+pgs init lora && pgs train --config lora.yaml
+```
+
+<p class="pg-more" markdown>[LoRA](guides/lora.md)</p>
+
+</div>
+
 <div class="pg-recipe" data-group="Train" data-keys="merge soup interpolate task arithmetic" markdown>
 
 ### Model merging
@@ -128,7 +156,7 @@ pgs prepare --config configs/qwen35_4b/a100_80gb.yaml
 
 ### Continued pretraining
 
-Raw text with a loss on every token: a domain, a language or a corpus, from the base model, merged into the instruct model afterwards.
+Raw text with a loss on every token: a domain, a language or a corpus, from the base model, merged into the instruct model afterwards. The guide writes `cpt.yaml` step by step.
 
 ```bash
 pgs train --config cpt.yaml
@@ -170,7 +198,7 @@ pgs autopilot --model Qwen/Qwen3.5-4B --dataset data.jsonl
 
 <p class="pg-fact" markdown><span>Diagnosis</span> `train/grad_norm` exploding</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `learning_rate` ÷ 3</p>
+<p class="pg-fact" markdown><span>Fix</span> `train.learning_rate` ÷ 3</p>
 
 <p class="pg-more" markdown>[Training dynamics troubleshooting](reference/health.md#training-dynamics-troubleshooting) [When things go wrong](guides/single-gpu.md#when-things-go-wrong)</p>
 
@@ -184,7 +212,7 @@ pgs autopilot --model Qwen/Qwen3.5-4B --dataset data.jsonl
 
 <p class="pg-fact" markdown><span>Diagnosis</span> eval not improving for 500+ steps</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `learning_rate` × 2</p>
+<p class="pg-fact" markdown><span>Fix</span> `train.learning_rate` × 2</p>
 
 ```bash
 pgs inspect --config your_config.yaml --num_samples 3
@@ -202,9 +230,9 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 **Memory pressure.** OOM or CUDA malloc fails.
 
-<p class="pg-fact" markdown><span>Diagnosis</span> `health/cuda_utilization_pct > 95%`</p>
+<p class="pg-fact" markdown><span>Diagnosis</span> `health/cuda_utilization_pct` (allocated memory as a share of the GPU's) near 100</p>
 
-<p class="pg-fact" markdown><span>Fix</span> Reduce `per_device_batch_size`, increase `loss_num_chunks`</p>
+<p class="pg-fact" markdown><span>Fix</span> Reduce `train.per_device_batch_size`, increase `memory.loss_num_chunks`; `pgs fit` finds the fastest setting that fits</p>
 
 <p class="pg-more" markdown>[Single GPU](guides/single-gpu.md) [Long sequences](guides/long-sequences.md) [Troubleshooting](reference/health.md#training-dynamics-troubleshooting)</p>
 
@@ -216,9 +244,9 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 **Slow throughput.** tok/s below expected.
 
-<p class="pg-fact" markdown><span>Diagnosis</span> `health/cuda_utilization_pct` low</p>
+<p class="pg-fact" markdown><span>Diagnosis</span> `tok/s` in the log line; `pgs monitor --log_file train.log --brief`</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `model.compile: true`, increase batch, `num_workers`</p>
+<p class="pg-fact" markdown><span>Fix</span> keep `model.compile` on (the default), increase `train.per_device_batch_size`, `data.num_workers`; `data.packing` with `flash_attention_2`</p>
 
 <p class="pg-more" markdown>[Training dynamics troubleshooting](reference/health.md#training-dynamics-troubleshooting)</p>
 
@@ -232,7 +260,7 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 <p class="pg-fact" markdown><span>Diagnosis</span> `eval/loss` diverging from `train/loss`</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `epochs: 2`, `base_merge: true`</p>
+<p class="pg-fact" markdown><span>Fix</span> fewer `train.epochs`, a lower `train.learning_rate`; deploy `best/model` (the lowest eval loss)</p>
 
 <p class="pg-more" markdown>[Training dynamics troubleshooting](reference/health.md#training-dynamics-troubleshooting)</p>
 
@@ -242,13 +270,13 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 ### Outputs become repetitive
 
-**Representation collapse.** Model outputs become repetitive.
+**Loops after SFT.** The trained model repeats itself, rambles to the token limit or never stops calling tools.
 
-<p class="pg-fact" markdown><span>Diagnosis</span> `health/stable_rank_min < 3`</p>
+<p class="pg-fact" markdown><span>Diagnosis</span> `loop_share` and `truncated_share` in the `pgs eval` summary, at deployment sampling and in each thinking mode</p>
 
-<p class="pg-fact" markdown><span>Fix</span> Reduce LR, enable `sym_noise`</p>
+<p class="pg-fact" markdown><span>Fix</span> `data.loop_recovery`, `data.reasoning_loop_recovery`; `data.repeat_unlikelihood`, `data.stop_unlikelihood` (with `memory.seco`); on-policy distillation on the model's own episodes</p>
 
-<p class="pg-more" markdown>[Training dynamics troubleshooting](reference/health.md#training-dynamics-troubleshooting)</p>
+<p class="pg-more" markdown>[Agentic training](guides/agentic-training.md) [Distillation](guides/distillation.md)</p>
 
 </div>
 
@@ -268,13 +296,13 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 <div class="pg-recipe" data-group="Fix" data-keys="entropy diversity rl sft overtrain" markdown>
 
-### Output diversity disappears (RL)
+### Output diversity disappears before RL
 
-**Entropy collapse (RL).** Output diversity disappearing.
+**Entropy collapse in SFT.** An SFT stage meant to precede RL leaves the model too certain to explore.
 
-<p class="pg-fact" markdown><span>Diagnosis</span> `health/output_entropy < 1.5`</p>
+<p class="pg-fact" markdown><span>Diagnosis</span> with `logging.rl_readiness: true`: `health/output_entropy` below `logging.rl_entropy_floor` (1.0), which the run warns about</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `pre_rl: true`, stop early</p>
+<p class="pg-fact" markdown><span>Fix</span> stop the SFT earlier; `plugins.pre_rl: true` (an SFT objective that keeps entropy)</p>
 
 <p class="pg-more" markdown>[SFT → RL transition](guides/sft-to-rl.md) [Troubleshooting](reference/health.md#training-dynamics-troubleshooting)</p>
 
@@ -334,7 +362,7 @@ Chunked losses (the full logits are never materialised), selective activation ch
 
 ### Long sequences on one GPU
 
-SeCO: chunk-by-chunk training with a cache gives the exact gradient, verified against full backpropagation on 23 architectures, including the Qwen3.5 and Qwen3-Next hybrids.
+SeCO: chunk-by-chunk training with a cache gives the exact gradient, verified against full backpropagation on tiny models of 29 architectures, including the Qwen3.5 and Qwen3-Next hybrids; a model whose chunked forward does not match its full forward is refused.
 
 [Long sequences](guides/long-sequences.md)
 
@@ -352,9 +380,9 @@ wandb and trackio with grad norm, spike and clip counters, gradient noise scale,
 
 <div markdown>
 
-### Crash-safe
+### Resumable
 
-Re-run the same command to resume from the last complete checkpoint, in the same tracker run.
+Re-running the same `pgs train` command resumes from the last complete checkpoint in `train.output_dir`, in the same tracker run; `train.resume_from: null` starts from scratch. `pgs rl` and `pgs distill` resume with `train.resume_from: auto`.
 
 </div>
 
@@ -405,7 +433,7 @@ DEFT / DFT / InfoSFT token weighting, Hyperball, power-decay schedules: implemen
     pgs train --config sft.yaml
     ```
 
-Any HuggingFace causal LM. Optimized for: Qwen 2.5/3/3.5, Llama 3, Gemma 4, Mistral. Hybrid architectures (Qwen3.5 DeltaNet) supported via `freeze_non_attention`.
+Any Hugging Face causal LM. The repository ships configs for Qwen3.5 (0.8B, 4B, 35B-A3B MoE), Qwen3, Llama 3.1 and Gemma 4; linear-attention hybrids such as Qwen3.5 train in full (`train.freeze_non_attention` is a memory option that trains only their attention pathway).
 
 [Full installation guide](getting-started/install.md)
 
@@ -423,7 +451,7 @@ Any HuggingFace causal LM. Optimized for: Qwen 2.5/3/3.5, Llama 3, Gemma 4, Mist
 
 ### First time?
 
-Install, run, see results in 5 minutes.
+Install, then run 500 steps of a small model on a public dataset.
 
 [Quickstart](getting-started/quickstart.md)
 
@@ -453,7 +481,7 @@ Reasoning traces, tool calls, multi-turn. Native support.
 
 ### Planning RL after SFT?
 
-Monitor entropy. Don't overtrain. We explain why.
+Monitor entropy, do not overtrain: why, and what to watch.
 
 [SFT → RL](guides/sft-to-rl.md)
 

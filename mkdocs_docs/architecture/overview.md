@@ -64,10 +64,10 @@ Every optimizer step in palingenesis follows this sequence:
 <text class="t-muted t-small" x="412" y="190">next batch</text>
 </svg>
 </div>
-<figcaption>Every optimizer step runs the same stages in this order; each stage is one module (table below), so any of them can be swapped without touching the others.</figcaption>
+<figcaption>Every optimizer step runs the same stages in this order; each stage lives in its own module (table below).</figcaption>
 </figure>
 
-Each stage is a module. They compose orthogonally — you can swap any part without touching the others. Here's the map:
+Each stage lives in its own module:
 
 | Stage | Module | What it decides |
 |-------|--------|----------------|
@@ -93,7 +93,7 @@ Each optimization removes a different category of memory:
 <div class="pg-figure__canvas">
 <svg class="pg-fig" viewBox="0 0 700 332" role="img" aria-labelledby="fig-mem-title fig-mem-desc">
 <title id="fig-mem-title">Where GPU memory goes in training, and what each option removes</title>
-<desc id="fig-mem-desc">Five categories of GPU memory. Model weights in bf16 take a fixed 2 bytes per parameter. Optimizer states take 4 to 8 bytes per parameter with AdamW and 1 byte per parameter with lion8bit, 75 to 88 percent less. Gradients normally take 2 bytes per parameter and nothing with gradient release, which fuses the optimizer step into the backward pass. Activations kept for the backward drop to about 30 percent of naive with selective activation checkpointing. The loss logits, batch by sequence by vocabulary, can be enormous, for example 16 GB in fp32 for a batch of 4 sequences of 4K tokens with a 262K vocabulary; the chunked loss holds one N-th of them at a time and Cut Cross-Entropy none.</desc>
+<desc id="fig-mem-desc">Five categories of GPU memory. Model weights in bf16 take a fixed 2 bytes per parameter. Optimizer states take 4 to 8 bytes per parameter with AdamW and 1 byte per parameter with lion8bit, 75 to 88 percent less. Gradients normally take 2 bytes per parameter and nothing with gradient release, which fuses the optimizer step into the backward pass. Activations kept for the backward drop to about 30 percent of naive with selective activation checkpointing. The loss logits, batch by sequence by vocabulary, can be enormous, for example 16 GiB in fp32 for a batch of 4 sequences of 4K tokens with a 262K vocabulary; the chunked loss holds one N-th of them at a time and Cut Cross-Entropy none.</desc>
 <text class="t-label" x="10" y="20">memory category</text>
 <text class="t-label" x="236" y="20">without → with the option</text>
 <text class="t-label" x="492" y="20">option · effect</text>
@@ -125,7 +125,7 @@ Each optimization removes a different category of memory:
 <text class="t-muted t-small" x="492" y="228">~30% of naive</text>
 <line class="rule" x1="10" y1="242" x2="690" y2="242"/>
 <text x="10" y="264">Loss logits [B, S, V]</text>
-<text class="t-muted t-small" x="10" y="280">4 × 4K × 262K in fp32 = 16 GB</text>
+<text class="t-muted t-small" x="10" y="280">4 × 4K × 262K in fp32 = 16 GiB</text>
 <rect class="box-plain" x="236" y="252" width="240" height="26" rx="2"/>
 <rect class="fill-accent" x="236" y="252" width="30.0" height="26" rx="2"/>
 <text x="492" y="264">chunked loss / CCE</text>
@@ -194,11 +194,14 @@ Two modes, chosen automatically:
 
 Final export is always HF-format (gathered to rank 0) so the output works with `from_pretrained` anywhere.
 
-The `BestModelTracker` maintains a shadow copy at `output/best/` — updated whenever eval loss improves. Never purged. This is the checkpoint you deploy.
+With an eval set, the `BestModelTracker` exports the model to `<train.output_dir>/best/model` whenever the eval loss improves. It is never purged; it is the checkpoint to evaluate first.
 
 ---
 
 ## Module dependency graph
+
+The modules of the SFT / DPO path. The package has more (on-policy distillation in `opd/`, RL in `rl/`, evaluation in
+`eval/`, QAT in `qat/`, and others) that are not drawn here.
 
 ```
 train.py
@@ -220,4 +223,6 @@ train.py
 └── logging.py         (Tracker: wandb + trackio)
 ```
 
-No circular dependencies. Each module imports only from modules above it in this list (with the exception of `config.py` which everything reads from).
+No circular dependencies. At module level, each of these modules imports only from modules above it in this list;
+`config.py`, which everything reads, imports `optim.py` and `dpo.py` only inside its validation, to read their lists
+of valid names.

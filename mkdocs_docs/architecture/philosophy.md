@@ -1,96 +1,90 @@
 # Philosophy
 
-*The decisions behind the defaults, and why we disagree with the mainstream.*
+*The decisions behind the defaults.*
 
----
+## Full fine-tuning by default, LoRA as a plugin
 
-## Full fine-tune over LoRA
+Full fine-tuning is the default: every weight of the model is trained. LoRA is available as a plugin
+([LoRA guide](../guides/lora.md)) for the cases where it is the better tool.
 
-The prevailing wisdom: use LoRA (or QLoRA) to fine-tune cheaply. Train only a low-rank delta. Save memory. Deploy fast.
+The memory that once made adapters necessary can often be removed in other ways:
 
-We disagree — not because LoRA is bad, but because its premise is outdated.
+- `memory.gradient_release` steps the optimizer inside the backward pass, so no full gradient buffer is kept (it needs
+  `train.gradient_accumulation_steps: 1` and is not compatible with Muon).
+- `train.optimizer: lion8bit` keeps one 8-bit state per parameter (1 byte) instead of AdamW's two moments (4 bytes per
+  parameter in bf16, 8 in fp32).
+- Selective activation checkpointing (`train.gradient_checkpointing: selective`, the default) keeps the outputs of
+  the expensive operations (attention, every other matmul) and recomputes the rest in the backward pass.
+- On a hybrid model, `train.freeze_non_attention: true` trains only the attention pathway and leaves the
+  linear-attention layers frozen.
 
-LoRA was essential when fine-tuning a 7B model required 80+ GB of GPU memory. The alternative was "don't fine-tune at all." In that world, LoRA was a breakthrough.
+With all four, `pgs profile` on `configs/qwen35_4b/a100_40gb.yaml` estimates a Qwen3.5-4B fine-tune (36% of the
+weights trainable) at about 16 GiB.
 
-But the memory problem is largely solvable without a low-rank adapter. Gradient release eliminates the gradient buffer. Lion 8-bit reduces optimizer state 8×. Selective checkpointing trades a little compute for activation memory. Freezing the linear-attention layers of a hybrid model (`freeze_non_attention`) keeps the trainable set to its attention pathway. Together they fit a Qwen3.5-4B fine-tune (36% of the weights trainable) in about 16 GiB (`pgs profile` on `configs/qwen35_4b/a100_40gb.yaml`).
+A low-rank adapter limits the update to rank `r` and has been reported to introduce directions the base model did not
+have ("intruder dimensions"); full fine-tuning can change any weight and needs no merge step or adapter handling at
+serving time. LoRA is the better choice:
 
-What you lose with LoRA:
+- for many per-task adapters on one base
+- for models too large for full-weight gradients and optimizer state on the GPUs at hand
+- when keeping the base model's abilities matters more than learning the most (LoRA tends to forget less, when its
+  learning rate and alpha are set well)
+- in RL, where an episode carries little information and a low rank was reported to suffice
 
-- Rank-limited representations (the delta can only express rank-16 or rank-64 perturbations)
-- Interference between adapter and base weights (the "intruder dimension" phenomenon)
-- Inability to fully restructure attention patterns for new tasks
+LoRA saves the gradients and optimizer state of the base weights. It does not save activations, so long sequences still
+need checkpointing or SeCO.
 
-What you gain with full fine-tune:
+## Conservative defaults, research options one line away
 
-- The complete parameter space is available for learning
-- The model can reorganize its internals to suit your task
-- No merge step, no adapter management, no serving complexity
-
-Our position: full fine-tuning stays the default. If the hardware supports it (and with our optimizations, it usually does), it learns more from a given dataset.
-
-LoRA is available as a plugin ([LoRA guide](../guides/lora.md)) for the cases where it wins:
-
-- many per-task adapters on one base
-- models too large for full-weight gradients and optimizer state on the GPUs at hand
-- runs where keeping the base model's abilities matters more than learning the most (LoRA tends to forget less, when its learning rate and alpha are set well)
-- RL, where an episode carries little information and a low rank was reported to suffice
-
-LoRA saves the gradients and optimizer state of the base weights. It does not save activations, so long sequences still need checkpointing or SeCO.
-
----
-
-## Opinionated defaults over flexibility
-
-Most training frameworks are "batteries not included." They give you AdamW, cosine schedule, standard cross-entropy, and wish you luck. The message: these are reasonable defaults, but you should probably tune them.
-
-We've spent months reading the literature to answer the question: *what should the defaults actually be?* Not for a generic ML task — specifically for fine-tuning language models in 2025-2026.
-
-The library defaults stay conservative (cross-entropy, cosine schedule, AdamW, global-norm clipping) because they are the baseline everything else must beat. The research-backed options are one line each to turn on, and several shipped configs do:
+The library defaults are the standard baseline: cross-entropy, a cosine schedule, AdamW and global-norm clipping.
+Every other technique has to beat them on your task. The options from recent papers are one config line each, and
+several shipped configs turn some of them on:
 
 | Decision | Library default | Option | Status |
 |----------|-----------------|--------|--------|
-| Loss | Cross-entropy | **DEFT**, DFT, InfoSFT, CADFT | Paper claims (math reasoning, from base models); not reproduced here |
-| Scheduler | Cosine | **Power-decay**, WSD | Derived for pretraining; not benchmarked here for fine-tuning |
-| Gradient handling | Store all | **Gradient release** | Exact; saves the gradient buffer; needs gradient_accumulation_steps 1 |
-| Optimizer | AdamW (16 B/param) | **Lion8bit** (4 B/param), **Muon** | Lion needs a 3-10× lower LR than AdamW |
-| Weight update | Standard step | **Hyperball projection** | 20-30% speedup reported in pretraining; experimental for fine-tuning |
-| Checkpointing | Save periodically | **Best + final + purge old** | On by default when an eval set is configured |
-| Gradient clipping | Global norm | **Per-tensor AdaGC** | Experimental |
+| Loss | Cross-entropy | DEFT, DFT, InfoSFT, CADFT (`plugins.deft`, ...) | Paper claims (math reasoning, from base models); not reproduced here |
+| Scheduler | Cosine | Power-decay, WSD (`train.lr_scheduler`) | Derived for pretraining; not benchmarked here for fine-tuning |
+| Gradient memory | Full gradient buffer | Gradient release (`memory.gradient_release`) | Exact; needs `gradient_accumulation_steps: 1`, not with Muon |
+| Optimizer | AdamW | `lion8bit`, `muon`, `adamw_bf16`, 8-bit AdamW (`train.optimizer`) | Lion needs a 3-10× lower learning rate than AdamW |
+| Weight update | Standard step | Hyperball projection (`train.hyperball`) | Speedups reported in pretraining; experimental for fine-tuning |
+| Gradient clipping | Global norm | Per-tensor AdaGC (`train.adagc`) | Experimental |
 
-You can override any of these. The implementations are checked against their papers' definitions; their benefit on your task is something to measure.
+The implementations are checked against their papers' definitions; their benefit on your task is something to measure
+([Research](research.md)).
 
----
+## From SFT to RL with one config format
 
-## Why not RL (yet)?
+The same YAML conventions and the same `pgs` CLI cover the whole post-training sequence: `pgs train` for SFT, DPO,
+off-policy distillation and continued pretraining, `pgs distill` for on-policy distillation, and `pgs rl` for
+reinforcement learning with verifiable rewards and multi-turn tool environments
+([Reinforcement Learning](../guides/rl.md)).
 
-Palingenesis is an SFT tool with offline preference optimization ([DPO and variants](../guides/dpo.md)) and [on-policy distillation](../guides/distillation.md). It doesn't do GRPO, PPO or other reward-driven RL. This is a deliberate scope decision.
+The SFT stage is built to hand over to RL: `logging.rl_readiness: true` tracks the model's output entropy and warns
+when it falls below `logging.rl_entropy_floor`, and `plugins.pre_rl` is an SFT objective that keeps entropy up
+([SFT → RL transition](../guides/sft-to-rl.md)).
 
-One study that motivates this (CacheRL, June 2026, tool-calling agents on Qwen3-4B-Thinking with GRPO over cached environments): *"reinforcement learning improves training stability but yields limited gains beyond strong SFT, suggesting that data quality and reward design are more important than complex optimization."*
+## Data: measure selection against random
 
-In other words: if your SFT is strong enough, RL adds marginal value. And getting SFT right — proper token weighting, correct masking, optimal scheduling, good data curation — is where 90% of the quality comes from.
+Which samples help depends on the model, the data budget and where the responses come from. `pgs prepare` cleans the
+data (rows training would drop, duplicates, a held-out split) and can score every sample with the model you will
+train, on exactly the tokens training will use. Scoring is off by default: in the comparison in the
+[data guide](../guides/data.md#what-the-measurements-say), and in published replications, selecting by that score
+did not beat a random subset. In the same comparison the larger lever was the *source* of the responses: on the same
+prompts, the model's own verified answers kept its math and instruction following better than the dataset's answers.
+Compare any selection against a random subset of the same size on your task.
 
-That said, palingenesis is *RL-aware*: it monitors output entropy, warns before collapse, and produces checkpoints that preserve the diversity RL needs. It's the ideal SFT stage for an SFT→RL pipeline.
+## Structure
 
----
+- **One config, one CLI.** A run is a YAML file (typed dataclasses in `config.py`, `rl/config.py`, `opd/config.py`)
+  plus dotted command-line overrides, started by a `pgs` subcommand.
+- **Three trainers.** The `pgs train` loop (`palingenesis.train.train`), `RLTrainer` and `OPDTrainer`. Each runs
+  in-process from Python as well ([Training from a notebook](../getting-started/notebook.md)).
+- **Plugins for what the config does not cover.** `palingenesis.hooks.TrainerPlugin` has optional hooks for
+  replacing layers, adding losses, optimizer parameter groups, metrics and export; LoRA and QAT are built on it
+  ([Plugins](../reference/plugins.md)).
+- **Two kinds of checkpoint.** Resumable step checkpoints (`step-N` in `pgs train`, `step_N` in `pgs rl` and
+  `pgs distill`; sharded DCP state under FSDP) and exports in the Hugging Face format (`final/`, `best/model`) that
+  load with `from_pretrained`.
 
-## The data thesis
-
-> Train on the samples the model finds *informative*. Not the ones that are easy. Not the ones that are impressive. The ones where the gradient points somewhere useful.
-
-Most practitioners dump their entire dataset into training and hope for the best. This is inefficient at best, harmful at worst.
-
-What the evidence supports is narrower than "train on medium difficulty": which samples help depends on the model, the data budget and where the responses come from (see the [data guide](../guides/data.md#what-the-measurements-say) for our measurements on Qwen3.5).
-
-Palingenesis's `prepare` command cleans the data (rows training would drop, duplicates, a held-out split) and can score every sample with the model you will train, on exactly the tokens training will use. Scoring is off by default: in our measurements, and in published replications, selecting by that score did not beat a random subset. In our measurements the most useful lever was not selection but the *source* of the responses: on the same prompts, the model's own verified answers kept its math and instruction following far better than the dataset's answers, and replaying its own answers to general prompts forgot less than replaying a chat dataset. Compare any selection against a random subset of the same size on your task.
-
----
-
-## On simplicity
-
-The codebase has one training loop. One config format. One checkpoint format. One CLI.
-
-There's no plugin system that requires writing adapters. No callback hooks that create implicit control flow. No "trainer" class hierarchy that forces you to understand inheritance before training a model.
-
-The architecture is: you write a YAML, you run a command, you get a model. Everything else is internal — optimized, tested, but internal.
-
-If you need to understand the internals (and eventually you will, if you're pushing boundaries), every module has a docstring citing its paper. The code is the documentation for the implementation. This page is the documentation for the *decisions*.
+Modules that implement a technique from a paper cite it (arXiv id) in their docstrings or comments. The code documents
+the implementation; this page documents the decisions.

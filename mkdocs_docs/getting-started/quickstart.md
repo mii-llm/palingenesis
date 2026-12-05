@@ -1,8 +1,6 @@
 # Quickstart
 
-*From zero to a trained model in 5 minutes.*
-
----
+*Install, train a small model for 500 steps on a public dataset, then switch to your own data.*
 
 ## 1. Install
 
@@ -24,31 +22,33 @@ wherever this page says `configs/quickstart.yaml`.
 ./run.sh configs/quickstart.yaml
 ```
 
-The first run downloads the model (Qwen3-0.6B, ~1.5 GB) and starts streaming UltraChat. After a minute of setup, you'll see:
+The first run downloads the model (Qwen3-0.6B, ~1.5 GB) and starts streaming UltraChat. After the setup, one line per
+optimizer step (the numbers below only show the format; yours depend on the GPU and the data):
 
 ```
-step=1   loss=4.12 lr=0.00e+00 tok/s=0     grad_norm=1.23 dt=45.2s   ← first step: compile warmup
-step=2   loss=3.89 lr=4.00e-06 tok/s=5842  grad_norm=0.89 dt=1.3s    ← normal speed
-step=3   loss=3.74 lr=8.00e-06 tok/s=6011  grad_norm=0.76 dt=1.2s
+step=1 loss=1.8423 lr=8.00e-07 tok/s=310 grad_norm=4.215 dt=52.10s    ← first step: compilation
+step=2 loss=1.7961 lr=1.60e-06 tok/s=14820 grad_norm=3.874 dt=1.09s   ← normal speed
+step=3 loss=1.8107 lr=2.40e-06 tok/s=15102 grad_norm=3.502 dt=1.07s
 ...
 ```
 
 !!! note "The first step is slow"
-    `torch.compile` traces and compiles the model on the first forward pass. Steps 2+ are the real speed. This is normal and only happens once (cached for the session).
+    `torch.compile` (`model.compile`, on by default) compiles the model during the first steps of every run; the
+    following steps show the real speed.
 
 How to read the line:
 
 | Field | Meaning |
 |---|---|
 | `loss` | the training objective, averaged over the accumulation window: it should fall |
-| `lr` | the learning rate from the schedule (it starts at 0 and warms up) |
+| `lr` | the learning rate from the schedule: it rises linearly over the first `train.warmup_ratio` of the steps (5%: 25 of 500 here), then decays |
 | `tok/s` | training throughput |
 | `grad_norm` | gradient norm before clipping; judge it against the run's own recent values |
 | `dt` | wall-clock time of the step |
 | `eval` | with an eval set (`data.eval_dataset` or `data.eval_sources`): the validation loss, every `data.eval_every` steps, and once as `step=0 eval=... (before training)` |
 | `eval_sources` | with `data.eval_sources`: each source's own loss, `eval_sources=<name>:<loss>,...`, after the composite `eval` |
 
-Checkpoints go to `train.output_dir` (`./output` here): a resumable `step-N/` every `train.save_steps` steps, of which the newest `train.keep_checkpoints` (default 5) are kept, and the final model in `final/`. See [Your First Training](first-training.md) for the layout and `best/`.
+Checkpoints go to `train.output_dir` (`./output` here): a resumable `step-N/` every `train.save_steps` steps, of which the newest `train.keep_checkpoints` (default 5) are kept, and the final model in `final/`. See [Your First Training](first-training.md) for the layout and `best/`. Re-running the same command resumes from the newest complete checkpoint; `train.resume_from: null` in the config starts from scratch.
 
 ## 3. Use your own data
 
@@ -85,12 +85,15 @@ Behind the scenes, palingenesis applied:
 
 - **Chat-template masking** — only assistant turns get loss (tool calls and end-of-turn tokens included)
 - **Cross-entropy loss** on those tokens (token-weighting objectives such as DEFT are [opt-in](../reference/loss.md))
-- **Power-decay LR** schedule
+- **Power-decay LR** schedule, which `configs/quickstart.yaml` sets (`train.lr_scheduler: power_decay`; the library
+  default is cosine)
 - **Chunked loss** — the full logits are never materialized, whatever the vocabulary
-- **Length-grouped batches** — rows of similar length batched together, so little compute goes to padding
-- **Best-model tracking** — with an `eval_dataset`, the lowest-eval-loss checkpoint is saved to `best/`
+- **Length-grouped batches** — with more than one row per batch, rows of similar length are batched together, so
+  little compute goes to padding
+- **Best-model tracking** — with an eval set (`data.eval_dataset`, or `preprocess.eval_holdout` with `pgs prepare`),
+  the lowest-eval-loss checkpoint is saved to `best/model`
 
-All without configuring anything.
+Apart from the schedule, these are the defaults.
 
 New to training? [How training works](how-training-works.md) explains each of these, and the log line above, from the start.
 

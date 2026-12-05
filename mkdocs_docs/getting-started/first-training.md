@@ -2,8 +2,6 @@
 
 *The quickstart used a public dataset. Here's how to train on your own data with production settings.*
 
----
-
 ## How much data do you need?
 
 This depends on your goal. A rule of thumb (not a measured result; general chat ability tends to plateau after about a thousand samples, while math and code keep improving with more data, Dong et al. 2023):
@@ -15,9 +13,7 @@ This depends on your goal. A rule of thumb (not a measured result; general chat 
 | 10,000–50,000 samples | 1–2 | Deep specialization. Model becomes genuinely competent at the domain. |
 | 50,000+ samples | 1 | Diminishing returns unless data is highly diverse. |
 
-Repetition can beat new data at a fixed number of updates: Kopiczko et al. (2026, arXiv:2602.11149) trained base Qwen3/Olmo3 models on long chain-of-thought data and found 400 random samples for 128 epochs beat 51,200 samples for one epoch on AIME/GPQA, with gains saturating at 32–64 epochs. It is a result about repetition in long-CoT SFT of base models, not about quality versus quantity; for an instruct model, watch your regression evals when you repeat data.
-
----
+Many epochs over a small set can beat one epoch over a large one at the same number of updates, at least for long chain-of-thought SFT of base models (Kopiczko et al., 2026, arXiv:2602.11149). On an instruct model, watch your regression evals when you repeat data.
 
 ## Prepare your data
 
@@ -45,13 +41,13 @@ preprocess:
   budget: 5000           # a random subset of 5,000 (0 = keep everything)
 ```
 
-No GPU needed: the rows are rendered and tokenized as training will, the ones training would drop and exact duplicates are removed, and `prepared/prepared_meta.json` reports what was removed and why, how many rows are cut to `max_seq_length`, and the token counts. It does not know which samples will teach the model most: scoring rows with the model is available but off by default, because no selection by that score beat a random subset in our [measurements](../guides/data.md#what-the-measurements-say). With `enabled: true`, training picks the output up automatically — no path editing needed. (The flag-based `pgs prepare --model ... --data ...` mode still exists; see the [Data guide](../guides/data.md).)
+No GPU needed: the rows are rendered and tokenized as training will, the ones training would drop and exact duplicates are removed, and `prepared/prepared_meta.json` reports what was removed and why, how many rows are cut to `max_seq_length`, and the token counts. It does not know which samples will teach the model most: scoring rows with the model is available but off by default, because no selection by that score beat a random subset (see [what the measurements say](../guides/data.md#what-the-measurements-say)). With `enabled: true`, training picks the output up automatically — no path editing needed. (The flag-based `pgs prepare --model ... --data ...` mode still exists; see the [Data guide](../guides/data.md).)
 
 ## Choose your config
 
 | GPU | Command |
 |-----|---------|
-| RTX 4090 / A100-40GB | `./run.sh configs/qwen35_4b/a100_40gb.yaml` |
+| A100-40GB | `./run.sh configs/qwen35_4b/a100_40gb.yaml` |
 | A100-80GB | `./run.sh configs/qwen35_4b/a100_80gb.yaml` |
 | H100-80GB | `./run.sh configs/qwen35_4b/h100_80gb.yaml` |
 | 8× A100/H100 | `./scripts/train_multi_gpu.sh configs/qwen35_4b/a100_80gb_multigpu.yaml` |
@@ -61,18 +57,27 @@ No GPU needed: the rows are rendered and tokenized as training will, the ones tr
 ```yaml
 data:
   dataset: my_data.jsonl        # raw data (prepared output is used when preprocess.enabled)
-  eval_dataset: my_data.jsonl
-  eval_split: test
+```
+
+For the eval loss and `best/`, training needs held-out rows. With `preprocess.eval_holdout` (above), `pgs prepare`
+writes them and training uses them as long as `data.eval_dataset` is empty. Otherwise point `data.eval_dataset` at a
+separate file of held-out conversations, never at the training file: a local `.jsonl` or `.parquet` file is loaded
+whole (`data.eval_split` applies to Hugging Face Hub datasets only).
+
+```yaml
+data:
+  dataset: my_data.jsonl
+  eval_dataset: my_eval.jsonl   # conversations that are not in my_data.jsonl
 ```
 
 ## Output
 
+In `train.output_dir`:
+
 ```
-output/
-├── best/       ← Lowest eval loss (USE THIS)
-│   └── model/
-├── final/      ← Last step
-└── step-*/     ← Periodic (auto-purged)
+├── best/model/  ← lowest eval loss so far (only with an eval set); never purged
+├── final/       ← the model at the last step
+└── step-*/      ← resumable checkpoints every train.save_steps; the newest train.keep_checkpoints (5) are kept
 ```
 
 ## Packing: when to use it
@@ -183,7 +188,7 @@ Packing (`packing: true`, off by default) places several whole conversations in 
 <figcaption>Packing three conversations into one sequence: position ids restart at every conversation, only assistant tokens are trained, and attention is block-diagonal, so no conversation sees another.</figcaption>
 </figure>
 
-Without packing, batches are already cut to the length of their longest row, and length-grouped batching (`length_group_buffer`, on by default) puts rows of similar length together, so little compute goes to padding. On short chat data (Qwen3-0.6B, perfectblend) the two measured about the same (packing somewhat slower with `sdpa`, which needs an explicit block-diagonal mask), so packing is not a free speedup. It pays off when rows are few and of very different lengths, or with `attn_implementation: flash_attention_2`, whose variable-length kernel needs no mask.
+Without packing, batches are already cut to the length of their longest row, and with more than one row per batch, length-grouped batching (`data.length_group_buffer`, on by default) puts rows of similar length together, so little compute goes to padding. Packing is therefore not a free speedup: with `sdpa` it needs an explicit block-diagonal mask. It pays off when rows are of very different lengths, or with `attn_implementation: flash_attention_2`, whose variable-length kernel needs no mask.
 
 Qwen3.5 and other linear-attention hybrids need the `hybrid` extra to pack (see [Installation](install.md)); the trainer refuses otherwise.
 
@@ -193,8 +198,11 @@ Qwen3.5 and other linear-attention hybrids need the `hybrid` extra to pack (see 
 
 ```python
 from transformers import AutoModelForCausalLM
-model = AutoModelForCausalLM.from_pretrained("output/best/model")
+
+model = AutoModelForCausalLM.from_pretrained("checkpoints/qwen35_4b/best/model")   # train.output_dir + best/model
 ```
+
+Without an eval set, load `final/` instead.
 
 ## Troubleshooting
 
@@ -203,4 +211,4 @@ model = AutoModelForCausalLM.from_pretrained("output/best/model")
 | Loss NaN | Reduce `learning_rate` by 3× |
 | Loss stuck | Check the masking (`pgs inspect`) and the learning rate; read the `pgs prepare` report for dropped and cut rows |
 | OOM | Reduce `per_device_batch_size` |
-| Slow | Set `model.compile: true` |
+| Slow | Keep `model.compile` on (the default); `data.packing` with `flash_attention_2`; `pgs fit` for the fastest memory setting that fits |

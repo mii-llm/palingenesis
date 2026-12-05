@@ -6,7 +6,7 @@
 
 ## A model predicts the next token
 
-A language model reads text as **tokens**: whole words, pieces of words, punctuation or special markers, each an integer id in a fixed **vocabulary** (about 150,000 entries for Qwen models). Given the tokens so far, one forward pass returns a probability for *every* token in the vocabulary being the next one. Generating text means picking one of them, appending it and running the model again.
+A language model reads text as **tokens**: whole words, pieces of words, punctuation or special markers, each an integer id in a fixed **vocabulary** (151,936 entries for Qwen3, 248,320 for Qwen3.5). Given the tokens so far, one forward pass returns a probability for *every* token in the vocabulary being the next one. Generating text means picking one of them, appending it and running the model again.
 
 What turns tokens into probabilities are the model's **weights** $\theta$: billions of numbers. Training changes nothing but the weights.
 
@@ -55,7 +55,7 @@ $$
 \ell = -\log p_\theta(y \mid \text{tokens before it})
 $$
 
-| $p_\theta(y)$ | 0.9 | 0.5 | 0.1 | 0.01 | uniform over 151,936 tokens |
+| $p_\theta(y)$ | 0.9 | 0.5 | 0.1 | 0.01 | uniform over 151,936 tokens (Qwen3) |
 |---|---|---|---|---|---|
 | loss $-\log p$ | 0.11 | 0.69 | 2.30 | 4.61 | 11.93 |
 
@@ -365,7 +365,7 @@ Every value below is a config key ([configuration reference](../reference/config
 | Learning rate | `train.learning_rate` (2e-5), `train.warmup_ratio` (0.05), `train.lr_scheduler` (cosine), `train.min_learning_rate` | The step size η and how it changes: up from 0 during warm-up, then down to the minimum. The shipped examples use 2e-5 for full SFT, 2e-4 for LoRA, 5e-7 for DPO and 2e-6 for RL: methods that start from a good model move it gently. |
 | Gradient clipping | `train.max_grad_norm` (1.0) | A step whose gradient is longer than this is scaled down to it, so one bad batch cannot throw the weights far. |
 | Sequence length | `data.max_seq_length` (8192) | The longest row, in tokens. Longer conversations are cut at turn boundaries. Memory for activations grows with it. `data.packing: true` fills each row with several short conversations. |
-| Memory | `train.gradient_checkpointing` (selective), `memory.chunked_loss` (true), `memory.seco` (false) | Full fine-tuning with AdamW needs about 12 bytes per parameter before activations (bf16 weights and gradients, two fp32 optimizer states): 48 GB for a 4B model. Checkpointing recomputes activations in the backward pass instead of storing them; chunked loss never builds the full `[tokens × vocabulary]` logits; SeCO trains very long sequences chunk by chunk with exact gradients ([long sequences](../guides/long-sequences.md)). `pgs fit --config sft.yaml` measures the fastest setting that fits your GPU ([single GPU](../guides/single-gpu.md)). |
+| Memory | `train.gradient_checkpointing` (selective), `memory.chunked_loss` (true), `memory.seco` (false) | Full fine-tuning with AdamW on bf16 weights (the defaults) needs about 8 bytes per parameter before activations (weights, gradients and AdamW's two moments, all bf16): 32 GB for a 4B model; fp32 master weights (`model.torch_dtype: float32`) double that. Checkpointing recomputes activations in the backward pass instead of storing them; chunked loss never builds the full `[tokens × vocabulary]` logits; SeCO trains very long sequences chunk by chunk with exact gradients ([long sequences](../guides/long-sequences.md)). `pgs fit --config sft.yaml` measures the fastest setting that fits your GPU ([single GPU](../guides/single-gpu.md)). |
 | Fewer trained weights | `plugins.custom: [{class: palingenesis.lora:LoRA, ...}]` | LoRA freezes the model and trains small low-rank adapters: far less optimizer memory, usually a little less learned ([LoRA guide](../guides/lora.md)). |
 | Evaluation | `data.eval_dataset`, `data.eval_every` (100), `data.eval_samples` (200) | Held-out loss during training, and `best/`. |
 

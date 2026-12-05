@@ -15,7 +15,7 @@
 # Muon works here because memory is split across GPUs (no gradient_release needed).
 
 model:
-  name_or_path: Qwen/Qwen3.5-35B-A22B
+  name_or_path: Qwen/Qwen3.5-35B-A3B
   trust_remote_code: true
   torch_dtype: bfloat16
   attn_implementation: flash_attention_2
