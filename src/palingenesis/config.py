@@ -1604,6 +1604,17 @@ def _set_nested(section, section_name: str, key: str, path: list[str], value: st
     node[path[-1]] = yaml.safe_load(value) if isinstance(value, str) else value
 
 
+def _accepts_none(section, key: str) -> bool:
+    """Whether the option is declared optional (`str | None`, `Optional[int]`, ...)."""
+    import dataclasses
+    import typing
+
+    declared = next(f.type for f in dataclasses.fields(section) if f.name == key)
+    if isinstance(declared, str):  # annotations kept as text (from __future__ import annotations)
+        return "None" in declared or "Optional" in declared
+    return type(None) in typing.get_args(declared)
+
+
 def _set_option(section, section_name: str, key: str, value, where: str) -> None:
     """Set section.key = value, coerced to the option's type. Unknown or removed options
     are errors: a misspelt option silently keeping its default is a wrong training run."""
@@ -1632,8 +1643,8 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
                 value = int(text)
             elif isinstance(current, float):
                 value = float(text)
-            elif current is None and text.lower() in ("none", "null", ""):
-                value = None
+            elif (text.lower() in ("none", "null") and _accepts_none(section, key)) or (current is None and text == ""):
+                value = None  # an optional option's null, whatever its current value (`--train.resume_from null`)
         except ValueError:
             raise ConfigError(
                 f"{where}: {section_name}.{key}={value!r} is not a valid {type(current).__name__}."

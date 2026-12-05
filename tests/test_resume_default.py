@@ -39,3 +39,21 @@ def test_auto_finds_the_newest_complete_checkpoint_or_starts_fresh(tmp_path):
     for resolve in (resolve_resume, _resolve_resume):
         assert resolve("auto", str(tmp_path)) is None  # nothing to resume: a fresh start
         assert resolve(None, str(tmp_path)) is None and resolve("", str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("trainer", ["train", "rl", "distill"])
+@pytest.mark.parametrize("text", ["null", "None", "none"])
+def test_null_on_the_command_line_starts_fresh(trainer, text):
+    if trainer == "train":  # pgs train: --section.option value after the config
+        config = _configs()["train"].from_cli(["--train.resume_from", text])
+    else:
+        config = _configs()[trainer]()
+        config.set("train.resume_from", text, "the command line")
+    assert config.train.resume_from is None
+
+
+def test_a_string_option_keeps_the_word_null_when_it_is_not_optional():
+    from palingenesis.config import Config
+
+    config = Config.from_cli(["--train.output_dir", "null"])
+    assert config.train.output_dir == "null"  # a plain str option: "null" is a name like any other
