@@ -626,7 +626,7 @@ def _sweep(
                 break  # exact SeCO: the last chunk waits for stage 2
             rng_states.append(_rng_state(devices))
             _attach_stores(cache, in_store, stores, stored, lo, write=True, offload=kv_offload)
-            with token_window(lo, hi):
+            with token_window(lo, hi), torch.profiler.record_function("seco.stage1"):
                 hidden = _run(backbone, input_ids[:, lo:hi], cache)
             if sparse:  # skipped chunks are not recomputed; report their loss from here
                 logged += float(chunk_loss(hidden, lo, hi, with_repeat=False))
@@ -678,10 +678,11 @@ def _sweep(
         with torch.random.fork_rng(devices=devices) if replay else contextlib.nullcontext():
             if replay:
                 _set_rng_state(rng_states[i], devices)
-            with token_window(lo, hi, scale):
+            with token_window(lo, hi, scale), torch.profiler.record_function("seco.stage2.forward"):
                 hidden = _run(backbone, input_ids[:, lo:hi], cache)
         sync_routing()  # MoE, exact SeCO: the last chunk was routed just now (a second call does nothing)
-        loss = chunk_loss(hidden, lo, hi, weight=scale)  # SpaCO: J_i scaled by k/t (module doc)
+        with torch.profiler.record_function("seco.stage2.loss"):
+            loss = chunk_loss(hidden, lo, hi, weight=scale)  # SpaCO: J_i scaled by k/t (module doc)
         # The relay, d<out, scale * grad>/dθ for every output later chunks read, passed to
         # autograd as (root, incoming gradient) pairs next to the loss (no scalar to build).
         roots, grads = ([loss], [torch.ones_like(loss)]) if loss.requires_grad else ([], [])
@@ -710,7 +711,8 @@ def _sweep(
         for layer, state in zip(cache.layers, before):
             _restore(layer, state)
         if roots:
-            torch.autograd.backward(roots, grads)
+            with torch.profiler.record_function("seco.stage2.backward"):
+                torch.autograd.backward(roots, grads)
         if not sparse:
             logged += float(loss.detach())
 

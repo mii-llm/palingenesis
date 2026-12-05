@@ -52,6 +52,7 @@ Commands:
   validate    Validate masking across many samples
   profile     Estimate GPU memory usage
   fit         Measure the fastest memory settings (checkpointing, SeCO) that fit a GPU memory budget
+  bench       Measure a config and variants of it: tokens/s, peak memory, GPU time by kind (--profile), SeCO's stages
   monitor     Check status of a running training
   loss        Analyze loss curve from log file
   rollouts    Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst
@@ -197,6 +198,11 @@ def main():
             from palingenesis.agent_tooling.fit_memory import main as fit_main
 
             sys.exit(fit_main())
+
+        case "bench":
+            from palingenesis.agent_tooling.bench import main as bench_main
+
+            sys.exit(bench_main())
 
         case "monitor":
             _run_agent_tool("palingenesis.agent_tooling.monitor_run")

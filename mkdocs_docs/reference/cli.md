@@ -428,6 +428,53 @@ pgs fit --config config.yaml --first-fit  # stop at the first setting that fits
 
 What it measures and how to read it: [Single GPU: trading speed for memory](../guides/single-gpu.md#trading-speed-for-memory-pgs-fit).
 
+### bench
+
+Measure a training config and variants of it with the real trainer, each in its own process: throughput, memory, and
+where the GPU time and the memory go in the code. Exit code 1 when a variant fails.
+
+```bash
+pgs bench --config cfg.yaml                                             # the config as it is
+pgs bench --config cfg.yaml --variant base: --variant chunk4k:memory.seco_chunk_size=4096 \
+                            --variant eager:model.compile=false --repeat 2
+pgs bench --config cfg.yaml --profile 2 --trace out/                    # + GPU time by kind and by code, memory
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--variant` | the config | `name:key=value,key=value` (repeatable); the first is the baseline the others are compared with |
+| `--warmup` | `10` | optimizer steps before the timed ones (compilation, allocator growth) |
+| `--steps` | `15` | timed optimizer steps |
+| `--profile` | `0` | steps profiled after the timed ones (`0`: none); see below |
+| `--repeat` | `1` | runs per variant; the range of tokens/s shows the run-to-run noise |
+| `--worst-case` | off | every row at `data.max_seq_length`, as `pgs fit` |
+| `--trace DIR` | none | the profiled steps' Chrome trace and the memory snapshot |
+| `--no-stacks`, `--no-memory` | off | skip the code attribution or the memory at the peak |
+| `--json` | off | the report as JSON |
+
+Every variant is measured by the same trainer plugin: tokens from the batches the trainer consumed, a CUDA
+synchronisation closing each step, the timed steps after the warm-up (a step over twice the median, usually a
+recompilation, is counted as slow), torch's peak allocated memory with the resets during the run blocked, and the
+process's peak as `nvidia-smi` shows it. With `--profile N` it adds, after the timed steps:
+
+- **GPU time per step by kind**: matmul, attention, linear attention, compiled kernels, eager elementwise, loss,
+  optimizer, copies and casts, host transfers, communication; the share of the step the GPU is busy (overlapping
+  kernels counted once); the top kernels; the time inside named ranges (SeCO marks `seco.stage1`,
+  `seco.stage2.forward`, `seco.stage2.loss`, `seco.stage2.backward`).
+- **GPU time by code**: N more steps with Python stacks give the time per code site (the innermost line of
+  palingenesis, transformers or a kernel package whose work it is), per palingenesis call site, and per phase
+  (forward, backward, recompute by activation checkpointing, optimizer); and the **sync points**, the operations that
+  made the CPU wait for the GPU (`item()` / `float()`, `nonzero()`, synchronize), by the line that called them.
+- **Memory at the peak of a step**: torch's allocation history over one steady step, replayed to the peak: what is
+  held between steps (weights, optimizer state, gradients kept) and what the step allocates, by the code that
+  allocated it. With `--trace`, the snapshot opens at [pytorch.org/memory_viz](https://pytorch.org/memory_viz).
+- **torch.compile**: graph breaks grouped by cause, compiled graphs.
+- **Findings**: the observations these numbers support, such as GPU idle time and the sync points behind it, time
+  outside compiled code, the recompute share, gradients held between steps, the largest allocation at the peak.
+
+Frames inside compiled code are those the compiled graph recorded: a graph reused from torch.compile's cache keeps
+the names and lines it was compiled with.
+
 ### monitor
 
 Check status of a running training from its log file (`pgs train`, `pgs rl` and `pgs distill` logs alike). Exit code 1
