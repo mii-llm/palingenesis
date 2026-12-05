@@ -42,8 +42,10 @@ def test_schedule_free_trains_evaluates_and_saves_averaged_weights(tmp_path):
     final, last = _weights(out / "final"), _weights(out / "step-4")
     start = _weights(tmp_path / "student")
     # the saved model is the averaged one (x), the same in the last checkpoint and the final save
-    for name, tensor in final.items():
-        torch.testing.assert_close(tensor, last[name])
+    shared = [name for name in final if name in last]  # a checkpoint leaves out a tied output head
+    assert shared
+    for name in shared:
+        torch.testing.assert_close(final[name], last[name])
     assert any(not torch.equal(final[name], start[name]) for name in final if name in start)
 
 
