@@ -42,7 +42,6 @@ train:
 
 memory:
   chunked_loss: true
-  loss_num_chunks: 4
 
 plugins:
   custom:

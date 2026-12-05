@@ -368,7 +368,7 @@ class MemoryConfig:
     """Memory optimizations for ultra-long sequences."""
 
     chunked_loss: bool = True  # STATUS: proven — never OOMs on large vocab
-    loss_num_chunks: int = 8  # split CE into N chunks along seq dim
+    loss_num_chunks: int = 8  # no effect (accepted for old configs): the chunk count is computed per batch
     float32_matmul_precision: Literal["highest", "high", "medium"] = "high"
     float8_training: bool = False  # STATUS: validated — enable float8 (H100+ only, 1.2-1.5x speed)
     # STATUS: experimental — Gradient Release (FORGE, arxiv:2606.22932)
@@ -602,7 +602,7 @@ class LoggingConfig:
     use_trackio: bool = True
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)
     trackers: list = field(default_factory=list)
-    log_grad_norm: bool = True
+    log_grad_norm: bool = True  # no effect (accepted for old configs): train/grad_norm is always logged
     # Health monitor cadence. Tier 2 (~10ms): grad cosine sim, GNS, CUDA memory.
     # Tier 3 (~200ms): weight norms, stable rank, weight drift.
     # Must be multiples of train.logging_steps or they'll fire less often than set.
@@ -1565,6 +1565,15 @@ _REMOVED_OPTIONS = {
     ("data", "seq_len_curriculum_ramp_steps"): "see data.seq_len_curriculum.",
 }
 
+# Options still accepted so that existing configs load, but read by nothing: setting one logs a warning
+# (once per option and process).
+_IGNORED_OPTIONS = {
+    ("memory", "loss_num_chunks"): "the chunked loss computes its chunk count from each batch's size "
+    "(about 2 GB of float32 logits per chunk). Remove the option.",
+    ("logging", "log_grad_norm"): "train/grad_norm is always logged. Remove the option.",
+}
+_warned_ignored_options: set[tuple[str, str]] = set()
+
 
 def _section(config: Config, name: str, where: str):
     import dataclasses
@@ -1629,6 +1638,13 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
         raise ConfigError(
             f"{where}: unknown option {section_name}.{key}"
             + (f" (did you mean {section_name}.{hint[0]}?)" if hint else "")
+        )
+    if (section_name, key) in _IGNORED_OPTIONS and (section_name, key) not in _warned_ignored_options:
+        import logging
+
+        _warned_ignored_options.add((section_name, key))
+        logging.getLogger(__name__).warning(
+            "%s: %s.%s has no effect: %s", where, section_name, key, _IGNORED_OPTIONS[(section_name, key)]
         )
     current = getattr(section, key)
     if isinstance(value, str):

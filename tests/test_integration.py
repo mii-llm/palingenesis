@@ -135,7 +135,6 @@ def test_config_defaults_are_sane():
     assert cfg.train.per_device_batch_size >= 1
     assert cfg.train.warmup_ratio > 0
     assert cfg.train.lr_scheduler in ("cosine", "linear", "constant", "power_decay", "wsd")
-    assert cfg.memory.loss_num_chunks >= 1
     assert cfg.data.max_seq_length >= 128
     print("✓ test_config_defaults_are_sane PASSED\n")
 

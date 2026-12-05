@@ -15,10 +15,11 @@ Core training dynamics, logged under `train/` and `eval/` on every `logging_step
 | `train/token_gate` | Mean token gate of the gated objective (DEFT $p^{\alpha}$, DFT $p$, InfoSFT, CADFT). Rising gate = model growing confident on its targets | Slow rise over training |
 | `train/ppl` | `exp` of the true CE (`train/ce_loss` when available). Omitted when the objective is not a CE — `exp(DEFT)` would be meaningless | A ppl of 2-6 is typical mid-SFT |
 | `train/lr` | Current learning rate from the scheduler | Matches your configured schedule |
-| `train/grad_norm` | Global gradient norm (after clipping / AdaGC) | Stable band. Growth → instability brewing |
-| `train/tokens_per_sec` | Per-GPU throughput on loss-bearing tokens | Sudden drops → data loading bottleneck |
-| `train/tokens_per_sec_global` | Throughput × world size | Cluster-level throughput |
-| `train/tokens_total` | Cumulative trained tokens (this process) | Compare runs by tokens, not steps |
+| `train/grad_norm` | Global gradient norm before clipping (the norm global clipping or AdaGC measures) | Stable band. Growth → instability brewing |
+| `train/tokens_per_sec` | This process's throughput in input tokens (padding excluded, prompts included) | Sudden drops → data loading bottleneck |
+| `train/tokens_per_sec_global` | `train/tokens_per_sec` × world size | Cluster-level throughput |
+| `train/trained_tokens_per_sec` | This process's throughput in loss-bearing tokens | Compare objectives and data by trained tokens |
+| `train/tokens_total`, `train/trained_tokens_total` | Cumulative input / loss-bearing tokens (this process) | Compare runs by tokens, not steps |
 | `train/step_time_s` | Wall time per optimizer step | Spikes → GC, checkpointing, or dataloader stalls |
 | `train/spikes_skipped` | Cumulative steps skipped by spike detection | > 5% of steps → inspect the data (`pgs inspect`, the `pgs prepare` report) |
 | `train/adagc_clips` | Cumulative per-tensor clips by AdaGC (if enabled) | Steady growth is fine; explosive growth → reduce LR |
@@ -37,11 +38,13 @@ With `logging.rl_readiness: true`, `health/output_entropy` is also recorded ever
 
 The `HealthMonitor` runs at three frequencies, each with increasing cost:
 
-| Tier | Frequency | Cost | What it measures |
+| Tier | Frequency | Design cost (not measured) | What it measures |
 |------|-----------|------|------------------|
-| 1 | Every logging step | < 0.1 ms | Loss statistics, token efficiency, output entropy |
-| 2 | Every 10 steps (`logging.health_tier2_every`) | ~ 10 ms | Gradient direction stability, GNS, CUDA memory |
-| 3 | Every 100 steps (`logging.health_tier3_every`) | ~ 200 ms | Weight norms, stable rank, model drift from init |
+| 1 | Every logging step | buffered values only | Loss statistics, token efficiency, output entropy |
+| 2 | Every 10 steps (`logging.health_tier2_every`) | a few milliseconds | Gradient direction stability, GNS, CUDA memory |
+| 3 | Every 100 steps (`logging.health_tier3_every`) | a few hundred milliseconds | Weight norms, stable rank, model drift from init |
+
+The costs are the design targets in `palingenesis/health.py`; they grow with the model size.
 
 All metrics are logged to wandb/trackio automatically.
 
@@ -88,6 +91,12 @@ Only active when `logging.rl_readiness: true`. Measures the average entropy of t
 
 Declining entropy = model becoming overconfident = bad for subsequent RL. See [SFT → RL guide](../guides/sft-to-rl.md).
 
+### CUDA memory (`health/cuda_peak_gb`, `health/cuda_allocated_gb`, `health/cuda_utilization_pct`)
+
+Peak and current memory allocated by PyTorch on the process's GPU, in GB ($10^9$ bytes; `nvidia-smi` shows MiB), and
+the allocated share of the GPU's total memory in percent. The peak is reset after each tier-2 read. Memory reserved by
+the caching allocator but not allocated is not counted.
+
 ### Weight drift (`health/weight_drift_max`)
 
 How far have the weights moved from initialization (as fraction of initial norm)?
@@ -112,13 +121,14 @@ These appear as standard Python `WARNING` log messages.
 
 ## Usage
 
-Health monitoring is always active. No configuration needed. Metrics appear in your wandb/trackio dashboard under the `health/` prefix.
+Health monitoring is always active. No configuration needed. Metrics appear in your wandb/trackio dashboard (and any
+`logging.trackers` backend) under the `health/` prefix.
 
-To see them in console, check tier 2 and 3 metrics which log periodically:
+The console line does not print them: it shows the loss, the learning rate, throughput, the gradient norm and the step
+time, plus the output entropy with `logging.rl_readiness`, MoE router statistics and evaluation results when present:
 
 ```
-step=100 ... health/grad_cosine_sim=0.42 health/cuda_peak_gb=14.2
-step=200 ... health/stable_rank_min=12.3 health/weight_drift_max=0.08
+step=100 loss=1.2345 lr=2.00e-05 tok/s=12345 grad_norm=0.812 dt=1.53s
 ```
 
 !!! note "Gradient metrics and `gradient_release`"
@@ -134,77 +144,15 @@ Metrics logging is designed so it can never cost you a run:
 - **Backend failures don't kill training.** wandb/trackio init and log calls are wrapped; a network hiccup logs a warning (rate-limited) and training continues.
 - **One x-axis for everything.** `wandb.define_metric` pins all metrics to `train/global_step`, so `train/*`, `eval/*`, and `health/*` panels line up exactly — across restarts too.
 
-
 ---
 
-*For entropy monitoring in the context of RL preparation, see [SFT → RL Transition](../guides/sft-to-rl.md).*
+## Diagnostic commands
 
-
----
-
-## Agent tooling commands
-
-Palingenesis includes diagnostic CLI tools for debugging training before, during, and after a run. These wrap the `palingenesis.agent_tooling` package (also runnable as `python -m palingenesis.agent_tooling <tool>`).
-
-### Pre-flight: diagnose
-
-Run all sanity checks before training starts:
-
-```bash
-pgs diagnose --config configs/qwen35_4b/a100_80gb.yaml --mode pre --json
-```
-
-Checks: memory estimation (will it fit?), masking validation (are labels correct?), config sanity (any obvious misconfigurations?). Exit code 0 = healthy, 1 = issues found.
-
-### Visualize masking: inspect
-
-See exactly what the model will be trained on — tokenized text with loss-receiving tokens highlighted:
-
-```bash
-pgs inspect --config configs/qwen35_4b/a100_80gb.yaml --num_samples 5
-```
-
-Shows each token, its ID, and whether it has loss or is masked. Essential for debugging "loss not decreasing" issues (often a masking bug).
-
-### Bulk masking validation: validate
-
-Check masking correctness across many samples:
-
-```bash
-pgs validate --config configs/qwen35_4b/a100_80gb.yaml --num_samples 200
-```
-
-Reports: fraction of tokens with loss, any samples with zero valid tokens (would produce NaN), token efficiency statistics.
-
-### Memory estimation: profile
-
-Estimate peak GPU memory before committing to a training run:
-
-```bash
-pgs profile --config configs/qwen35_4b/a100_80gb.yaml --gpu_memory_gb 80
-```
-
-Reports: model memory, optimizer memory, activation memory, loss peak, total. Tells you whether it'll fit and how much headroom you have.
-
-### Running job status: monitor
-
-Check on a training run in progress from its log file:
-
-```bash
-pgs monitor --log_file outputs/train.log --brief
-```
-
-Reports: current step, loss trend, throughput, ETA, any warnings detected.
-
-### Post-hoc loss analysis: loss
-
-Analyze a completed training run's loss curve:
-
-```bash
-pgs loss --log_file outputs/train.log
-```
-
-Reports: convergence rate, spike count, plateau detection, recommended next steps.
+Commands that check a run before, during and after training; their flags are in the [CLI reference](cli.md):
+[`pgs diagnose`](cli.md#diagnose) (memory estimate, masking, config sanity before training),
+[`pgs inspect`](cli.md#inspect) and [`pgs validate`](cli.md#validate) (which tokens get loss),
+[`pgs profile`](cli.md#profile) (memory estimate), [`pgs monitor`](cli.md#monitor) (a running job, from its log) and
+[`pgs loss`](cli.md#loss) (a finished run's loss curve).
 
 ---
 
@@ -220,13 +168,13 @@ Reports: convergence rate, spike count, plateau detection, recommended next step
 | **Catastrophic forgetting** | Eval on general tasks degrades | `health/weight_drift_max > 0.5` | `base_merge: true`, `pretrain_replay_dataset` |
 | **Layer imbalance** | One layer learns 10× faster than others | `health/gw_ratio/layer_X` >> others | `llrd_decay: 0.9` |
 | **Representation collapse** | Model outputs become repetitive | `health/stable_rank_min < 3` | Reduce LR, enable `sym_noise` |
-| **Entropy collapse (RL)** | Output diversity disappearing | `health/output_entropy < 1.5` | `pre_rl: true`, stop early |
+| **Entropy collapse (RL)** | Output diversity disappearing | `health/output_entropy` below `logging.rl_entropy_floor` (default 1.0; a warning is logged) | `pre_rl: true`, stop early |
 | **Data quality issues** | Loss noisy, frequent spikes | `SPIKE SKIPPED` > 5% of steps | Inspect the rows (`pgs inspect`); `pgs prepare` drops broken rows and duplicates |
 | **Packing cross-contamination** | Loss differs from the unpacked run on the same data | Compare a few steps with `data.packing: false` | Report it: packed conversations are isolated by design (palingenesis.packing) |
-| **Memory pressure** | OOM or CUDA malloc fails | `health/cuda_utilization_pct > 95%` | Reduce `per_device_batch_size`, increase `loss_num_chunks` |
-| **Slow throughput** | tok/s below expected | `health/cuda_utilization_pct` low | `model.compile: true`, increase batch, `num_workers` |
-| **Source overfitting (multi-dataset)** | One source's eval degrades | Per-source eval in multi-eval | `msft_tracking: true` |
+| **Memory pressure** | OOM or CUDA malloc fails | `health/cuda_utilization_pct` (allocated share of GPU memory) above ~95% | Reduce `per_device_batch_size`, `train.gradient_checkpointing: full`, `memory.activation_offload: true`; [`pgs fit`](cli.md#fit) measures what fits |
+| **Slow throughput** | tok/s below expected | `train/tokens_per_sec`, [`pgs monitor`](cli.md#monitor) | `model.compile: true`, `data.packing: true`, larger batch, more `data.num_workers` |
+| **Source overfitting (multi-dataset)** | One source's eval degrades | `eval/<name>/loss` with `data.eval_sources` | Lower that source's `weight` in `data.sources` |
 
 ---
 
-*For the full monitoring metric reference, see the top of this page. For entropy-specific guidance, see [SFT → RL Transition](../guides/sft-to-rl.md).*
+*For entropy monitoring in the context of RL preparation, see [SFT → RL Transition](../guides/sft-to-rl.md).*

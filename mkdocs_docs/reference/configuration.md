@@ -1,6 +1,20 @@
 # Configuration Reference
 
-*Every parameter, its type, default, and when to change it. Override any value via YAML or CLI (`--section.field value`).*
+*Every option of the four config files, with its type and default as defined in the code. `pgs train` reads
+`palingenesis.config.Config`, `pgs rl` reads `palingenesis.rl.RLConfig`, `pgs distill` (and `pgs distill-score`)
+reads `palingenesis.opd.OPDConfig`, and `pgs eval` reads `palingenesis.eval.EvalConfig`.*
+
+All four load strictly: an unknown section or option, a value of the wrong type or an impossible combination is an
+error that names the option. Any option can be set on the command line after the config file:
+`--section.option value` (see [CLI overrides](#cli-overrides)). Features that are implemented but not yet fully
+validated on a GPU are listed on the [status page](status.md).
+
+| Config | Sections |
+|---|---|
+| [`pgs train`](#model) (SFT, DPO, off-policy distillation, pretraining) | [model](#model), [data](#data), [train](#train), [parallel](#parallel), [moe](#moe), [memory](#memory), [plugins](#plugins), [preprocess](#preprocess), [dpo](#dpo), [distill](#distill), [multimodal](#multimodal), [logging](#logging), [eval_tasks](#eval_tasks) |
+| [`pgs rl`](#rl-config-pgs-rl) | model, data, rollout, env, rewards, sandbox, loss, train, lora, scenario, roles, logging, cmr, moe, plugins, eval_tasks |
+| [`pgs distill`](#distillation-config-pgs-distill) | model, teachers, sources, rollout, loss, train, logging, cmr, moe, plugins, eval_tasks |
+| [`pgs eval`](#evaluation-config-pgs-eval) | model, engine, run, sampling, modes, tasks |
 
 ---
 
@@ -8,15 +22,15 @@
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `name_or_path` | str | `meta-llama/Llama-3.1-8B-Instruct` | HuggingFace model ID or local path. Any `AutoModelForCausalLM`-compatible model; with [`multimodal.enabled`](#multimodal), a Qwen-VL family checkpoint in its multimodal architecture. |
-| `trust_remote_code` | bool | `true` | Allow executing model code from HuggingFace. Required for Qwen, Gemma. |
-| `torch_dtype` | str | `bfloat16` | Weight precision. Options: `bfloat16`, `float16`, `float32`. bf16 recommended for A100+. |
-| `attn_implementation` | str | `sdpa` | Attention backend. `sdpa` works everywhere (packing included); `flash_attention_2`, `flash_attention_3` (Hopper) or `flash_attention_4` (Hopper / Blackwell) through transformers' flash path (if installed; otherwise training stops with a config error before loading the model) pack without an explicit mask; a Hub kernel `org/repo[@revision]` loaded through the `kernels` package, e.g. `kernels-community/aiter-flash-attn@v2` on [AMD GPUs](../getting-started/amd.md); `eager` for debugging. |
+| `name_or_path` | str | `meta-llama/Llama-3.1-8B-Instruct` | Hugging Face model id or local path. Any `AutoModelForCausalLM`-compatible model; with [`multimodal.enabled`](#multimodal), a Qwen-VL family checkpoint in its multimodal architecture. |
+| `trust_remote_code` | bool | `true` | Allow transformers to import and run Python code from the model repository (`auto_map` in its `config.json`). That code runs with your permissions: set `false` for repositories you do not trust. Architectures transformers implements itself (Llama, Mistral, Qwen2 / 3 / 3.5, Gemma, ...) do not need it. |
+| `torch_dtype` | str | `bfloat16` | Dtype the weights are loaded in: `bfloat16`, `float16` or `float32`. `float32` keeps fp32 master weights (compute still runs in bf16 under `train.bf16`); DPO and SeCO warn without it. |
+| `attn_implementation` | str | `sdpa` | Attention backend. `sdpa` works everywhere (packing included); `flash_attention_2`, `flash_attention_3` (Hopper) or `flash_attention_4` (Hopper / Blackwell) through transformers' flash path (if the package is not installed, training stops with a config error before loading the model) pack without an explicit mask; a Hub kernel `org/repo[@revision]` loaded through the `kernels` package, e.g. `kernels-community/aiter-flash-attn@v2` on [AMD GPUs](../getting-started/amd.md); `eager` for debugging. |
 | `flash_kernel` | str | `builtin` | The flash kernel behind `sdpa` (dense, packed variable-length rows and SeCO chunks alike): `builtin` (torch's FlashAttention-2), `fa3` (FlashAttention-3, Hopper; the flash-attn-3 package), `fa4` (FlashAttention-4, Hopper / Blackwell; flash-attn-4), or `auto` (FA3 on Hopper, FA4 on Blackwell, when installed; else builtin). Swapped in through torch's `activate_flash_attention_impl` and checked at startup against the built-in kernel on the model's head shape; an explicit `fa3` / `fa4` that cannot run stops training with a config error. Only with `attn_implementation: sdpa`. See [Single GPU](../guides/single-gpu.md#attention-kernels-on-hopper-and-blackwell). |
-| `use_liger_kernel` | bool | `true` | Liger's fused Triton kernels (RMSNorm, SwiGLU, RoPE, ...) for the model's `model_type`. Applied only when `compile` is false: torch.compile fuses the same ops (faster in our measurements) and cannot trace Liger's kernels. |
-| `compile` | bool | `true` | `torch.compile` each transformer layer. First step is slow (compilation), then 20-40% faster on fixed-shape batches. Measure it on long rows of varying length: on Qwen3.5-0.8B with agentic traces of up to 16k tokens (H100) it was 15% slower than `compile: false` with Liger's kernels (19.4k vs 22.9k tokens/s over 400 steps). |
-| `compile_backend` | str | `inductor` | Compiler backend. `inductor` (default, fastest), `aot_eager` (debugging). |
-| `compile_mode` | str | `default` | Compile optimization level. `default`, `reduce-overhead` (small batches), `max-autotune` (5-15% faster, longer compile). |
+| `use_liger_kernel` | bool | `true` | Liger's fused Triton kernels (RMSNorm, SwiGLU, RoPE, ...) for the model's `model_type`. Applied only when `compile` is false and `parallel.tp_degree` is 1: torch.compile fuses the same ops and cannot trace Liger's kernels. |
+| `compile` | bool | `true` | `torch.compile` each transformer layer. The first steps are slow (compilation, and a recompilation for each new shape); fixed-shape batches (packing) benefit most. With rows of widely varying lengths, compare tokens/s against `compile: false` (which enables Liger's kernels) on your data. |
+| `compile_backend` | str | `inductor` | Compiler backend: `inductor`, or `aot_eager` for debugging. |
+| `compile_mode` | str | `default` | `default`, `reduce-overhead` (CUDA graphs; small batches) or `max-autotune` (longer compilation, autotuned kernels). |
 | `init` | str | `pretrained` | Where the weights come from. `pretrained`: the checkpoint at `name_or_path`. `random`: the architecture of `name_or_path`'s `config.json` with freshly initialised weights (training from scratch); the path then needs only `config.json` and the tokenizer files, and weights found there are ignored. Each rank builds the model on the CPU in `torch_dtype` (host memory: one copy per rank, as when loading a checkpoint). `pgs train` only. Rejected with `dpo.enabled`, `multimodal.enabled`, `train.base_merge`, `train.freeze_non_attention`, `plugins.pre_rl` and model scoring in `preprocess`. See [Training from random weights](../guides/pretraining.md#training-from-random-weights). |
 | `init_seed` | int | `-1` | Seed of the random initialisation, the same on every rank. `-1` = `train.seed`. |
 
@@ -26,42 +40,40 @@
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `dataset` | str | `HuggingFaceH4/ultrachat_200k` | HuggingFace dataset name, local `.jsonl`/`.json`/`.parquet` file, or a prepared-output directory from `pgs prepare`. |
+| `dataset` | str | `HuggingFaceH4/ultrachat_200k` | Hugging Face dataset name, local `.jsonl` / `.json` / `.parquet` file, or a prepared-output directory from `pgs prepare`. |
 | `dataset_split` | str | `train_sft` | Dataset split to use. |
 | `streaming` | bool | `true` | Stream the data instead of loading it (Arrow, memory-mapped). Local JSONL and parquet files stream as many shards read in parallel by ranks and workers; the run is still sized from the files' metadata. |
-| `mix_epoch` | str | `"total"` | What an epoch of `sources` is: `total` = as many rows as the sources hold together, drawn by weight (a source without a weight gets its share of the rows; sources above their share repeat, those below contribute a fresh random subset each epoch). A row counts when its last training sequence is drawn, so a raw-text document that is split into several chunks counts once, with all its chunks: one raw-text source gives one pass over every chunk of every document. `first_exhausted` = until a source runs out. |
-| `mix_weights` | str | `"sequences"` | What a source's `weight` is a share of. `sequences`: of the training sequences drawn, so a source of long sequences takes a larger share of the tokens than its weight. `tokens`: of the tokens trained on: each source is drawn in proportion to its weight divided by the mean length of its sequences, measured on the sequences read so far in the epoch, so `weight: 0.8` is 80% of the tokens whatever the documents' lengths (every token of a sequence counts, a conversation's prompt included). `tokens` needs a weight on every source. Sources without any weight are mixed by their rows either way. See [Mixing sources](../guides/pretraining.md#mixing-sources). |
-| `max_seq_length` | int | `8192` | Maximum sequence length. Longer = more memory. Packing fills to this length. |
+| `max_seq_length` | int | `8192` | Maximum sequence length. Packing fills sequences up to this length. |
 | `messages_field` | str | `messages` | JSON field containing chat messages. Also tries: `conversations`, `chat`, `dialogue`, `turns`. |
+| `tools_field` | str | `tools` | Row field with the tool definitions (list or JSON string), passed to the chat template as `tools=`. Rows without it render without tools. |
 | `num_workers` | int | `4` | DataLoader worker processes. Increase if data loading is the bottleneck. |
 | `packing` | bool | `false` | Pack whole conversations into sequences of up to `max_seq_length` tokens, each attending only to itself (any `attn_implementation`; linear-attention hybrids need the `hybrid` extra). With `memory.seco`, every packed document is trained on its own, with no kernel requirement (see [Long Sequences](../guides/long-sequences.md#rows-of-very-different-lengths-packing)). See [first training](../getting-started/first-training.md#packing-when-to-use-it) for when it pays off. |
-| `length_group_buffer` | int | `512` | Without packing, batches pad to their longest sample — with skewed length distributions most FLOPs go to pad tokens. Length-grouped batching buffers N samples, sorts by length, and emits batch-aligned groups so padding collapses to the within-group spread. Often a multi-× throughput win. `0` disables. Auto-disabled for `strategy: curriculum`. |
+| `length_group_buffer` | int | `512` | Without packing, batches pad to their longest sample. Length-grouped batching buffers this many samples, sorts them by length and emits batch-aligned groups, so padding shrinks to the spread within a group. `0` disables. Off for `preprocess.strategy: curriculum` (its order is kept). |
 | `seed` | int | `42` | Random seed for data shuffling. |
-| `sources` | list | `[]` | Multi-dataset mode. List of `{dataset, split, weight, mode, messages_field}` dicts. |
-| `include_observations` | bool | `false` | Observation loss (after ECHO, arXiv:2605.24517): the text of tool / observation messages also gets loss (never the template's markup), so the model is trained to predict what the environment returns. Untested in SFT; see the [agentic guide](../guides/agentic-training.md#observation-loss-include_observations). |
-| `observation_weight` | float | `0.05` | λ of the observation loss. Before this option existed, `include_observations` trained the tool messages at the assistant's weight. |
-| `observation_normalization` | str | `conversation` | `conversation`: each conversation adds λ × the mean NLL of its observation tokens to its assistant loss, and the loss's token count is the assistant's tokens only. `token`: observation tokens weigh λ each and count in the denominator (`token` with `observation_weight: 1.0` is the old behaviour). |
-| `train_on_reasoning` | bool | `true` | Include reasoning traces (`<think>` blocks / `reasoning`) in the loss. Required for distilling reasoning behavior. Set `false` to train only on the post-`</think>` response. Honored identically whether the chat template uses a `{% generation %}` span (fast path) or not (fallback path). |
+| `sources` | list | `[]` | Multi-dataset mode: a list of `{dataset, split, weight, mode, ...}` mappings (keys below). |
+| `mix_epoch` | str | `total` | What an epoch of `sources` is: `total` = as many rows as the sources hold together, drawn by weight (a source without a weight gets its share of the rows; sources above their share repeat, those below contribute a fresh random subset each epoch). A row counts when its last training sequence is drawn, so a raw-text document that is split into several chunks counts once, with all its chunks: one raw-text source gives one pass over every chunk of every document. `first_exhausted` = until a source runs out. |
+| `mix_weights` | str | `sequences` | What a source's `weight` is a share of. `sequences`: of the training sequences drawn, so a source of long sequences takes a larger share of the tokens than its weight. `tokens`: of the tokens trained on: each source is drawn in proportion to its weight divided by the mean length of its sequences, measured on the sequences read so far in the epoch, so `weight: 0.8` is 80% of the tokens whatever the documents' lengths (every token of a sequence counts, a conversation's prompt included). `tokens` needs a weight on every source. Sources without any weight are mixed by their rows either way. See [Mixing sources](../guides/pretraining.md#mixing-sources). |
+| `include_observations` | bool | `false` | Observation loss (after ECHO, arXiv:2605.24517): the text of tool / observation messages also gets loss (never the template's markup), so the model is trained to predict what the environment returns. Not yet measured in SFT ([status](status.md)); see the [agentic guide](../guides/agentic-training.md#observation-loss-include_observations). |
+| `observation_weight` | float | `0.05` | λ of the observation loss. |
+| `observation_normalization` | str | `conversation` | `conversation`: each conversation adds λ × the mean NLL of its observation tokens to its assistant loss, and the loss's token count is the assistant's tokens only. `token`: observation tokens weigh λ each and count in the denominator (with `observation_weight: 1.0`, tool messages are trained like assistant tokens). |
+| `train_on_reasoning` | bool | `true` | Put loss on reasoning blocks (`<think>` content or a `reasoning` / `reasoning_content` field) as well as on the answer. `false`: only the answer after the reasoning is trained. See [Reasoning and thinking modes](#reasoning-and-thinking-modes). |
+| `think_tags` | list\|null | `null` | Delimiters of reasoning written inside the assistant content, e.g. `["[THINK]", "[/THINK]"]`. A leading block is the turn's reasoning (rendered once, by the template); tags later in the text are plain text. `null`: the chat template's own delimiters (detected), else `<think>` / `</think>`. Masking always uses the template's, so data written with another model's tags is converted to this model's format. Overridable per source. |
+| `chat_template_kwargs` | dict | `{}` | Chat-template arguments for every row, e.g. `{enable_thinking: true}`. A row's own `chat_template_kwargs` column overrides them key by key, so thinking and non-thinking rows can be mixed in one dataset. Merged with a source's own. |
 | `turn_scaling` | str | `uniform` | Per-turn loss weight. `uniform` (equal), `progressive` (later turns heavier, $\sqrt{\text{idx}/\text{total}}$), `last_heavy` (final turn 2×). Weights have mean 1 per conversation. Applied by CE, chunked CE, Cut Cross-Entropy, chunked DEFT and SeCO; rejected with other objectives and DPO. |
-| `tools_field` | str | `tools` | Row field with the tool definitions (list or JSON string), passed to the chat template as `tools=`. |
 | `loop_recovery` | float | `0.0` | Share of agent rows (0–1) that get a repeated tool call: about one site per 10 calls, the call and its observations pasted again 1–3 times without loss, the gold continuation trained. Teaches the escape from a repeated action. Load-time only (files untouched); a row whose copies would not fit `max_seq_length` stays unaugmented. See [Agentic training](../guides/agentic-training.md#repetition-loops-and-runaway-episodes). |
-| `reasoning_loop_recovery` | float | `0.0` | Share of rows (0–1) where one reasoning sentence in about every third trained turn is written again 1–4 times without loss; the rest of the reasoning is trained. Works with `reasoning_content` and `reasoning` fields. |
-| `repeat_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on the token that would continue a repeat, at the positions where the gold stops repeating: after an exact repeat of a call or sentence, or where a near-repeat diverges inside an argument value or sentence. Each target counts like this many tokens. Requires `memory.seco: true`, no `pretokenize`. Logged as `train/repeat_p`, `train/repeat_targets`. |
+| `reasoning_loop_recovery` | float | `0.0` | Share of rows (0–1) where one reasoning sentence in about every third trained turn is written again 1–4 times without loss; the rest of the reasoning is trained. Works with `reasoning_content` and `reasoning` fields. Needs a fast tokenizer. |
+| `repeat_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on the token that would continue a repeat, at the positions where the gold stops repeating: after an exact repeat of a call or sentence, or where a near-repeat diverges inside an argument value or sentence. Each target counts like this many tokens. Requires `memory.seco: true` and no `pretokenize`. Logged as `train/repeat_p`, `train/repeat_targets`. |
 | `stop_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on starting another tool call in the final reply of a trace that used tools (the call opener at the reply start and after each separator, the separator at the end of the turn). The opener and separator are derived from the chat template (an added or special token is required, otherwise the term is off with a warning). Same requirements as `repeat_unlikelihood`; logged as `train/stop_p`, `train/stop_targets`. |
-| `last_turn_only` | bool | `false` | Mask every assistant turn except the final one — in training, loss only on the last answer; in `eval_sources`, score only the last answer. Phase-neutral name (no `train_`/`eval_` prefix) since the same mask serves both. Use when earlier assistant turns are a fixed context you must not fit/score (e.g. few-shot exemplar answers in eval-format SFT). No-op for single-turn data. Overridable per source in `sources`/`eval_sources`. |
-| `eval_dataset` | str | `""` | Single validation dataset. Enables best-model tracking. Empty = no validation. Superseded by `eval_sources` when set. |
-| `eval_sources` | list | `[]` | Per-capability eval: each source is scored independently (no cross-contamination) and combined into a weighted composite for best-model tracking. Logged as `eval/<name>/loss` next to the composite `eval/loss`, and on the console log line as `eval=<composite> eval_sources=<name>:<loss>,...`. A source that cannot be read, has an unknown `mode` or gives no usable sample stops the run with a config error (it is never skipped). Per-source keys below. |
+| `last_turn_only` | bool | `false` | Mask every assistant turn except the final one: in training, loss only on the last answer; in `eval_sources`, score only the last answer. Use when earlier assistant turns are a fixed context that must not be fitted or scored (e.g. few-shot exemplar answers). No-op for single-turn data. Overridable per source in `sources` / `eval_sources`. |
+| `eval_dataset` | str | `""` | Single validation dataset. Enables best-model tracking. Empty = no validation (or `preprocess.eval_holdout`'s set when there is one). Superseded by `eval_sources` when set. |
 | `eval_split` | str | `test` | Validation split. |
-| `eval_samples` | int | `200` | Number of validation samples (fixed subset). |
+| `eval_samples` | int | `200` | Number of validation samples (a fixed subset). |
 | `eval_every` | int | `100` | Evaluate every N optimizer steps. |
-| `pretrain_replay_dataset` | str | `""` | Raw text (split `train`, field `text`, loss on every token; no end-of-document token is appended, unlike `mode: pretrain` sources) mixed into SFT. An epoch is one pass over the target data's rows, with the replay sequences drawn alongside. Empty = disabled. Not measured by us; for a chat model, replaying the model's own answers to general prompts (a second `sources` entry) reduced forgetting in our [measurements](../guides/data.md#what-the-measurements-say). |
+| `eval_sources` | list | `[]` | Per-capability validation: each source is scored independently and combined into a weighted composite for best-model tracking. Logged as `eval/<name>/loss` next to the composite `eval/loss`, and on the console line as `eval=<composite> eval_sources=<name>:<loss>,...`. A source that cannot be read, has an unknown `mode` or gives no usable sample stops the run with a config error. Keys below. |
+| `pretrain_replay_dataset` | str | `""` | Raw text (split `train`, field `text`, loss on every token; no end-of-document token is appended, unlike `mode: pretrain` sources) mixed into SFT. An epoch is one pass over the target data's rows, with the replay sequences drawn alongside. Empty = off. For a chat model, replaying the model's own answers to general prompts (a second `sources` entry) is the alternative described in the [data guide](../guides/data.md#what-the-measurements-say). |
 | `pretrain_replay_weight` | float | `0.1` | Per-sequence probability of drawing a replay sequence (not a token share: a replay document longer than `max_seq_length` is split into chunks of that length, each a sequence). |
-| `msft_tracking` | bool | `false` | **Not wired into training yet** (a warning is logged; weights stay fixed). Intended: adaptive per-source weight scheduling. |
-| `msft_eval_every` | int | `50` | Check per-source validation loss every N steps. |
-| `msft_decay_factor` | float | `0.7` | Weight multiplier when a source overfits. |
-| `msft_recovery_factor` | float | `1.15` | Weight multiplier when a source improves. |
-| `msft_floor_ratio` | float | `0.1` | Minimum weight (fraction of original). Never fully excludes a source. |
-| `pretokenize` | bool | `false` | Materialize the fully-assembled stream (tokenize → mask → mix → pack) to disk once, then load the tensors directly on later runs — skips all per-step tokenization **and** gives the exact step count from the cache's row count. A fingerprint over tokenizer/template/`max_seq_length`/sources/masking auto-rebuilds a stale cache. Incompatible with `msft_tracking` (it changes the stream during training → hard error). |
+| `msft_tracking`, `msft_eval_every`, `msft_decay_factor`, `msft_recovery_factor`, `msft_floor_ratio` | bool, int, float, float, float | `false`, `50`, `0.7`, `1.15`, `0.1` | No effect: adaptive per-source weighting (`palingenesis.msft`) is not wired into the training loop, and source weights stay at `sources[*].weight`. `msft_tracking: true` logs a warning, and is refused with `pretokenize` and DPO. |
+| `pretokenize` | bool | `false` | Materialise the assembled stream (tokenize → mask → mix → pack) on disk once, then load the tensors directly on later runs: no per-step tokenization, and the exact step count from the cache's row count. A fingerprint over tokenizer, template, `max_seq_length`, sources and masking rebuilds a stale cache. |
 | `pretokenize_path` | str | `./pretokenized` | Directory for the pre-tokenized cache (`train.parquet` + `pretokenized_meta.json`). Must be on a shared filesystem for multi-node: rank 0 builds it, every rank reads it. |
 
 !!! note "`sources` per-source keys"
@@ -77,45 +89,28 @@
       token). `append_eos: "<|endoftext|>"` names another token of the vocabulary
       (for a chat model whose EOS is its end-of-turn token); `false` appends nothing.
 
-!!! note "Reasoning / thinking modes"
-    `train_on_reasoning` is the **only** training-time control for `<think>` content:
-    `true` (default) puts loss on both the reasoning block *and* the final answer
-    (needed to distil reasoning); `false` trains only the post-`</think>` answer.
-
-    This holds **regardless of the chat template**. When the template's `{% generation %}`
-    span encloses the `<think>` block (so the fast masker would otherwise train it),
-    `false` strips those tokens back out; templates without a generation span reach the
-    same result through the fallback masker. The two paths are behaviorally identical.
-
-    There is deliberately **no** `enable_thinking` option here. `enable_thinking` is a
-    *chat-template inference toggle* — it makes reasoning models scaffold a `<think>`
-    block **during generation** — and has zero effect on which tokens receive loss.
-    Non-reasoning models ignore it entirely.
-
-    **For evaluation** you don't need it either: the in-training eval (`eval_sources`)
-    is teacher-forced cross-entropy over the same masked tokens as training
-    (`last_turn_only` decides which), so it never generates. Only an external
-    *generation* harness needs to suppress thinking — an MCQA harness typically sets
-    `enable_thinking=False` (with a `strip_think` fallback) to force a bare-letter
-    answer. Where to look: the model's `tokenizer_config.json` chat template (does it
-    define a thinking branch?) and the `enable_thinking=` argument in your eval harness.
-
-!!! note "`eval_sources` per-source keys — and pick the right `mode`"
+!!! note "`eval_sources` per-source keys"
     Each entry in `eval_sources` accepts: `name`, `dataset` (a local `.jsonl`, `.json` or
     `.parquet` file, a `pgs prepare` output directory, or a Hub dataset), `split`, `weight`
     (composite importance), `samples` (fixed subset size), `regression_floor`
-    (optional alarm), and — mirroring the training `sources` — a **`mode`**:
+    (optional alarm), and a `mode`, as in the training `sources`:
 
-    - **`mode: pretrain`** (+ `text_field`, `append_eos`): raw-text, all-token CE/ppl, **no chat
-      template**. Use this for language-modeling eval (e.g. held-out Italian docs). It
-      matches how CPT actually trains, so the number is a true next-token perplexity.
-    - **`mode: sft`** (default, + `messages_field`, optional `last_turn_only`):
-      chat-templated, assistant-only CE. Use for genuine chat/MCQA tasks (e.g. an
-      n-shot MCQA proxy: system + user + gold-letter assistant turn).
+    - **`mode: pretrain`** (+ `text_field`, `append_eos`): raw text, loss on every token, no chat
+      template: a next-token perplexity of held-out documents, measured the way continued pretraining trains.
+    - **`mode: sft`** (default, + `messages_field`, optional `last_turn_only`): chat-templated,
+      assistant-only cross-entropy, for conversations and multiple-choice prompts.
 
-    Do **not** wrap plain LM text as an `assistant` message just to eval it — that
-    conditions perplexity on the chat-template scaffolding and no longer measures raw
-    LM. Use `mode: pretrain` with `text_field` instead.
+    To measure the perplexity of plain text, use `mode: pretrain`; wrapping the text in an
+    `assistant` message would condition it on the chat template's markup.
+
+### Reasoning and thinking modes
+
+`train_on_reasoning` is the only training-time control for reasoning content, whether or not the chat template marks
+the trained span with `{% generation %}`. `enable_thinking` is a chat-template argument: it decides how a prompt is
+rendered (for example whether an empty think block is added), not which tokens get loss. Pass it through
+`chat_template_kwargs` (per dataset, per source or per row) when the data mixes thinking and non-thinking turns. The
+in-training validation (`eval_dataset`, `eval_sources`) is teacher-forced cross-entropy on the same masked tokens and
+never generates; generated evaluations choose their thinking modes in [`eval_tasks`](#eval_tasks) or `pgs eval`.
 
 ---
 
@@ -123,51 +118,57 @@
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `output_dir` | str | `./checkpoints` | Where to save checkpoints and final model. Must be shared filesystem for multi-node. |
-| `resume_from` | str\|null | `null` | Checkpoint path to resume from. `"auto"` finds the latest valid checkpoint in `output_dir`. |
+| `output_dir` | str | `./checkpoints` | Where checkpoints and the final model are saved. Must be on a shared filesystem for multi-node runs. |
+| `resume_from` | str\|null | `auto` | `auto`: resume from the newest complete checkpoint in `output_dir` (logged as `resuming from <checkpoint> (step N)`), or start from scratch when there is none, so re-running the same command continues a run. A checkpoint path: resume from it. `null`: start from scratch even when `output_dir` holds checkpoints. |
 | `epochs` | int | `1` | Number of training epochs. |
-| `max_steps` | int | `-1` | Maximum optimizer steps. Overrides epochs if positive. When unset, the LR-schedule horizon (warmup + decay) is **estimated** from the data's row counts and a sample of rows through the pipeline (a few seconds, typically ±1–2%; streaming included), so training starts at once; see the data guide's "Run length and streaming". A Hub stream without published sizes, or a `ga_ramp`, needs `max_steps`. |
+| `max_steps` | int | `-1` | Maximum optimizer steps. Overrides epochs if positive. When unset, the LR-schedule horizon (warmup + decay) is estimated from the data's row counts and a sample of rows through the pipeline (a few seconds; streaming included), so training starts at once; see the data guide's "Run length and streaming". A Hub stream without published sizes, or a `ga_ramp_start`, needs `max_steps`. |
 | `exact_steps` | bool | `false` | Scan the whole assembled pipeline once to count the steps exactly instead of estimating them (an extra pass over the data before training; not possible when streaming). |
-| `per_device_batch_size` | int | `1` | Sequences per GPU per forward pass. Increase if memory allows. |
-| `gradient_accumulation_steps` | int | `16` | Micro-batches before optimizer step. Effective batch = `per_device_batch_size` $\times$ GA $\times$ GPUs. |
-| `ga_ramp_start` | int | `0` | Batch size scheduling: start GA at this value, linearly ramp to full `gradient_accumulation_steps`. 0 = constant. |
-| `learning_rate` | float | `2e-5` | Peak learning rate, applied as-is for adamw/lion8bit (Lion paper suggests 3–10× *lower* than AdamW). Muon applies a 10× internal scaling to its matrix params. |
-| `min_learning_rate` | float | `2e-6` | Minimum LR at end of schedule (as fraction: `min_lr / lr` is the floor ratio). |
+| `per_device_batch_size` | int | `1` | Sequences per GPU per forward pass (pairs with `dpo.enabled`). |
+| `gradient_accumulation_steps` | int | `16` | Micro-batches per optimizer step. Effective batch = `per_device_batch_size` × this × data-parallel GPUs. |
+| `ga_ramp_start` | int | `0` | Batch-size schedule: start accumulation at this value and ramp linearly to `gradient_accumulation_steps`. `0` = constant. |
+| `learning_rate` | float | `2e-5` | Peak learning rate. Muon with `muon_scale: moonlight` uses the same rate as AdamW; Lion usually needs a 3–10× lower rate than AdamW (Lion paper). |
+| `min_learning_rate` | float | `2e-6` | The learning rate at the end of the decay (an absolute value; the schedule's floor is `min_learning_rate / learning_rate`). Ignored by `constant` and by `plugins.schedule_free`. |
 | `weight_decay` | float | `0.1` | Decoupled weight decay coefficient. |
 | `warmup_ratio` | float | `0.05` | Fraction of total steps for linear LR warmup. |
-| `max_grad_norm` | float | `1.0` | Global gradient clipping norm. Disabled when `adagc: true`. |
-| `lr_scheduler` | str | `cosine` | LR schedule. `power_decay` (recommended), `wsd` (long runs), `cosine`, `linear`, `constant`. |
-| `optimizer` | str | `adamw` | Optimizer. `adamw`, `adamw_bf16`, `muon`, `lion8bit`, `adamw8bit`, `paged_adamw8bit`. `adamw_bf16`: AdamW on bf16 weights and bf16 moments with stochastic rounding, so updates smaller than a bf16 ulp still accumulate (needs `model.torch_dtype: bfloat16`; see [Optimizers](optimizers.md#adamw-bf16)). |
+| `max_grad_norm` | float | `1.0` | Global gradient clipping norm (`0` = off). Replaced by per-tensor clipping when `adagc: true`. |
+| `lr_scheduler` | str | `cosine` | After warmup: `cosine` (to `min_learning_rate`), `linear`, `constant`, `power_decay` ($(1 - \text{progress})^4$ toward the floor) or `wsd` (peak for 80% of the post-warmup steps, then a power decay). See [Optimizers](optimizers.md#schedulers). |
+| `optimizer` | str | `adamw` | `adamw`, `adamw_bf16`, `muon`, `adamw8bit`, `lion8bit`, `paged_adamw8bit`. `adamw_bf16`: AdamW on bf16 weights and bf16 moments with stochastic rounding, so updates smaller than a bf16 ulp still accumulate (needs `model.torch_dtype: bfloat16`; see [Optimizers](optimizers.md#adamw-bf16)). `muon`: Muon on the hidden weight matrices, AdamW on embeddings, head, norms and thin matrices. The 8-bit optimizers need bitsandbytes. |
 | `bf16_rounding` | str | `stochastic` | With `optimizer: adamw_bf16`: `stochastic` (unbiased rounding of the weight, 6 B/param of weight and state) or `kahan` (a bf16 compensation buffer, 8 B/param: no rounding noise; for small learning rates such as RL or DPO). |
 | `fused_optimizer` | bool | `false` | With `optimizer: adamw` or `adamw_bf16`: step every parameter with one multi-tensor Triton launch per dtype bucket instead of one kernel per parameter, gradient clipping folded into the step on one process. `adamw_bf16` keeps its exact bits (those of its eager update) and bit-exact resumes; `adamw` is torch AdamW's update and state. Falls back to the usual optimizer (logged) without CUDA or Triton. Not with `memory.gradient_release` or `parallel.tp_degree` / `pp_degree` > 1. See [Optimizers](optimizers.md#multi-tensor-kernels-trainfused_optimizer). |
+| `muon_ns` | str | `gram` | `optimizer: muon`: `gram` (Gram Newton-Schulz with one restart, about half the FLOPs on rectangular matrices) or `standard`. |
+| `muon_scale` | str | `moonlight` | `moonlight`: each update scaled to AdamW's RMS (0.2 · √max(rows, cols)), so the same learning rate and weight decay apply. `spectral`: √max(1, rows / cols), which needs a larger learning rate. |
+| `muon_momentum` | float | `0.95` | Muon's (Nesterov) momentum. |
+| `muon_min_dim` | int | `32` | Matrices with a dimension below this stay on AdamW. |
+| `muon_backend` | str | `auto` | `auto` (quack symmetric-GEMM kernels on Hopper / Blackwell when installed, torch otherwise), `torch` or `quack`. |
+| `muon_compile` | bool | `false` | `torch.compile` the Newton-Schulz step (one compilation per matrix shape). |
 | `seed` | int | `42` | Training random seed. |
 | `save_steps` | int | `500` | Save a resumable checkpoint (`step-N/`) every N steps. Old ones are deleted after each save, keeping the newest `keep_checkpoints`. |
 | `keep_checkpoints` | int | `5` | Step checkpoints kept on disk; the oldest are deleted after each save. `best/` and `final/` are never deleted. `0` keeps all. A full checkpoint holds the weights and the optimizer state (about 3× the fp32 weights for AdamW): size the disk for `keep_checkpoints` of them. |
 | `save_final` | bool | `true` | Save the final model to `output_dir/final` (Hugging Face format) at the end. |
 | `logging_steps` | int | `1` | Log metrics every N steps. |
-| `bf16` | bool | `true` | Enable bf16 mixed precision with fp32 gradient reduction. |
-| `stable_softmax` | bool | `false` | Cross-entropy, and the forward KL of off-policy distillation to an online teacher with the student's vocabulary, computed so the target token's gradient never rounds to zero (it does in fp32 once the target logit leads the others by about 17) and equal student and teacher logits give a zero gradient ([arXiv:2610.31642](https://arxiv.org/abs/2610.31642)). Covers plain, chunked and SeCO cross-entropy and the distillation gold cross-entropy; turns off Cut Cross-Entropy; refused with DPO, `plugins.pre_rl` and the gated objectives. A few extra element-wise passes over the logits. Not measured on training quality. |
-| `gradient_checkpointing` | str | `selective` | Activation checkpointing. `selective` keeps attention outputs and every other matmul (Qwen3-0.6B, 8×2048 tokens, compiled: 8.6 GiB of activations, +10% step time); `full` recomputes each layer (1.9 GiB, +25%); `none` keeps everything (19.8 GiB, fastest). |
-| `spike_detection` | bool | `true` | Skip optimizer step when gradient norm is anomalous (z-score based). |
+| `bf16` | bool | `true` | bf16 autocast for the forward and backward. |
+| `stable_softmax` | bool | `false` | Cross-entropy, and the forward KL of off-policy distillation to an online teacher with the student's vocabulary, computed so the target token's gradient never rounds to zero (it does in fp32 once the target logit leads the others by about 17) and equal student and teacher logits give a zero gradient ([arXiv:2610.31642](https://arxiv.org/abs/2610.31642)). Covers plain, chunked and SeCO cross-entropy and the distillation gold cross-entropy; turns off Cut Cross-Entropy; refused with DPO, `plugins.pre_rl` and the token-weighting objectives. A few extra element-wise passes over the logits. Effect on training quality not measured ([status](status.md)). |
+| `gradient_checkpointing` | str | `selective` | Activation checkpointing per transformer layer. `selective` saves the attention outputs and every other matmul and recomputes the rest; `full` recomputes each layer (least memory, most recomputation); `none` keeps every activation (most memory, fastest). |
+| `spike_detection` | bool | `true` | Skip the optimizer step when the gradient norm is anomalous (z-score against its running statistics). |
 | `spike_z_threshold` | float | `5.0` | Z-score threshold for spike detection. Higher = fewer skips. |
-| `adagc` | bool | `false` | Per-tensor adaptive gradient clipping. Replaces global clipping. Better for stability. |
+| `adagc` | bool | `false` | Per-tensor adaptive gradient clipping (AdaGC) instead of global clipping. |
 | `adagc_lambda` | float | `1.5` | Relative clip threshold: clip if the tensor's gradient norm $> \lambda \times$ its EMA, with $\lambda$ = `adagc_lambda`. |
 | `adagc_beta` | float | `0.95` | EMA decay for per-tensor norm tracking. |
-| `ema` | bool | `false` | Exponential Moving Average of weights. Better generalization. Stored on CPU. |
-| `ema_decay` | float | `0.999` | EMA decay factor. 0.999 $\approx$ 1000-step window. |
-| `ema_every` | int | `10` | Update EMA every N steps. |
-| `base_merge` | bool | `false` | Periodically merge toward pretrained weights (anti-forgetting). |
+| `ema` | bool | `false` | Keep an exponential moving average of the weights (on the CPU). |
+| `ema_decay` | float | `0.999` | EMA decay factor, applied at every EMA update. |
+| `ema_every` | int | `10` | Update the EMA every N steps. |
+| `base_merge` | bool | `false` | Periodically merge the weights toward the pretrained weights (anti-forgetting). |
 | `base_merge_ratio` | float | `0.1` | Mix ratio $r$: $\theta \leftarrow (1-r)\,\theta + r\,\theta_{\text{base}}$ (with `lerp`). |
 | `base_merge_every` | int | `500` | Steps between merges. |
 | `base_merge_method` | str | `lerp` | Interpolation: `lerp` (linear) or `slerp` (spherical, preserves norms). |
-| `adamc` | bool | `false` | Corrected weight decay for normalized layers. Prevents gradient explosion at end of training. |
-| `llrd_decay` | float | `1.0` | Layer-wise LR decay. 1.0 = off. 0.9 = early layers get 0.9× LR per depth. |
+| `adamc` | bool | `false` | AdamC (arXiv:2506.02285): weight decay scaled with the learning rate schedule for normalized layers. Needs a scheduler (not with `plugins.schedule_free`). |
+| `llrd_decay` | float | `1.0` | Layer-wise LR decay. `1.0` = off; `0.9` = each layer below the top gets 0.9× the LR of the one above. Ignored with `optimizer: muon`. |
 | `freeze_non_attention` | bool | `false` | Hybrid models (Qwen3.5, Qwen3-Next, Mamba hybrids): freeze the linear-attention / recurrent layers (all their parameters except the layer norms); full-attention layers, embeddings, final norm and head train. No-op, with a warning, on models without such layers. |
 | `hyperball` | bool | `false` | Hyperball (arXiv:2606.16899): attention/MLP matrices keep their initial norm and move by a fixed angular step each update; embeddings, norms, biases and the head stay on the base optimizer. Any base optimizer. See [Optimizers](optimizers.md#hyperball). |
 | `hyperball_lr` | float | `0.0` | Hyperball's angular step $\eta$ (fraction of each matrix norm moved per update, scaled by the LR schedule). `0` = per matrix, the base optimizer's first relative step (Adam/Lion: $\texttt{learning\_rate} / \operatorname{rms}(W)$). |
-| `mona` | bool | `false` | MONA curvature-aware acceleration. Augments gradients with EMA of gradient differences. |
-| `mona_beta_a` | float | `0.975` | MONA acceleration EMA decay. Higher for larger models (0.99 for 68B). |
-| `mona_lite` | bool | `true` | Store MONA buffers in bf16 + streaming computation. 75% overhead reduction. |
+| `mona` | bool | `false` | MONA (arXiv:2605.26842): adds an EMA of gradient differences to the gradients before the step. |
+| `mona_beta_a` | float | `0.975` | Decay of MONA's EMA. |
+| `mona_lite` | bool | `true` | Keep MONA's buffers in bf16 and update them in a streaming pass (less memory). |
 
 ---
 
@@ -175,12 +176,12 @@
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `fsdp` | bool | `true` | Enable FSDP2 data parallelism (multi-GPU). Auto-disabled for single GPU. |
+| `fsdp` | bool | `true` | FSDP2 data parallelism (multi-GPU). Not used on a single GPU unless `cpu_offload` asks for it. |
 | `context_parallel` | bool | `false` | Split every sequence over a group of ranks (all-gather K/V, head-tail load balancing); exact. Needs `fsdp: true`. For sequences whose activations do not fit one GPU. Gated DeltaNet hybrids (Qwen3.5, Qwen3-Next) by state passing; refuses other recurrent / linear-attention layers (see the multi-GPU guide). |
 | `cp_degree` | int | `0` | Ranks per context-parallel group; must divide the world size. `0` = min(world_size, 8) when it divides it, else all ranks. |
 | `cp_rotate_method` | str | `allgather` | How K/V reach the other ranks: `allgather`, the only method implemented. |
-| `cpu_offload` | bool | `false` | Keep parameters, gradients and optimizer state in pinned CPU memory (FSDP2's CPU offload; the optimizer steps on the CPU). Also on a **single GPU**, where FSDP2 runs over a one-rank process group: the GPU then holds one layer's weights at a time plus activations, for models whose weights and optimizer state do not fit it. Host RAM: about 16 B/param with `model.torch_dtype: float32` and `adamw`, 8 B/param with `bfloat16` and `train.optimizer: adamw_bf16`, plus pinned staging. Speed is bound by PCIe and the CPU's AdamW step. Implies FSDP2 (also with `fsdp: false`); not with `memory.seco` or `memory.gradient_release`. See [Single GPU](../guides/single-gpu.md#models-larger-than-the-gpu-cpu-offload). |
-| `reshard_after_forward` | bool | `true` | Reshard parameters after forward. `false` = keep unsharded (more memory, less communication). |
+| `cpu_offload` | bool | `false` | Keep parameters, gradients and optimizer state in pinned CPU memory (FSDP2's CPU offload; the optimizer steps on the CPU). Also on a **single GPU**, where FSDP2 runs over a one-rank process group: the GPU then holds one layer's weights at a time plus activations, for models whose weights and optimizer state do not fit it. Host RAM: about 16 B/param with `model.torch_dtype: float32` and `adamw` (weights, gradients, two moments), 8 B/param with `bfloat16` and `train.optimizer: adamw_bf16`, plus pinned staging. Speed is bound by PCIe and the CPU's AdamW step. Implies FSDP2 (also with `fsdp: false`); not with `memory.seco` or `memory.gradient_release`. See [Single GPU](../guides/single-gpu.md#models-larger-than-the-gpu-cpu-offload). |
+| `reshard_after_forward` | bool | `true` | Reshard parameters after the forward. `false` = keep them gathered until the backward (more memory, less communication). |
 | `tp_degree` | int | `1` | Tensor parallelism: every layer's attention heads, Gated DeltaNet heads and MLP / expert columns split over this many ranks (column / row parallel linears with sequence parallelism between them); the rest of the ranks are data parallel (FSDP2). Must divide the world size and the head counts. Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5, Gemma 1 / 2 / 3. Needs `fsdp: true`. See [Tensor and pipeline parallelism](../guides/multi-gpu.md#tensor-and-pipeline-parallelism). |
 | `async_tp` | bool | `false` | Overlap the tensor-parallel all-gathers / reduce-scatters with their matmuls (torch's micro-pipelined TP over symmetric memory, in the compiled layers). Needs `tp_degree > 1` and `model.compile: true`; NVLink GPUs. |
 | `pp_degree` | int | `1` | Pipeline parallelism: the layers split into stages over this many rank groups (outermost mesh dimension). Untied embeddings only. Needs `fsdp: true`. |
@@ -188,7 +189,7 @@
 | `pp_microbatches` | int | `0` | Pipeline micro-batches per `train.per_device_batch_size` rows (must divide it); `0` = one row each. More micro-batches, smaller bubble. |
 | `pp_stages_per_rank` | int | `0` | Stages per pipeline rank; `0` = the schedule's default (1 for gpipe / 1f1b, 2 for the others; zbv / dualpipev exactly 2). |
 | `pp_first_stage_less_layers`, `pp_last_stage_less_layers` | int | `1`, `1` | Layers the first / last stage gives up for the embeddings / the final norm and output head, to balance the stages. |
-| `expert_parallel` | bool | `false` | MoE models: every rank keeps `experts / ranks` experts of each layer and the tokens are sent to the rank that owns their experts (all-to-all), instead of FSDP gathering all expert weights on every rank. Needs `fsdp: true` and a number of ranks that divides the number of experts; not with context parallelism, SeCO or CPU offload. Experimental: gradients tested equal to one process on CPU ranks, not measured on several GPUs. See [Mixture-of-Experts Models](../guides/moe.md#expert-parallelism). |
+| `expert_parallel` | bool | `false` | MoE models: every rank keeps `experts / ranks` experts of each layer and the tokens are sent to the rank that owns their experts (all-to-all), instead of FSDP gathering all expert weights on every rank. Needs `fsdp: true` and a number of ranks that divides the number of experts; not with context parallelism, SeCO or CPU offload. Experimental ([status](status.md)). See [Mixture-of-Experts Models](../guides/moe.md#expert-parallelism). |
 
 ---
 
@@ -206,118 +207,18 @@ Mixture-of-Experts models (ignored for dense models). The same section exists in
 | `log_layers` | bool | `false` | Also log the loads and router entropy of every MoE layer (`moe/layer_<i>/...`). |
 | `experts_implementation` | str | `auto` | Expert compute: `auto` (transformers' default, a grouped GEMM where torch has one), `grouped` or `padded` (this library's forwards), or a transformers name (`eager`, `grouped_mm`, `batched_mm`). `pgs train`. Measure with `scripts/bench_moe_experts.py`. |
 
-RL and distillation configs also have a `plugins:` section (`custom`: trainer plugins, as `plugins.custom` in `pgs train`, e.g. [`palingenesis.qat:FloatQAT`](../guides/qat.md)); the hooks they run are listed in [Plugins](plugins.md#in-pgs-distill-and-pgs-rl). Not with `lora.rank`.
-
-RL configs also have a `lora:` section (`rank`, `alpha`, `rslora`, `dora`, `lr_ratio`, `targets`, `exclude`; `rank: 0` = off) that trains low-rank adapters instead of the full weights: see [LoRA in RL](../guides/lora.md#lora-in-rl).
-
-### RL: catalogue environments
-
-An environment of the [catalogue](../guides/environments.md) is used like any other: `env.type` is the entry's class and `data.dataset` a file of its rows. `pgs env rows <name> -o rows.jsonl` writes the rows and prints the lines; `pgs env info <name>` shows them too. The environments score their own episodes (`get_reward`), so no `rewards:` section is needed.
-
-| Option | Value |
-|---|---|
-| `env.type` | The entry's class, e.g. `palingenesis.rl.catalog.envs.sql:SqlEnv` (`pgs env info <name>`) |
-| `env.max_turns` | The entry's `max_turns` (rows may carry their own `max_turns` / `max_completion_tokens`: the games do) |
-| `env.args` | The entry's `env_args`, if any (e.g. `{timeout: 6.0, max_tests: 20}` for the code environments) |
-| `data.dataset` | Rows from `pgs env rows`; `data.success_threshold: 1` (every built-in reward is 0 or 1) |
-| `sandbox.backend` | `docker` for `code-unit-tests` / `code-stdio`: the config's sandbox is passed to the environment |
-
-`PGS_VERIFY_WORKERS` (environment variable) sets the worker processes of the batched verifier pool (`palingenesis.rl.catalog.verify`; default up to 4, 0 = threads).
-
-### RL: `scenario`, `roles` and replicated bases
-
-RL configs (`pgs rl`) run multi-role episodes when they have a `scenario:` section ([Multi-Agent RL](../guides/multi-agent.md)).
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `scenario.type` | str | `""` | A pattern over your own RL dataset (`solve_check`, `handoff`, `lead_workers`: scored by the `rewards:` section; `plan_execute`: Harbor rows, scored by the task's tests; `harbor_steps`: Harbor rows, a session per step of a multi-step task, paid Harbor's trial reward), a scenario with its own generator and verifier (`take_away`, `ledger_sum`, `checked_answer`: no `rewards:` section), or `module:Class` / `path/to/file.py:Class`. Empty: single-agent RL. |
-| `scenario.args` | dict | `{}` | The scenario's own options, e.g. `{weights: {lead: {coverage: 0.2}}}`. Patterns: `prompt_field`, `gold_field`, `answer_tag`, `language_field`, `language`, `threshold`, and each pattern's own (`pgs scenario patterns` lists them; [Multi-Agent RL](../guides/multi-agent.md#b-your-rl-dataset-plus-a-pattern)). |
-| `rewards` | dict | `{}` | With `solve_check`, `handoff` or `lead_workers`: required, and used as in single-agent RL (the final answer is the completion). With any other scenario, `plan_execute` and `harbor_steps` included: refused. |
-| `scenario.timeout` | float | `600` | Seconds an episode may take; a slower one is cancelled and left out of training. |
-| `scenario.outcome` | str | `""` | The role whose reward is the task's outcome (retire / retry, `outcome/*`); empty: the scenario's. |
-| `roles.<name>.adapter` | str | `""` | A LoRA adapter of its own on the policy's base (needs `lora.rank`). |
-| `roles.<name>.partner` | str | `""` | A frozen partner: `base`, `scripted:<name>`, an endpoint URL or `module:callable`. |
-| `roles.<name>.partner_args` | dict | `{}` | Arguments for an endpoint or class partner. |
-| `roles.<name>.train` | bool | `true` | `false`: the policy plays the role, its tokens do not train. |
-| `roles.<name>.system_prompt` | str | `""` | Put before the scenario's instructions. |
-| `roles.<name>.max_turns` / `max_new_tokens` / `max_completion_tokens` | int | `0` | The role's limits (0: the scenario's or the rollout's). |
-| `roles.<name>.chat_template_kwargs` | dict | `{}` | Template arguments for this role's sessions. |
-| `roles.<name>.share` | float | `1.0` | The role's part of the loss, relative to the other trained roles. |
-| `loss.advantage_std` | str | `batch` | `role` (scenarios): the standard deviation of the same role's centred rewards over the batch. |
-| `loss.advantage_std_floor` | float | `0.0` | The least value `role` divides by. |
-| `rollout.backend` | str | `vllm` | `remote`: the engines are `palingenesis.rl.pool.worker` processes on other GPUs or nodes (all backends: [RL engines](#rl-rollout-engines)). |
-| `rollout.engines` | list | `[]` | remote: the workers' `host:port` addresses; rank *r* generates with `engines[r::ranks]`, rank 0 sends the weights to all. |
-| `rollout.push` | str | `auto` | remote: what a weight update sends. `full`, `fold` (LoRA factors folded by each engine), `native` (LoRA factors as named adapters of the engine; not with `lora.dora`), `auto` (`native` when a role has its own adapter or `partner: base`, else `fold`). The first update also sends the frozen base. |
-| `rollout.push_link` | str | `tcp` | remote, full pushes: `nccl` sends checksummed buckets GPU to GPU over a two-rank group per engine (TCP for an engine whose link fails; not run on a GPU yet); `gloo`: the same on CPU tensors (tests). |
-| `rollout.push_verify` | bool | `false` | remote: pushes carry checksums; an engine applies a push only when it arrived intact, and restores its weights if applying fails. Always on with `push_link` nccl / gloo. |
-| `rollout.push_bucket_mb` | int | `512` | remote: bucket size of verified / link pushes. |
-| `rollout.push_dtype` | str | `""` | remote: `bfloat16` casts float weights on the trainer's device before staging. |
-| `rollout.min_engines` / `reconnect_s` | int / float | `0` / `10.0` | remote: with n > 0 the run continues while n engines are alive; a lost worker's address is retried every `reconnect_s` seconds and it rejoins after a push. `0`: a lost worker ends the run. |
-| `rollout.inflight` | str | `continue` | Generations in flight at a weight update: `continue`, `tag` (per-token versions), `resume` (abort and continue from the tokens so far under the new weights). `vllm`, `remote`. |
-| `rollout.stale` | str | `drop` | Past `max_staleness`: `drop` the group, or `mask` only the tokens sampled by too old a version. |
-| `rollout.sync` | str | `batch` | `publish`: new weights reach the engine when the trainer has stepped, not at the next batch's start (`max_staleness > 0`; `vllm`, `remote`). |
-| `loss.proximal` / `behaviour_weight` | str | `step` / `clamp` | `loss.type: decoupled`: the proximal policy (`step`, or `reference` = `loss.kl_ref`'s) and what happens to a behaviour weight above `is_cap` (`clamp`, `mask`). See [RL: asynchronous RL](../guides/rl.md#asynchronous-rl-at-high-staleness). |
-| `rollout.concurrency` | str | `fixed` | vllm_server, remote: `kv` caps the requests in flight to each engine from its KV-cache use (start at KV tokens / `max_model_len`, cut above `kv_usage_high`, raise below `kv_usage_low`); see [Rollout concurrency](../guides/rl.md#rollout-concurrency). |
-| `rollout.concurrency_min` / `concurrency_max` | int | `4` / `0` | `kv`: the cap's bounds per engine (`0`: `rollout.max_num_seqs`, or what one step generates at once, at least 256). |
-| `rollout.kv_usage_low` / `kv_usage_high` | float | `0.6` / `0.8` | `kv`: KV-cache usage below which the cap grows (by 25%, 50% under half of it), above which it is cut by 30% (also on preemptions). |
-| `rollout.concurrency_poll_s` | float | `5.0` | `kv`: seconds between reads of the engines' metrics (at most 1 s while the cap is being raised). |
-| `rollout.concurrency_request_tokens` | int | `0` | `kv`: the prompt + completion tokens a request is expected to hold when it ends; the cap then starts at `kv_usage_high` x KV tokens / this. `0`: unknown (start at KV tokens / `max_model_len`, raised from the lengths of finished requests). |
-| `rollout.token_allowance` | float | `0.0` | Speculative group launches start only while held and in-flight tokens stay within (1 + this) x a batch's tokens; `0` = off. Any backend. |
-| `train.replicate_base` | bool | `false` | With `lora.rank` under torchrun: every rank holds the whole frozen base; only the adapters' gradients are summed over ranks, once per step, instead of FSDP. |
-
-RL configs also have `rollout.routing_replay` (`auto` / `on` / `off`, default `off` until the vLLM path is verified on a GPU): train each token through the
-experts the rollout engine routed it to. See [RL: routing replay](../guides/moe.md#rl-routing-replay).
-
-RL configs lay out the policy step's micro-batches with `train.packing` (`padded` / `varlen` / `tree`, default `padded` until measured on a GPU):
-`varlen` packs a micro-batch's trajectories end to end in one row without padding, `tree` packs their prefix trie so a group's prompt and any other
-shared prefix is forwarded once; `train.micro_tokens` then bounds the packed (unique) tokens, and `train.packing_gather_tokens` (int, `0` = 8 x
-`micro_tokens`) the key / value rows a `tree` micro-batch's attention gathers (every branch reads its whole path: about trajectories x shared prefix). Same log-probs and gradients as `padded`. Needs
-`sdpa` attention and full-attention / Gated DeltaNet layers; not with `model.multimodal`, and `tree` not with `rollout.routing_replay`. See [RL: packing micro-batches](../guides/rl.md#packing-micro-batches).
-
-### RL: truncated sampling and score centering
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `rollout.top_p` | float | `1.0` | Nucleus sampling of training rollouts (1 = off). Needs `rollout.top_k`. The trainer renormalises the policy over each token's support, returned by the engine. See [RL: truncated sampling](../guides/rl.md#truncated-sampling-top-p-top-k). |
-| `rollout.top_k` | int | `0` | Top-k sampling of training rollouts (0 = off), at most 1024; the engine returns `top_k + 8` log-probs per sampled token. |
-| `loss.score_centering` | str | `off` | `topk`: subtract each token's expected policy gradient under the sampler, over its top `score_centering_k` tokens (arXiv:2609.20807). `masked_is`, `cispo`, `icepop`, `ipo` only. Unvalidated in palingenesis: A/B it before use. See [RL: score centering](../guides/rl.md#score-centering). |
-| `loss.score_centering_k` | int | `8` | The sampler's most likely tokens per position the centering is estimated over. |
-
-Neither works with `loss.kl_ref` or a `scenario:` yet. With `rollout.backend: remote`, start the workers with `--max-logprobs` at least the log-probs requested (`top_k + 8`, or `score_centering_k`; vLLM workers only). The SGLang backends return the support SGLang sampled from (its sampling mask, SGLang ≥ 0.5.12), which is not vLLM's for the same `top_p` / `top_k`: see [RL: rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang).
-
 ---
-
-### RL: rollout engines
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `rollout.backend` | str | `vllm` | `vllm` (in-process vLLM, asleep while training), `vllm_server` (a vLLM server fed weights over CUDA IPC), `sglang` (in-process SGLang engine, asleep while training), `sglang_server` (an SGLang server on this GPU or at `rollout.url`), `remote` (pool workers: `--backend vllm`, `sglang` or `hf`), `hf` (the trainer's `generate`). Feature table: [Rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang). |
-| `rollout.gpu_memory_utilization` | float | `0.3` | The engine's GPU share for weights and KV cache (vLLM's `gpu_memory_utilization`, SGLang's `mem_fraction_static`). |
-| `rollout.max_model_len` | int | `8192` | Prompt + completion tokens of a trajectory (SGLang's `context_length`). |
-| `rollout.max_num_seqs` | int | `0` | Concurrent sequences (vLLM: 0 = batch x group, at least 256; SGLang: 0 = sized by SGLang). |
-| `rollout.enforce_eager` | bool | `false` | No CUDA graphs. |
-| `rollout.prefix_caching` | bool | `true` | vLLM's prefix caching / SGLang's radix cache (flushed after every weight update). |
-| `rollout.sleep` | bool | `true` | `vllm` / `sglang` with `max_staleness: 0`: release the engine's memory while the trainer trains. |
-| `rollout.url` | str | `""` | `vllm_server` / `sglang_server`: a running server instead of launching one. |
-| `rollout.vllm_args` | dict | `{}` | Extra `vllm.LLM` arguments (`vllm`). |
-| `rollout.sglang_args` | dict | `{}` | Extra SGLang engine arguments (ServerArgs fields; `sglang`, `sglang_server`). Those set by the options here are refused. |
-| `rollout.weight_sync` | str | `auto` | `sglang_server`: `tensor` (CUDA IPC, same GPU), `distributed` (NCCL from the trainer), `disk` (a checkpoint in `weight_sync_dir`); `auto`: `tensor` for a launched server, `distributed` with `rollout.url`. |
-| `rollout.weight_sync_dir` | str | `""` | `weight_sync: disk`: a directory the server reads too (default `<output_dir>/rollout_weights`). |
-| `rollout.weight_bucket_mb` | int | `512` | SGLang backends: bf16 weights per update call (one CUDA IPC handle per bucket). |
-| `rollout.fp32_head` | bool | `false` | Logits in fp32 (vLLM `head_dtype`, SGLang `enable_fp32_lm_head`). |
-| `rollout.ssm_state_dtype` | str | `float32` | Recurrent state of hybrid models (vLLM `mamba_ssm_cache_dtype`, SGLang `mamba_ssm_dtype`; `auto`: the engine's choice). |
-| `rollout.kv_cache_dtype`, `rollout.quantization` | str | `""` | FP8 rollouts (`fp8`; SGLang `fp8_e4m3`). |
 
 ## memory
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `chunked_loss` | bool | `true` | Split CE loss into chunks to avoid materializing full [B,S,V] logit tensor. Prevents OOM on large vocab. |
-| `loss_num_chunks` | int | `8` | Number of chunks. Auto-tuned based on seq_len × vocab_size. |
-| `float32_matmul_precision` | str | `high` | CUDA matmul precision. `highest` (exact), `high` (TF32, recommended), `medium` (faster, less precise). |
-| `float8_training` | bool | `false` | FP8 training (H100+ SM89). 1.2-1.5× throughput. |
-| `gradient_release` | bool | `false` | Fuse optimizer into backward. Eliminates gradient memory. Requires GA=1, incompatible with Muon. |
-| `selective_diff` | bool | `true` | Skip activation saving for frozen layers. Auto-enabled with `freeze_non_attention`. |
+| `chunked_loss` | bool | `true` | Compute cross-entropy over slices of the sequence so the full [batch, sequence, vocabulary] logits never exist at once. The number of slices is computed for each batch from its token count and the vocabulary size (about 2 GB of fp32 logits per slice). See [Loss Functions](loss.md). |
+| `loss_num_chunks` | int | `8` | No effect: the chunk count is computed per batch (see `chunked_loss`). Still accepted so that older configs load; setting it logs a warning once. Remove it from your configs. |
+| `float32_matmul_precision` | str | `high` | CUDA matmul precision for fp32 matmuls. `highest` (exact fp32), `high` (TF32), `medium` (bf16 passes). |
+| `float8_training` | bool | `false` | FP8 matmuls in training (torchao's rowwise recipe on `Linear` layers whose dimensions are multiples of 16; embeddings excluded). Needs torchao and an NVIDIA GPU of compute capability 8.9 or higher (Ada, Hopper, Blackwell) or an AMD MI300 / MI350; elsewhere it is skipped with a warning. Not with `parallel.tp_degree` / `pp_degree` > 1. |
+| `gradient_release` | bool | `false` | Step the optimizer inside the backward, one parameter at a time, so no full set of gradients is kept. Experimental. Requires `gradient_accumulation_steps: 1`; not with Muon, `ga_ramp_start`, `hyperball` or global gradient clipping. |
+| `selective_diff` | bool | `true` | Skip activation saving for frozen layers. |
 | `seco` | bool | `false` | SeCO chunk-wise training for long sequences: activation memory set by `seco_chunk_size`, not sequence length. Exact gradients. Single GPU. With `data.packing`, every packed document is trained on its own: long ones chunk by chunk, short ones batched (not with `spaco_budget`, `distill.enabled` or MoE router balancing). See [Long Sequences](../guides/long-sequences.md). |
 | `seco_chunk_size` | int | `4096` | Tokens per SeCO chunk; with packing, also the padded tokens of a batch of short documents. |
 | `seco_kv_offload` | bool | `false` | Keep full-attention K/V (and recurrent start states) in pinned CPU memory, streamed to the GPU block by block; GPU memory then grows only with the K/V gradient. Exact. Needs `attn_implementation: sdpa`. |
@@ -332,33 +233,36 @@ Neither works with `loss.kl_ref` or a `scenario:` yet. With `rollout.backend: re
 
 ## plugins
 
+The token-weighting objectives (`deft`, `dft`, `cadft`, `info_sft`) and `pre_rl` are exclusive with each other; see
+[Loss Functions](loss.md) for what each computes and what is known about its effect.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `deft` | bool | `false` | **DEFT**: Dynamic Entropy Fine-Tuning. Parameter-free adaptive token weighting. Reports math-reasoning gains per the original paper (not independently reproduced). Recommended for reasoning tasks. |
-| `dft` | bool | `false` | DFT: Dynamic Fine-Tuning. Token weight = model confidence. Predecessor to DEFT. |
-| `cadft` | bool | `false` | Compatibility-Aware DFT. DFT + sample-level compatibility scoring. |
+| `deft` | bool | `false` | DEFT (Dynamic Entropy Fine-Tuning): each token's cross-entropy multiplied by a gate computed from the model's own probability. No hyperparameters. The paper reports gains on base math models; on an already post-trained model it can hurt (see [Loss Functions](loss.md)). |
+| `dft` | bool | `false` | DFT (Dynamic Fine-Tuning): each token's loss weighted by the model's probability of it. |
+| `cadft` | bool | `false` | Compatibility-Aware DFT: DFT plus a sample-level compatibility weight. |
 | `cadft_beta` | float | `1.0` | CADFT compatibility sensitivity. |
-| `info_sft` | bool | `false` | InfoSFT: information-aware token weighting. |
+| `info_sft` | bool | `false` | InfoSFT (arXiv:2605.14967): information-aware token weighting. |
 | `info_sft_pbar` | float | `0.93` | InfoSFT calibration constant. |
-| `sym_noise` | bool | `false` | Symmetric noisy embeddings. Regularization that prevents overfitting to surface patterns. |
-| `sym_noise_alpha` | float | `5.0` | Noise magnitude. Higher = stronger regularization. Try 7.0 for small models. |
-| `schedule_free` | bool | `false` | Schedule-Free optimizer. Replaces LR scheduler with iterate averaging. |
-| `pre_rl` | bool | `false` | Pre-RL mode: entropy bonus + KL anchor to preserve diversity for subsequent GRPO/DPO. Exclusive with the other objectives (a configuration error otherwise); materializes the full logits whatever `memory.chunked_loss` says. |
-| `pre_rl_entropy_coeff` | float | `0.1` | Entropy bonus weight. Higher = more output diversity preserved. |
-| `pre_rl_kl_coeff` | float | `0.5` | KL penalty weight. Higher = less drift from base model. |
+| `sym_noise` | bool | `false` | Symmetric noise on the input embeddings during training (NEFTune-style regularisation). |
+| `sym_noise_alpha` | float | `5.0` | Noise magnitude (the NEFTune paper's default). Higher = stronger noise. |
+| `schedule_free` | bool | `false` | Schedule-Free AdamW: replaces both `train.optimizer` and `train.lr_scheduler` (iterate averaging, linear warmup over `warmup_ratio`; no decay). See [Plugins](plugins.md). |
+| `pre_rl` | bool | `false` | Pre-RL objective: cross-entropy plus an entropy bonus and a KL anchor to the starting model, to keep output diversity for a later RL stage. Exclusive with the other objectives (a configuration error otherwise); materialises the full logits whatever `memory.chunked_loss` says. |
+| `pre_rl_entropy_coeff` | float | `0.1` | Entropy bonus weight. |
+| `pre_rl_kl_coeff` | float | `0.5` | KL penalty weight. |
 | `custom` | list | `[]` | Your own trainer plugins (`palingenesis.hooks.TrainerPlugin`): `module:Class`, `path/file.py:Class`, an entry point of group `palingenesis.plugins`, or `{class: ..., args: {...}}`, run in order. See [Trainer plugins](plugins.md#trainer-plugins). |
 
 ---
 
 ## preprocess
 
-Offline data preparation, driven by the **same config** as training (see the [Data Preparation guide](../guides/data.md)). With `mode: pretrain` entries in `data.sources`, `pgs prepare --config <file>` cleans each of them (exact and near-duplicate documents, n-gram decontamination, `min_chars`, `eval_holdout`, `max_samples`, `format`) into `output_dir/<source name>/` without loading a model, and logs the `data.sources` entries to train on; the other options of this section apply to conversations. See [Preparing the data](../guides/pretraining.md#preparing-the-data). `pgs prepare --config <file>` reuses `model.name_or_path`, `data.dataset`, `data.dataset_split`, `data.messages_field`, `data.max_seq_length` and the masking options of `data` — this section controls cleaning, selection and output. Nothing here runs the model unless `score` is set or a perplexity option needs it.
+Offline data preparation, driven by the **same config** as training (see the [Data Preparation guide](../guides/data.md)). With `mode: pretrain` entries in `data.sources`, `pgs prepare --config <file>` cleans each of them (exact and near-duplicate documents, n-gram decontamination, `min_chars`, `eval_holdout`, `max_samples`, `format`) into `output_dir/<source name>/` without loading a model, and logs the `data.sources` entries to train on; the other options of this section apply to conversations. See [Preparing the data](../guides/pretraining.md#preparing-the-data). `pgs prepare --config <file>` reuses `model.name_or_path`, `data.dataset`, `data.dataset_split`, `data.messages_field`, `data.max_seq_length` and the masking options of `data`; this section controls cleaning, selection and output. Nothing here runs the model unless `score` is set or a perplexity option needs it.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | `false` | Train on the prepared output in `output_dir` instead of the raw `data.dataset`. Fails loudly if nothing was prepared yet. Incompatible with `data.sources` (use `prepare-multi` for that). |
+| `enabled` | bool | `false` | Train on the prepared output in `output_dir` instead of the raw `data.dataset`. Fails if nothing was prepared yet. Incompatible with `data.sources` (use `pgs prepare-multi` for that). |
 | `output_dir` | str | `./prepared` | Where `pgs prepare` writes `scored_data.parquet`, `prepared_meta.json` and `dropped.jsonl`, and where training looks for the data. |
-| `format` | str | `parquet` | Output format. `parquet` (order-preserving, fast; falls back to jsonl if the sample schema can't be unified) or `jsonl`. |
+| `format` | str | `parquet` | Output format. `parquet` (order-preserving; falls back to jsonl if the sample schema can't be unified) or `jsonl`. |
 | `max_samples` | int | `0` | Cap on samples read from the raw dataset. 0 = all. |
 | `dedupe` | bool | `true` | Drop exact duplicate conversations (same messages and tool definitions; whitespace runs collapsed). The first row is kept. Raw-text sources: documents whose text is the same up to case and whitespace. |
 | `near_dedupe` | float | `0.0` | Raw-text sources: also drop near-duplicate documents, those whose sets of word 5-grams have an estimated Jaccard similarity of at least this value (MinHash with 128 hashes; `0.8` is a common choice). The first document of a group is kept. 0 = off. Needs numpy. |
@@ -371,7 +275,7 @@ Offline data preparation, driven by the **same config** as training (see the [Da
 | `group_field` | str | `""` | Row column that names a row's group (e.g. `source`). The group caps apply per value, and `prepared_meta.json` profiles each group (rows, tokens, mean response tokens; when scored, median response NLL and familiarity buckets) before and after caps and selection. |
 | `max_per_group` | int | `0` | Keep at most N rows per `group_field` value. 0 = no cap. |
 | `max_tokens_per_group` | int | `0` | Keep at most N tokens per `group_field` value. 0 = no cap. |
-| `eval_holdout` | int | `0` | Reserve about N rows as a held-out eval set (`eval_data.parquet`), excluded from training and sharing no prompt with it. Training auto-uses it when `data.eval_dataset` is empty. |
+| `eval_holdout` | int | `0` | Reserve about N rows as a held-out eval set (`eval_data.parquet`), excluded from training and sharing no prompt with it. Training uses it when `data.eval_dataset` is empty. |
 | `budget` | int | `0` | Rows to keep after cleaning and caps. 0 = keep all. |
 | `token_budget` | int | `0` | Tokens to keep: a random subset whose rows add up to at most this many tokens. 0 = no limit. Only with `strategy: random`. |
 | `score` | bool | `false` | Score every row with the model (response perplexity, familiarity bucket). One forward pass over the data. [Experimental](../guides/data.md#scoring-with-the-model-experimental). |
@@ -379,8 +283,8 @@ Offline data preparation, driven by the **same config** as training (see the [Da
 | `min_ppl` | float | `0.0` | Drop samples whose response perplexity is below this. 0 = off; above 0 turns scoring on. |
 | `max_ppl` | float | `0.0` | Drop samples above this. 0 = off; above 0 turns scoring on. |
 | `filter_score` | str | `response` | Perplexity the filters use: `response` (trained tokens only) or `full` (whole conversation). |
-| `batch_size` | int | `4` | Max samples per scoring forward pass. Scoring is length-sorted and padded-batch, so large values (64–256) are safe — `max_batch_tokens` bounds memory, not this. |
-| `max_batch_tokens` | int | `16384` | Padded-token cap per scoring forward. Logits are batch×seq×vocab, so this is what bounds memory: 16K ≈ 5GB bf16 logits at 150K vocab. On an 80GB GPU with a ≤8B model, `32768` is safe and noticeably faster. |
+| `batch_size` | int | `4` | Max samples per scoring forward pass. Scoring is length-sorted and padded per batch, so large values (64–256) are safe: `max_batch_tokens` bounds memory, not this. |
+| `max_batch_tokens` | int | `16384` | Padded-token cap per scoring forward. Logits are batch × sequence × vocabulary, so this is what bounds memory: 16K tokens × a 150K vocabulary in bf16 is about 5 GB of logits. |
 | `hes` | bool | `false` | Also write High-Entropy Sum scores of the response (`_score_hes`, `_score_hes_mean`) from the scoring forward. Turns scoring on. No selection strategy reads them. |
 | `hes_top_k_pct` | float | `0.5` | Top-k% highest-entropy response tokens summed for HES. |
 | `num_workers` | int | `0` | Processes that render and tokenize the rows: 0 = the CPUs available, at most 8; 1 = in the calling process. Small datasets use fewer (at least 256 rows per process). The output is identical whatever the number. CLI: `--num_workers` (`pgs prepare`, `pgs prepare-multi`). |
@@ -399,16 +303,22 @@ Preference optimization (DPO and variants), a mode of `pgs train`. When `enabled
 | `label_smoothing` | float | `0.0` | Assumed label-flip rate, `robust` only. Must be < 0.5. |
 | `ld_alpha` | float | `1.0` | LD-DPO: weight of the longer answer's tail beyond the shared length. `1.0` = off. |
 | `sft_weight` | float | `0.0` | Adds `sft_weight` × mean NLL of the chosen answer, anchoring it (RPO). |
+| `sft_scope` | str | `all` | Which chosen tokens the SFT term covers: `all` (RPO as published) or `edits` (only where chosen and rejected differ, ± `sft_edit_window` tokens: for minimal-edit pairs whose chosen side is mostly the policy's own text). |
+| `sft_edit_window` | int | `8` | `sft_scope: edits`: tokens kept on each side of a difference. |
 | `reference_model` | str | `""` | Frozen reference policy. Empty = `model.name_or_path`. |
 | `prompt_field` | str | `prompt` | Prompt field. Missing/empty = implicit prompt (chosen and rejected are full conversations). |
 | `chosen_field` | str | `chosen` | Preferred completion: messages, a multi-turn continuation, or a string. |
 | `rejected_field` | str | `rejected` | Dispreferred completion, same forms. |
 | `truncate_rejected` | bool | `true` | Truncate rejected answers longer than `data.max_seq_length` (else drop the pair). Chosen answers are never truncated. |
 | `disable_dropout` | bool | `true` | Zero dropout in the policy, so its log-probs are deterministic like the reference's. |
-| `packing` | str | `padded` | Layout of a micro-batch's forward: `padded` (`[2P, S]` rows), `varlen` (one packed row, no padding) or `tree` (one packed row, every pair's shared prefix forwarded once, by the policy and the reference). Same scores, loss and gradients up to floating-point order. Needs `model.attn_implementation: sdpa` and `model.compile: false`; refused with `multimodal.enabled`, `memory.activation_offload`, MoE policies and plugin loss terms. Measured 1.5x to 2.1x the padded step on an A100; bf16 equality is within the padded-vs-padded noise floor, the float32 GPU pass is not run yet (see the [DPO guide](../guides/dpo.md#prompt-sharing-packing-dpopacking)). |
+| `packing` | str | `padded` | Layout of a micro-batch's forward: `padded` (`[2P, S]` rows), `varlen` (one packed row, no padding) or `tree` (one packed row, every pair's shared prefix forwarded once, by the policy and the reference). Same scores, loss and gradients up to floating-point order. Needs `model.attn_implementation: sdpa` and `model.compile: false`; refused with `multimodal.enabled`, `memory.activation_offload`, MoE policies and plugin loss terms. Checked on one A100 with Qwen3.5-0.8B (bf16 and float32) by `scripts/gpu_checks/dpo_tree.sh`; other models: [status](status.md). See the [DPO guide](../guides/dpo.md#prompt-sharing-packing-dpopacking). |
 | `micro_tokens` | int | `0` | With `packing: varlen` / `tree`: packed tokens per micro-batch (a shared prefix counted once); pairs are taken in data order while they fit, and `train.per_device_batch_size` does not apply. `0` = `per_device_batch_size` pairs per micro-batch. Needs `train.max_steps` or a non-streaming dataset. |
 
-`train.per_device_batch_size` counts **pairs**. Use `model.torch_dtype: float32`: without an fp32 master copy, DPO-sized updates round to zero in bf16. Incompatible (rejected by validation): `data.packing`, `data.sources`, `data.eval_sources`, pretokenize, MSFT, sequence-length curriculum, pretrain replay, `preprocess.enabled`, context parallel, gradient release, and the token-weighting plugins.
+`train.per_device_batch_size` counts **pairs**. Use `model.torch_dtype: float32` (a warning otherwise): without an
+fp32 master copy, DPO-sized updates round to zero in bf16. Refused by validation: `data.packing`, `data.sources`,
+`data.eval_sources`, `data.pretokenize`, `data.msft_tracking`, `data.pretrain_replay_dataset`, `preprocess.enabled`,
+`parallel.context_parallel`, `memory.gradient_release`, `plugins.dft` / `cadft` / `deft` / `info_sft` / `pre_rl`
+and `train.stable_softmax`.
 
 ---
 
@@ -418,33 +328,33 @@ Off-policy knowledge distillation, a mode of `pgs train`: the student trains on 
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | `false` | Off-policy distillation in `pgs train`: the student trains on the data's sequences against its teachers' distributions |
-| `teachers` | dict | `{}` | name → `{model: ...}` (online, frozen) or `{cache: ...}` (a `pgs distill-cache` top-k cache); per teacher: `weight`, `sources`, `dtype`, `placement` (`auto`/`replicate`/`shard`), `device`, `attn_implementation`, `tokenizer`, `eos_map`, `probe_texts`, `top_k`, and the teacher view keys `system_prompt`, `prefix_messages`, `privileged_field` / `privileged_template` / `privileged_role`, `tools` (`keep` / `drop`) / `tools_field`, `messages_field`, `chat_template_kwargs`, `view_fn`, `max_seq_length` |
-| `divergence` | str | `forward_kl` | `forward_kl`, `reverse_kl`, `jsd` (GKD), `skew_forward_kl`, `skew_reverse_kl` (DistiLLM), `tvd` |
-| `beta` | float | `0.5` | `jsd` mixture weight of the teacher / `skew_*` skew coefficient, in (0, 1) |
-| `temperature` | float | `1.0` | Softmax temperature of both distributions |
-| `temperature_scale` | bool | `true` | Multiply the divergence by $T^2$, with $T$ = `temperature` |
-| `kd_weight` | float | `1.0` | Weight of the divergence per trained token |
-| `ce_weight` | float | `0.0` | Weight of cross-entropy on the gold token |
-| `topk_mode` | str | `tail` | Cached teachers: `tail` (top-k + gold + a tail bucket per side) or `renorm` (both renormalised over the support) |
-| `missing` | str | `error` | A trained token no teacher covers: `error` or `skip` (CE only) |
-| `features` | list | `[]` | Hidden-state / module-output matching: `{student, teacher, weight, loss: mse/nmse/cosine/lens_kl, projection: auto/linear/none, via}` |
-| `feature_lr` | float | `0.0` | Learning rate of the feature projections (0 = `train.learning_rate`) |
-| `rows_per_slice` | int | `0` | Rows per slice of the chunked loss (0 = automatic, ~512 MB of fp32 logits per side) |
+| `enabled` | bool | `false` | Off-policy distillation in `pgs train`. |
+| `teachers` | dict | `{}` | name → `{model: ...}` (online, frozen) or `{cache: ...}` (a `pgs distill-cache` top-k cache); per teacher: `weight`, `sources`, `dtype`, `placement` (`auto`/`replicate`/`shard`), `device`, `attn_implementation`, `tokenizer`, `eos_map`, `probe_texts`, `top_k`, and the teacher view keys `system_prompt`, `prefix_messages`, `privileged_field` / `privileged_template` / `privileged_role`, `tools` (`keep` / `drop`) / `tools_field`, `messages_field`, `chat_template_kwargs`, `view_fn`, `max_seq_length`. |
+| `divergence` | str | `forward_kl` | `forward_kl`, `reverse_kl`, `jsd` (GKD), `skew_forward_kl`, `skew_reverse_kl` (DistiLLM), `tvd`. |
+| `beta` | float | `0.5` | `jsd` mixture weight of the teacher / `skew_*` skew coefficient, in (0, 1). |
+| `temperature` | float | `1.0` | Softmax temperature of both distributions. |
+| `temperature_scale` | bool | `true` | Multiply the divergence by $T^2$, with $T$ = `temperature`. |
+| `kd_weight` | float | `1.0` | Weight of the divergence per trained token. |
+| `ce_weight` | float | `0.0` | Weight of cross-entropy on the gold token. |
+| `topk_mode` | str | `tail` | Cached teachers: `tail` (top-k + gold + a tail bucket per side) or `renorm` (both renormalised over the support). |
+| `missing` | str | `error` | A trained token no teacher covers: `error` or `skip` (CE only). |
+| `features` | list | `[]` | Hidden-state / module-output matching: `{student, teacher, weight, loss: mse/nmse/cosine/lens_kl, projection: auto/linear/none, via}`. |
+| `feature_lr` | float | `0.0` | Learning rate of the feature projections (0 = `train.learning_rate`). |
+| `rows_per_slice` | int | `0` | Rows per slice of the chunked loss (0 = automatic, about 512 MB of fp32 logits per side). |
 
 ---
 
 ## multimodal
 
-Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5). See the [Multimodal guide](../guides/multimodal.md) for the data format and for what is supported, refused and verified.
+Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5). See the [Multimodal guide](../guides/multimodal.md) for the data format and for what is supported and refused.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | `false` | Load the checkpoint in its multimodal architecture and feed the images in the data's content parts to its vision tower. `false`: the language model alone is trained, image parts are ignored (with a warning) and exports copy the vision tower unchanged. Not supported with `memory.seco`, `parallel.context_parallel`, `data.pretokenize`, cached teachers or teacher views |
-| `train_vision_tower` | bool | `false` | Train the vision encoder (frozen otherwise) |
-| `train_projector` | bool | `false` | Train the projector that maps vision features into the language model (Qwen: the patch merger) |
-| `min_pixels` | int | `0` | Lower bound of the image processor's resize, in pixels (0: the checkpoint's) |
-| `max_pixels` | int | `0` | Upper bound of the resize. An image takes at most `max_pixels / (patch · merge)²` tokens. Serve the model with the same bounds; exports record them in `preprocessor_config.json` |
+| `enabled` | bool | `false` | Load the checkpoint in its multimodal architecture and feed the images in the data's content parts to its vision tower. `false`: the language model alone is trained, image parts are ignored (with a warning) and exports copy the vision tower unchanged. Not supported with `memory.seco`, `parallel.context_parallel`, `data.pretokenize`, cached teachers or teacher views. |
+| `train_vision_tower` | bool | `false` | Train the vision encoder (frozen otherwise). |
+| `train_projector` | bool | `false` | Train the projector that maps vision features into the language model (Qwen: the patch merger). |
+| `min_pixels` | int | `0` | Lower bound of the image processor's resize, in pixels (0: the checkpoint's). |
+| `max_pixels` | int | `0` | Upper bound of the resize. An image takes at most `max_pixels / (patch · merge)²` tokens. Serve the model with the same bounds; exports record them in `preprocessor_config.json`. |
 
 ---
 
@@ -452,21 +362,21 @@ Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `project` | str | `palingenesis` | Project name for wandb/trackio. |
-| `run_name` | str\|null | `null` | Run name. Auto-generated from model name if null. |
+| `project` | str | `palingenesis` | Project name for wandb / trackio. |
+| `run_name` | str\|null | `null` | Run name. Generated from the model name if null. |
 | `use_wandb` | bool | `true` | Log to Weights & Biases. |
 | `use_trackio` | bool | `true` | Log to trackio. |
 | `trackers` | list | `[]` | Further metric backends, `module:Class` or `path/to/file.py:Class` ([Observability](../guides/observability.md#your-own-backend)). |
-| `log_grad_norm` | bool | `true` | Include gradient norm in logs. |
-| `health_tier2_every` | int | `10` | Steps between tier-2 health checks (grad cosine sim, GNS, CUDA memory). Should be a multiple of `train.logging_steps`. |
-| `health_tier3_every` | int | `100` | Steps between tier-3 health checks (weight norms, stable rank, weight drift). Lower it for short test runs — otherwise a run under 100 steps never produces tier-3 metrics. |
-| `rl_readiness` | bool | `false` | Monitor output entropy for SFT→RL readiness. Warns if entropy collapses. |
-| `rl_entropy_floor` | float | `1.0` | Warning threshold. Alert when mean entropy drops below this. |
+| `log_grad_norm` | bool | `true` | No effect: `train/grad_norm` is always logged. Still accepted so that older configs load; setting it logs a warning once. |
+| `health_tier2_every` | int | `10` | Steps between tier-2 health checks (grad cosine sim, GNS, CUDA memory). Should be a multiple of `train.logging_steps`. See [Health Metrics](health.md). |
+| `health_tier3_every` | int | `100` | Steps between tier-3 health checks (weight norms, stable rank, weight drift). Lower it for short runs: a run under 100 steps otherwise produces no tier-3 metrics. |
+| `rl_readiness` | bool | `false` | Monitor output entropy for SFT → RL readiness. Warns if entropy collapses. |
+| `rl_entropy_floor` | float | `1.0` | Warning threshold: alert when the mean entropy drops below this. |
 
 !!! info "Tracker behavior (automatic, no config)"
-    - **Crash-resume continues the same run; fresh runs get a new one.** The wandb run id is persisted to `{output_dir}/tracker_run_id.json`. Resuming from a checkpoint (`train.resume_from`) appends to the existing wandb run; starting fresh in the same `output_dir` mints a new run id (reattaching to the old run would make wandb silently drop every row below the old history step).
-    - **No step-monotonicity data loss.** Metrics are logged without an explicit wandb step; the x-axis is the `train/global_step` value inside each payload (via `define_metric`), so rows can never be dropped for being "out of order".
-    - **A broken tracker never kills training.** Both backends are wrapped: init or log failures degrade to a warning and training continues.
+    - **Crash-resume continues the same run; fresh runs get a new one.** The wandb run id is persisted to `{output_dir}/tracker_run_id.json`. Resuming from a checkpoint (`train.resume_from`) appends to the existing wandb run; starting from scratch in the same `output_dir` creates a new run id (reattaching to the old run would make wandb drop every row below the old history step).
+    - **Metrics are logged without an explicit wandb step**; the x-axis is the `train/global_step` value inside each payload (via `define_metric`), so rows are never dropped for being out of order.
+    - **A broken tracker never stops training.** Both backends are wrapped: init or log failures degrade to a warning and training continues.
     - **All metrics share one x-axis.** `train/*`, `eval/*`, and `health/*` are aligned on `train/global_step`, across restarts.
 
 ---
@@ -477,7 +387,7 @@ Evaluation tasks during training ([Evaluation guide](../guides/evaluation.md#dur
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tasks` | list | `[]` | Built-in task names (`gsm8k`, `math500`, `mmlu_pro`, `ifeval`, `bfcl_simple`), task YAML files, or inline tasks. |
+| `tasks` | list | `[]` | Built-in task names (`bbh`, `belebele_it`, `bfcl_simple`, `gpqa_diamond`, `gsm8k`, `humaneval`, `ifeval`, `math500`, `mbpp`, `mmlu`, `mmlu_pro`, `mmlu_pro_mc`, `mmmlu_it`; `pgs eval --list` shows them), task YAML files, or inline tasks. |
 | `every` | int | `0` | Steps between evaluations. 0: the trainer's own interval (`data.eval_every` in `pgs train`, `train.eval_every` in `pgs rl` / `pgs distill`). |
 | `k` | int | `1` | Samples per item. |
 | `modes` | list | `[]` | Thinking modes (`default`, `plain`, `think`), each logged separately. Empty: the trainer's own chat template arguments. |
@@ -489,7 +399,7 @@ Evaluation tasks during training ([Evaluation guide](../guides/evaluation.md#dur
 | `devices` | list | `[]` | async: GPUs of rank 0's node (indices in the launching shell's view) where the trainer starts the evaluator. |
 | `service` | str | `""` | async: `auto` (an evaluator found through `<output_dir>/eval_tasks/service.json`) or `host:port` (`pgs eval serve`). Exactly one of `devices` / `service`. |
 | `transport` | str | `push` | async: `push` (the weights in memory, pinned staging on rank 0, 2 bytes per parameter) or `checkpoint` (the checkpoints `train.save_steps` writes; `every` a multiple of it). |
-| `engine` | dict | `{}` | async: the evaluator's engine (`backend`, `gpu_memory_utilization`, `max_model_len`, `max_num_seqs`, `replicas`, `tensor_parallel_size`, `vllm_args`, ...). |
+| `engine` | dict | `{}` | async: the evaluator's engine (the [`engine:` section of `pgs eval`](#engine)). |
 | `final_timeout_s` | float | `3600` | async: after the last step, the seconds the trainer waits for the final result (0: none). |
 | `push_gbps` | float | `0` | async push: a cap on the send rate in Gbit/s (0: none). |
 | `select` | str | `""` | async checkpoint: `<task>/<mode>/<metric>`; the evaluator records the best step in `eval_tasks/best_tasks.json` and the purge keeps it. |
@@ -499,26 +409,321 @@ Logged as `eval/tasks/<task>/<mode>/score`, `pass@k`, `truncated`, `loops`, `tok
 
 ---
 
-## CLI overrides
+## RL config (`pgs rl`)
 
-Any parameter can be overridden from the command line:
+`pgs rl --config rl.yaml` reads `palingenesis.rl.RLConfig`. Reward and role entries are named mappings, overridden as
+`--rewards.<name>.<option>` and `--roles.<name>.<option>`. See the [RL guide](../guides/rl.md). The `moe`,
+`eval_tasks` sections are those of `pgs train` ([moe](#moe), [eval_tasks](#eval_tasks)); `plugins` has only `custom`
+(trainer plugins as in `pgs train`; the hooks that run are listed in [Plugins](plugins.md#in-pgs-distill-and-pgs-rl);
+not with `lora.rank`); `cmr` is described [below](#cmr).
 
-```bash
-pgs train --config base.yaml \
-    --train.learning_rate 1e-5 \
-    --train.epochs 3 \
-    --data.packing true \
-    --plugins.deft true
-```
+### model
 
-Overrides are applied after the YAML is loaded.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `policy` | str | `""` | The policy to train: a Hugging Face id or a local path. Required. |
+| `chat_template_kwargs` | dict | `{}` | Extra `apply_chat_template` arguments, e.g. `{enable_thinking: false}`. |
+| `stop_tokens` | list | `[]` | Tokens that end a turn besides the template's end-of-turn token and eos. |
+| `gradient_checkpointing` | str | `auto` | `none`, `selective`, `full`, or `auto` (`full` with `train.cpu_offload`, else `none`). |
+| `use_liger_kernel` | bool | `true` | Liger's fused kernels in the policy, on CUDA. |
+| `match_vllm_norm` | bool | `true` | Compute the gated RMSNorm of linear-attention layers (Qwen3.5, Qwen3-Next, OLMo hybrid) in fp32 and round once, as vLLM does, instead of transformers' fallback that rounds to bf16 three times. |
+| `multimodal` | bool | `false` | Load the policy in its multimodal architecture (Qwen-VL family): prompts may carry images and tools may return them. See the [Multimodal guide](../guides/multimodal.md). |
+| `train_vision_tower`, `train_projector` | bool | `false` | Train the vision encoder / the projector (frozen otherwise). |
+| `min_pixels`, `max_pixels` | int | `0` | Bounds of the image processor's resize (0: the checkpoint's); the rollout engine uses the same bounds. |
+
+### data
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `dataset` | str | `""` | JSONL / JSON / parquet path, or a Hugging Face dataset id. Every column reaches the reward functions and the environment's `reset()`. |
+| `split` | str | `train` | Dataset split. |
+| `format` | str | `auto` | `chat` (palingenesis rows), `nemo_gym` (NeMo Gym / Nemotron-RL rows with `responses_create_params`) or `auto` (detected). |
+| `prompt_field` | str | `""` | The column holding the prompt: a chat (list of messages) or a string (one user turn). Empty = the first of `messages`, `prompt`, `question`, `problem`. |
+| `system_prompt` | str | `""` | Prepended as a system message when the row has none. |
+| `tools_field` | str | `tools` | A column with the row's own tool schemas (OpenAI or Responses-API form), used when the environment defines none. |
+| `eval_dataset`, `eval_split` | str | `""`, `test` | Held-out rows. Without `eval_dataset`, `eval_size` rows are split off `dataset` (deterministic by content). |
+| `eval_size` | int | `0` | Held-out rows split off `dataset` when there is no `eval_dataset`. |
+| `max_prompt_tokens` | int | `0` | Rows whose rendered prompt is longer are dropped (0 = keep all that fit the context). |
+| `retire_above` | float | `0.0` | Retire a prompt once a group's mean reward reaches this (0 = never). |
+| `revisit_after_steps` | int | `0` | Retry queue (0 = off): a group with no success brings its row back this many policy versions later. |
+| `revisit_partial_after_steps` | int | `-1` | Delay for a partly solved group (-1 = half of `revisit_after_steps`, at least 1). |
+| `revisit_max_failed`, `revisit_max_partial` | int | `1`, `3` | Times a row may come back after an unsolved / partly solved group. |
+| `revisit_partial_max_share` | float | `0.875` | A group solved at least this share of the time is not queued. |
+| `revisit_share` | float | `0.5` | At most this share of the draws are revisits. |
+| `success_threshold` | float | `0.5` | A rollout counts as a success at or above this reward (`outcome/*` metrics, retry queue). |
+| `metrics_key` | list | `[]` | Dotted row paths (first present wins, e.g. `["vtask.vtype", "task"]`) that split the outcome metrics per family as `family/<name>/...`. |
+| `seed` | int | `0` | Seed of the prompt order. |
+
+### rollout: sampling and budget
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `batch_prompts` | int | `32` | Groups (prompts) per optimizer step. |
+| `group_size` | int | `8` | Rollouts per prompt. |
+| `temperature` | float | `1.0` | Sampling temperature of training rollouts. |
+| `top_p` | float | `1.0` | Nucleus sampling of training rollouts (1 = off). Needs `top_k`. The trainer renormalises the policy over each token's support, returned by the engine. See [RL: truncated sampling](../guides/rl.md#truncated-sampling-top-p-top-k). |
+| `top_k` | int | `0` | Top-k sampling of training rollouts (0 = off), at most 1024; the engine returns `top_k + 8` log-probs per sampled token (a warning above 64). |
+| `max_new_tokens` | int | `2048` | Tokens per assistant turn. |
+| `max_completion_tokens` | int | `0` | Tokens over a whole trajectory, all turns (0 = `max_new_tokens`). |
+| `max_refill` | float | `2.0` | Dynamic sampling: groups whose rewards are all equal carry no gradient; more prompts are drawn until `batch_prompts` informative groups are collected, at most this multiple of `batch_prompts` extra (0 = never refill). |
+| `think_skip` | float | `0.0` | On rows in thinking mode whose generation prompt opens the think block, this share of each group starts with `think_skip_prefix` forced (an immediately closed think block), so skipping the reasoning is sampled and can be reinforced (AdaptThink, arXiv:2505.13417). First assistant turn only. 0 = off. |
+| `think_skip_prefix` | str | `"</think>\n\n"` | The forced prefix. |
+| `stop_resample` | int | `0` | Evaluation and `run_episodes` only (refused in a training config): when a turn ends without a tool call, sample it again up to this many times and keep the first sample that calls a tool. 0 = off. |
+
+Truncated sampling and score centering do not work with `loss.kl_ref` or a `scenario:` yet. With
+`rollout.backend: remote`, start the workers with `--max-logprobs` at least the log-probs requested (`top_k + 8`, or
+`loss.score_centering_k`; vLLM workers only). The SGLang backends return the support SGLang sampled from (its
+sampling mask, SGLang ≥ 0.5.12), which is not vLLM's for the same `top_p` / `top_k`: see
+[RL: rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang).
+
+### rollout: engines
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `backend` | str | `vllm` | `vllm` (in-process vLLM, asleep while training), `vllm_server` (a vLLM server fed weights over CUDA IPC), `sglang` (in-process SGLang engine, asleep while training), `sglang_server` (an SGLang server on this GPU or at `url`), `remote` (pool workers on other GPUs or nodes: `python -m palingenesis.rl.pool.worker`, `--backend vllm`, `sglang` or `hf`), `hf` (the trainer's `generate`; tests and debugging). Feature table: [Rollout engines](../guides/rl.md#rollout-engines-vllm-or-sglang). |
+| `gpu_memory_utilization` | float | `0.3` | The engine's GPU share for weights and KV cache (vLLM's `gpu_memory_utilization`, SGLang's `mem_fraction_static`). |
+| `max_model_len` | int | `8192` | Prompt + completion tokens of a trajectory (SGLang's `context_length`). |
+| `max_num_seqs` | int | `0` | Concurrent sequences (vLLM: 0 = `batch_prompts` × `group_size`, at least 256; SGLang: 0 = sized by SGLang). |
+| `enforce_eager` | bool | `false` | No CUDA graphs. |
+| `prefix_caching` | bool | `true` | vLLM's prefix caching / SGLang's radix cache (flushed after every weight update). |
+| `sleep` | bool | `true` | `vllm` / `sglang` with `max_staleness: 0`: release the engine's memory while the trainer trains. |
+| `url` | str | `""` | `vllm_server` / `sglang_server`: a running server instead of launching one. |
+| `kv_cache_dtype`, `quantization` | str | `""` | FP8 rollouts (`fp8`; SGLang `fp8_e4m3`). Empty = bf16. |
+| `fp32_head` | bool | `false` | Logits in fp32 (vLLM `head_dtype`, SGLang `enable_fp32_lm_head`). |
+| `ssm_state_dtype` | str | `float32` | Recurrent state of hybrid models (vLLM `mamba_ssm_cache_dtype`, SGLang `mamba_ssm_dtype`): `float32`, `bfloat16`, or `auto` (the engine's choice). |
+| `vllm_args` | dict | `{}` | Extra `vllm.LLM` arguments (`vllm`), e.g. `{max_num_batched_tokens: 2048}` or a `speculative_config`. |
+| `sglang_args` | dict | `{}` | Extra SGLang engine arguments (ServerArgs fields; `sglang`, `sglang_server`). Those set by the options here are refused. |
+| `weight_sync` | str | `auto` | `sglang_server`: `tensor` (CUDA IPC, same GPU), `distributed` (NCCL from the trainer), `disk` (a checkpoint in `weight_sync_dir`); `auto`: `tensor` for a launched server, `distributed` with `url`. |
+| `weight_sync_dir` | str | `""` | `weight_sync: disk`: a directory the server reads too (default `<output_dir>/rollout_weights`). |
+| `weight_bucket_mb` | int | `512` | SGLang backends: bf16 weights per update call (one CUDA IPC handle per bucket). |
+| `micro_seqs` | int | `64` | `hf`: sequences per `generate()` call. |
+| `routing_replay` | str | `off` | MoE policies: train each token through the experts the rollout engine routed it to. `auto` (on for MoE policies), `on` (an error without MoE layers) or `off`. The vLLM backends need `prefix_caching`. Off by default until the vLLM path is validated on a GPU ([status](status.md)). See [RL: routing replay](../guides/moe.md#rl-routing-replay). |
+
+### rollout: asynchronous rollouts
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `max_staleness` | int | `0` | Policy versions a batch may lag behind the weights it trains (0 = on-policy). Above 0, rollouts (and environment / reward latency) overlap training. See [RL: asynchronous RL](../guides/rl.md#asynchronous-rl-at-high-staleness) and [status](status.md). |
+| `stale` | str | `drop` | Past `max_staleness`: `drop` the group, or `mask` only the tokens sampled by too old a version. |
+| `inflight` | str | `continue` | Generations in flight at a weight update: `continue` (under the new weights, each turn tagged with its oldest version), `tag` (the same, with per-token versions), `resume` (abort and continue from the tokens so far under the new weights). `vllm`, `remote`; the other backends continue. |
+| `sync` | str | `batch` | When new weights reach the engine: `batch` (when the next batch starts) or `publish` (as soon as the trainer has stepped; `max_staleness > 0`, `vllm` or `remote`). |
+| `token_allowance` | float | `0.0` | Speculative group launches start only while held and in-flight tokens stay within (1 + this) × a batch's tokens; `0` = off. Any backend. |
+
+### rollout: remote engines and concurrency
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `engines` | list | `[]` | `remote`: the workers' `host:port` addresses; under torchrun rank *r* generates with `engines[r::ranks]`, rank 0 sends the weights to all. |
+| `push` | str | `auto` | `remote`: what a weight update sends. `full`, `fold` (LoRA factors folded by each engine), `native` (LoRA factors as named adapters of the engine; not with `lora.dora`), `auto` (`full` without LoRA; `native` when a role has its own adapter or `partner: base`, else `fold`). The first fold / native update also sends the frozen base. |
+| `push_link` | str | `tcp` | `remote`, full pushes: `tcp` (from pinned host memory), `nccl` (checksummed buckets GPU to GPU over a two-rank group per engine; TCP for an engine whose link fails; [status](status.md)), `gloo` (the same on CPU tensors: tests). |
+| `push_verify` | bool | `false` | `remote`: pushes carry checksums; an engine applies a push only when it arrived intact, and restores its weights if applying fails. Always on with `push_link` nccl / gloo. |
+| `push_bucket_mb` | int | `512` | `remote`: bucket size of verified / link pushes. |
+| `push_dtype` | str | `""` | `remote`: `bfloat16` casts float weights on the trainer's device before staging. |
+| `min_engines`, `reconnect_s` | int, float | `0`, `10.0` | `remote`: with n > 0 the run continues while n engines are alive; a lost worker's address is retried every `reconnect_s` seconds and it rejoins after a full push. `0`: a lost worker ends the run at the next update. |
+| `concurrency` | str | `fixed` | `vllm_server`, `remote`: `fixed` (every request at once) or `kv` (a cap on the requests in flight to each engine, from its KV-cache use: start at KV tokens / `max_model_len`, cut by 30% above `kv_usage_high`, raised below `kv_usage_low`); see [Rollout concurrency](../guides/rl.md#rollout-concurrency). |
+| `concurrency_min`, `concurrency_max` | int | `4`, `0` | `kv`: the cap's bounds per engine (`0`: `max_num_seqs`, or what one step generates at once, at least 256). |
+| `kv_usage_low`, `kv_usage_high` | float | `0.6`, `0.8` | `kv`: KV-cache usage below which the cap grows (by 25%, 50% under half of it), above which it is cut by 30% (also on preemptions). |
+| `concurrency_poll_s` | float | `5.0` | `kv`: seconds between reads of the engines' metrics (at most 1 s while the cap is being raised). |
+| `concurrency_request_tokens` | int | `0` | `kv`: the prompt + completion tokens a request is expected to hold when it ends; the cap then starts at `kv_usage_high` × KV tokens / this. `0`: unknown. |
+
+### env
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `type` | str | `single_turn` | `single_turn` (one completion per prompt), `tools` (multi-turn tool calling with the functions in `tools`), or `module:Class` / `path/to/file.py:Class` (your environment, `palingenesis.rl.env`; catalogue environments below). |
+| `tools` | list | `[]` | `type: tools`: `module:function` or `file.py:function` names. |
+| `max_turns` | int | `8` | Assistant turns per trajectory; a row's own `max_turns` overrides it. |
+| `tool_parser` | str | `auto` | `hermes` (JSON), `xml` (Qwen3-Coder / Qwen3.5) or `auto`. |
+| `max_tool_output_tokens` | int | `512` | Longer tool results keep their head and tail. |
+| `tool_timeout` | float | `30.0` | Seconds per tool call. |
+| `max_concurrent` | int | `0` | Live environment instances at once (0 = no limit). |
+| `allowed_tools` | list | `[]` | The tools the policy gets: names or shell-style patterns (`search__*`), for any environment, MCP servers included. Empty: all of them. |
+| `image_results` | str | `tool` | Multimodal policies: where a tool's images go: `tool` (inside the tool message) or `user` (a user message after the turn's tool results). |
+| `image_tool_note`, `image_user_note` | str | `""` | `image_results: user`: the tool message's text when the tool returned only images, and the text that opens the user message with the images. |
+| `max_images` | int | `0` | Images kept in the context (0 = all); older ones become `image_placeholder`. |
+| `image_prune_slack` | int | `0` | Extra images allowed to accumulate before dropping back to `max_images`. |
+| `image_placeholder` | str | `[image omitted]` | Text that replaces a pruned image. |
+| `args` | dict | `{}` | Keyword arguments for the environment's constructor. |
+
+#### Catalogue environments
+
+An environment of the [catalogue](../guides/environments.md) is used like any other: `env.type` is the entry's class and `data.dataset` a file of its rows. `pgs env rows <name> -o rows.jsonl` writes the rows and prints the config lines; `pgs env info <name>` shows them too. The environments score their own episodes (`get_reward`), so no `rewards:` section is needed.
+
+| Option | Value |
+|---|---|
+| `env.type` | The entry's class, e.g. `palingenesis.rl.catalog.envs.sql:SqlEnv` (`pgs env info <name>`) |
+| `env.max_turns` | The entry's `max_turns` (rows may carry their own `max_turns` / `max_completion_tokens`: the games do) |
+| `env.args` | The entry's `env_args`, if any (e.g. `{timeout: 6.0, max_tests: 20}` for the code environments) |
+| `data.dataset` | Rows from `pgs env rows`; `data.success_threshold: 1` (every built-in reward is 0 or 1) |
+| `sandbox.backend` | `docker` for `code-unit-tests` / `code-stdio`: the config's sandbox is passed to the environment |
+
+`PGS_VERIFY_WORKERS` (environment variable) sets the worker processes of the batched verifier pool (`palingenesis.rl.catalog.verify`; default up to 4, 0 = threads).
+
+### rewards
+
+`rewards: {<name>: {fn, weight, args}}`: the reward is the weighted sum of the named terms.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `fn` | str | `""` | A built-in (`math`, `exact`, `choice`, `boxed_choice`, `qa_match`, `regex`, `code`, `judge`, `equivalence`, `whitespace`) or `module:function`. |
+| `weight` | float | `1.0` | Weight of the term. |
+| `args` | dict | `{}` | Keyword arguments bound to the function (e.g. `{field: answer}`). |
+
+### sandbox
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `backend` | str | `docker` | `docker` (a warm pool of locked-down local containers: no network, read-only, capped), `agent_sandbox` (Kubernetes Agent Sandbox pods claimed from a SandboxWarmPool; `pip install 'k8s-agent-sandbox[async]'`), `subprocess` (the same limits without isolation: development only, needs `allow_unsafe`). |
+| `image` | str | `python:3.12-slim` | `docker`: the container image. |
+| `workers` | int | `4` | Containers / pods. |
+| `slots_per_worker` | int | `4` | Concurrent programs per container / pod. |
+| `memory_mb` | int | `1024` | Memory per program. |
+| `timeout` | float | `6.0` | Seconds per program (tests may set their own). |
+| `allow_unsafe` | bool | `false` | Allow `backend: subprocess`. |
+| `warmpool`, `namespace`, `connection` | str | `""`, `default`, `in_cluster` | `agent_sandbox`: the SandboxWarmPool, its namespace, and how to reach the pods (`in_cluster`, `gateway:<name>[/<namespace>]`, `url:<router url>`). |
+
+### loss
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `type` | str | `masked_is` | `masked_is` (importance weight capped at `is_cap`, PPO's clip applied as a mask), `cispo` (stop-gradient capped ratio × advantage × log π; MiniMax-M1), `icepop` (ratio × advantage inside [`icepop_low`, `icepop_high`], zero outside), `gspo` (sequence-level ratio with a tight clip), `ipo` (a trust region on the probability difference \|π − μ\| ≤ `ipo_eps`), `reinforce` (no ratio; needs `rollout.max_staleness: 0`), `decoupled` (decoupled PPO for stale rollouts, AReaL). See [RL: the objective](../guides/rl.md#the-objective). |
+| `proximal` | str | `step` | `decoupled`: the proximal policy the trust region is around: `step` (the policy at the start of the optimizer step; with one optimizer step per batch the clip never applies, and with `behaviour_weight: clamp` the gradient equals `cispo`'s) or `reference` (the `kl_ref` policy; set `kl_ref_reset`). |
+| `behaviour_weight` | str | `clamp` | `decoupled`: a behaviour weight above `is_cap` is clamped (`clamp`) or its token dropped (`mask`). |
+| `eps_low`, `eps_high` | float | `0.2`, `0.28` | Clip range of the ratio (`masked_is`, `decoupled`). |
+| `is_cap` | float | `5.0` | Cap of the importance weight. |
+| `icepop_low`, `icepop_high` | float | `0.5`, `5.0` | `icepop`: the kept ratio range. |
+| `gspo_eps` | float | `0.004` | `gspo`: clip range of the sequence-level ratio. |
+| `ipo_eps` | float | `0.3` | `ipo`: bound of \|π − μ\|. |
+| `seq_mask` | float | `0.1` | Drop a trajectory whose mean \|ratio − 1\| exceeds this (0 = off): a guard against sampler / trainer mismatch. |
+| `baseline` | str | `mean` | Group baseline: `mean` (of the group, the rollout included) or `leave_one_out` (RLOO). |
+| `pass_k` | int | `1` | Train for pass@k instead of pass@1 (PKPO): 1 = off, otherwise 2 ≤ k < `rollout.group_size`. See [RL: training for pass@k](../guides/rl.md#training-for-passk). |
+| `advantage_std` | str | `batch` | Divide the advantage by the std of the `batch`, of the `group`, not at all (`none`), or (scenarios) of the same `role`'s centred rewards over the batch. |
+| `advantage_std_floor` | float | `0.0` | The least value `role` divides by. |
+| `aggregation` | str | `prompt` | `prompt` (mean over a group's tokens, then over prompts), `token` (mean over all tokens), `constant` (sum / (sequences × max tokens)). |
+| `truncation` | str | `score` | A trajectory cut by the token budget is scored like any other (`score`) or left out of the loss (`mask`). |
+| `overlong_buffer`, `overlong_penalty` | int, float | `0`, `1.0` | Soft overlong penalty: the last `overlong_buffer` tokens of the budget cost up to `overlong_penalty` reward, linearly (0 = off). |
+| `log_entropy` | bool | `true` | Log the policy's entropy. |
+| `kl_ref` | str | `""` | KL to a frozen reference: `""` = off, `start` = the policy as loaded, or a checkpoint path. Logged as `policy/kl_ref`. Not with FSDP. |
+| `kl_coef` | float | `0.0` | Weight of the KL term in the loss (0 = logged only). |
+| `kl_ref_reset` | int | `0` | Reset the reference to the current policy every N steps (0 = never). |
+| `group_shaping` | str | `""` | A reward term that needs the whole group: `module:name` or `path/to/file.py:name`, called once per group after scoring as `fn(trajectories, row)`; it changes `.reward` in place. |
+| `observation_weight` | float | `0.0` | Observation loss (ECHO, arXiv:2605.24517): λ × the cross-entropy of the tool results in the policy's own trajectories (0 = off). |
+| `observation_exclude` | list | `[]` | Regular expressions of text inside observations that is not the environment's output (left out of the observation targets). |
+| `score_centering` | str | `off` | `topk`: subtract each token's expected policy gradient under the sampler, estimated over its top `score_centering_k` tokens (arXiv:2609.20807). `masked_is`, `cispo`, `icepop`, `ipo` (and `decoupled` with `proximal: step`). Not yet validated: compare against `off` before use ([status](status.md)). See [RL: score centering](../guides/rl.md#score-centering). |
+| `score_centering_k` | int | `8` | The sampler's most likely tokens per position the centering is estimated over. |
+
+### train
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `output_dir` | str | `runs/rl` | Checkpoints, rollouts dumps, logs. |
+| `steps` | int | `200` | Optimizer steps (one per batch). |
+| `learning_rate` | float | `1e-6` | Peak learning rate. |
+| `lr_scheduler` | str | `constant` | `constant` or `cosine`. |
+| `warmup_steps` | int | `10` | Linear warmup. |
+| `max_grad_norm` | float | `1.0` | Gradient clipping. |
+| `adam_beta1`, `adam_beta2` | float | `0.9`, `0.95` | Adam betas. |
+| `adam_eps` | float | `0.0` | 0 = automatic: 1e-15 for fp32 AdamW, 1e-8 for 8-bit moments (a smaller eps with 8-bit moments is refused). |
+| `weight_decay` | float | `0.0` | Decoupled weight decay. |
+| `optimizer` | str | `adamw` | `adamw` (fp32 masters and moments), `adamw_bf16` (bf16 weights and moments, no fp32 copy; one GPU, no FSDP, no adapters), `actgra` (decoder linears trained through a low-rank activation basis; one GPU, no FSDP, no adapters; see [Optimizers](optimizers.md)), `muon`, `adamw8bit`, `paged_adamw8bit` (bitsandbytes; one GPU without FSDP). |
+| `bf16_rounding` | str | `kahan` | `adamw_bf16`: `kahan` (a bf16 compensation buffer) or `stochastic`. |
+| `actgra_rank`, `actgra_refresh`, `actgra_sketch_tokens` | int | `128`, `8`, `4096` | `actgra`: the basis rank, steps between refits, and tokens of the batch the basis is fitted on. |
+| `actgra_rounding` | str | `kahan` | `actgra`: `kahan` (a bf16 buffer, 2 bytes per projected weight) or `remainder8` (a stochastically rounded 8-bit remainder, 1 byte; experimental, [status](status.md)). |
+| `actgra_train_embeddings` | bool | `true` | `actgra`: `false` freezes the input embedding and the output head. |
+| `muon_ns`, `muon_scale`, `muon_momentum`, `muon_min_dim`, `muon_backend`, `muon_compile` | | as in [`pgs train`](#train) | `optimizer: muon`. |
+| `micro_tokens` | int | `16384` | Tokens per forward / backward micro-batch (padded tokens, or the packed row's tokens). |
+| `packing` | str | `padded` | Micro-batch layout: `padded`, `varlen` (one row, sequences end to end) or `tree` (one row holding the prefix trie, so a group's prompt and any shared prefix is forwarded once). Same log-probs and gradients as `padded`. Needs `sdpa` attention and full-attention / Gated DeltaNet layers; not with `model.multimodal`, and `tree` not with `rollout.routing_replay`. `padded` is the default until the packed modes are validated on a GPU ([status](status.md)). See [RL: packing micro-batches](../guides/rl.md#packing-micro-batches). |
+| `packing_gather_tokens` | int | `0` | `tree`: K/V rows a micro-batch's attention may gather per layer (0 = 8 × `micro_tokens`). |
+| `fsdp` | bool | `false` | Shard the policy with FSDP2 (always under torchrun with more than one process; on one GPU only with `cpu_offload`). |
+| `cpu_offload` | bool | `false` | Keep parameters, gradients and optimizer state in CPU memory. |
+| `replicate_base` | bool | `false` | With `lora.rank` under torchrun: every rank holds the whole frozen base; only the adapters' gradients are summed over ranks, once per step, instead of FSDP. |
+| `reshard_after_forward` | bool | `true` | FSDP: reshard after the forward. |
+| `prompt_sharing` | str | `auto` | Forward a group's shared prompt once (`on`), never (`off`), or when prompts average at least 1024 tokens (`auto`). Not with FSDP. |
+| `seed` | int | `0` | Seed. |
+| `eval_every` | int | `0` | Held-out evaluation every N steps (0 = only at the end, when held-out rows exist). |
+| `eval_samples` | int | `256` | Held-out prompts per evaluation. |
+| `eval_temperature` | float | `0.0` | Sampling temperature of the held-out evaluation. |
+| `save_steps` | int | `0` | Resumable `step_*` checkpoint every N steps (0 = none). |
+| `keep_checkpoints` | int | `2` | Resumable checkpoints kept (0 = all). |
+| `resume_from` | str | `""` | Empty: start from scratch. A `step_*` directory, or `auto`: the newest complete one in `output_dir` (from scratch when there is none). |
+| `save_final` | bool | `true` | Export the trained policy at the end. |
+
+### lora
+
+Low-rank adapters instead of the full weights: see [LoRA in RL](../guides/lora.md#lora-in-rl) and [status](status.md).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `rank` | int | `0` | Adapter rank (0 = off: every weight trains). |
+| `alpha` | float | `32.0` | Scaling = alpha / rank (`rslora`: alpha / √rank). |
+| `rslora` | bool | `false` | Rank-stabilised scaling. |
+| `dora` | bool | `false` | Weight-decomposed LoRA (a trained magnitude per output row). |
+| `lr_ratio` | float | `1.0` | LoRA+: B learns at `lr_ratio` × `train.learning_rate`. |
+| `targets` | list | `[]` | Regular expressions matched against the end of module names; empty = the attention and MLP projections and the Gated DeltaNet projections. |
+| `exclude` | list | `[]` | Patterns searched anywhere in the name, e.g. `["layers\\.(0|1)\\."]`. |
+
+### scenario and roles
+
+RL configs run multi-role episodes when they have a `scenario:` section ([Multi-Agent RL](../guides/multi-agent.md); [status](status.md)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `scenario.type` | str | `""` | A pattern over your own RL dataset (`solve_check`, `handoff`, `lead_workers`: scored by the `rewards:` section; `plan_execute`: Harbor rows, scored by the task's tests; `harbor_steps`: Harbor rows, a session per step of a multi-step task, paid Harbor's trial reward), a scenario with its own generator and verifier (`take_away`, `ledger_sum`, `checked_answer`: no `rewards:` section), or `module:Class` / `path/to/file.py:Class`. Empty: single-agent RL. |
+| `scenario.args` | dict | `{}` | The scenario's own options, e.g. `{weights: {lead: {coverage: 0.2}}}`. Patterns: `prompt_field`, `gold_field`, `answer_tag`, `language_field`, `language`, `threshold`, and each pattern's own (`pgs scenario patterns` lists them). |
+| `scenario.timeout` | float | `600` | Seconds an episode may take; a slower one is cancelled and left out of training. |
+| `scenario.outcome` | str | `""` | The role whose reward is the task's outcome (retire / retry, `outcome/*`); empty: the scenario's. |
+| `rewards` | dict | `{}` | With `solve_check`, `handoff` or `lead_workers`: required, used as in single-agent RL (the final answer is the completion). With any other scenario: refused. |
+| `roles.<name>.adapter` | str | `""` | A LoRA adapter of its own on the policy's base (needs `lora.rank`). |
+| `roles.<name>.partner` | str | `""` | A frozen partner: `base`, `scripted:<name>`, an OpenAI-compatible endpoint URL or `module:callable`. |
+| `roles.<name>.partner_args` | dict | `{}` | Arguments for an endpoint or class partner. |
+| `roles.<name>.train` | bool | `true` | `false`: the policy plays the role, its tokens do not train. |
+| `roles.<name>.system_prompt` | str | `""` | Put before the scenario's instructions. |
+| `roles.<name>.max_turns` / `max_new_tokens` / `max_completion_tokens` | int | `0` | The role's limits (0: the scenario's or the rollout's). |
+| `roles.<name>.chat_template_kwargs` | dict | `{}` | Template arguments for this role's sessions. |
+| `roles.<name>.share` | float | `1.0` | The role's part of the loss, relative to the other trained roles. |
+
+### logging
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `log_every` | int | `1` | Train-metric cadence. |
+| `dump_trajectories` | int | `0` | Every N steps, write the batch's trajectories to `<output_dir>/rollouts/` (0 = never); read them with `pgs rollouts`. |
+| `dump_groups` | int | `0` | Groups per dumped batch, drawn at random (0 = all). |
+| `dump_content` | bool | `true` | `false`: counts, timings and rewards only. |
+| `behavior_metrics` | bool | `true` | `behavior/*` metrics every step: loops in text, reasoning and tool calls, calls without new information, the thinking share. |
+| `use_wandb`, `use_trackio` | bool | `false` | Mirror metrics to wandb / trackio. |
+| `trackers` | list | `[]` | Further metric backends ([Observability](../guides/observability.md#your-own-backend)). |
+| `project` | str | `palingenesis-rl` | Tracker project. |
+| `run_name` | str | `""` | Run name (empty = automatic). |
+
+### cmr
+
+Common-mode rejection ([guide](../guides/cmr.md)), in `pgs rl` and `pgs distill`: after every optimizer step, the
+update's component along the gradient of a decision's overall propensity (measured on twin prompts that need and do
+not need the decision) is removed, so a skill can be trained without moving that propensity.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `enabled` | bool | `false` | Turn it on (needs `families`). |
+| `families` | dict | `{}` | `{family: JSONL path}` of twins `{"pos": {"messages", "tools"?}, "neg": {...}}`. |
+| `decision_token` | str | `<tool_call>` | The decision token (one token of the tokenizer). |
+| `decision_tokens` | dict | `{}` | Per-family decision tokens. |
+| `pos_only` | list | `[]` | Families held on the positive margin only. |
+| `pairs_per_refresh` | int | `16` | Twins per family used to estimate the direction. |
+| `micro_pairs` | int | `4` | Twins per forward / backward inside a refresh. |
+| `refresh_every` | int | `1` | Optimizer steps between direction refreshes. |
+| `mode` | str | `hold` | `hold` (common-mode change 0) or `target` (move the mean common margin toward `target`). |
+| `target` | dict | `{}` | `mode: target`: `{family: mean common margin}`. |
+| `gain` | float | `0.1` | `mode: target`: fraction of the remaining gap closed per step. |
+| `min_residual` | float | `0.05` | Drop a family whose direction lies (nearly) inside the others'. |
+| `chat_template_kwargs` | dict | `{enable_thinking: false}` | Template arguments of the twins (thinking twins are refused). |
+| `seed` | int | `0` | Seed. |
 
 ---
 
-
 ## Distillation config (`pgs distill`)
 
-`pgs distill` and `pgs distill-score` use their own config (`OPDConfig`) with the same strict YAML loading and command-line overrides. Teachers and prompt sources are named mappings, overridden as `--teachers.<name>.<option>` and `--sources.<name>.<option>` (names cannot contain dots). Examples: `configs/distill_math.yaml` (shared vocabulary), `configs/distill_xtok.yaml` (cross-tokenizer), `configs/distill_multi.yaml` (two teachers), `configs/distill_opd.yaml` (multiple choice), `configs/distill_chat.yaml` (generic chat).
+`pgs distill` and `pgs distill-score` use their own config (`OPDConfig`) with the same strict YAML loading and command-line overrides. Teachers and prompt sources are named mappings, overridden as `--teachers.<name>.<option>` and `--sources.<name>.<option>` (names cannot contain dots). Examples: `configs/distill_math.yaml` (shared vocabulary), `configs/distill_xtok.yaml` (cross-tokenizer), `configs/distill_multi.yaml` (two teachers), `configs/distill_opd.yaml` (multiple choice), `configs/distill_chat.yaml` (generic chat). The `cmr`, `moe`, `plugins` and `eval_tasks` sections are those of the [RL config](#rl-config-pgs-rl).
 
 A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling:`, `train.loss_fn`) is rejected with a message saying where each option moved.
 
@@ -526,9 +731,9 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `student` | str | — | Student model (trained; fp32 master weights, bf16 autocast). |
+| `student` | str | `""` | Student model (trained; fp32 master weights, bf16 autocast). Required. |
 | `gradient_checkpointing` | bool | `false` | Recompute the student's activations in the scoring backward. |
-| `use_liger_kernel` | bool | `true` | Liger's fused kernels (RMSNorm, SwiGLU, RoPE) in the student and `hf` teachers, on CUDA: about 10% faster scoring and training for Qwen3.5-4B → 0.8B, and less memory. |
+| `use_liger_kernel` | bool | `true` | Liger's fused kernels (RMSNorm, SwiGLU, RoPE) in the student and `hf` teachers, on CUDA. |
 | `stop_tokens` | list | `[]` | Student tokens that end a completion, besides the chat template's end-of-turn token and the eos tokens of the tokenizer and generation config. |
 | `chat_template_kwargs` | dict | `{}` | Extra `apply_chat_template` arguments for every model, e.g. `{enable_thinking: false}`. |
 
@@ -536,7 +741,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `model` | str | — | Teacher model. |
+| `model` | str | `""` | Teacher model. Required. |
 | `tokenizer` | str | `""` | Tokenizer to render and score with (empty = the model's). |
 | `backend` | str | `hf` | `hf`: in-process, frozen bf16, full distribution. `vllm`: a vLLM server scoring prefill-only top-k log-probs (launched on the student's GPU, or reached at `url`). |
 | `loss` | str | `""` | `full_rkl`, `topk_kl`, `sampled_rkl`, `xtok` or `rs_kd`. Empty = `full_rkl` (hf) or `topk_kl` (vllm) for a teacher sharing the student's vocabulary, `xtok` otherwise. `full_rkl` and `rs_kd` need the hf backend; all but `xtok` need a shared vocabulary (checked when the tokenizers load). agent_traces runs: `full_rkl` (hf) or `topk_kl` (vllm). |
@@ -544,6 +749,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `offload` | bool | `false` | hf: keep the model on CPU between scoring calls (the output head stays on the device). |
 | `url` | str | `""` | vllm: an already running server. |
 | `gpu_memory_utilization` | float | `0.15` | vllm: GPU fraction of a launched server. |
+| `vllm_args` | list | `[]` | vllm: extra server arguments, e.g. `["--quantization", "fp8"]`. |
 | `eos_map` | dict | `{}` | Shared vocabulary: student end-of-turn token → teacher's, e.g. `{"<\|im_end\|>": "<\|eot_id\|>"}`. Empty = auto (student eos → teacher eos when the student's lies outside the shared vocabulary). |
 | `probe_texts` | list | `[]` | Extra texts that must tokenize identically for a shared vocabulary. |
 
@@ -552,7 +758,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `format` | str | `messages` | `messages` (chat JSONL `{"messages": [...], "answer"?: ...}`: held-out reverse KL, plus greedy accuracy for rows with an answer), `mcqa` (pool-row JSONL: letter accuracy) or `agent_traces` (recorded agent conversations, JSONL or parquet: the student regenerates their assistant turns; see the distillation guide). An `agent_traces` run also takes `messages` sources, as one-turn traces. |
-| `path` | str | — | Prompt file. |
+| `path` | str | `""` | Prompt file. Required. |
 | `weight` | float | `1.0` | Sampling weight among the sources. |
 | `teacher` | str | `""` | Teacher of this source's prompts (empty = the first teacher). |
 | `topic_field` | str | `""` | Row field holding a topic (e.g. `domain`), for `topic_teachers`. |
@@ -560,12 +766,14 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `privileged_field` | str | `""` | messages: a row field only the teacher sees (OPSD), placed by `privileged_template`; rows without it are ordinary rows. |
 | `privileged_template` | str | `{content}\n\n{privileged}` | Where the privileged text goes. Placeholders: `{content}` (the rewritten turn), `{privileged}` (the field, required), `{question}` (the last user turn), `{system}` (the system turn). |
 | `privileged_role` | str | `user` | `user` (rewrite the last user turn) or `system` (rewrite or create the system turn). |
-| `privileged_views` | list | `[]` | Several kinds of privileged context instead of the three options above: `[{name, template, role, field, weight, tools, tools_field}]`. `tools: drop` / `tools_field: <row field>` change the tool schemas the teacher's prompt lists (no template needed); a view must change the text or the tools. A view with a `field` applies to rows that fill it; one without builds the teacher's turn from the conversation (RE2: `{content}\n\nRead the question again: {question}`). One applicable view per rollout, drawn by weight; logged as `privileged/<name>`. See [Privileged context](../guides/distillation.md#privileged-context-on-policy-self-distillation). |
+| `privileged_views` | list | `[]` | Several kinds of privileged context instead of the three options above: `[{name, template, role, field, weight, tools, tools_field}]`. `tools: drop` / `tools_field: <row field>` change the tool schemas the teacher's prompt lists (no template needed); a view must change the text or the tools. A view with a `field` applies to rows that fill it; one without builds the teacher's turn from the conversation, e.g. a re-reading prompt (RE2, arXiv:2309.06275): `{content}\n\nRead the question again: {question}`. One applicable view per rollout, drawn by weight; logged as `privileged/<name>`. See [Privileged context](../guides/distillation.md#privileged-context-on-policy-self-distillation). |
 | `privileged_template_field` | str | `""` | A row field with the row's own template, used instead of the view's where non-empty; checked at load. |
+| `sampling_mix` | list | `[]` | `messages` sources: a sampling mixture drawn per rollout, `[{weight, temperature, top_p, top_k, presence_penalty}, ...]` (missing keys: weight 1, `rollout.temperature`, no truncation, no penalty), e.g. part of the rollouts at the deployment sampling. `full_rkl`, `topk_kl` and `rs_kd` stay exact; `sampled_rkl` and `xtok` need the student's own sampling. Empty = `rollout.temperature`. |
 | `chat_template_kwargs` | dict | `{}` | Chat-template arguments for this source over `model.chat_template_kwargs` (e.g. `{enable_thinking: true}`). `messages` rows: a row's own kwargs win. `agent_traces` runs: every row of the source renders with them; a `messages` row that disagrees is an error. |
 | `messages_field` / `tools_field` | str | `messages` / `tools` | agent_traces: the columns holding the conversation and the tool schemas (lists or JSON strings). |
+| `think_tags` | list | `[]` | Delimiters of reasoning written inside the assistant content (empty = the student template's own, else `<think>` / `</think>`); as `data.think_tags` in `pgs train`. |
 | `branches_per_trace` | int | `8` | agent_traces: assistant turns regenerated per sampled trace (0 = all). |
-| `onset_branches` | int | `0` | agent_traces: extra regenerated turns per trace starting mid-turn where a recorded assistant turn begins to repeat earlier assistant text (`opd.traces.repetition_runs`; for the student's own episodes). 0 = off. |
+| `onset_branches` | int | `0` | agent_traces: extra regenerated turns per trace starting mid-turn where a recorded assistant turn begins to repeat earlier assistant text (`opd.traces.repetition_runs`; for the student's own episodes). Needs `loss.trace_branch_weight > 0`. 0 = off. |
 | `onset_kd_tokens` | int | `-1` | agent_traces, with `trace_kd_weight`: recorded-turn distillation keeps this many tokens of each repetitive run (-1 = all). |
 | `onset_ngram` / `onset_window` / `onset_threshold` / `onset_common` | int / int / float / float | `6` / `32` / `0.75` / `0.5` | The repetition scan: n-gram length, window, share of repeated tokens that starts a run, share of earlier turns above which an n-gram is scaffolding. |
 | `error_patterns` | list | `[]` | agent_traces: regular expressions (`re.search`) on the observations answering an assistant turn (messages up to the next assistant turn with a role in `error_roles`); a match marks the turn's tool call as failed (`opd.traces.FailedTurns`). |
@@ -576,8 +784,8 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `first_error_weight` | float | `1.0` | agent_traces: loss weight of the first failed turn of a failed episode (replaces `error_weight` there). |
 | `success_field` | str | `""` | agent_traces: row field telling whether the episode succeeded (falsy or <= 0 = failed); `first_error_weight` applies to failed episodes only. Empty = every episode. |
 | `error_branches` | int | `0` | agent_traces: extra regenerated turns per trace at failed turns, the first one first. |
-| `cutoff_logp` | float | `0.0` | agent_traces: teacher-reliability cutoff (`opd.traces.TeacherCutoff`, STRIDE): supervision stops after the first recorded turn where the statistic of per-turn mean teacher log-probs falls below this (< 0; 0 = off). Training only. |
-| `cutoff_window` | int | `0` | 0: the statistic is the sum of per-turn means from the first turn (STRIDE); W >= 1: their mean over the last W turns. |
+| `cutoff_logp` | float | `0.0` | agent_traces: teacher-reliability cutoff (`opd.traces.TeacherCutoff`, after STRIDE, arXiv:2609.14636): supervision stops after the first recorded turn where a statistic of the per-turn mean teacher log-probs falls below this (< 0; 0 = off). Training only. |
+| `cutoff_window` | int | `0` | 0: the statistic is the sum of the per-turn means from the first turn (STRIDE's); W >= 1: their mean over the last W turns. |
 | `cutoff_tokens` | int | `0` | Each turn's mean covers its first this many tokens (0 = all). |
 | `cutoff_weight` | float | `0.0` | Loss weight of the turns after the cutoff, recorded and regenerated (0 = dropped; < 1). |
 | `max_context` | int | `32768` | agent_traces: longest context (tokens) a regenerated turn may have; later turns are not sampled. |
@@ -585,7 +793,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `dev_size` | int | `200` | Held-out rows split off `path` (deterministic, hash-ranked, unique). |
 | `dev_path` | str | `""` | A separate held-out file instead (e.g. a benchmark's test split). |
 | `system_message` | str | `""` | mcqa: system message (empty = library default). |
-| `fast_template` / `cot_template` | str | `""` | mcqa: prompt templates — put the benchmark's *verbatim* template here. Placeholders `{question}`/`{options}` required, `{topic}`/`{merged_letters}` optional; validated at startup. |
+| `fast_template` / `cot_template` | str | `""` | mcqa: prompt templates; put the benchmark's verbatim template here. Placeholders `{question}`/`{options}` required, `{topic}`/`{merged_letters}` optional; validated at startup. |
 | `shots_path` | str | `""` | mcqa: the benchmark's official few-shot file. |
 | `p_reference_shots` / `p_pool_shots` | float | `0.5` / `0.25` | mcqa: probability of the official shots / of 1–k random pool shots; the remainder is zero-shot. |
 | `pool_shots_max_k` | int | `5` | mcqa: max k for the pool-shot regime. |
@@ -604,6 +812,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `micro_seqs` | int | `64` | hf: sequences per `generate()` call. |
 | `gpu_memory_utilization` | float | `0.3` | vllm: GPU fraction for the engine's weights and KV cache. |
 | `max_model_len` | int | `4096` | vllm: prompt + completion tokens. |
+| `max_num_seqs` | int | `0` | vllm: sequences decoded concurrently (0 = every sequence a step generates, at least 256). |
 | `prefix_caching` | bool | `false` | vllm: automatic prefix caching. For agent traces: every turn of a trace reuses the trace's one prefill (Qwen3.5 hybrids included). |
 | `enforce_eager` | bool | `false` | vllm: no CUDA graphs. |
 | `sleep` | bool | `true` | vllm, `max_staleness: 0`: release the engine's weights and KV cache while the trainer trains. `false` keeps it resident (no wake-up each step) when its `gpu_memory_utilization` fits beside training. |
@@ -625,6 +834,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `xtok_dense_weight` | float | `0.0` | Weight of a top-k KL at chunks of exactly one token on each side. |
 | `mask_whitespace` | bool | `true` | xtok: no loss on whitespace-only chunks. |
 | `trace_kd_weight` | float | `0.0` | agent_traces: weight of distillation on the recorded assistant turns inside each trace (off-policy, from the teacher pass the regenerated turns need anyway). |
+| `trace_branch_weight` | float | `1.0` | agent_traces: weight of distillation on the regenerated turns. 0 = no rollouts: distillation on the recorded turns only (with `trace_kd_weight > 0`). |
 | `rs_rounds` | int | `50` | rs_kd: tokens drawn from the teacher's distribution per position. |
 | `rs_temperature` | float | `1.0` | rs_kd: the draws' proposal is the teacher's distribution raised to this power; importance weights correct for it. |
 | `token_weighting` | str | `none` | Which completion tokens the loss weighs, for every loss: `none`; `sure`: w = 1 + `sure_alpha` (1 − p), p the student's probability of the sampled token; `entropy`: only the `entropy_keep` fraction of tokens with the highest student entropy in each scoring micro-batch. |
@@ -637,7 +847,9 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 |-----------|------|---------|-------------|
 | `output_dir` | str | `./runs/opd` | Checkpoints, `opd_config.json` provenance, vLLM server logs. |
 | `steps` | int | `1000` | Optimizer steps (one per batch). |
-| `learning_rate` | float | `1e-6` | AdamW, no weight decay. |
+| `learning_rate` | float | `1e-6` | Peak learning rate (no weight decay). |
+| `optimizer` | str | `adamw` | `adamw` (fp32 moments), `muon`, `adamw8bit` or `paged_adamw8bit` (bitsandbytes 8-bit moments: room for a large teacher on the same GPU). |
+| `muon_ns`, `muon_scale`, `muon_momentum`, `muon_min_dim`, `muon_backend`, `muon_compile` | | as in [`pgs train`](#train) | `optimizer: muon`. |
 | `warmup_steps` | int | `20` | Linear warmup. |
 | `lr_scheduler` | str | `cosine` | `cosine` or `constant`. |
 | `max_grad_norm` | float | `1.0` | Gradient clipping. |
@@ -648,12 +860,13 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `packing_gather_tokens` | int | `0` | `packing: tree`: K/V rows a micro-batch's attention may gather per layer (every segment reads its whole root-to-segment path). 0 = 8 × the token budget; a group that exceeds it is spread over several micro-batches. |
 | `eval_every` | int | `50` | Dev metrics before training, every N steps and at the end (0 = off). |
 | `eval_samples` | int | `200` | Dev prompts per source and evaluation. |
+| `eval_sampling` | dict | `{}` | Also sample each `messages` source's dev prompts at this sampling (`{temperature, top_p, top_k, presence_penalty}`, e.g. the model's deployment settings) and report `dev_loop` (share of answers that end in a repetition loop or hit the token budget) and `dev_len_deploy`. Empty = off. |
 | `save_steps` | int | `0` | Resumable checkpoint (`step_N`: the model in HF format plus optimizer, policy version and random states) every N steps; 0 = only the `final` model export. |
 | `keep_checkpoints` | int | `3` | Newest `step_*` dirs kept (0 = keep all; `final` exempt). |
 | `tree_chunk_size` | int | `8192` | agent_traces: tokens per chunk of a trace's shared context (activation memory). |
 | `tree_branch_tokens` | int | `8192` | agent_traces: padded tokens per batched forward of regenerated turns (0 = one at a time). |
 | `tree_min_gap` | int | `1024` | agent_traces: the context is cut at a turn only this far past the previous cut; turns in between re-read the gap in their batched forward (fewer, larger passes; exact). |
-| `resume_from` | str | `""` | A `step_*` checkpoint dir, or `auto`: the newest complete one in `output_dir`, starting fresh if there is none. |
+| `resume_from` | str | `""` | Empty: start from scratch. A `step_*` checkpoint dir, or `auto`: the newest complete one in `output_dir`, starting from scratch if there is none. |
 | `stop_at` | int | `0` | Stop after this step (0 = run to `steps`). The LR schedule stays the one of `steps`, so a run can be done in chunks (`stop_at: 50`, then `resume_from: auto` with `stop_at: 100`, …) and follow one schedule; the stop step is evaluated and saved as a resumable `step_<stop_at>`, and `final` is written only at `steps`. |
 
 ### logging
@@ -661,11 +874,11 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `log_every` | int | `1` | Train-metric cadence. |
-| `use_wandb` | bool | `false` | Mirror metrics to wandb; failures degrade to console, never kill the run. |
+| `use_wandb` | bool | `false` | Mirror metrics to wandb; failures degrade to console, never stop the run. |
 | `use_trackio` | bool | `false` | Mirror metrics to trackio. |
 | `trackers` | list | `[]` | Further metric backends, `module:Class` or `path/to/file.py:Class` ([Observability](../guides/observability.md#your-own-backend)). |
 | `project` | str | `palingenesis-opd` | Tracker project. |
-| `run_name` | str | `""` | Run name (empty = auto). |
+| `run_name` | str | `""` | Run name (empty = automatic). |
 | `dump_trajectories` | int | `0` | Every N steps, write the batch's completions to `<output_dir>/rollouts/` (0 = never); read them with `pgs rollouts`. |
 | `dump_groups` | int | `0` | Prompts (with all their rollouts) per dumped batch, drawn at random (0 = all). |
 | `dump_content` | bool | `true` | `false`: counts and log-probs only, no prompts or completions. |
@@ -736,6 +949,7 @@ Defaults for every task and mode; a task's `sampling:`, a mode's and the command
 | `presence_penalty` | float\|null | `null` | 0 = off. |
 | `max_tokens` | int\|null | `null` | Generated tokens per assistant turn, thinking included (2048). |
 | `max_completion_tokens` | int\|null | `null` | Generated tokens of a whole episode (agentic tasks; default `max_tokens` × `env.max_turns`). |
+| `stop` | list\|null | `null` | Stop strings: the completion is cut at the first one (completion-style prompts). |
 
 ### modes
 
@@ -743,22 +957,29 @@ Built in: `default` (`{}`), `plain` (`{enable_thinking: false}`), `think` (`{ena
 
 ### Task options
 
-A task YAML file, or an entry of `tasks:` (`{task: <name or file>, ...}` changes options of an existing task).
+A task YAML file, or an entry of `tasks:` (`{task: <name or file>, ...}` changes options of an existing task). The
+built-in tasks are the files of `configs/eval/` (`pgs eval --list`).
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `name` | str | file name | Names the result files (letters, digits, `_`, `-`). |
 | `description` | str | `""` | Shown by `pgs eval --list`. |
+| `version` | str | `""` | Version of the task definition: part of the result cache key and of the report. |
 | `dataset` | str | required | A Hugging Face dataset id, or a local `.jsonl` / `.json` / `.parquet` file. |
 | `subset`, `split`, `revision` | str | `""`, `test`, `""` | The Hub dataset's configuration, split and revision. |
+| `subsets` | list | `[]` | Several dataset configurations as one task (column `subset`). |
 | `data_files` | str | `""` | One file of a Hub dataset repository (or of a local directory) instead of the dataset's loader. |
 | `join` | dict | `{}` | `{data_files: <second file>, key: <column>}`: columns of a second file, matched by the key. |
 | `limit`, `sample_seed` | int | `0`, `0` | At most `limit` items: a fixed-seed sample kept in file order (0 = all). |
 | `fields` | dict | `{}` | Columns computed from the dataset's: a column name, or `{from / template / value, json, regex, group, replace, strip, map, choices, letter, tools, default}`. |
 | `id_field` | str | `""` | The item's id column (default: its row number). Ids are `<task>/<value>` and must be unique. |
 | `cluster_field` | str | `""` | Items with equal values are resampled together (not independent). |
+| `category_field` | str | `""` | A column the report breaks scores down by (subject, difficulty, language). |
 | `prompt` / `messages` / `prompt_field` | str / list / str | `""` | One user turn, a chat, or a column holding either; `{{name}}` placeholders in the first two. |
 | `system_prompt` | str | `""` | Prepended when the chat has no system message. |
+| `template` | str | `""` | `chat` (through the model's chat template) or `completion` (raw text a base model continues). Empty: `run.template`. |
+| `output` | str | `generate` | `generate` (completions are sampled and scored) or `choices` (log-likelihood multiple choice: each row's continuations are scored after its prompt, no text is generated; needs the `vllm` or `hf` backend). |
+| `choices_field`, `gold_field`, `target_delimiter` | str | `choices`, `gold`, `" "` | `output: choices`: the column of continuation strings, the column with the correct one's index, and the text between the prompt and a choice. |
 | `scorer`, `scorer_args` | str, dict | `""`, `{}` | `exact_match`, `numeric`, `mcq`, `regex_match`, `json_schema`, `function_call`, `ifeval`, an RL reward (`math`, `code`, `judge`, ...) or `module:function`, and its arguments. |
 | `rewards` | dict | `{}` | Instead of `scorer`: several weighted rewards, `{name: {fn, weight, args}}` as in an RL config. |
 | `threshold` | float | `0.5` | A sample passes at or above this score (pass@k). |
@@ -767,3 +988,22 @@ A task YAML file, or an entry of `tasks:` (`{task: <name or file>, ...}` changes
 | `modes` | list | `[]` | Thinking modes (empty = the run's). |
 | `sampling` | dict | `{}` | Sampling options of this task. |
 | `env`, `sandbox` | dict | `{}` | Agentic tasks: the RL config's `env` (`type`, `args`, `tools`, `max_turns`, `max_concurrent`, `tool_timeout`, ...) and `sandbox` sections. |
+| `lmeval` | dict | `{}` | Set by the loader for a task file of lm-evaluation-harness (its parsed YAML); not written by hand. |
+
+---
+
+## CLI overrides
+
+`pgs train`, `pgs rl`, `pgs distill`, `pgs distill-score` and `pgs eval` apply `--section.option value` after the
+config file is loaded:
+
+```bash
+pgs train --config base.yaml \
+    --train.learning_rate 1e-5 \
+    --train.epochs 3 \
+    --data.packing true \
+    --plugins.deft true
+```
+
+Mapping options take nested keys: `--distill.teachers.big.placement shard`, `--teachers.<name>.<option>`,
+`--rewards.<name>.weight 0.5`.

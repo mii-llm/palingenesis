@@ -16,7 +16,6 @@ from palingenesis.config import Config
 RECOMMENDED = {
     "train.per_device_batch_size": 2,
     "train.gradient_accumulation_steps": 8,
-    "memory.loss_num_chunks": 8,
     "memory.chunked_loss": True,
     "train.bf16": True,
 }

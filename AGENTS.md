@@ -4,7 +4,7 @@ This document instructs AI agents on how to debug and diagnose training runs.
 
 ## Available Diagnostic Tools
 
-All tools are in `src/palingenesis/agent_tooling/` and can be run independently (`python -m palingenesis.agent_tooling.<tool>`, or the `pgs` subcommands: `pgs diagnose`, `pgs monitor`, `pgs loss`, ...). From a checkout, `python -m palingenesis.agent_tooling.<tool>` still works through a thin shim.
+All tools are in `src/palingenesis/agent_tooling/` and can be run independently (`python -m palingenesis.agent_tooling.<tool>`, or the `pgs` subcommands: `pgs diagnose`, `pgs monitor`, `pgs loss`, ...). From a source checkout, `python -m agent_tooling.<tool>` also works, through a shim in `agent_tooling/` (not shipped in the wheel).
 
 ### 1. Pre-Training Validation
 
@@ -102,8 +102,8 @@ Training issue?
 │   ├── Measure: the loop share and how episodes end (stop / length limit / turn limit) at deployment sampling,
 │   │   in both thinking modes; during SFT watch train/repeat_p and train/stop_p
 │   ├── Likely cause: exposure bias: teacher-forced data never shows the student its own failure states
-│   ├── SFT fix (removes enumerated loop forms): data.loop_recovery, data.reasoning_loop_recovery,
-│   │   data.repeat_unlikelihood, data.stop_unlikelihood (need memory.seco; no pretokenize)
+│   ├── SFT fix (removes the loop forms it enumerates): data.loop_recovery, data.reasoning_loop_recovery;
+│   │   data.repeat_unlikelihood and data.stop_unlikelihood also, these two need memory.seco and no pretokenize
 │   ├── Root-cause fix: OPD on the student's own episodes (agent_traces source) with onset_branches,
 │   │   error_patterns / error_weight / first_error_weight, cutoff_logp (see the distillation guide)
 │   └── Stopgap at inference: presence_penalty (sampling)
@@ -113,19 +113,23 @@ Training issue?
 │   │   zero-variance share, tool error rate and latency per tool, loop share, slowest turns, worst trajectories)
 │   ├── Alarms (exit 1): length_share > 0.2 (budget or rambling), turns_share > 0.2 (never finishes),
 │   │   tool_error_rate > 0.3 (schemas / arguments / timeouts), loop_share > 0.1, zero_variance_share > 0.5
-│   ├── What the policy does beyond its reward: pgs audit <output_dir> --out <output_dir>/audit (signals over steps,
-│   │   suspicious / wasteful successes, flips between steps, loops; hypotheses with evidence; AGENT_AUDIT.md);
-│   │   live: behavior/* metrics in the step log (loops, repeated calls, calls without new information, grader access);
-│   │   Harbor: pgs audit jobs/<base> jobs/<tuned> reads `harbor run` jobs (trials, ATIF, test output) as checkpoints
-│   │   Read the cases where the run is tracked: --wandb PROJECT (table audit/cases, each trajectory an HTML cell),
+│   ├── What the policy does beyond its reward: pgs audit <output_dir> --out <output_dir>/audit
+│   │   (signals over steps, suspicious or wasteful successes, flips between steps, loops; hypotheses with
+│   │   evidence, written to AGENT_AUDIT.md)
+│   ├── During the run: the behavior/* metrics in the step log (loops, repeated calls, calls that add no new
+│   │   information, grader access)
+│   ├── Harbor jobs: pgs audit jobs/<base> jobs/<tuned> reads `harbor run` job directories as checkpoints
+│   │   (trials, the agent's step-by-step trajectory files, test output)
+│   ├── Audit cases in a tracker: --wandb PROJECT (table audit/cases, each trajectory an HTML cell) or
 │   │   --trackio PROJECT (one trace per case trajectory: messages, tool calls, flags and evidence as metadata)
 │   ├── zero_variance_share high before the run: pgs screen --config <rl.yaml> --k 8 --output screened.jsonl
 │   │   (keeps 0 < pass rate < 1 rows in screened.kept.jsonl)
 │   ├── pass@1 up, pass@G down (sharpening): loss.pass_k (2 <= k < group_size), then a pass_k 1 stage
 │   └── Rollout engine latency: vLLM OTLP traces via rollout.vllm_args (see the Observability guide)
-├── Asynchronous RL (rollout.max_staleness 4-8; CPU-tested only, GPU check: scripts/gpu_checks/async_rl.sh)
-│   ├── policy/clipped high and reward stalls with masked_is: loss.type decoupled (proximal: reference + loss.kl_ref
-│   │   start + kl_ref_reset 4; proximal: step is cispo's gradient); loosen loss.seq_mask with staleness
+├── Asynchronous RL (rollout.max_staleness 4-8; GPU status: mkdocs_docs/reference/status.md)
+│   ├── policy/clipped high and reward stalls with masked_is: loss.type decoupled with loss.proximal reference,
+│   │   loss.kl_ref start, loss.kl_ref_reset 4 (with the default loss.proximal step the gradient equals
+│   │   loss.type cispo's); loosen loss.seq_mask as staleness grows
 │   ├── stale_groups_dropped rising on long episodes: rollout.stale mask (per token), rollout.inflight tag / resume
 │   ├── Trainer waits for rollouts (time/wait_batch) or engines sample old weights: rollout.sync publish
 │   ├── Remote engines: pool/rejected or a half-applied push: rollout.push_verify; GPU-to-GPU push: push_link nccl
@@ -142,18 +146,21 @@ Training issue?
 │   ├── Train: pgs env rows <name> --n 2000 -o rows.jsonl prints env.type / data.dataset; eval-only entries
 │   │   (instruction-following: form checks, no content check) are refused: pair them with a content reward
 │   ├── A policy found a shortcut the audit missed: add it to the entry's degenerate policies, fix the verifier
-│   │   (score the outcome, one committed answer place, gold outside the sandbox, a hidden twin), bump the version
+│   │   (score the outcome, one place for the committed answer, gold outside the sandbox, a hidden copy of the data
+│   │   with other values that the answer must also pass), bump the version
 │   ├── New environment: pgs env new <publisher>/<name> (environment, EnvSpec, entry point, audit test)
-│   └── Harbor task sets (Docker): pgs harbor fetch <hub inventory> --out DIR (rows marked not for training are left
-│       out), pgs harbor inspect <task> (reading, network per phase, users, verifier), pgs harbor check DIR
-│       [--max-image-gb 8 --cleanup-images]; Harbor tasks default to public network: train offline with
-│       env.args.agent_network: no-network; shared-verifier tasks: shared_verifier: isolated (see the Harbor guide)
-│       Other sources: pgs harbor fetch hub:ORG/NAME@REF | dataset.toml | registry:NAME@VER | git:URL@REF; tasks
-│       with a benchmark canary are left out (--for eval keeps them; training refuses them: HarborEnv
-│       allow_restricted only to evaluate). Multi-step tasks ([[steps]]): scenario.type harbor_steps (one session
-│       per step, Harbor's fresh / continue; every session paid the trial reward); task MCP servers become tools,
-│       skills are listed in the instruction
-├── Multi-role RL (pgs rl with a scenario: section; CPU-tested only, GPU validation pending)
+│   └── Harbor task sets (Docker; see the Harbor guide)
+│       ├── Fetch: pgs harbor fetch <hub inventory> --out DIR; other sources: hub:ORG/NAME@REF, a dataset.toml,
+│       │   registry:NAME@VER, git:URL@REF. Tasks marked not for training, or carrying a benchmark canary, are
+│       │   left out (--for eval keeps them; HarborEnv refuses them in training unless allow_restricted)
+│       ├── Read and check: pgs harbor inspect <task> (how the task is read, network per phase, users, verifier);
+│       │   pgs harbor check DIR [--max-image-gb 8 --cleanup-images] (oracle / nop check of every task)
+│       ├── Network: Harbor tasks default to the public network; train offline with env.args.agent_network:
+│       │   no-network; tasks with a shared verifier: shared_verifier: isolated
+│       └── Multi-step tasks ([[steps]]): scenario.type harbor_steps (one session per step, Harbor's fresh /
+│           continue; every session is paid the trial reward); a task's MCP servers become tools, its skills are
+│           listed in the instruction
+├── Multi-role RL (pgs rl with a scenario: section; GPU status: mkdocs_docs/reference/status.md)
 │   ├── Data: an ordinary RL dataset plus a pattern (scenario.type solve_check | handoff | lead_workers, scored by
 │   │   the rewards: section; plan_execute on Harbor rows); pgs scenario patterns lists row fields and options
 │   ├── Before training: pgs scenario check --config <rl.yaml> (a pattern: fields, rewards, prompts per role, the
@@ -187,8 +194,9 @@ Training issue?
 │   │   0.01, moe.z_loss_coef 0.001, lower LR
 │   ├── RL: rollout.routing_replay: auto (opt-in; vLLM needs rollout.prefix_caching) trains each token
 │   │   through the experts the engine used; watch moe/route_mismatch and policy/mismatch_k3
+│   │   (GPU status of the vLLM path: mkdocs_docs/reference/status.md)
 │   └── Speed: python scripts/bench_moe_experts.py picks moe.experts_implementation; several GPUs:
-│       parallel.expert_parallel (experimental)
+│       parallel.expert_parallel (GPU status: mkdocs_docs/reference/status.md)
 ├── Evaluate a checkpoint broadly / fast (pgs eval)
 │   ├── One command: pgs eval --model <ckpt> --suite core --modes plain,think (table, summary.json, report.md)
 │   ├── lm-eval task files run as they are: --tasks path/to/task.yaml (completion mode; --template chat);
@@ -253,21 +261,21 @@ Use `--json` flag (where available) for structured output suitable for programma
 | Loss NaN | `train.learning_rate: 1e-5`, `train.max_grad_norm: 1.0` |
 | No improvement | Increase LR, check masking with `validate_masking` |
 | Slow throughput | `model.compile: true`, `data.packing: true`, increase `data.num_workers` |
-| Long seq OOM | `parallel.context_parallel: true` (multi-GPU, with `parallel.fsdp: true`; `parallel.cp_degree` GPUs per sequence), `memory.loss_num_chunks: 16`; one GPU: `memory.seco: true` |
+| Long seq OOM | `parallel.context_parallel: true` (multi-GPU, with `parallel.fsdp: true`; `parallel.cp_degree` GPUs per sequence); one GPU: `memory.seco: true` |
 | Context parallel refused (recurrent layers other than Gated DeltaNet, e.g. Mamba) | `memory.seco: true` for long sequences, or FSDP without context parallel (Qwen3.5 / Qwen3-Next are supported) |
 | Images in the data are ignored (Qwen-VL family) | `multimodal.enabled: true` (+ `multimodal.max_pixels` to bound tokens per image; not with SeCO, context parallel, `data.pretokenize`, cached teachers); RL: `model.multimodal: true`, tools return `ToolOutput(text, images=[...])`, `env.image_results: tool`/`user`, `env.max_images` (see the multimodal guide) |
-| Repetition loops after SFT | `data.loop_recovery: 0.2`, `data.reasoning_loop_recovery: 0.2`, `data.repeat_unlikelihood: 20`, `data.stop_unlikelihood: 5` (with `memory.seco: true`) |
+| Repetition loops after SFT | `data.loop_recovery: 0.2`, `data.reasoning_loop_recovery: 0.2`; `data.repeat_unlikelihood: 20`, `data.stop_unlikelihood: 5` (these two need `memory.seco: true`, without `data.pretokenize`) |
 | Agent drifts on its own errors | OPD `sources.<name>.format: agent_traces` on the student's episodes + `onset_branches`, `error_patterns`, `cutoff_logp` |
-| DPO steps slow, pairs share long prompts (each prompt is forwarded four times) | `dpo.packing: tree` (+ `dpo.micro_tokens`), with `model.attn_implementation: sdpa`, `model.compile: false`; watch `train/dpo/forwarded_share` (measured 1.5x to 2.1x the padded step on an A100; bf16 equality within the padded-vs-padded noise floor, float32 GPU pass not run yet: `scripts/gpu_checks/dpo_tree.sh`; see the DPO guide) |
+| DPO steps slow, pairs share long prompts (each prompt is forwarded four times) | `dpo.packing: tree` (+ `dpo.micro_tokens`), with `model.attn_implementation: sdpa`, `model.compile: false`; watch `train/dpo/forwarded_share`; check on your setup with `scripts/gpu_checks/dpo_tree.sh` (see the DPO guide) |
 | Off-policy KD: teacher too large | `distill.teachers.<name>.placement: shard` (FSDP), or `pgs distill-cache` once and `cache: <dir>` |
 | Off-policy KD: "no teacher target" | rebuild the cache with the training config, or `distill.missing: skip` + `distill.ce_weight: 0.1` |
 | LoRA (many adapters, model too big for full-weight optimizer state) | `plugins.custom: [{class: palingenesis.lora:LoRA, args: {rank: 16, alpha: 32}}]`, `train.learning_rate` ~10x the full fine-tune's (see the LoRA guide) |
-| LoRA in RL (`pgs rl`: policy too big for full-weight optimizer state next to the rollout engine) | `lora.rank: 16`, `lora.alpha: 32` in the RL config; watch `lora/push_survival` and `policy/mismatch_k3`; checkpoints are plain models plus `adapter/` (tested on CPU only; GPU validation pending, see the LoRA guide) |
+| LoRA in RL (`pgs rl`: policy too big for full-weight optimizer state next to the rollout engine) | `lora.rank: 16`, `lora.alpha: 32` in the RL config; watch `lora/push_survival` and `policy/mismatch_k3`; checkpoints are plain models plus `adapter/` (see the LoRA guide; GPU status: `mkdocs_docs/reference/status.md`) |
 | Large model, FSDP all-gathers dominate or activations OOM on many GPUs | `parallel.tp_degree: 2..8` (one node's GPUs; Llama / Mistral / Qwen2 / Qwen3 / Qwen3-MoE / Qwen3.5 / Gemma), `parallel.pp_degree` + `pp_schedule: 1f1b` / `zbv` across nodes (untied embeddings); see the multi-GPU guide's composition table |
 | MoE routers collapse (`moe/load_max` rising, `moe/router_entropy` falling) | `moe.balance_loss_coef: 0.01`, `moe.z_loss_coef: 0.001` (see the MoE guide) |
 | Rollouts slow with vLLM, or an engine on another node | `rollout.backend: sglang` (in-process) or `sglang_server` (+ `rollout.weight_sync`); check `policy/mismatch_k3_step0` and `rollout_tok_s` against the vLLM run (RL guide, Rollout engines) |
 | MoE policy in RL: noisy ratios | `rollout.routing_replay: auto` with `rollout.prefix_caching: true` (vLLM returns the routed experts) |
-| Quality lost after FP4 / FP8 quantisation (PTQ) | QAT with KD to the bf16 model, `train.learning_rate: 3.0e-6`, thousands of distinct self-generated rows each seen once (measured on a 0.8B model: over half of the PTQ held-out KL recovered; a learning rate near SFT's on a narrow set made it worse than PTQ, so verify on held-out KL and a task metric against `pgs quantize`): `plugins.custom: [{class: palingenesis.qat:FloatQAT, args: {format: nvfp4, scales: mse, freeze_scales_at: 0.9}}]` + `distill.teachers.<name>.model: <the bf16 model>`, `model.torch_dtype: float32`; serve `final-nvfp4/` (see the QAT guide) |
+| Quality lost after FP4 / FP8 quantisation (PTQ) | QAT with KD to the bf16 model, `train.learning_rate: 3.0e-6`, thousands of distinct self-generated rows, each seen once (a learning rate near SFT's on a narrow set can end worse than PTQ: compare held-out KL and a task metric against `pgs quantize`): `plugins.custom: [{class: palingenesis.qat:FloatQAT, args: {format: nvfp4, scales: mse, freeze_scales_at: 0.9}}]` + `distill.teachers.<name>.model: <the bf16 model>`, `model.torch_dtype: float32`; serve `final-nvfp4/` (see the QAT guide) |
 | Evaluation score dropped but samples look right | read `<task>.<mode>.samples.jsonl`: `finish: length` (raise `sampling.max_tokens`, thinking needs more), an answer format the scorer does not extract, or `unscored_samples` (see the Evaluation guide's pitfalls) |
 | RL reward rises while the task is not solved (a verifier hole) | `pgs env test <name or file.py:SPEC>`; fix the verifier, add the shortcut as a degenerate policy (see the Environments guide) |
 | Off-policy KD: student copies the teacher's tail / rambles | `distill.divergence: reverse_kl` or `jsd`, add `distill.ce_weight` |
