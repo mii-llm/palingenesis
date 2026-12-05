@@ -364,23 +364,8 @@ def _sandbox(spec, choice: str):
     return make_sandbox(config)
 
 
-def cmd_run(args) -> int:
-    from palingenesis.logging import setup_logging
-    from palingenesis.rl.catalog.runner import load_rows
-
-    setup_logging(rank=0)
-    spec = _spec(args.name)
-    missing = spec.missing_requirements()
-    if missing:
-        raise SystemExit(f"pgs env run: {spec.name} needs the Python modules {', '.join(missing)}")
-    rows = load_rows(spec, args.dataset, args.n, args.seed, **_options(args.option))
-    if not rows:
-        raise SystemExit("pgs env run: no rows")
-    env_args = json.loads(args.env_args) if args.env_args else {}
-    sandbox = _sandbox(spec, args.sandbox)
-    if sandbox is not None:
-        env_args["sandbox"] = sandbox
-
+def _run_engine(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, list[dict]]:
+    """k episodes per row with a model loaded here (vLLM, SGLang or Hugging Face): (summary, per-row records)."""
     from transformers import AutoTokenizer
 
     from palingenesis.opd.trainer import student_stop_ids
@@ -409,25 +394,123 @@ def cmd_run(args) -> int:
 
         temperature = Sampling(args.temperature, args.top_p, args.top_k)
     engine = _engine(config, args.model, stop_ids, pad_id)
-    try:
-        summary, records = evaluate(
-            spec,
-            engine,
-            tokenizer,
-            rows,
-            args.k,
-            env_args,
-            samples=args.samples or None,
-            mode={"on": "think", "off": "plain"}.get(args.thinking, "default"),
-            temperature=temperature,
-            chat_template_kwargs=kwargs,
-            model=args.model,
-            max_turns=max_turns,
-            max_new_tokens=max_new_tokens,
-            max_model_len=args.max_model_len,
-            max_concurrent=args.max_concurrent,
-            tool_timeout=args.tool_timeout,
+    summary, records = evaluate(
+        spec,
+        engine,
+        tokenizer,
+        rows,
+        args.k,
+        env_args,
+        samples=args.samples or None,
+        mode={"on": "think", "off": "plain"}.get(args.thinking, "default"),
+        temperature=temperature,
+        chat_template_kwargs=kwargs,
+        model=args.model,
+        max_turns=max_turns,
+        max_new_tokens=max_new_tokens,
+        max_model_len=args.max_model_len,
+        max_concurrent=args.max_concurrent,
+        tool_timeout=args.tool_timeout,
+    )
+    summary["backend"] = args.backend
+    return summary, records
+
+
+def _run_endpoint(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, list[dict]]:
+    """k episodes per row with a model behind an OpenAI-compatible endpoint (EndpointPolicy through runner.play):
+    (summary, per-row records); with --sft_out, the episodes that pass written as `pgs train` rows."""
+    import asyncio
+
+    from palingenesis.rl.catalog.endpoint import EndpointPolicy, keep_for_sft, sft_row
+    from palingenesis.rl.catalog.runner import make_pool, play_many
+
+    if spec.scenario is not None:
+        raise SystemExit(
+            f"pgs env run --base_url: {spec.name}'s episodes are several sessions (a scenario), which an endpoint "
+            "policy does not play; run its tasks with the Harbor CLI pointed at the endpoint"
         )
+    if args.samples:
+        raise SystemExit("pgs env run: --samples needs a model loaded here; with --base_url use --output and --sft_out")
+    thinking = {"on": True, "off": False}.get(args.thinking)
+    if args.reasoning_effort and args.reasoning_effort != "none" and thinking is False:
+        raise SystemExit("pgs env run: --reasoning_effort asks for thinking, which --thinking off turns off")
+    extra = json.loads(args.extra_body) if args.extra_body else {}
+    if args.top_k > 0:
+        extra.setdefault("top_k", args.top_k)
+    policy = EndpointPolicy(
+        args.base_url,
+        args.model,
+        api_key=args.api_key or None,
+        temperature=args.temperature,
+        top_p=args.top_p if args.top_p < 1 else None,
+        max_tokens=args.max_new_tokens or spec.max_new_tokens,
+        thinking=thinking,
+        reasoning_effort=args.reasoning_effort or None,
+        send_reasoning=args.send_reasoning,
+        extra_body=extra,
+        timeout=args.request_timeout,
+        api_key_env=args.api_key_env,
+    )
+    episodes_in = [row for row in rows for _ in range(args.k)]
+    pool = make_pool(spec, args.max_concurrent, env_args)
+
+    async def play_all():
+        try:
+            return await play_many(
+                pool, episodes_in, policy, args.max_turns or spec.max_turns, args.concurrency, args.tool_timeout
+            )
+        finally:
+            await pool.shutdown()
+
+    start = time.perf_counter()
+    episodes = asyncio.run(play_all())
+    seconds = time.perf_counter() - start
+    groups = [episodes[i * args.k : (i + 1) * args.k] for i in range(len(rows))]
+    summary, records = summarize(spec, rows, groups, seconds, args.k)
+    failed = [ep for ep in episodes if ep.finish == "error"]
+    if failed:
+        summary["errors"] = dict(Counter(ep.error.split(":", 1)[0] for ep in failed))
+        print(f"WARN  {len(failed)} of {len(episodes)} episodes failed; the first: {failed[0].error}", file=sys.stderr)
+        if len(failed) == len(episodes):
+            raise SystemExit(f"pgs env run: every episode failed; the first: {failed[0].error}")
+    if args.sft_out:
+        written = 0
+        with open(args.sft_out, "w", encoding="utf-8") as f:
+            for group in groups:
+                kept = [ep for ep in group if keep_for_sft(ep, spec.success_threshold, args.sft_max_tool_errors)]
+                for ep in kept[: args.sft_per_row or None]:
+                    source = {"env": spec.name, "version": spec.version, "model": args.model}
+                    if args.reasoning_effort:
+                        source["reasoning_effort"] = args.reasoning_effort
+                    f.write(json.dumps(sft_row(ep, thinking, source), ensure_ascii=False, default=str) + "\n")
+                    written += 1
+        summary.update(sft_out=args.sft_out, sft_rows=written)
+    summary.update(backend="endpoint", base_url=args.base_url)
+    return summary, records
+
+
+def cmd_run(args) -> int:
+    from palingenesis.logging import setup_logging
+    from palingenesis.rl.catalog.runner import load_rows
+
+    setup_logging(rank=0)
+    spec = _spec(args.name)
+    missing = spec.missing_requirements()
+    if missing:
+        raise SystemExit(f"pgs env run: {spec.name} needs the Python modules {', '.join(missing)}")
+    rows = load_rows(spec, args.dataset, args.n, args.seed, **_options(args.option))
+    if not rows:
+        raise SystemExit("pgs env run: no rows")
+    env_args = json.loads(args.env_args) if args.env_args else {}
+    sandbox = _sandbox(spec, args.sandbox)
+    if sandbox is not None:
+        env_args["sandbox"] = sandbox
+
+    try:
+        if args.base_url:
+            summary, records = _run_endpoint(args, spec, rows, env_args)
+        else:
+            summary, records = _run_engine(args, spec, rows, env_args)
     finally:
         if sandbox is not None and args.sandbox != "process":
             import asyncio
@@ -437,7 +520,7 @@ def cmd_run(args) -> int:
             except Exception:  # noqa: BLE001
                 pass
     summary.update(model=args.model, dataset=args.dataset or spec.default_dataset, temperature=args.temperature,
-                   thinking=args.thinking, backend=args.backend)  # fmt: skip
+                   thinking=args.thinking)  # fmt: skip
     if args.output:
         with open(args.output, "w") as f:
             for record in records:
@@ -459,6 +542,8 @@ def cmd_run(args) -> int:
         )
         print("  finishes: " + ", ".join(f"{name} {share:.0%}" for name, share in summary["finishes"].items())
               + f"; tool error rate {summary['tool_error_rate']:.1%}; unscored {summary['unscored']}")  # fmt: skip
+        if "sft_out" in summary:
+            print(f"  SFT rows: {summary['sft_rows']} written to {summary['sft_out']}")
     return 0
 
 
@@ -522,9 +607,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-eval-only", action="store_true")
     p.set_defaults(run=cmd_rows)
 
-    p = sub.add_parser("run", help="k episodes per row with a model: pass@1, pass@k, episodes/s")
+    p = sub.add_parser(
+        "run",
+        help="k episodes per row with a model (loaded here, or served behind an OpenAI-compatible endpoint): "
+        "pass@1, pass@k, episodes/s; with --sft_out, the episodes that pass as SFT rows",
+    )
     p.add_argument("name")
-    p.add_argument("--model", required=True, help="a checkpoint directory or a Hugging Face model id")
+    p.add_argument(
+        "--model",
+        required=True,
+        help="a checkpoint directory or a Hugging Face model id; with --base_url, the served model's name",
+    )
     p.add_argument("--k", type=int, default=4, help="episodes per row")
     p.add_argument("--n", type=int, default=64, help="rows (0: the whole dataset)")
     p.add_argument("--seed", type=int, default=0)
@@ -555,6 +648,45 @@ def main(argv: list[str] | None = None) -> int:
         "--samples", default="", help="a directory for every episode as a `pgs eval` sample, readable by pgs audit"
     )
     p.add_argument("--json", action="store_true", help="print the summary as one JSON line")
+    g = p.add_argument_group(
+        "a model behind an OpenAI-compatible endpoint (llama-server, vLLM, SGLang, OpenRouter, a provider's API)"
+    )
+    g.add_argument(
+        "--base_url",
+        default="",
+        help="the API root, e.g. http://localhost:8080/v1 or https://openrouter.ai/api/v1; replaces --backend",
+    )
+    g.add_argument(
+        "--api_key_env",
+        default="",
+        help="the environment variable holding the API key (default: OPENROUTER_API_KEY for openrouter.ai, else "
+        "OPENAI_API_KEY; none needed for a local server)",
+    )
+    g.add_argument(
+        "--reasoning_effort",
+        default="",
+        help="how hard a reasoning model thinks, in its own levels (none, minimal, low, medium, high, xhigh, max: "
+        "each model takes some); default: the model's",
+    )
+    g.add_argument("--api_key", default="", help="the key itself (prefer --api_key_env: this lands in shell history)")
+    g.add_argument(
+        "--send_reasoning",
+        default="auto",
+        choices=("auto", "reasoning", "reasoning_content", "none"),
+        help="how earlier turns' reasoning goes back to the model: auto mirrors the field the endpoint answers in "
+        "(OpenRouter's reasoning_details unchanged); or force a field, or none",
+    )
+    g.add_argument("--concurrency", type=int, default=4, help="episodes in flight (match the server's parallel slots)")
+    g.add_argument("--request_timeout", type=float, default=600.0, help="seconds per completion")
+    g.add_argument("--extra_body", default="", help="JSON request fields, e.g. '{\"min_p\": 0.0}'")
+    g.add_argument(
+        "--sft_out",
+        default="",
+        help="write the episodes that pass (reward >= the entry's threshold, ended by an answer or the environment, "
+        "not cut off) as `pgs train` rows (JSONL)",
+    )
+    g.add_argument("--sft_per_row", type=int, default=1, help="passing episodes kept per row (0: all)")
+    g.add_argument("--sft_max_tool_errors", type=int, default=0, help="failed tool calls an SFT episode may have")
     p.set_defaults(run=cmd_run)
 
     p = sub.add_parser("new", help="scaffold an environment package with a test")

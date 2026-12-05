@@ -10,6 +10,7 @@ pgs env list                                   # the catalogue, by family
 pgs env info text-to-sql                       # one entry: data, tools, verifier, sandbox, licence, an example prompt
 pgs env test text-to-sql                       # the audit: an oracle must be paid, degenerate policies must not
 pgs env run  text-to-sql --model runs/sft/final --k 4      # pass@1, pass@4, episodes/s
+pgs env run  tools-shop --base_url http://localhost:8080/v1 --model teacher --sft_out shop.jsonl   # SFT data
 pgs env rows text-to-sql --n 2000 -o rows.jsonl            # rows for pgs rl, with the config lines to use
 pgs env new  acme/my-env                       # a package skeleton with a test
 ```
@@ -135,6 +136,72 @@ Environments that run model-written code (`code-*`) use the Docker sandbox pool 
 PGS_PY=/path/to/venv/bin/python PGS_SRC=/path/to/palingenesis/src bash scripts/gpu_checks/envs.sh
 ```
 
+## Generating SFT data with a served model
+
+A model behind an OpenAI-compatible chat endpoint can play the environments and the episodes that pass become
+training data: the teacher can be any model you can serve or call (another family, another tokenizer, a quantised
+GGUF on a small GPU, a hosted API), because `pgs train` renders every row with the student's own chat template.
+
+```bash
+# a local server: llama.cpp (tool calls need --jinja, on by default), vLLM or SGLang
+llama-server -m teacher-Q4_K_M.gguf --n-cpu-moe 30 -c 32768 --parallel 4 --port 8080
+pgs env run tools-shop --base_url http://localhost:8080/v1 --model teacher --n 500 --k 2 --thinking on \
+    --concurrency 4 --sft_out shop.jsonl
+
+# a hosted API: OpenRouter (any of its models), or a provider's own
+export OPENROUTER_API_KEY=...
+pgs env run tools-calendar --base_url https://openrouter.ai/api/v1 --model <provider>/<model> \
+    --reasoning_effort high --n 500 --sft_out calendar.jsonl
+
+pgs train --config configs/sft_agent_traces.yaml --data.dataset shop.jsonl
+```
+
+Each turn is one chat completion with the episode's tool schemas; tool calls run in the environment exactly as in
+RL (the same tools, limits and verifier). `--sft_out` keeps an episode when its reward reaches the entry's success
+threshold, it ended with an answer or by the environment (not at the turn limit, not cut off by `max_tokens`) and it
+has no failed tool call (`--sft_max_tool_errors N` allows some); `--sft_per_row` (1) caps the passing episodes kept
+per row (0: all of them). A row holds `messages` (tool calls with their arguments, tool results, the reasoning of
+every turn in `reasoning_content`), the episode's `tools`, `chat_template_kwargs.enable_thinking` when `--thinking`
+was set (the student is trained in the mode the teacher answered in), `reward`, and `source` (environment, version,
+model, effort). Nothing after the last assistant turn is kept. The summary is the same as with a local model
+(pass@1, pass@k, finishes, tool error rate) plus `sft_rows`; `--output` writes the per-row results as before.
+
+`--model` is the model's name at the endpoint. The API key comes from `--api_key_env NAME`, by default
+`OPENROUTER_API_KEY` for openrouter.ai and `OPENAI_API_KEY` elsewhere (none for a local server); `--api_key` also
+works but lands in your shell history. `--concurrency` (4) is the number of episodes in flight: match it to the
+server's parallel slots. Failed requests (connection errors, timeouts, 429 after its `Retry-After`, 5xx, and errors
+an API reports inside a 200 answer) are retried three times; other errors end that episode as `error`, and a run
+where every episode failed exits with the first error. `--extra_body '{...}'` adds request fields (`min_p`,
+OpenRouter's `{"provider": {"require_parameters": true}}` to route only to providers that take tools, ...).
+
+**Thinking and effort.** `--thinking on | off` and `--reasoning_effort` (the model's own levels: `none`, `minimal`,
+`low`, `medium`, `high`, `xhigh`, `max`; each model accepts some of them) are sent in each endpoint's terms:
+
+| Endpoint | `--thinking` | `--reasoning_effort` |
+|---|---|---|
+| openrouter.ai | `reasoning.enabled` | `reasoning.effort` |
+| api.deepseek.com | `thinking.type` | `reasoning_effort` |
+| api.openai.com, Kimi | off: `reasoning_effort: none` | `reasoning_effort` |
+| any other (llama-server, vLLM, SGLang, Ollama) | `chat_template_kwargs.enable_thinking` | `reasoning_effort` |
+
+SGLang serving a DeepSeek or Kimi template reads `chat_template_kwargs.thinking` instead: pass it with
+`--extra_body`.
+
+**Reasoning across turns.** A thinking model that calls tools expects its earlier reasoning back on the next turns;
+servers disagree on the field. vLLM (0.16 and later), Ollama and OpenRouter return it in `reasoning`; llama-server,
+SGLang, DeepSeek and Kimi in `reasoning_content`, which Kimi requires back and DeepSeek answers 400 without once
+tools are used; OpenAI's Chat Completions shows none. `--send_reasoning auto` (the default) sends it back in the field the
+endpoint answered with, OpenRouter's `reasoning_details` unchanged when it returned them (its docs require it), and
+nothing when the endpoint shows no reasoning. `reasoning`, `reasoning_content` or `none` force a choice.
+
+Not covered: Harbor's multi-step tasks (episodes of several sessions; run them with the Harbor CLI pointed at the
+endpoint) and `--samples`. Read some kept episodes before training on them: a teacher can pass the verifier in ways
+you do not want to teach. A hosted model's terms of use decide whether its outputs may train another model.
+
+Measured on one A100 with vLLM 0.26 serving Qwen3.5-2B (tool and reasoning parsers on), 24 rows × 2: `tools-shop`
+pass@1 0.85 with thinking (22 rows kept, about 770 completion tokens per episode) and 0.73 without (19 rows);
+`tools-calendar` 0.94 and 0.69. A 4-step `pgs train` run on the 81 rows trained Qwen3.5-0.8B.
+
 ## Training on an environment
 
 Catalogue environments own their reward (`get_reward`), so an RL config needs no `rewards:` section:
@@ -258,6 +325,8 @@ register(openenv_spec("acme/echo", base_url="http://localhost:8001", license="BS
 
 ## Limits
 
+- `pgs env run --base_url` was run against vLLM 0.26; llama-server, SGLang, Ollama and the hosted APIs follow
+  their documentation (see [status](../reference/status.md)).
 - `pgs env run` on a GPU with vLLM (`scripts/gpu_checks/envs.sh`) and the Hub dataset converters against the downloaded datasets: see the [status](../reference/status.md) page.
 - The process sandbox limits CPU time, memory, output and open files and kills the process group; it does not isolate. Train with `sandbox.backend: docker`.
 - Multi-role [scenarios](multi-agent.md) have their own registry and audit (`pgs scenario`); they are not catalogue entries.

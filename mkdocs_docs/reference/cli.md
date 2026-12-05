@@ -140,6 +140,7 @@ pgs env list [--family tool-calling] [--trainable | --eval-only] [--permissive] 
 pgs env info text-to-sql [--json]                      # data, tools, verifier, sandbox, licence, an example prompt, RL config lines
 pgs env test text-to-sql [--n 32] [--seed 0] [--dataset D] [--concurrency 32] [--json]   # or several names, or --all
 pgs env run  text-to-sql --model runs/sft/final --k 4 [--n 64] [--output results.jsonl] [--samples DIR] [--json]
+pgs env run  tools-shop --base_url URL --model NAME [--sft_out rows.jsonl] [--thinking on] [--reasoning_effort high]
 pgs env rows text-to-sql --n 2000 --seed 1 -o rows.jsonl [--option difficulty=3]
 pgs env new  acme/my-env [--dir .] [--family other]
 ```
@@ -148,6 +149,13 @@ A name is a registered environment, or `module:SPEC` / `path/to/file.py:SPEC` fo
 
 - `test` is the audit (exit 1 on a failure): the entry's oracle policy must pass every row, its degenerate policies (plus an empty reply, a refusal, the prompt repeated and tool spam) no more than the entry's chance level, and the oracle again on reused instances. Reward-hacking holes are listed with the policy and the first row it passes. No model, no GPU.
 - `run` plays k episodes per row with a model through the RL rollout loop and reports pass@1, pass@k, the mean reward, finish reasons, the tool error rate and episodes/s. Options: `--backend vllm | sglang | hf`, `--temperature` (0.7), `--top_p`, `--top_k`, `--thinking on | off | default`, `--dataset` (a dataset of the entry or a file of rows), `--option key=value` (generator options), `--max_turns`, `--max_new_tokens`, `--max_model_len`, `--max_concurrent`, `--tool_timeout`, `--gpu_memory_utilization`, `--env_args '{...}'`, `--sandbox docker | process | agent_sandbox` (code environments; default docker). `--output` writes per-row results that [`pgs compare`](#compare) reads; `--samples DIR` writes every episode as a `pgs eval` sample (`<DIR>/<name>.<mode>.samples.jsonl`), which [`pgs audit`](#audit) reads.
+  With `--base_url` the model is served behind an OpenAI-compatible endpoint (llama-server, vLLM, SGLang, Ollama,
+  OpenRouter, a provider's API) and `--model` is its name there: `--api_key_env` (default `OPENROUTER_API_KEY` for
+  openrouter.ai, else `OPENAI_API_KEY`), `--api_key`, `--reasoning_effort`, `--send_reasoning auto | reasoning |
+  reasoning_content | none` (auto: the field the endpoint answers in), `--concurrency` (4), `--request_timeout`
+  (600 s), `--extra_body '{...}'`; `--sft_out rows.jsonl` writes the passing episodes as `pgs train` rows
+  (`--sft_per_row` 1, `--sft_max_tool_errors` 0). See
+  [Generating SFT data](../guides/environments.md#generating-sft-data-with-a-served-model).
 - `rows` writes rows for `pgs rl` and prints the `env:` / `data:` / `rollout:` lines of the config. Evaluation-only entries are refused unless `--allow-eval-only`.
 - `new` writes a package skeleton: the environment, its `EnvSpec`, the entry point, and a test that runs the audit.
 

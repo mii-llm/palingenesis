@@ -143,6 +143,9 @@ Training issue?
 │   ├── Measure a checkpoint: pgs env run <name> --model <ckpt> --k 4 --output r.jsonl (pass@1, pass@4, finish
 │   │   reasons, episodes/s; then pgs compare base.jsonl r.jsonl); --samples eval/<ckpt> keeps every episode for
 │   │   pgs audit eval/<base> eval/<ckpt> (what changed, grader access, loops)
+│   ├── SFT data from a teacher behind an OpenAI-compatible endpoint (llama-server, vLLM, OpenRouter, an API):
+│   │   pgs env run <name> --base_url URL --model NAME --thinking on --sft_out rows.jsonl (passing episodes with
+│   │   tool calls and reasoning), then pgs train --config configs/sft_agent_traces.yaml --data.dataset rows.jsonl
 │   ├── Train: pgs env rows <name> --n 2000 -o rows.jsonl prints env.type / data.dataset; eval-only entries
 │   │   (instruction-following: form checks, no content check) are refused: pair them with a content reward
 │   ├── A policy found a shortcut the audit missed: add it to the entry's degenerate policies, fix the verifier

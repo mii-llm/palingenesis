@@ -121,17 +121,33 @@ class Episode:
     messages: list[dict] = field(default_factory=list)
     reward: float | None = None  # None: the environment could not score it
     rewards: dict[str, float | None] = field(default_factory=dict)
-    finish: str = ""  # stop | turns | env_done | error
+    finish: str = ""  # stop | turns | env_done | length (the policy's turn was cut off) | error
+    tools: list[dict] = field(default_factory=list)  # the tool schemas the episode exposed
     turns: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
     error: str = ""
     seconds: float = 0.0
 
+    sampled_tokens: int = 0  # completion tokens, when the policy reports them (an endpoint's usage)
+
+    @property
+    def scored(self) -> bool:
+        return self.reward is not None
+
     @property
     def steps(self) -> int:
         """Environment steps: tool calls, plus the final reply the verifier scores."""
         return self.tool_calls + 1
+
+
+def _takes_tools(policy: Policy) -> bool:
+    """Whether the policy asks for the episode's tool schemas: a parameter named `tools` (policy(row, messages,
+    tools=...)). Asked by name, not by position: scripted policies may have other parameters with defaults."""
+    try:
+        return "tools" in inspect.signature(policy).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _turn(reply: Any, turn: int) -> tuple[str, list[tuple[str, dict]]]:
@@ -149,7 +165,14 @@ def _turn(reply: Any, turn: int) -> tuple[str, list[tuple[str, dict]]]:
 async def play(
     pool, row: dict, policy: Policy, max_turns: int = 16, tool_timeout: float = 60.0, group: int = 0
 ) -> Episode:
-    """One episode of `row` in an environment from `pool` (an rl.env.EnvPool), played by `policy`."""
+    """One episode of `row` in an environment from `pool` (an rl.env.EnvPool), played by `policy`.
+
+    The policy is called as policy(row, messages), or policy(row, messages, tools=schemas) when it has a parameter
+    named `tools` (the episode's tool schemas, as a model would see them). It returns the turn: a string (the content), a
+    (name, arguments) call, a list of calls, or a dict with "content" and "calls" and optionally "reasoning" (kept on
+    the message as reasoning_content), "keep" (more fields for the message, e.g. a provider's reasoning blocks),
+    "tokens" (counted in sampled_tokens) and "finish": "length" (the turn was cut off: the episode ends there, finish
+    "length")."""
     from palingenesis.rl.data import prompt_messages
     from palingenesis.rl.env import ToolOutput, call_sync_or_async, row_tools, run_tool
     from palingenesis.rl.rewards import SkipSample
@@ -170,18 +193,25 @@ async def play(
                 messages[:] = [dict(m) for m in opening]
         schemas = await pool.episode_schemas(env) or row_tools(row, "tools") or []
         exposed = {s["function"]["name"] for s in schemas}
+        episode.tools = list(schemas)
+        with_tools = _takes_tools(policy)
         row_turns = row.get("max_turns")
         max_turns = int(row_turns) if row_turns else max_turns
         for turn in range(max_turns):
-            reply = policy(row, messages)
+            reply = policy(row, messages, tools=schemas) if with_tools else policy(row, messages)
             if inspect.isawaitable(reply):
                 reply = await reply
             content, calls = _turn(reply, turn)
+            extra = reply if isinstance(reply, dict) else {}
             text_protocol = False
             if not calls and hasattr(env, "text_actions"):
                 calls = [(n, dict(a or {})) for n, a in await call_sync_or_async(env.text_actions, content) or []]
                 text_protocol = bool(calls)
             message: dict[str, Any] = {"role": "assistant", "content": content}
+            if extra.get("reasoning"):
+                message["reasoning_content"] = str(extra["reasoning"])
+            message.update(extra.get("keep") or {})
+            episode.sampled_tokens += int(extra.get("tokens") or 0)
             if calls and not text_protocol:
                 message["tool_calls"] = [
                     {"id": f"call_{turn}_{k}", "type": "function", "function": {"name": name, "arguments": args}}
@@ -189,6 +219,9 @@ async def play(
                 ]
             messages.append(message)
             episode.turns += 1
+            if extra.get("finish") == "length":  # a cut-off turn: its calls may be partial, the episode ends
+                episode.finish = "length"
+                break
             if not calls:
                 episode.finish = "stop"
                 break
