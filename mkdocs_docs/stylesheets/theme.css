@@ -759,7 +759,9 @@ html .md-typeset .tabbed-set .tabbed-labels > label > [href]:first-child {
 @media screen and (min-width: 60em) {
   /* Right rail: a hairline with a moving mark */
   .md-nav--secondary .md-nav__title {
-    background: transparent;
+    /* the label is sticky: the page's colour (not transparent) so the headings scrolling under it stay hidden */
+    z-index: 1;
+    background: var(--pg-bg);
     box-shadow: none;
     font-family: var(--pg-font-mono);
     font-size: 0.6rem;

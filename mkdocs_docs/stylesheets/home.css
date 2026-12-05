@@ -59,20 +59,19 @@
 }
 .pg-hero__intro {
   display: flex;
-  flex-wrap: wrap;
-  gap: 1rem 3rem;
-  align-items: end;
-  justify-content: space-between;
+  flex-direction: column; /* the line first, the ways in under it: no gap to cross between them */
+  gap: 1.2rem;
+  align-items: flex-start;
 }
 .pg-hero__lead {
-  max-width: 34rem;
+  max-width: 46rem;
   margin: 0;
   color: var(--pg-text);
   font-size: 1.08rem;
   font-weight: 400;
   letter-spacing: -0.022em;
   line-height: 1.38;
-  text-wrap: pretty;
+  text-wrap: balance;
 }
 .pg-hero__actions {
   display: flex;
@@ -594,7 +593,10 @@
     height: auto;
   }
   .pg-console__list {
-    max-height: 12rem;
+    /* at most 16 rows: on a phone the list takes its height and the page scrolls over it (a nested scroll box
+       here caught the swipe meant for the page) */
+    max-height: none;
+    overflow-y: visible;
     border-right: 0;
     border-bottom: 1px solid var(--pg-border);
   }
@@ -605,6 +607,14 @@
   }
   .pg-console__view h3 {
     font-size: 1.35rem;
+  }
+}
+
+/* -- Touch: a swipe that reaches the end of a pane goes on to the page ---------- */
+@media (pointer: coarse) {
+  .pg-console__list,
+  .pg-console__view {
+    overscroll-behavior: auto;
   }
 }
 

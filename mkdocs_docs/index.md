@@ -1,6 +1,6 @@
 ---
 template: home.html
-description: Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging.
+description: "Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging."
 hide:
   - navigation
   - toc
@@ -424,7 +424,16 @@ DEFT / DFT / InfoSFT token weighting, Hyperball, power-decay schedules: implemen
     ./run.sh configs/quickstart.yaml
     ```
 
-=== "From PyPI"
+=== "uv"
+
+    ```bash
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install "palingenesis[train,logging]" --torch-backend cu129   # torch's CUDA 12.9 build (driver >= 575)
+    pgs init sft                     # writes ./sft.yaml: set your model and dataset
+    pgs train --config sft.yaml
+    ```
+
+=== "pip"
 
     ```bash
     pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129   # FIRST: the CUDA 12.9 build (driver >= 575)

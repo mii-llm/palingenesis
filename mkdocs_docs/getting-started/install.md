@@ -8,17 +8,33 @@
 
 ## Install
 
-!!! warning "Linux + pip: install the CUDA build of torch first"
-    `pip install palingenesis` pulls torch from PyPI, whose Linux wheels target the newest CUDA (torch 2.14: CUDA 13.0, NVIDIA driver ≥ 580). Package metadata cannot name PyTorch's index, so on Linux install torch from a CUDA index your driver supports **before** palingenesis:
+=== "uv (recommended)"
 
     ```bash
-    pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129   # driver >= 575
-    pip install "palingenesis[train,logging]"
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install "palingenesis[train,logging]" --torch-backend cu129   # torch's CUDA 12.9 build (driver >= 575)
+    pgs init sft                      # writes ./sft.yaml, an example config to edit
+    pgs train --config sft.yaml
     ```
 
-    With uv: `uv pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129` then `uv pip install "palingenesis[train,logging]"`. A source checkout with `uv sync` (below) does this automatically.
+    `--torch-backend cu129` takes torch from PyTorch's CUDA 12.9 index and everything else from PyPI, in one command.
 
-=== "pip install (from PyPI)"
+    For a project you keep, a uv project locks every version (`uv.lock`), so each machine installs the same set:
+
+    ```bash
+    uv init --python 3.12 my-training && cd my-training
+    uv add torch --index pytorch-cu129=https://download.pytorch.org/whl/cu129   # pins torch to the CUDA 12.9 index
+    uv add "palingenesis[train,logging]"
+    uv run pgs init sft
+    uv run pgs train --config sft.yaml
+    ```
+
+    `uv add torch --index ...` writes the index and the torch source into `pyproject.toml`, so `uv sync` on another
+    machine takes the same CUDA build.
+
+=== "pip"
+
+    `pip install palingenesis` pulls torch from PyPI, whose Linux wheels target the newest CUDA (torch 2.14: CUDA 13.0, NVIDIA driver ≥ 580). Package metadata cannot name PyTorch's index, so on Linux install torch from a CUDA index your driver supports **before** palingenesis:
 
     ```bash
     python -m venv .venv && source .venv/bin/activate
@@ -28,9 +44,11 @@
     pgs train --config sft.yaml
     ```
 
-    `pgs init --list` shows the shipped examples (`sft`, `dpo`, `distill`, `kd`, `lora`, `rl`). The larger configs referenced in these docs (`configs/...`) are in the [repository](https://github.com/mii-llm/palingenesis/tree/main/configs). macOS installs work for data tooling and tests, not training (no CUDA).
+`pgs init --list` shows the shipped examples (`sft`, `dpo`, `distill`, `kd`, `lora`, `rl`). The larger configs referenced in these docs (`configs/...`) are in the [repository](https://github.com/mii-llm/palingenesis/tree/main/configs). macOS installs work for data tooling and tests, not training (no CUDA).
 
-=== "uv sync (from source)"
+From a source checkout:
+
+=== "uv sync"
 
     ```bash
     git clone https://github.com/mii-llm/palingenesis.git
@@ -43,7 +61,7 @@
 
     Training Qwen3.5 or another model with linear-attention layers? Add `--extra hybrid`: it compiles causal-conv1d against your torch (a few minutes, needs `nvcc`), which makes those layers faster and is required to pack their sequences.
 
-=== "uv pip (into your own venv)"
+=== "uv pip"
 
     ```bash
     git clone https://github.com/mii-llm/palingenesis.git

@@ -9,18 +9,34 @@ merging.**
 
 [Documentation](https://mii-llm.github.io/palingenesis/) · [Quickstart](https://mii-llm.github.io/palingenesis/getting-started/quickstart/) · [Configs](https://github.com/mii-llm/palingenesis/tree/main/configs)
 
-From PyPI (Linux + NVIDIA GPU):
+Install with [uv](https://docs.astral.sh/uv/) (Linux + NVIDIA GPU):
 
 ```bash
-pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129   # FIRST: the CUDA 12.9 build (driver >= 575)
-pip install "palingenesis[train,logging]"
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install "palingenesis[train,logging]" --torch-backend cu129   # torch's CUDA 12.9 build (driver >= 575)
 pgs init sft                     # writes ./sft.yaml: set your model and dataset
 pgs train --config sft.yaml
 ```
 
-> **Install torch from PyTorch's CUDA index first.** Plain `pip install palingenesis` on Linux otherwise pulls PyPI's
-> default torch, built for the newest CUDA (13.x, driver >= 580): on an older driver it installs fine and then sees no
-> GPU. Other CUDA versions: [Installation](https://mii-llm.github.io/palingenesis/getting-started/install/).
+In a uv project, with a lockfile (the same versions on every machine):
+
+```bash
+uv init --python 3.12 my-training && cd my-training
+uv add torch --index pytorch-cu129=https://download.pytorch.org/whl/cu129   # pin torch to the CUDA 12.9 index
+uv add "palingenesis[train,logging]"
+uv run pgs init sft && uv run pgs train --config sft.yaml
+```
+
+With pip, install torch from PyTorch's CUDA index **first**: plain `pip install palingenesis` on Linux pulls PyPI's
+default torch, built for the newest CUDA (13.x, driver >= 580), which installs fine on an older driver and then sees no
+GPU.
+
+```bash
+pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cu129
+pip install "palingenesis[train,logging]"
+```
+
+Other CUDA versions: [Installation](https://mii-llm.github.io/palingenesis/getting-started/install/).
 
 From source (the locked, tested versions; the CUDA torch index is configured for you):
 
