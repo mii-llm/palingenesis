@@ -64,14 +64,14 @@
   align-items: flex-start;
 }
 .pg-hero__lead {
-  max-width: 46rem;
+  max-width: none; /* the full hero width: one line wherever the sentence fits */
   margin: 0;
   color: var(--pg-text);
   font-size: 1.08rem;
   font-weight: 400;
   letter-spacing: -0.022em;
   line-height: 1.38;
-  text-wrap: balance;
+  text-wrap: pretty; /* no lone last word, without balance's halved lines */
 }
 .pg-hero__actions {
   display: flex;
