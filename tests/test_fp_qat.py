@@ -995,3 +995,34 @@ def test_code_metrics_count_the_quantised_values_training_changed(fmt):
     assert plain._initial_codes == {} and "codes_changed" not in plain.metrics(model, ctx)
     with pytest.raises(ValueError, match="code_metrics"):
         FloatQAT(code_metrics="yes")
+
+
+def test_cache_quantized_matches_uncached_and_refreshes_per_step():
+    torch.manual_seed(0)
+    ids = torch.randint(0, 64, (2, 8))
+    m_cached = H.tiny_llama(64, hidden=64, seed=0)
+    m_plain = H.tiny_llama(64, hidden=64, seed=0)
+    p_cached = FloatQAT(format="nvfp4", quantize_embedding=True, cache_quantized=True)
+    p_plain = FloatQAT(format="nvfp4", quantize_embedding=True, cache_quantized=False)
+    p_cached.transform_model(m_cached, _ctx())
+    p_plain.transform_model(m_plain, _ctx())
+    p_cached.on_train_start(m_cached, _ctx(step=0, total_steps=4))
+    p_plain.on_train_start(m_plain, _ctx(step=0, total_steps=4))
+    for step in (0, 1):
+        ctx = _ctx(step=step, total_steps=4)
+        p_cached.on_forward_start(m_cached, {}, ctx)
+        p_plain.on_forward_start(m_plain, {}, ctx)
+        out_c = m_cached(input_ids=ids).logits
+        out_p = m_plain(input_ids=ids).logits
+        torch.testing.assert_close(out_c, out_p, rtol=0, atol=0)
+        out_c.sum().backward()
+        out_p.sum().backward()
+        for (nc, pc), (_, pp) in zip(m_cached.named_parameters(), m_plain.named_parameters()):
+            torch.testing.assert_close(pc.grad, pp.grad, rtol=0, atol=0, msg=nc)
+        with torch.no_grad():
+            for pc, pp in zip(m_cached.parameters(), m_plain.parameters()):
+                pc.sub_(pc.grad, alpha=1e-2)
+                pp.sub_(pp.grad, alpha=1e-2)
+                pc.grad = pp.grad = None
+    p_cached.on_train_end(m_cached, _ctx(step=2, total_steps=4))
+    assert all(m._wq is None for m in p_cached.modules.values())

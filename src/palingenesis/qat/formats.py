@@ -333,7 +333,9 @@ def straight_through(x: Tensor, x_q: Tensor, strength: Tensor | float = 1.0) -> 
     Written so that strength 1 gives exactly x_q (x + (x_q - x) would round twice in bf16, and the training
     forward would then differ from the exported weights by an ulp) and strength 0 exactly x."""
     xd = x.detach()
-    return (strength * x_q.to(x.dtype) + (1 - strength) * xd) + (x - xd)
+    s = strength.to(x.dtype) if isinstance(strength, Tensor) else strength
+    wq = x_q if x_q.dtype == x.dtype else x_q.to(x.dtype)
+    return (s * wq + (1 - s) * xd) + (x - xd)
 
 
 def quantize_activation(

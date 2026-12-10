@@ -200,7 +200,7 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
         out = _varlen_attention(query, key, value, cu_seqlens, kwargs.get("max_length_q"), scaling)
         if out is not None:
             return out, None
-    entry = _ACTIVE.get(getattr(module, "layer_idx", None))
+    entry = _ACTIVE.get(getattr(module, "layer_idx", None)) if _ACTIVE else None
     if entry is not None:
         store, prefix, block = entry
         if query.is_cuda and torch.is_autocast_enabled("cuda"):
@@ -236,10 +236,13 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     flash_capable = (
         query.is_cuda and query.dtype in (torch.float16, torch.bfloat16) and key.shape[-1] == value.shape[-1] <= 256
     )
-    if flash_capable and q_len == kv_len and not dropout and query.shape[-1] % 8 == 0:
+    if flash_capable and q_len == kv_len and not dropout and query.shape[-1] > 128 and query.shape[-1] % 8 == 0:
         # Plain causal self-attention: the flash kernel itself, grouped K/V heads natively.
         # SDPA's dispatcher rules flash out for some shapes it supports (Qwen3.5: head_dim 256
         # with grouped K/V) and picks the memory-efficient kernel, measured 3x slower at 32k.
+        # Standard head_dim <= 128 runs through F.scaled_dot_product_attention below so
+        # torch.compile and selective activation checkpointing see the native flash op without
+        # extra transpose/contiguous copies.
         out = chunk_attention(query, key, value, None, 0, scaling, KV_BLOCK)
         return out.transpose(1, 2).contiguous(), None
     extra = {}

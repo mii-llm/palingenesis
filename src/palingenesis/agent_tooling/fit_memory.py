@@ -69,11 +69,15 @@ def apply_overrides(config: Config, overrides: dict[str, object]) -> Config:
     return out
 
 
-def candidates(config: Config) -> list[Candidate]:
+def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidate]:
     """The settings to measure, from the one expected to be fastest to the most frugal: the config as it is,
     the three activation-checkpointing modes, the same with activation offload, then SeCO at decreasing chunk
     sizes and with its K/V cache offloaded, then full checkpointing with parameters, gradients and optimizer state
-    offloaded to the CPU. Settings the config cannot take (SeCO with DPO, ...) are listed as skipped."""
+    offloaded to the CPU. Settings the config cannot take (SeCO with DPO, ...) are listed as skipped.
+
+    On unified-memory GPUs (e.g. DGX Spark / GB10), host-RAM offload draws from the same physical RAM pool
+    while hiding memory from CUDA's peak counter: those candidates are marked skipped so `pgs fit` never
+    recommends a setting that wastes bandwidth or triggers an OS OOM kill."""
     out = [Candidate("as configured")]
     seco_on = config.memory.seco
     offload_on = config.memory.activation_offload
@@ -114,7 +118,14 @@ def candidates(config: Config) -> list[Candidate]:
         )
     for c in out:
         try:
-            apply_overrides(config, c.overrides).validate()
+            merged = apply_overrides(config, c.overrides)
+            merged.validate()
+            if unified_memory and (
+                merged.memory.activation_offload
+                or (merged.memory.seco and merged.memory.seco_kv_offload)
+                or merged.parallel.cpu_offload
+            ):
+                c.skipped = "unified memory: host-RAM offload draws from the same memory pool"
         except ConfigError as e:
             lines = [line.strip(" ✗") for line in str(e).splitlines()[1:]]
             c.skipped = lines[0] if lines else str(e)
@@ -235,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{config.train.per_device_batch_size} x {config.data.max_seq_length} tokens per micro-batch",
         file=progress,
     )
-    cands = candidates(config)
+    cands = candidates(config, unified_memory=is_unified_memory())
     for c in cands:
         if c.skipped:
             continue

@@ -738,6 +738,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         _compile_layers(model, backend=config.model.compile_backend, mode=config.model.compile_mode)
 
     # ── Activation offload: saved activations in pinned host memory (palingenesis.activation_offload) ──
+    if accelerator.is_unified_memory():
+        _offloads = [
+            name
+            for name, on in (
+                ("memory.activation_offload", config.memory.activation_offload),
+                ("memory.seco_kv_offload", config.memory.seco and config.memory.seco_kv_offload),
+                ("parallel.cpu_offload", config.parallel.cpu_offload),
+            )
+            if on
+        ]
+        if _offloads:
+            logger.warning(
+                f"{', '.join(_offloads)} on a unified-memory GPU (shared with host RAM) saves no memory: the "
+                "offloaded copy draws from the same physical RAM pool and only adds copy traffic. Turn it off."
+            )
     offloader = None
     if config.memory.activation_offload:
         from palingenesis.activation_offload import ActivationOffloader, OffloadOptions, describe
@@ -1953,6 +1968,19 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 elif use_chunked_loss:
                     hidden = _get_hidden_states(model, **fwd_kwargs)
                     _ce_bpl = 2 if (_compiled_loss and compute_dtype in (torch.bfloat16, torch.float16)) else 4
+                    # Compute trained row indices from the prefetched CPU labels when available:
+                    # avoids a GPU-CPU nonzero() sync on every micro-batch.
+                    _ce_rows = None
+                    _ce_all_valid = False
+                    _cpu_lbl = cpu_batch.get("labels")
+                    if _cpu_lbl is not None and cp is None and tp is None and position_ids is None:
+                        _cpu_shifted = shift_labels(_cpu_lbl)
+                        if _cpu_shifted.shape == labels.shape:
+                            _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
+                            if bool(_cpu_valid.all()):
+                                _ce_all_valid = True
+                            else:
+                                _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
                     loss = chunked_cross_entropy_loss(
                         hidden,
                         labels,
@@ -1962,6 +1990,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         weights=loss_weights,
                         stable=config.train.stable_softmax,
                         compiled=_compiled_loss,
+                        rows=_ce_rows,
+                        all_valid=_ce_all_valid,
                     )
                 elif config.plugins.cadft:
                     outputs = model(**fwd_kwargs)

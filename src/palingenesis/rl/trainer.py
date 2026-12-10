@@ -1197,10 +1197,18 @@ class RLTrainer:
             seq_len = torch.tensor([float(t.sampled_tokens) for t in micro]).to(device, non_blocking=True)
             with torch.autocast(device.split(":")[0], dtype=torch.bfloat16, enabled=device.startswith("cuda")):
                 if packed is None:
-                    # right-padded rows need no mask: padding comes after every position scored
+                    # right-padded rows need no mask: padding comes after every position scored.
+                    # Compute flat indices on CPU so gathering hidden states never triggers a GPU nonzero() sync.
+                    pos_idx = positions.reshape(-1).nonzero().squeeze(1).to(device, non_blocking=True)
+                    echo_idx = (
+                        echo_positions.reshape(-1).nonzero().squeeze(1).to(device, non_blocking=True)
+                        if echo
+                        else None
+                    )
                     states = final_hidden_states(self.model, ids, None, **forward_kwargs)
-                    hidden = states[positions.to(device, non_blocking=True)]
-                    echo_hidden = states[echo_positions.to(device, non_blocking=True)] if echo else None
+                    flat_states = states.reshape(-1, states.shape[-1])
+                    hidden = flat_states.index_select(0, pos_idx)
+                    echo_hidden = flat_states.index_select(0, echo_idx) if echo_idx is not None else None
                 else:
                     states = self._packed_forward(packing, packed, ids, forward_kwargs)[0]
                     hidden = states[torch.tensor(positions, dtype=torch.long).to(device, non_blocking=True)]

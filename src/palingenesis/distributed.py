@@ -334,6 +334,15 @@ def apply_fsdp(
         layer_reshard = False if is_last else reshard
         fully_shard(layer, **{**fsdp_kwargs, "reshard_after_forward": layer_reshard})
 
+    # Explicit forward/backward prefetch (torchtitan's FSDP2 overlap): overlaps layer i+1's AllGather
+    # with layer i's compute on multi-GPU setups (crucial over PCIe and across nodes).
+    if dp_mesh.size() > 1 and len(layers) > 1:
+        for i, layer in enumerate(layers):
+            if i + 1 < len(layers) and hasattr(layer, "set_modules_to_forward_prefetch"):
+                layer.set_modules_to_forward_prefetch([layers[i + 1]])
+            if i > 0 and hasattr(layer, "set_modules_to_backward_prefetch"):
+                layer.set_modules_to_backward_prefetch([layers[i - 1]])
+
     # The root owns the rest: embeddings, final norm and output head (tied or not).
     # The losses reach the head outside the model's forward (chunked CE, DPO), after a
     # root forward (logits.final_hidden_states) has gathered these parameters; the root

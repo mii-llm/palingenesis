@@ -107,11 +107,14 @@ def fold_weight(
 # which do not see the context variables of the thread that called backward.
 _ACTIVE: contextvars.ContextVar[str | None] = contextvars.ContextVar("palingenesis_lora_adapter", default=None)
 _PROCESS = [""]
+_USE_ADAPTER_DEPTH = 0  # > 0 while any thread/task is inside use_adapter(); avoids ContextVar graph breaks in compile
 BASE = "base"  # use_adapter(BASE): no adapter at all, the frozen base (a reserved adapter name)
 
 
 def active_adapter() -> str:
     """The adapter a forward on this thread computes with."""
+    if _USE_ADAPTER_DEPTH == 0:
+        return _PROCESS[0]
     name = _ACTIVE.get()
     return _PROCESS[0] if name is None else name
 
@@ -126,11 +129,14 @@ def set_adapter(name: str) -> None:
 def use_adapter(name: str):
     """Forwards inside the block (in this thread or task) compute with the adapter called `name` in every
     adapted layer that has one (LoRALinear.add_adapter); "" is the default adapter."""
+    global _USE_ADAPTER_DEPTH
+    _USE_ADAPTER_DEPTH += 1
     token = _ACTIVE.set(name or "")
     try:
         yield
     finally:
         _ACTIVE.reset(token)
+        _USE_ADAPTER_DEPTH -= 1
 
 
 class Factors(nn.Module):
@@ -199,15 +205,15 @@ class LoRALinear(nn.Module):
             return self.roles[name].lora_A, self.roles[name].lora_B
         return self.lora_A, self.lora_B
 
-    def delta(self, x: Tensor) -> Tensor:
-        """scaling * dropout(x) A^T B^T, computed against the float32 adapters (under autocast: in its dtype)."""
+    def delta(self, x: Tensor, adapter: str | None = None) -> Tensor:
+        """scaling * dropout(x) A^T B^T, computed in the activation's dtype (casting the tiny low-rank
+        adapters instead of copying the full [B, S, D] activation tensor to float32)."""
         h = self.lora_dropout(x)
-        if not torch.is_autocast_enabled(x.device.type):
-            # under autocast the matmuls cast both sides themselves: a float32 copy of every adapted
-            # layer's input would only cost memory and time
-            h = h.to(self.lora_A.dtype)
-        a, b = self.factors()
-        return F.linear(F.linear(h, a), b) * self.scaling
+        a, b = self.factors(adapter)
+        if not torch.is_autocast_enabled(h.device.type) and h.dtype != a.dtype:
+            a, b = a.to(h.dtype), b.to(h.dtype)
+        # Scale the rank-wide intermediate [..., rank] instead of the [..., out] projection.
+        return F.linear(F.linear(h, a) * self.scaling, b)
 
     def dora_scale(self) -> Tensor:
         """m / ||W + scaling B A||_row: the norm in float32 outside autocast, detached (DoRA, section 4.3)."""
@@ -217,13 +223,18 @@ class LoRALinear(nn.Module):
         return self.lora_magnitude / norm
 
     def forward(self, x: Tensor) -> Tensor:
-        if not self.enabled or active_adapter() == BASE:
+        if not self.enabled:
+            return F.linear(x, self.weight, self.bias)
+        adapter = active_adapter()
+        if adapter == BASE:
             return F.linear(x, self.weight, self.bias)
         if self.lora_magnitude is None:
             out = F.linear(x, self.weight, self.bias)
-            return out + self.delta(x).to(out.dtype)
+            d = self.delta(x, adapter)
+            return out + (d if d.dtype == out.dtype else d.to(out.dtype))
         out = F.linear(x, self.weight)
-        y = ((out + self.delta(x).to(out.dtype)) * self.dora_scale()).to(out.dtype)
+        d = self.delta(x, adapter)
+        y = ((out + (d if d.dtype == out.dtype else d.to(out.dtype))) * self.dora_scale()).to(out.dtype)
         return y if self.bias is None else y + self.bias
 
     @torch.no_grad()
@@ -459,12 +470,13 @@ class LoRA(TrainerPlugin):
         if ctx.step % self.metrics_every and ctx.step != ctx.total_steps and "delta_rel" in self._last:
             return dict(self._last)
         # ||B A||_F^2 = tr((A A^T)(B^T B)): rank x rank products, never the full delta
-        delta_sq = torch.zeros((), dtype=torch.float64)
+        delta_sq: Tensor | None = None
         for m in self.modules.values():
             a, b = _full(m.lora_A).double(), _full(m.lora_B).double()
-            delta_sq += (m.scaling**2) * torch.trace((a @ a.T) @ (b.T @ b)).cpu()
+            term = (m.scaling**2) * torch.trace((a @ a.T) @ (b.T @ b))
+            delta_sq = term if delta_sq is None else delta_sq + term.to(delta_sq.device)
         out = dict(self._last)
-        out["delta_rel"] = math.sqrt(float(delta_sq) / self._base_sq) if self._base_sq > 0 else 0.0
+        out["delta_rel"] = math.sqrt(float(delta_sq) / self._base_sq) if delta_sq is not None and self._base_sq > 0 else 0.0
         if self.dora and self._magnitude0:
             change = total = 0.0
             for n, m in self.modules.items():

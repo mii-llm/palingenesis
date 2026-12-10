@@ -156,3 +156,18 @@ def test_unified_memory_default_budget_is_the_available_host_memory(tmp_path, mo
     # an explicit budget is taken as given on both
     assert fit_memory.main(["--config", str(path), "--gpu", "100", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["budget_gb"] == 100
+
+
+def test_unified_memory_skips_host_ram_offload_candidates():
+    by_name = {c.name: c for c in candidates(_config(), unified_memory=True)}
+    for name in (
+        "none checkpointing, activations offloaded",
+        "selective checkpointing, activations offloaded",
+        "full checkpointing, activations offloaded",
+        "SeCO, 1024-token chunks, K/V offloaded",
+        "full checkpointing, CPU offload",
+    ):
+        assert "unified memory" in by_name[name].skipped
+    assert not by_name["none checkpointing"].skipped
+    assert not by_name["full checkpointing"].skipped
+    assert not by_name["SeCO, 4096-token chunks"].skipped

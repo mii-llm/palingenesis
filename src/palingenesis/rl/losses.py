@@ -157,10 +157,17 @@ class _LinearTargetLogProbs(torch.autograd.Function):
         index = torch.arange(rows, device=h.device)
         fused = head_kernels.available(h) and h.dtype == torch.bfloat16
         buffer = torch.empty(min(rows, h.shape[0]), w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
-        for a in range(0, h.shape[0], rows):
-            g = grad_lp[a : a + rows].float()
-            if not g.any():
+        starts = list(range(0, h.shape[0], rows))
+        # One batched host sync for all slices instead of one per slice.
+        active = (
+            torch.stack([grad_lp[a : a + rows].any() for a in starts]).tolist()
+            if len(starts) > 1
+            else [bool(grad_lp.any())]
+        )
+        for a, has_grad in zip(starts, active):
+            if not has_grad:
                 continue
+            g = grad_lp[a : a + rows].float()
             b = a + g.shape[0]
             if fused:  # one pass: softmax, one-hot, softcap / multiplier chain rule, bf16 out
                 z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
@@ -219,10 +226,16 @@ class _TargetLogProbs(torch.autograd.Function):
         params = [p for p in ctx.params if p.requires_grad]
         grad_hidden = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
         grad_params = [torch.zeros_like(p) for p in params]
-        for a in range(0, hidden.shape[0], ctx.rows):
-            g = grad_lp[a : a + ctx.rows]
-            if not g.any():
+        starts = list(range(0, hidden.shape[0], ctx.rows))
+        active = (
+            torch.stack([grad_lp[a : a + ctx.rows].any() for a in starts]).tolist()
+            if len(starts) > 1
+            else [bool(grad_lp.any())]
+        )
+        for a, has_grad in zip(starts, active):
+            if not has_grad:
                 continue
+            g = grad_lp[a : a + ctx.rows]
             with torch.enable_grad():
                 h = hidden[a : a + ctx.rows].detach().requires_grad_(grad_hidden is not None)
                 logits = ctx.head(h).float() * ctx.scale
@@ -410,7 +423,15 @@ def sampled_logprobs(
     pad = torch.isneginf(sampler.logprobs)  # [N, K]
     z = candidate_logits(hidden, head, torch.cat([targets[:, None], sampler.ids], 1), low, scale)
     z_y, z_c = z[:, 0], z[:, 1:]
-    renormalised = sampler.present if sampler.support else torch.zeros(n, dtype=torch.bool, device=device)
+    if not sampler.support:
+        # Score centering without top-p / top-k support renormalisation: every token uses the full vocabulary,
+        # avoiding two nonzero() GPU syncs plus index_select / index_copy.
+        lp_full, ent_full = target_logprobs(hidden, head, targets, entropy, low, scale)
+        lp = lp_full.to(z.dtype)
+        candidate_lp = (lp[:, None] + (z_c - z_y[:, None])).masked_fill(pad, float("-inf"))
+        ent = ent_full.to(z.dtype) if entropy else torch.zeros(0, dtype=z.dtype, device=device)
+        return SampledLogProbs(lp, ent, candidate_lp, torch.ones(n, dtype=torch.bool, device=device), sampler)
+    renormalised = sampler.present
     member = ((sampler.ids == targets[:, None]) & ~pad).any(1)
     valid = ~renormalised | (sampler.complete & member)
     lp = torch.zeros(n, dtype=z.dtype, device=device)

@@ -262,6 +262,7 @@ def chunked_cross_entropy_loss(
     stable: bool = False,
     compiled: bool = False,
     rows: torch.Tensor | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """FSDP2-compatible chunked cross-entropy loss over the trained positions.
 
@@ -299,20 +300,24 @@ def chunked_cross_entropy_loss(
 
     flat = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
     flat_labels = labels.reshape(-1)
-    rows_sorted_unique = rows is None
-    if rows is None:
-        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
     scale = 1.0
-    if rows.numel() == 0:
-        # Nothing trained in this batch: one position at zero weight, so the head still takes part
-        # in the backward (under FSDP every rank must reduce its gradient).
-        rows, scale = rows.new_zeros(1), 0.0
-        targets = flat_labels.new_zeros(1)
-        rows_sorted_unique = False
+    if all_valid and flat.shape[0] > 0:
+        n_rows = flat.shape[0]
+        targets = flat_labels
     else:
-        all_valid = rows_sorted_unique and rows.numel() == flat.shape[0]
-        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
-    all_valid = rows_sorted_unique and rows.numel() == flat.shape[0]
+        rows_sorted_unique = rows is None
+        if rows is None:
+            rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+        if rows.numel() == 0:
+            # Nothing trained in this batch: one position at zero weight, so the head still takes part
+            # in the backward (under FSDP every rank must reduce its gradient).
+            rows, scale = rows.new_zeros(1), 0.0
+            targets = flat_labels.new_zeros(1)
+            all_valid = False
+        else:
+            all_valid = rows_sorted_unique and rows.numel() == flat.shape[0]
+            targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+        n_rows = rows.numel()
     row_weights = (
         (weights.reshape(-1) if all_valid else weights.reshape(-1).index_select(0, rows))
         if weights is not None
@@ -337,7 +342,7 @@ def chunked_cross_entropy_loss(
         fsdp_head.set_reshard_after_backward(False)
         fsdp_head.set_requires_gradient_sync(False, recurse=False)
 
-    starts = range(0, rows.numel(), slice_rows)
+    starts = range(0, n_rows, slice_rows)
     # Single-cast weight leaf: when fp32 master weights run under lower-precision autocast across multiple slices,
     # casting lm_head.weight once into a detached leaf avoids N-1 weight casts, N-1 bf16->fp32 dW casts, and
     # N-1 full-tensor fp32 AccumulateGrad passes, then relays the accumulated dW back through w_cast once.
@@ -358,7 +363,7 @@ def chunked_cross_entropy_loss(
             w_leaf = w_cast.detach().requires_grad_(True)
 
     for start in starts:
-        end = min(start + slice_rows, rows.numel())
+        end = min(start + slice_rows, n_rows)
         if all_valid:
             h_slice = flat[start:end].detach()
         else:
