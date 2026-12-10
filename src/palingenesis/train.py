@@ -159,15 +159,19 @@ logger = logging.getLogger(__name__)
 LOSS_CHUNK_TARGET_GB = 2.0
 
 
-def _dynamic_num_chunks(batch_tokens: int, vocab_size: int, target_gb: float = LOSS_CHUNK_TARGET_GB) -> int:
+def _dynamic_num_chunks(
+    batch_tokens: int, vocab_size: int, target_gb: float = LOSS_CHUNK_TARGET_GB, *, bytes_per_logit: int = 4
+) -> int:
     """Loss chunks for the ACTUAL batch, not the max_seq_length worst case.
 
-    Each chunk materializes [tokens/chunks, vocab] fp32 logits; keep that under
-    target_gb. Fewer chunks = fewer sequential lm_head fwd+bwd passes = faster, but
-    the count is not capped: a cap let one slice grow with the sequence (at 1M tokens
-    and a 248k vocabulary, 64 chunks were 16k rows, ~16 GB of fp32 logits each).
+    Each chunk materializes [tokens/chunks, vocab] logits; keep that under
+    target_gb. Compiled cross-entropy reads bf16 logits (2 bytes) without
+    materialising an fp32 copy; eager CE upcasts to fp32 (4 bytes). Fewer chunks
+    = fewer sequential lm_head fwd+bwd passes = faster, but the count is not
+    capped: a cap let one slice grow with the sequence (at 1M tokens and a 248k
+    vocabulary, 64 chunks were 16k rows, ~16 GB of fp32 logits each).
     """
-    logit_gb = batch_tokens * vocab_size * 4 / 1e9
+    logit_gb = batch_tokens * vocab_size * bytes_per_logit / 1e9
     return max(1, math.ceil(logit_gb / target_gb))
 
 
@@ -1569,7 +1573,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             logger.info(f"  Skipping {skip_count} micro-steps for resume...")
 
         # Wrap dataloader with CUDA prefetcher for overlapped H2D transfer
-        loader = CUDAPrefetcher(dataloader, device) if device.type == "cuda" else _on_device(dataloader, device)
+        loader = (
+            CUDAPrefetcher(dataloader, device, keep_cpu=("labels", "attention_mask"))
+            if device.type == "cuda"
+            else _on_device(dataloader, device)
+        )
         batch_iter = _lockstep(loader, _lockstep_group)
         _accum_counter = 0  # tracks micro-steps within current accumulation window
         # The previous epoch's trailing micro-batches (fewer than one accumulation
@@ -1578,6 +1586,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         if _grad_release is None:
             optimizer.zero_grad(set_to_none=True)
         accum_loss, accum_tokens, accum_trained, accum_micro = 0.0, 0, 0, 0
+        accum_loss_tensors: list[torch.Tensor] = []
         accum_ce, accum_gate, accum_ce_micro = 0.0, 0.0, 0
         accum_dpo, accum_dpo_micro = {}, 0
         accum_unlikely = [[0.0, 0], [0.0, 0]]
@@ -1589,6 +1598,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             if micro_step < skip_count:
                 continue
             # batch is ALREADY on GPU (prefetched via CUDA stream)
+            cpu_batch = getattr(loader, "last_cpu", None) or {}
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             # Shift labels for next-token prediction: logits[t] predicts input_ids[t+1].
@@ -1632,8 +1642,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 # labels are ignored. Without a mask attention is plain causal, which runs as flash
                 # attention; with one, transformers builds an explicit [L, L] mask and SDPA falls
                 # back to a slower kernel (3x at 32k tokens) that may materialize it (31 GiB).
-                right_padded = attention_mask is not None and not bool(
-                    (attention_mask[:, 1:] > attention_mask[:, :-1]).any()
+                mask_for_pad = cpu_batch.get("attention_mask", attention_mask)
+                right_padded = mask_for_pad is not None and not bool(
+                    (mask_for_pad[:, 1:] > mask_for_pad[:, :-1]).any()
                 )
                 fwd_kwargs = {"input_ids": input_ids, "attention_mask": None if right_padded else attention_mask}
                 # ── Context parallel: this rank's slice of every row (never packed: see Config.validate).
@@ -1690,23 +1701,32 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 model.set_requires_gradient_sync(is_last_micro)
 
             # ── Forward ───────────────────────────────────────────────
-            # Count valid tokens for this micro-batch (local); observation targets are not counted
-            local_valid = counted_tokens(labels, observed)
-
-            # All-reduce valid tokens across DP ranks for correct loss normalization.
-            # Without this, each rank divides by its own local count, causing
-            # gradient scale inconsistency when ranks have different valid counts.
-            # (aligned with torchtitan: global_valid_tokens used as loss denominator)
-            # Must happen on EVERY micro-step, not just the last one — otherwise
-            # micro-batches within one accumulation window get inconsistent scaling.
-            if is_fsdp:
-                global_valid = local_valid.clone()
-                dist.all_reduce(global_valid, op=dist.ReduceOp.SUM)
-                global_valid_tokens = max(
-                    global_valid.item() / token_replicas if token_replicas > 1 else global_valid.item(), 1
-                )
+            # Count valid tokens for this micro-batch (local); observation targets are not counted.
+            # When the unshifted CPU labels are available and untouched by packing/CP/TP/pipe,
+            # count on CPU to avoid a per-microbatch GPU-CPU synchronisation before the forward.
+            _cpu_labels_ok = (
+                "labels" in cpu_batch
+                and pipe is None
+                and position_ids is None
+                and cp is None
+                and tp is None
+                and observed is None
+            )
+            if _cpu_labels_ok and not is_fsdp:
+                _local_valid_int = int((cpu_batch["labels"][:, 1:] != IGNORE_INDEX).sum().item())
+                local_valid = None
+                global_valid_tokens = max(_local_valid_int, 1)
             else:
-                global_valid_tokens = max(local_valid.item(), 1)
+                _local_valid_int = None
+                local_valid = counted_tokens(labels, observed)
+                if is_fsdp:
+                    global_valid = local_valid.clone()
+                    dist.all_reduce(global_valid, op=dist.ReduceOp.SUM)
+                    global_valid_tokens = max(
+                        global_valid.item() / token_replicas if token_replicas > 1 else global_valid.item(), 1
+                    )
+                else:
+                    global_valid_tokens = max(local_valid.item(), 1)
 
             # Gradient accumulation scaling is baked into the loss denominator:
             # each micro-loss becomes (sum CE) / (valid_tokens * GA), so summing
@@ -1717,6 +1737,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             loss_denom = global_valid_tokens * current_ga
 
             loss_val = None
+            loss_tensor = None
             backward_done = False
             hidden = None
             kd_targets = None
@@ -1771,8 +1792,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         loss_denom=loss_denom,
                         kv_offload=config.memory.seco_kv_offload,
                         loss_fn=distiller.seco_loss_fn(kd_targets, lm_head),
+                        defer_sync=device.type == "cuda",
                     )
-                    loss_val = result.loss * current_ga
+                    if result.loss_tensor is not None:
+                        loss_tensor = result.loss_tensor * current_ga
+                    else:
+                        loss_val = result.loss * current_ga
                     backward_done = True
                 elif distiller is not None:
                     with distiller.capturing():
@@ -1783,6 +1808,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     )
                 elif seco:
                     # Forward AND backward, chunk by chunk (gradients accumulate in .grad).
+                    _seco_bpl = 2 if (_compiled_loss and compute_dtype in (torch.bfloat16, torch.float16)) else 4
                     result = chunkwise_forward_backward(
                         model,
                         input_ids,
@@ -1792,7 +1818,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         loss_denom=loss_denom,
                         kv_offload=config.memory.seco_kv_offload,
                         weights=batch.get("loss_weights"),  # unshifted, like the labels
-                        num_loss_chunks=lambda n: _dynamic_num_chunks(n, _loss_vocab_size),
+                        num_loss_chunks=lambda n: _dynamic_num_chunks(n, _loss_vocab_size, bytes_per_logit=_seco_bpl),
                         stable_softmax=config.train.stable_softmax,
                         compiled_loss=_compiled_loss,
                         position_ids=position_ids,  # packed rows: every document on its own
@@ -1800,8 +1826,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             (batch.get("repeat_targets"), config.data.repeat_unlikelihood),
                             (batch.get("stop_targets"), config.data.stop_unlikelihood),
                         ],
+                        labels_cpu=cpu_batch.get("labels") if position_ids is None else None,
+                        defer_sync=device.type == "cuda",
                     )
-                    loss_val = result.loss * current_ga
+                    if result.loss_tensor is not None:
+                        loss_tensor = result.loss_tensor * current_ga
+                    else:
+                        loss_val = result.loss * current_ga
                     for term, (p_sum, n) in enumerate(zip(result.unlikely_p, result.unlikely_n)):
                         accum_unlikely[term][0] += p_sum
                         accum_unlikely[term][1] += n
@@ -1811,15 +1842,20 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     num_pairs = input_ids.shape[0] // 2
                     raw_labels = batch["labels"]
                     packed_pairs = None
+                    _dpo_bpl = 2 if (device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)) else 4
                     if dpo_packing is not None:
                         # one packed row: every pair's shared prefix once (tree), no padding; the loss chunks
                         # cover the scored terms only
                         packed_pairs = PackedPairs.build(
                             input_ids, batch["attention_mask"], raw_labels, share=dpo.packing == "tree"
                         )
-                        num_chunks = _dynamic_num_chunks(packed_pairs.num_terms, _loss_vocab_size)
+                        num_chunks = _dynamic_num_chunks(
+                            packed_pairs.num_terms, _loss_vocab_size, bytes_per_logit=_dpo_bpl
+                        )
                     else:
-                        num_chunks = _dynamic_num_chunks(input_ids.numel(), _loss_vocab_size)
+                        num_chunks = _dynamic_num_chunks(
+                            input_ids.numel(), _loss_vocab_size, bytes_per_logit=_dpo_bpl
+                        )
                     # Averages match SFT's global-token denominator: pairs (and chosen
                     # tokens, for the SFT term) summed over ranks and GA micro-steps.
                     sft_pair_weight = batch.get("sft_pair_weight")
@@ -1916,11 +1952,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         accum_ce_micro += 1
                 elif use_chunked_loss:
                     hidden = _get_hidden_states(model, **fwd_kwargs)
+                    _ce_bpl = 2 if (_compiled_loss and compute_dtype in (torch.bfloat16, torch.float16)) else 4
                     loss = chunked_cross_entropy_loss(
                         hidden,
                         labels,
                         lm_head,
-                        num_chunks=_dynamic_num_chunks(input_ids.numel(), _loss_vocab_size),
+                        num_chunks=_dynamic_num_chunks(input_ids.numel(), _loss_vocab_size, bytes_per_logit=_ce_bpl),
                         global_valid_tokens=loss_denom,
                         weights=loss_weights,
                         stable=config.train.stable_softmax,
@@ -2014,8 +2051,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             # ── Backward ──────────────────────────────────────────────
             # Undo the GA factor for logging: loss_val is the true per-token
             # micro-loss, while `loss` carries the 1/GA gradient scaling.
-            if loss_val is None:
-                loss_val = loss.detach().float().item() * current_ga
+            # Keep it as a detached GPU scalar during gradient accumulation so
+            # we never stall the CPU before backward() or between micro-batches.
+            if loss_val is None and loss_tensor is None:
+                loss_tensor = loss.detach().float() * current_ga
             if router_balancer is not None:
                 router_balancer.sync()  # the ranks' expert counts, before the routers' backward (SeCO: done inside)
             if not backward_done:
@@ -2028,11 +2067,19 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             if _mona is not None and is_last_micro:
                 _mona.apply()
 
-            accum_loss += loss_val
+            if loss_tensor is not None:
+                accum_loss_tensors.append(loss_tensor)
+            else:
+                accum_loss += loss_val
             accum_micro += 1
             # this process's tokens (under context parallel, its slice of the rows)
-            _input_mask = attention_mask if cp is not None and attention_mask is not None else batch["attention_mask"]
-            _n_valid, _n_input = torch.stack([local_valid, _input_mask.sum()]).tolist()
+            if _local_valid_int is not None and cp is None and "attention_mask" in cpu_batch:
+                _n_valid = _local_valid_int
+                _n_input = int(cpu_batch["attention_mask"].sum().item())
+            else:
+                _input_mask = attention_mask if cp is not None and attention_mask is not None else batch["attention_mask"]
+                _lv = local_valid if local_valid is not None else counted_tokens(labels, observed)
+                _n_valid, _n_input = torch.stack([_lv, _input_mask.sum()]).tolist()
             # ranks sharing the rows (tensor / pipeline parallel): this rank's share of their tokens
             _n_input /= input_replicas
             accum_tokens += _n_input
@@ -2040,8 +2087,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             tokens_total += _n_input
             trained_tokens_total += _n_valid
 
-            # Tier 1: record per-microstep (zero overhead)
-            health.record_microstep(loss_val, labels)
+            # Tier 1: record per-microstep (zero GPU sync overhead)
+            health.record_microstep(
+                loss_val,
+                valid_tokens=int(_n_valid),
+                total_tokens=labels.numel(),
+            )
 
             # ── Optimizer Step ────────────────────────────────────────
             if is_last_micro:
@@ -2108,6 +2159,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         global_step += 1
                         if _ema is not None and global_step % config.train.ema_every == 0:
                             _ema.update()
+
+                # Flush deferred per-microbatch GPU loss scalars in one batched read at the step boundary
+                if accum_loss_tensors:
+                    _flushed = torch.stack(accum_loss_tensors).tolist()
+                    accum_loss += sum(_flushed)
+                    for _lv_f in _flushed:
+                        health.record_microstep(_lv_f)
+                    accum_loss_tensors.clear()
 
                 dt = time.perf_counter() - t_step
                 plugin_ctx.step = global_step
@@ -2272,6 +2331,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         )
 
                 accum_loss, accum_tokens, accum_trained, accum_micro = 0.0, 0, 0, 0
+                accum_loss_tensors.clear()
                 accum_ce, accum_gate, accum_ce_micro = 0.0, 0.0, 0
                 accum_unlikely = [[0.0, 0], [0.0, 0]]
                 accum_dpo, accum_dpo_micro = {}, 0

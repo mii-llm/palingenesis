@@ -37,28 +37,33 @@ class CUDAPrefetcher:
             ...
     """
 
-    def __init__(self, dataloader: DataLoader, device: torch.device):
+    def __init__(self, dataloader: DataLoader, device: torch.device, *, keep_cpu: tuple[str, ...] = ()):
         self._loader = dataloader
         self._device = device
         self._stream = torch.cuda.Stream(device=device)
+        self._keep_cpu = keep_cpu
+        self.last_cpu: dict[str, torch.Tensor] = {}
 
     def __iter__(self):
         iterator = iter(self._loader)
         # Pre-load first batch synchronously
         try:
-            batch = next(iterator)
+            raw = next(iterator)
         except StopIteration:
             return
 
+        cpu_cur = {k: raw[k] for k in self._keep_cpu if k in raw} if self._keep_cpu else {}
         # Transfer first batch
-        batch = self._to_device(batch)
+        batch = self._to_device(raw)
 
-        for next_batch in iterator:
+        for next_raw in iterator:
+            cpu_next = {k: next_raw[k] for k in self._keep_cpu if k in next_raw} if self._keep_cpu else {}
             # Start async transfer of next batch on the copy stream
             with torch.cuda.stream(self._stream):
-                next_batch = self._to_device(next_batch)
+                next_batch = self._to_device(next_raw)
 
             # Yield current batch (compute happens here on default stream)
+            self.last_cpu = cpu_cur
             yield batch
 
             # Wait for next batch transfer to complete before using it, and tell
@@ -70,8 +75,10 @@ class CUDAPrefetcher:
             for v in next_batch.values():
                 v.record_stream(compute)
             batch = next_batch
+            cpu_cur = cpu_next
 
         # Yield the last batch
+        self.last_cpu = cpu_cur
         yield batch
 
     def _to_device(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:

@@ -83,7 +83,7 @@ def _host_tensor(shape, dtype: torch.dtype) -> torch.Tensor:
         )
     _HOST_USED += need
     try:
-        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=torch.cuda.is_available())
     except RuntimeError as exc:  # pinning can fail (locked-memory limits): plain host memory still works
         logger.warning("SeCO: could not pin host memory for the K/V store (%s); using pageable memory", exc)
         return torch.empty(shape, dtype=dtype, device="cpu")
@@ -183,15 +183,31 @@ def _block_backward(dout, q, k, v, out, lse, causal: bool, scale: float, aux):
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
 
+def _merge_pair(out_acc: torch.Tensor, lse_acc: torch.Tensor, out: torch.Tensor, lse: torch.Tensor):
+    out_f = out.to(out_acc.dtype)
+    new = torch.logaddexp(lse_acc, lse)
+    w_acc = torch.exp(lse_acc - new).unsqueeze(-1).to(out_acc.dtype)
+    w_new = torch.exp(lse - new).unsqueeze(-1).to(out_acc.dtype)
+    return out_acc * w_acc + out_f * w_new, new
+
+
+_compiled_merge_pair = None
+_merge_compile_failed = False
+
+
 def _merge(out_acc, lse_acc, out, lse):
     """Online log-sum-exp combination of partial attention outputs (at least fp32)."""
-    out = out.to(torch.promote_types(out.dtype, torch.float32))
+    global _compiled_merge_pair, _merge_compile_failed
     if out_acc is None:
-        return out, lse
-    new = torch.logaddexp(lse_acc, lse)
-    return out_acc * torch.exp(lse_acc - new).unsqueeze(-1).to(out.dtype) + out * torch.exp(lse - new).unsqueeze(-1).to(
-        out.dtype
-    ), new
+        return out.to(torch.promote_types(out.dtype, torch.float32)), lse
+    if out.is_cuda and not _merge_compile_failed:
+        try:
+            if _compiled_merge_pair is None:
+                _compiled_merge_pair = torch.compile(_merge_pair, dynamic=True)
+            return _compiled_merge_pair(out_acc, lse_acc, out, lse)
+        except Exception:  # noqa: BLE001 — eager math is identical
+            _merge_compile_failed = True
+    return _merge_pair(out_acc, lse_acc, out, lse)
 
 
 class ChunkAttention(torch.autograd.Function):
@@ -208,11 +224,25 @@ class ChunkAttention(torch.autograd.Function):
     def forward(ctx, q, k, v, store: KVStore, prefix, scale: float, block: int):
         rows = q.shape[0]
         prefixes = [prefix] * rows if isinstance(prefix, int) else list(prefix)
+        max_p = max(prefixes, default=0)
         shared = store is not None and store.k.shape[0] != rows  # one stored row serving every query row
+        # Fast path: no stored prefix (first chunk) — skip fp32 promotion and _merge completely.
+        if max_p == 0:
+            out, lse, aux_local = _block_forward(q, k, v, True, scale)
+            ctx.save_for_backward(q, k, v, out, lse)
+            ctx.store, ctx.scale, ctx.parts, ctx.aux_local, ctx.shared = store, scale, [], aux_local, shared
+            return out
+        # When the store already lives on the compute device (no CPU offload) and every row shares
+        # the full prefix, run the prefix in a single block instead of splitting by KV_BLOCK.
+        eff_block = (
+            max_p
+            if (store is not None and store.k.device == q.device and not shared and all(p == max_p for p in prefixes))
+            else block
+        )
         out_acc = lse_acc = None
         parts = []
-        for start in range(0, max(prefixes, default=0), block):
-            end = min(start + block, max(prefixes))
+        for start in range(0, max_p, eff_block):
+            end = min(start + eff_block, max_p)
             kb, vb = store.load(start, end)
             valid = [min(max(p - start, 0), end - start) for p in prefixes]
             if all(n == end - start for n in valid):
@@ -243,6 +273,9 @@ class ChunkAttention(torch.autograd.Function):
     def backward(ctx, dout):
         q, k, v, out, lse = ctx.saved_tensors
         dout = dout.to(q.dtype).contiguous()
+        if not ctx.parts:
+            dql, dkl, dvl = _block_backward(dout, q, k, v, out, lse, True, ctx.scale, ctx.aux_local)
+            return dql, dkl, dvl, None, None, None, None
         store, rows = ctx.store, q.shape[0]
         dq = torch.zeros(q.shape, dtype=torch.promote_types(q.dtype, torch.float32), device=q.device)
         for start, end, per_row, aux in ctx.parts:

@@ -203,7 +203,11 @@ class GenerationClient:
                 items.append(self.inbox.get(timeout=None if not inflight else 0))
             except queue.Empty:
                 pass
-            while True:
+            # Bound how many queued requests are pushed into the engine before the next step:
+            # on huge eval sets (e.g. MMLU 14k) draining the entire inbox up front makes vLLM
+            # build/hash all 14k requests on CPU before stepping once (100s+ TTFR, low GPU util).
+            drain_limit = max(64, 1024 - len(inflight))
+            while len(items) < drain_limit:
                 try:
                     items.append(self.inbox.get_nowait())
                 except queue.Empty:

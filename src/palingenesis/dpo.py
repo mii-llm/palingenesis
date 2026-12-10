@@ -86,6 +86,7 @@ micro-batches against a budget of packed tokens instead of a fixed number of pai
 import difflib
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -96,7 +97,7 @@ import torch.nn.functional as F
 from torch.utils.data import IterableDataset
 
 from palingenesis.data import IGNORE_INDEX, ChatDataset, _collate_fn, _Epochs, _shard_then_shuffle
-from palingenesis.loss import _BackwardBridge, shift_labels
+from palingenesis.loss import _BackwardBridge, precise_cross_entropy, shift_labels
 from palingenesis.multimodal import forward_kwargs
 from palingenesis.tree_packing import PackedRow, PackingError, forward_packed, group_cost, pack_groups
 
@@ -439,23 +440,53 @@ def _loss_dtype(hidden: torch.Tensor) -> torch.dtype:
 
 @torch.no_grad()
 def token_logps(
-    hidden: torch.Tensor, shifted_labels: torch.Tensor, lm_head: nn.Module, num_chunks: int = 1
+    hidden: torch.Tensor,
+    shifted_labels: torch.Tensor,
+    lm_head: nn.Module,
+    num_chunks: int = 1,
+    *,
+    compiled: bool | None = None,
 ) -> torch.Tensor:
     """log pi(y_t | y_<t) at every scored position, 0 elsewhere. [B, S] float32.
 
     `shifted_labels` must already be shifted (see loss.shift_labels): position t
-    holds the token that logits at t predict."""
+    holds the token that logits at t predict. Only scored positions (labels !=
+    IGNORE_INDEX) are projected through lm_head, and precise_cross_entropy avoids
+    materialising fp32 logits on CUDA."""
     dtype = _loss_dtype(hidden)
     out = torch.zeros(shifted_labels.shape, dtype=dtype, device=hidden.device)
-    offset = 0
-    for h, lab in zip(torch.chunk(hidden, num_chunks, dim=1), torch.chunk(shifted_labels, num_chunks, dim=1)):
-        width = h.shape[1]
-        logits = lm_head(h).to(dtype)
-        valid = lab != IGNORE_INDEX
-        picked = logits.gather(-1, lab.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-        out[:, offset : offset + width] = torch.where(valid, picked - torch.logsumexp(logits, dim=-1), 0.0)
-        offset += width
+    flat_h = hidden.reshape(-1, hidden.shape[-1])
+    flat_labels = shifted_labels.reshape(-1)
+    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+    if rows.numel() == 0:
+        return out
+    all_valid = rows.numel() == flat_h.shape[0]
+    targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+    slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
+    use_compiled = hidden.is_cuda if compiled is None else compiled
+    valid_logps = torch.empty(rows.numel(), dtype=dtype, device=hidden.device)
+    # Single-cast weight when fp32 master weights run under autocast across multiple slices.
+    w_cast = None
+    starts = range(0, rows.numel(), slice_rows)
+    if (
+        len(starts) > 1
+        and type(lm_head) is nn.Linear
+        and lm_head.bias is None
+        and flat_h.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
+    ):
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        if lm_head.weight.dtype != ac_dtype and flat_h.dtype == ac_dtype:
+            w_cast = lm_head.weight.to(ac_dtype)
+    for start in starts:
+        end = min(start + slice_rows, rows.numel())
+        h_slice = flat_h[start:end] if all_valid else flat_h.index_select(0, rows[start:end])
+        logits = F.linear(h_slice, w_cast) if w_cast is not None else lm_head(h_slice)
+        valid_logps[start:end] = -precise_cross_entropy(logits, targets[start:end], reduction="none", compiled=use_compiled)
         del logits
+    if all_valid:
+        return valid_logps.view_as(out)
+    out.reshape(-1).index_copy_(0, rows, valid_logps)
     return out
 
 
@@ -750,18 +781,31 @@ def preference_step(
         rewards = beta * (scores.detach() - ref_scores)
         r_c, r_r = rewards.chunk(2)
         logps_c, logps_r = scores.detach().chunk(2)
+        stats_dtype = dpo_loss.dtype
+        stats_tensors = [
+            dpo_loss.detach().to(stats_dtype) * (pair_denom / max(num_pairs, 1)),
+            r_c.mean().to(stats_dtype),
+            r_r.mean().to(stats_dtype),
+            (r_c - r_r).mean().to(stats_dtype),
+            (r_c > r_r).to(stats_dtype).mean(),
+            logps_c.mean().to(stats_dtype),
+            logps_r.mean().to(stats_dtype),
+        ]
+        if sft_weight:
+            local_chosen = chosen_mask.sum().clamp(min=1.0)
+            stats_tensors.append((-(policy_logps * chosen_mask).sum() / local_chosen).to(stats_dtype))
+        vals = torch.stack(stats_tensors).tolist()
         metrics = {
-            "dpo/loss": float(dpo_loss) * pair_denom / max(num_pairs, 1),
-            "rewards/chosen": float(r_c.mean()),
-            "rewards/rejected": float(r_r.mean()),
-            "rewards/margins": float((r_c - r_r).mean()),
-            "rewards/accuracies": float((r_c > r_r).float().mean()),
-            "logps/chosen": float(logps_c.mean()),
-            "logps/rejected": float(logps_r.mean()),
+            "dpo/loss": vals[0],
+            "rewards/chosen": vals[1],
+            "rewards/rejected": vals[2],
+            "rewards/margins": vals[3],
+            "rewards/accuracies": vals[4],
+            "logps/chosen": vals[5],
+            "logps/rejected": vals[6],
         }
         if sft_weight:
-            local_chosen = max(chosen_mask.sum().item(), 1.0)
-            metrics["dpo/sft_nll"] = float(-(policy_logps * chosen_mask).sum() / local_chosen)
+            metrics["dpo/sft_nll"] = vals[7]
         if packed is not None:  # tokens forwarded per token of the pairs' sequences (1 = nothing shared)
             metrics["dpo/forwarded_share"] = packed.row.num_tokens / max(packed.sequence_tokens, 1)
     return PreferenceStep(loss=loss, metrics=metrics)
@@ -774,33 +818,82 @@ def _weighted_logp_backward(
     weights: torch.Tensor,
     loss_value: torch.Tensor,
     num_chunks: int,
+    *,
+    compiled: bool | None = None,
 ) -> torch.Tensor:
     """Backpropagate sum(weights * log pi) chunk by chunk and bridge the summed
     hidden-state gradient into the backbone's graph (as chunked CE does).
 
     Because weights[b, t] = dL/dlog pi(y_t), the gradient this produces is dL/dθ.
-    The returned tensor carries `loss_value` for logging."""
+    The returned tensor carries `loss_value` for logging. Only scored positions
+    are projected through lm_head."""
     if not hidden.requires_grad:
         return loss_value
-    dtype = _loss_dtype(hidden)
-    grad_buffer = torch.zeros_like(hidden, dtype=dtype)
-    offset = 0
-    for h, lab, w in zip(
-        torch.chunk(hidden.detach(), num_chunks, dim=1),
-        torch.chunk(shifted_labels, num_chunks, dim=1),
-        torch.chunk(weights, num_chunks, dim=1),
+    from torch.distributed._composable.fsdp import FSDPModule
+
+    fsdp_head = getattr(lm_head, "head", lm_head)
+    fsdp_enabled = isinstance(fsdp_head, FSDPModule)
+    flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
+    flat_labels = shifted_labels.reshape(-1)
+    flat_w = weights.reshape(-1)
+    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+    if rows.numel() == 0:
+        return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
+    all_valid = rows.numel() == flat_h.shape[0]
+    targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+    row_w = flat_w if all_valid else flat_w.index_select(0, rows)
+    slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
+    use_compiled = hidden.is_cuda if compiled is None else compiled
+    grad_buffer = torch.empty_like(flat_h) if all_valid else torch.zeros_like(flat_h)
+
+    if fsdp_enabled:
+        fsdp_head.set_reshard_after_forward(False)
+        fsdp_head.set_reshard_after_backward(False)
+        fsdp_head.set_requires_gradient_sync(False, recurse=False)
+
+    starts = range(0, rows.numel(), slice_rows)
+    w_cast = w_leaf = None
+    if (
+        not fsdp_enabled
+        and len(starts) > 1
+        and type(lm_head) is nn.Linear
+        and lm_head.bias is None
+        and lm_head.weight.requires_grad
+        and flat_h.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
     ):
-        width = h.shape[1]
-        h = h.contiguous().requires_grad_(True)
-        logits = lm_head(h).to(dtype)
-        picked = logits.gather(-1, lab.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-        logp = picked - torch.logsumexp(logits, dim=-1)
-        surrogate = (logp * w.to(dtype) * (lab != IGNORE_INDEX)).sum()
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        if lm_head.weight.dtype != ac_dtype and flat_h.dtype == ac_dtype:
+            w_cast = lm_head.weight.to(ac_dtype)
+            w_leaf = w_cast.detach().requires_grad_(True)
+
+    for start in starts:
+        end = min(start + slice_rows, rows.numel())
+        if all_valid:
+            h_slice = flat_h[start:end].detach().requires_grad_(True)
+        else:
+            idx = rows[start:end]
+            h_slice = flat_h.index_select(0, idx).requires_grad_(True)
+        if fsdp_enabled and start == starts[-1]:
+            fsdp_head.set_requires_gradient_sync(True, recurse=False)
+        logits = F.linear(h_slice, w_leaf) if w_leaf is not None else lm_head(h_slice)
+        ce = precise_cross_entropy(logits, targets[start:end], reduction="none", compiled=use_compiled)
+        surrogate = -(ce * row_w[start:end].to(ce.dtype)).sum()
         surrogate.backward()
-        grad_buffer[:, offset : offset + width] = h.grad.to(dtype)
-        offset += width
+        if all_valid:
+            grad_buffer[start:end] = h_slice.grad
+        else:
+            grad_buffer.index_copy_(0, idx, h_slice.grad)
         del logits
-    return _BackwardBridge.apply(hidden, grad_buffer.to(hidden.dtype), loss_value)
+
+    if w_cast is not None and w_leaf.grad is not None:
+        w_cast.backward(w_leaf.grad)
+    if fsdp_enabled:
+        fsdp_head.set_reshard_after_forward(True)
+        fsdp_head.set_reshard_after_backward(True)
+        fsdp_head.set_requires_gradient_sync(True, recurse=False)
+        fsdp_head.reshard()
+    return _BackwardBridge.apply(hidden, grad_buffer.view_as(hidden), loss_value)
 
 
 @torch.no_grad()

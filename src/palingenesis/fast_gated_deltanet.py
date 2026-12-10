@@ -42,6 +42,29 @@ def source_sha256(cls) -> str | None:
         return None
 
 
+def _deltanet_gates(a: torch.Tensor, b: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor):
+    beta = b.sigmoid()
+    # If the model is loaded in fp16, without the .float() here, A might be -inf
+    g = -a_log.float().exp() * F.softplus(a.float() + dt_bias)
+    return beta, g
+
+
+_compiled_deltanet_gates = None
+_gates_compile_failed = False
+
+
+def _compute_gates(a: torch.Tensor, b: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor):
+    global _compiled_deltanet_gates, _gates_compile_failed
+    if a.is_cuda and not _gates_compile_failed:
+        try:
+            if _compiled_deltanet_gates is None:
+                _compiled_deltanet_gates = torch.compile(_deltanet_gates, dynamic=True)
+            return _compiled_deltanet_gates(a, b, a_log, dt_bias)
+        except Exception:  # noqa: BLE001 — eager computation is identical
+            _gates_compile_failed = True
+    return _deltanet_gates(a, b, a_log, dt_bias)
+
+
 def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
     """transformers 5.12.1's Qwen3_5GatedDeltaNet.forward, except where marked: the cached multi-token convolution."""
     apply_mask_to_padding_states = sys.modules[type(self).__module__].apply_mask_to_padding_states
@@ -127,9 +150,7 @@ def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwarg
     key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
     value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
-    beta = b.sigmoid()
-    # If the model is loaded in fp16, without the .float() here, A might be -inf
-    g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+    beta, g = _compute_gates(a, b, self.A_log, self.dt_bias)
     if self.num_v_heads // self.num_k_heads > 1:
         query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
         key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)

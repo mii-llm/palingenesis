@@ -299,6 +299,7 @@ def chunked_cross_entropy_loss(
 
     flat = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
     flat_labels = labels.reshape(-1)
+    rows_sorted_unique = rows is None
     if rows is None:
         rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
     scale = 1.0
@@ -307,16 +308,23 @@ def chunked_cross_entropy_loss(
         # in the backward (under FSDP every rank must reduce its gradient).
         rows, scale = rows.new_zeros(1), 0.0
         targets = flat_labels.new_zeros(1)
+        rows_sorted_unique = False
     else:
-        targets = flat_labels.index_select(0, rows)
-    row_weights = weights.reshape(-1).index_select(0, rows) if weights is not None else None
+        all_valid = rows_sorted_unique and rows.numel() == flat.shape[0]
+        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+    all_valid = rows_sorted_unique and rows.numel() == flat.shape[0]
+    row_weights = (
+        (weights.reshape(-1) if all_valid else weights.reshape(-1).index_select(0, rows))
+        if weights is not None
+        else None
+    )
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))
 
     # Gradient of the hidden states, filled slice by slice (zero at untrained positions). In the hidden states' dtype:
     # every row is written once (no sum), and a slice's gradient already has that dtype, so a float32 buffer only
     # added two casts of the whole buffer
     precision = loss_dtype(hidden_states.dtype)
-    grad_buffer = torch.zeros_like(flat) if requires_grad else None
+    grad_buffer = (torch.empty_like(flat) if all_valid else torch.zeros_like(flat)) if requires_grad else None
 
     total_loss = torch.zeros((), device=hidden_states.device, dtype=precision)
 
@@ -330,9 +338,32 @@ def chunked_cross_entropy_loss(
         fsdp_head.set_requires_gradient_sync(False, recurse=False)
 
     starts = range(0, rows.numel(), slice_rows)
+    # Single-cast weight leaf: when fp32 master weights run under lower-precision autocast across multiple slices,
+    # casting lm_head.weight once into a detached leaf avoids N-1 weight casts, N-1 bf16->fp32 dW casts, and
+    # N-1 full-tensor fp32 AccumulateGrad passes, then relays the accumulated dW back through w_cast once.
+    w_cast = w_leaf = None
+    if (
+        requires_grad
+        and not fsdp_enabled
+        and len(starts) > 1
+        and type(lm_head) is nn.Linear
+        and lm_head.bias is None
+        and lm_head.weight.requires_grad
+        and flat.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
+    ):
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        if lm_head.weight.dtype != ac_dtype and flat.dtype == ac_dtype:
+            w_cast = lm_head.weight.to(ac_dtype)
+            w_leaf = w_cast.detach().requires_grad_(True)
+
     for start in starts:
-        idx = rows[start : start + slice_rows]
-        h_slice = flat.index_select(0, idx)
+        end = min(start + slice_rows, rows.numel())
+        if all_valid:
+            h_slice = flat[start:end].detach()
+        else:
+            idx = rows[start:end]
+            h_slice = flat.index_select(0, idx)
         if requires_grad:
             h_slice.requires_grad_(True)
 
@@ -341,10 +372,10 @@ def chunked_cross_entropy_loss(
             fsdp_head.set_requires_gradient_sync(True, recurse=False)
 
         # lm_head projection: [rows, D] -> [rows, V]
-        logits = lm_head(h_slice)
+        logits = F.linear(h_slice, w_leaf) if w_leaf is not None else lm_head(h_slice)
 
         # CE with sum reduction (weighted per token under turn scaling)
-        slice_targets = targets[start : start + slice_rows]
+        slice_targets = targets[start:end]
         if stable:
             per_token = stable_softmax.cross_entropy(logits, slice_targets)
         else:
@@ -353,7 +384,7 @@ def chunked_cross_entropy_loss(
             )
         slice_loss = _weighted_sum(
             per_token,
-            row_weights[start : start + slice_rows] if row_weights is not None else None,
+            row_weights[start:end] if row_weights is not None else None,
         )
         scaled_loss = slice_loss * scale / global_valid_tokens
         total_loss = total_loss + scaled_loss.detach()
@@ -361,7 +392,13 @@ def chunked_cross_entropy_loss(
         # Per-slice backward: frees logits immediately
         if requires_grad:
             scaled_loss.backward()
-            grad_buffer.index_copy_(0, idx, h_slice.grad)
+            if all_valid:
+                grad_buffer[start:end] = h_slice.grad
+            else:
+                grad_buffer.index_copy_(0, idx, h_slice.grad)
+
+    if w_cast is not None and w_leaf.grad is not None:
+        w_cast.backward(w_leaf.grad)
 
     # === Restore FSDP state ===
     if fsdp_enabled:

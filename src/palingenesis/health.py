@@ -90,13 +90,23 @@ class HealthMonitor:
         self._init_weight_norms: dict[str, float] | None = None
         self._layer_info = _scan_model_layers(model)
 
-    def record_microstep(self, loss: float, labels: torch.Tensor):
-        """Tier 1: record per-microstep data (zero GPU overhead)."""
-        if math.isfinite(loss):
+    def record_microstep(
+        self,
+        loss: float | None,
+        labels: torch.Tensor | None = None,
+        *,
+        valid_tokens: int | None = None,
+        total_tokens: int | None = None,
+    ):
+        """Tier 1: record per-microstep data (zero GPU overhead when valid_tokens is supplied)."""
+        if loss is not None and math.isfinite(loss):
             self._loss_buffer.append(loss)
-        total = labels.numel()
-        valid = (labels != IGNORE_INDEX).sum().item()
-        self._token_eff_buffer.append(valid / max(total, 1))
+        if valid_tokens is not None and total_tokens is not None:
+            self._token_eff_buffer.append(valid_tokens / max(total_tokens, 1))
+        elif labels is not None:
+            total = labels.numel()
+            valid = (labels != IGNORE_INDEX).sum().item()
+            self._token_eff_buffer.append(valid / max(total, 1))
 
     def record_logit_entropy(self, logits: torch.Tensor, labels: torch.Tensor):
         """Record output entropy from logits for RL-readiness monitoring.

@@ -327,6 +327,8 @@ class ChunkwiseResult:
     unlikely_n: tuple = ()
     # packed rows: padding tokens run in the batched forwards of the short documents
     padding: int = 0
+    # deferred GPU loss tensor when defer_sync=True (avoids a per-microbatch GPU sync in _sweep)
+    loss_tensor: torch.Tensor | None = None
 
 
 def seco_forward_backward(model, input_ids, labels, *, chunk_size: int = 4096, **kwargs) -> ChunkwiseResult:
@@ -402,6 +404,8 @@ def _chunkwise(
     position_ids: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
     compiled_loss: bool = False,
+    labels_cpu: torch.Tensor | None = None,
+    defer_sync: bool = False,
 ) -> ChunkwiseResult:
     """Accumulate d(loss)/d(params) into `.grad`, chunk by chunk; the caller must
     NOT call `.backward()` afterwards.
@@ -446,28 +450,43 @@ def _chunkwise(
             "SeCO on packed rows does not support MoE router balancing: set data.packing: false or moe.balance: false."
         )
     shifted = shift_labels(labels, position_ids)
+    shifted_cpu = shift_labels(labels_cpu, None) if (labels_cpu is not None and position_ids is None) else None
     shifted_weights = shift_weights(weights) if weights is not None else None
-    denom = float(loss_denom if loss_denom is not None else max((shifted != IGNORE_INDEX).sum().item(), 1))
+    if loss_denom is not None:
+        denom = float(loss_denom)
+    elif shifted_cpu is not None:
+        denom = float(max((shifted_cpu != IGNORE_INDEX).sum().item(), 1))
+    else:
+        denom = float(max((shifted != IGNORE_INDEX).sum().item(), 1))
     loss_chunks = num_loss_chunks or (lambda n: 1)
 
     # positions kept (a term that is off stays None), so the statistics line up with the caller's list
     terms = [(shift_labels(t, position_ids) if t is not None and w > 0 else None, w) for t, w in (unlikely or [])]
     stats = [[0.0, 0, 0.0] for _ in terms]  # per term: sum of p, targets, the term's value (kept out of the logged CE)
 
-    def chunk_loss_of(view, spans=None):
+    def chunk_loss_of(view, spans=None, cpu_shifted=None):
         """The chunk loss of one sweep's rows. view(t): their part of a [B, S] tensor (shifted labels,
         unlikelihood targets). spans: per row, (its first token in loss_fn's coordinates, its length),
         when the rows are documents of packed rows; None: the rows are the batch's own."""
-        # The trained positions of these rows, found once (one wait for the GPU) instead of by every chunk's loss
-        # (chunked_cross_entropy_loss's nonzero(), a wait per chunk); each chunk's indices are built on the CPU and
-        # sent from pinned memory without waiting
-        trained = None
+        # The trained positions of these rows, found once (on CPU when labels_cpu was provided, so the GPU
+        # is never waited on) instead of by every chunk's loss; pre-sorted by column so each chunk slices in
+        # O(log N) via searchsorted instead of scanning the full sequence every chunk.
+        trained_rows = trained_cols = None
         if loss_fn is None:
-            trained = torch.nonzero(view(shifted) != IGNORE_INDEX).cpu()  # [n, 2]: (row, column)
+            src = cpu_shifted if cpu_shifted is not None else view(shifted)
+            trained = torch.nonzero(src != IGNORE_INDEX)
+            if trained.device.type != "cpu":
+                trained = trained.cpu()
+            if trained.shape[0] > 0 and src.shape[0] > 1:
+                order_idx = torch.argsort(trained[:, 1], stable=True)
+                trained = trained[order_idx]
+            trained_rows = trained[:, 0].contiguous()
+            trained_cols = trained[:, 1].contiguous()
 
         def chunk_rows(lo: int, hi: int, device) -> torch.Tensor:
-            inside = trained[(trained[:, 1] >= lo) & (trained[:, 1] < hi)]
-            flat = inside[:, 0] * (hi - lo) + (inside[:, 1] - lo)
+            a = int(torch.searchsorted(trained_cols, lo, right=False))
+            b = int(torch.searchsorted(trained_cols, hi, right=False))
+            flat = trained_rows[a:b] * (hi - lo) + (trained_cols[a:b] - lo)
             if device.type == "cuda":
                 return flat.pin_memory().to(device, non_blocking=True)
             return flat.to(device)
@@ -513,12 +532,23 @@ def _chunkwise(
 
     def sweep(ids, chunk_loss):
         return _sweep(
-            backbone, ids, chunk_loss, chunk_size=chunk_size, budget=budget, rng=rng, kv_offload=kv_offload, cast=cast
+            backbone,
+            ids,
+            chunk_loss,
+            chunk_size=chunk_size,
+            budget=budget,
+            rng=rng,
+            kv_offload=kv_offload,
+            cast=cast,
+            defer_sync=defer_sync,
         )
 
     padding = 0
+    loss_tensor = None
     if position_ids is None:
-        logged, k, backpropagated = sweep(input_ids, chunk_loss_of(lambda t: t))
+        logged, k, backpropagated = sweep(input_ids, chunk_loss_of(lambda t: t, cpu_shifted=shifted_cpu))
+        if torch.is_tensor(logged):
+            loss_tensor, logged = logged, 0.0
     else:
         # Tokens after a document's last scored position reach no loss (causality): they are not run.
         # A loss_fn's positions are its own: every document is kept whole.
@@ -535,7 +565,11 @@ def _chunkwise(
                 return t[row : row + 1, lo:hi]
 
             out = sweep(view(input_ids), chunk_loss_of(view, [(row * width + lo, hi - lo)]))
-            logged, k, backpropagated = logged + out[0], k + out[1], backpropagated + out[2]
+            if torch.is_tensor(out[0]):
+                loss_tensor = out[0] if loss_tensor is None else loss_tensor + out[0]
+            else:
+                logged = logged + out[0]
+            k, backpropagated = k + out[1], backpropagated + out[2]
         for docs in groups:  # shorter documents: the right-padded rows of one forward
 
             def view(t, docs=docs):
@@ -543,12 +577,29 @@ def _chunkwise(
 
             ids = _rows(input_ids, docs, pad=0)
             out = sweep(ids, chunk_loss_of(view, [(row * width + lo, hi - lo) for row, lo, hi in docs]))
-            logged, k, backpropagated = logged + out[0], k + out[1], backpropagated + out[2]
+            if torch.is_tensor(out[0]):
+                loss_tensor = out[0] if loss_tensor is None else loss_tensor + out[0]
+            else:
+                logged = logged + out[0]
+            k, backpropagated = k + out[1], backpropagated + out[2]
             padding += ids.numel() - sum(hi - lo for _, lo, hi in docs)
     _ACTIVE.clear()
     sparse = backpropagated < k
+    unlikely_offset = 0.0 if sparse else sum(st[2] for st in stats)
+    if loss_tensor is not None:
+        if unlikely_offset:
+            loss_tensor = loss_tensor - unlikely_offset
+        return ChunkwiseResult(
+            loss=0.0,
+            num_chunks=k,
+            backpropagated=backpropagated,
+            unlikely_p=tuple(st[0] for st in stats),
+            unlikely_n=tuple(st[1] for st in stats),
+            padding=padding,
+            loss_tensor=loss_tensor,
+        )
     return ChunkwiseResult(
-        loss=logged - (0.0 if sparse else sum(st[2] for st in stats)),
+        loss=logged - unlikely_offset,
         num_chunks=k,
         backpropagated=backpropagated,
         unlikely_p=tuple(st[0] for st in stats),
@@ -601,7 +652,8 @@ def _sweep(
     rng: random.Random | None,
     kv_offload: bool,
     cast: torch.dtype | None,
-) -> tuple[float, int, int]:
+    defer_sync: bool = False,
+) -> tuple[float | torch.Tensor, int, int]:
     """The two stages (module doc) over the rows `input_ids` [B, S], whose chunk [lo, hi) has the loss
     chunk_loss(hidden, lo, hi, weight, with_repeat). Returns the loss to report, the number of chunks
     and how many of them were backpropagated."""
@@ -741,6 +793,8 @@ def _sweep(
 
         next_leaves, next_chunk = leaves, i
         del cache, hidden, loss, roots, grads, before
+    if defer_sync and logged_gpu is not None:
+        return logged_gpu.float() + logged, k, len(order)
     return logged + (float(logged_gpu) if logged_gpu is not None else 0.0), k, len(order)
 
 
