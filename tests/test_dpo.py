@@ -575,6 +575,38 @@ def test_prod_stagnation_margin_increases_on_looping_rejected():
     assert prod_margin(clean, clean, c0=1.0, alpha=0.5, rejected_correct=True) == 0.0
 
 
+def test_prod_stagnation_normalizes_tool_call_ids_and_args():
+    from palingenesis.dpo import trajectory_stagnation
+
+    stagnant_tools = [
+        {"role": "user", "content": "Create Archived"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "mkdir", "arguments": '{"dir": "Archived"}'}}
+            ],
+        },
+        {"role": "tool", "content": "Error: unexpected keyword argument 'dir'"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "mkdir", "arguments": {"dir": "Archived"}}}
+            ],
+        },
+        {"role": "tool", "content": "Error: unexpected keyword argument 'dir'"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_2", "type": "function", "function": {"name": "mkdir", "arguments": '{"dir":"Archived"}'}}
+            ],
+        },
+    ]
+    assert trajectory_stagnation(stagnant_tools) == pytest.approx(1.0)
+
+
 def test_prod_reference_free_step_matches_exact_formula():
     from transformers import GPT2Config, GPT2LMHeadModel
 
@@ -619,4 +651,3 @@ def test_prod_reference_free_step_matches_exact_formula():
     for n, p in model.named_parameters():
         scale = naive_grads[n].abs().max().clamp(min=1e-30)
         assert (p.grad - naive_grads[n]).abs().max() / scale < 1e-6, n
-

@@ -132,11 +132,27 @@ def _rouge_l_f1(a: list[str], b: list[str], cap: int = 512) -> float:
     return (2.0 * lcs) / (len(a) + len(b))
 
 
+def _normalize_tool_call(call: Any) -> Any:
+    if not isinstance(call, dict):
+        return call
+    fn = call.get("function") if isinstance(call.get("function"), dict) else call
+    name = fn.get("name", "")
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            pass
+    return {"name": name, "arguments": args}
+
+
 def _turn_tokens(message: dict[str, Any]) -> list[str]:
     parts: list[str] = []
-    rc = message.get("reasoning_content")
-    if isinstance(rc, str) and rc.strip():
-        parts.append(rc)
+    for key in ("reasoning", "reasoning_content"):
+        rc = message.get(key)
+        if isinstance(rc, str) and rc.strip():
+            parts.append(rc)
+            break
     content = message.get("content")
     if isinstance(content, str) and content.strip():
         parts.append(content)
@@ -146,7 +162,8 @@ def _turn_tokens(message: dict[str, Any]) -> list[str]:
                 parts.append(item["text"])
     tc = message.get("tool_calls")
     if tc:
-        parts.append(json.dumps(tc, sort_keys=True, ensure_ascii=False))
+        norm = [_normalize_tool_call(c) for c in tc] if isinstance(tc, list) else _normalize_tool_call(tc)
+        parts.append(json.dumps(norm, sort_keys=True, ensure_ascii=False))
     return " ".join(parts).split()
 
 
@@ -590,7 +607,9 @@ def token_logps(
         end = min(start + slice_rows, n_valid)
         h_slice = flat_h[start:end] if all_valid else flat_h.index_select(0, rows[start:end])
         logits = F.linear(h_slice, w_cast) if w_cast is not None else lm_head(h_slice)
-        valid_logps[start:end] = -precise_cross_entropy(logits, targets[start:end], reduction="none", compiled=use_compiled)
+        valid_logps[start:end] = -precise_cross_entropy(
+            logits, targets[start:end], reduction="none", compiled=use_compiled
+        )
         del logits
     if all_valid:
         return valid_logps.view_as(out)
@@ -693,9 +712,7 @@ class PackedPairs:
     ):
         self.row = row
         self.valid = valid  # [2P, S] bool: the scored tokens (shifted labels)
-        self.valid_flat = (
-            valid_flat if valid_flat is not None else valid.reshape(-1).nonzero(as_tuple=False).flatten()
-        )
+        self.valid_flat = valid_flat if valid_flat is not None else valid.reshape(-1).nonzero(as_tuple=False).flatten()
         self.positions = positions  # [U] packed position of each distinct term's hidden state
         self.targets = targets  # [U] its target token
         self.inverse = inverse  # [T] the term of each scored token, in valid's row-major order
@@ -1119,7 +1136,9 @@ class PreferenceEvaluator:
                 self._ref_scores = (
                     [None] * len(self.batches)
                     if ref_free
-                    else [self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches]
+                    else [
+                        self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches
+                    ]
                 )
             losses, chosen, rejected, correct = [], [], [], []
             for batch, ref in zip(self.batches, self._ref_scores):
