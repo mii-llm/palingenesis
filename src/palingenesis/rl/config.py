@@ -1073,6 +1073,11 @@ class RLConfig:
         if r.duet:
             if r.duet_min_group < 2:
                 errors.append(f"rollout.duet_min_group must be >= 2 (got {r.duet_min_group}).")
+            if loss.pass_k > 1 and r.duet_min_group <= loss.pass_k:
+                errors.append(
+                    f"rollout.duet_min_group ({r.duet_min_group}) must be > loss.pass_k ({loss.pass_k}): "
+                    "a group with at most pass_k rollouts carries no pass@k gradient."
+                )
             if r.duet_max_group and r.duet_max_group < r.duet_min_group:
                 errors.append(
                     f"rollout.duet_max_group ({r.duet_max_group}) must be >= rollout.duet_min_group ({r.duet_min_group})."
@@ -1424,8 +1429,7 @@ def _concurrency_errors(r: RLRolloutConfig) -> list[str]:
         changed = [name for name in tuning if getattr(r, name) != getattr(defaults, name)]
         if changed:
             errors.append(
-                f"rollout.{', rollout.'.join(changed)}: only used with rollout.concurrency kv (concurrency is "
-                "fixed)."
+                f"rollout.{', rollout.'.join(changed)}: only used with rollout.concurrency kv (concurrency is fixed)."
             )
     allowance = r.token_allowance
     if (

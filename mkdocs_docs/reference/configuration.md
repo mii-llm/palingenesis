@@ -470,7 +470,7 @@ not with `lora.rank`); `cmr` is described [below](#cmr).
 | `max_refill` | float | `2.0` | Dynamic sampling: groups whose rewards are all equal carry no gradient; more prompts are drawn until `batch_prompts` informative groups are collected, at most this multiple of `batch_prompts` extra (0 = never refill). |
 | `duet` | bool | `false` | Variance-adaptive rollout budgeting (DUET, arXiv:2605.08441): allocate each prompt's rollouts in `[duet_min_group, duet_max_group]` proportionally to its online within-group reward std EMA, keeping the mean near `group_size`. See [RL: DUET](../guides/rl.md#variance-adaptive-rollout-budgeting-duet). |
 | `duet_min_group`, `duet_max_group` | int | `2`, `0` | `duet`: per-prompt rollout floor (≥ 2) and ceiling (`0` = `2 × group_size`). |
-| `duet_ema` | float | `0.3` | `duet`: EMA decay factor for each prompt's reward standard deviation estimate. |
+| `duet_ema` | float | `0.5` | `duet`: EMA decay factor for each prompt's reward standard deviation estimate. |
 | `think_skip` | float | `0.0` | On rows in thinking mode whose generation prompt opens the think block, this share of each group starts with `think_skip_prefix` forced (an immediately closed think block), so skipping the reasoning is sampled and can be reinforced (AdaptThink, arXiv:2505.13417). First assistant turn only. 0 = off. |
 | `think_skip_prefix` | str | `"</think>\n\n"` | The forced prefix. |
 | `stop_resample` | int | `0` | Evaluation and `run_episodes` only (refused in a training config): when a turn ends without a tool call, sample it again up to this many times and keep the first sample that calls a tool. 0 = off. |

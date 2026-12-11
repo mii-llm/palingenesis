@@ -2174,4 +2174,10 @@ def test_duet_allocator_scales_group_size_by_reward_variance():
     cfg.loss.aem_strength = 1.0
     with pytest.raises(RLConfigError, match="aem_strength"):
         cfg.validate()
-
+    cfg.loss.aem_strength = 0.3
+    cfg.loss.pass_k = 4
+    cfg.rollout.duet_min_group = 4
+    with pytest.raises(RLConfigError, match="pass_k"):
+        cfg.validate()
+    cfg.rollout.duet_min_group = 5
+    cfg.validate()
