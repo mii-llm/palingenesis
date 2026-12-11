@@ -58,6 +58,20 @@ def test_global_and_rank_order_are_inverse(size):
     assert torch.equal(C.to_rank_order(full, size), parts)
 
 
+def test_gather_and_scatter_pair_handle_matching_and_mismatched_shapes():
+    cp = C.ContextParallel(group=None, size=1, rank=0)
+    k = torch.randn(2, 3, 8, 4)
+    v_same = torch.randn(2, 3, 8, 4)
+    v_mla = torch.randn(2, 3, 8, 6)
+    for v in (v_same, v_mla):
+        gk, gv = cp.gather_pair_async(k, v)()
+        assert torch.equal(gk, cp.gather(k)) and torch.equal(gv, cp.gather(v))
+        assert gk.is_contiguous() and gv.is_contiguous()
+        sk, sv = cp.scatter_gradient_pair(gk, gv)
+        assert torch.equal(sk, cp.scatter_gradient(gk)) and torch.equal(sv, cp.scatter_gradient(gv))
+        assert sk.is_contiguous() and sv.is_contiguous()
+
+
 def test_shard_pads_then_selects():
     cp = C.ContextParallel(group=None, size=2, rank=1)
     t = torch.arange(2 * 10).reshape(2, 10)

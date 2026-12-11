@@ -121,8 +121,13 @@ def main():
     device = pick_device()
 
     logger.info("Loading teacher %s (bf16) on %s", teacher.model, device)
-    tok = AutoTokenizer.from_pretrained(teacher.tokenizer or teacher.model)
-    model = load_causal_lm(teacher.model, torch.bfloat16).to(device).eval().requires_grad_(False)
+    tok = AutoTokenizer.from_pretrained(teacher.tokenizer or teacher.model, trust_remote_code=teacher.trust_remote_code)
+    model = (
+        load_causal_lm(teacher.model, torch.bfloat16, trust_remote_code=teacher.trust_remote_code)
+        .to(device)
+        .eval()
+        .requires_grad_(False)
+    )
 
     rows = load_pool(source.path)
     if args.limit:

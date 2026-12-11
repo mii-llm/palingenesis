@@ -42,6 +42,7 @@ class OPDModelConfig:
     # Extra apply_chat_template arguments for every model (student and teachers),
     # e.g. {enable_thinking: false} for Qwen3's non-thinking mode.
     chat_template_kwargs: dict = field(default_factory=dict)
+    trust_remote_code: bool = False
 
 
 @dataclass(slots=True)
@@ -70,6 +71,7 @@ class TeacherConfig:
     eos_map: dict = field(default_factory=dict)
     # Extra texts that must tokenize identically for a shared vocabulary.
     probe_texts: list = field(default_factory=list)
+    trust_remote_code: bool = False
 
 
 @dataclass(slots=True)

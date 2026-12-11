@@ -50,10 +50,10 @@ def pick_device() -> str:
     return "cpu"
 
 
-def load_causal_lm(name: str, dtype: torch.dtype):
+def load_causal_lm(name: str, dtype: torch.dtype, trust_remote_code: bool = False):
     from transformers import AutoModelForCausalLM
 
-    return AutoModelForCausalLM.from_pretrained(name, dtype=dtype)
+    return AutoModelForCausalLM.from_pretrained(name, dtype=dtype, trust_remote_code=trust_remote_code)
 
 
 def end_of_turn_id(tok, chat_template_kwargs: dict | None = None) -> int:
@@ -120,11 +120,16 @@ class HFTeacher:
     Liger's and flash-linear-attention's Triton kernels would launch on the student's.
     """
 
-    def __init__(self, model: str, device: str, offload: bool = False, seed: int = 0):
+    def __init__(self, model: str, device: str, offload: bool = False, seed: int = 0, trust_remote_code: bool = False):
         self.device = device
         self.offload = offload
         logger.info("Loading teacher %s (bf16, frozen) on %s", model, device)
-        self.model = load_causal_lm(model, torch.bfloat16).to(device).eval().requires_grad_(False)
+        self.model = (
+            load_causal_lm(model, torch.bfloat16, trust_remote_code=trust_remote_code)
+            .to(device)
+            .eval()
+            .requires_grad_(False)
+        )
         self.head = output_head(self.model)
         with device_scope(device):
             verify_output_head(self.model, self.head)

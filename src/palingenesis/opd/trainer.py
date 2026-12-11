@@ -132,13 +132,17 @@ class OPDTrainer:
         chat_kwargs = config.model.chat_template_kwargs
 
         # Tokenizers and alignment first: pairing errors surface before any weights load.
-        self.tok = AutoTokenizer.from_pretrained(config.model.student)
+        self.tok = AutoTokenizer.from_pretrained(
+            config.model.student, trust_remote_code=config.model.trust_remote_code
+        )
         self.stop_ids = student_stop_ids(self.tok, config.model.student, config.model.stop_tokens, chat_kwargs)
         self.pad_id = self.tok.pad_token_id if self.tok.pad_token_id is not None else self.stop_ids[0]
         self.kinds: dict[str, str] = {}
         aligners, teacher_toks = {}, {}
         for name, teacher in config.teachers.items():
-            teacher_toks[name] = AutoTokenizer.from_pretrained(teacher.tokenizer or teacher.model)
+            teacher_toks[name] = AutoTokenizer.from_pretrained(
+                teacher.tokenizer or teacher.model, trust_remote_code=teacher.trust_remote_code
+            )
             bridge = shared_vocab_bridge(self.tok, teacher_toks[name], teacher, name)
             kind = teacher.loss or ("xtok" if bridge is None else "full_rkl" if teacher.backend == "hf" else "topk_kl")
             if kind == "xtok":
@@ -228,7 +232,9 @@ class OPDTrainer:
             total_steps=config.train.steps,
         )
         logger.info("Loading student %s (fp32 master weights, bf16 autocast) on %s", student_path, self.device)
-        self.student = self.plugins.transform_model(load_causal_lm(student_path, torch.float32).to(self.device))
+        self.student = self.plugins.transform_model(
+            load_causal_lm(student_path, torch.float32, trust_remote_code=config.model.trust_remote_code).to(self.device)
+        )
         # MoE students: router balancing and routing statistics. No routing replay: the loss scores the student's
         # current distribution on its own samples, it has no importance ratio against the rollout engine.
         self.router_balancer = RouterBalancer.attach(self.student, config.moe)
@@ -246,7 +252,11 @@ class OPDTrainer:
         for name, teacher in config.teachers.items():
             if teacher.backend == "hf":
                 teachers[name] = HFTeacher(
-                    teacher.model, teacher.device or self.device, teacher.offload, seed=config.train.seed
+                    teacher.model,
+                    teacher.device or self.device,
+                    teacher.offload,
+                    seed=config.train.seed,
+                    trust_remote_code=teacher.trust_remote_code,
                 )
                 use_chunk_attention(teachers[name].model)
         self._enable_packing(teachers)
@@ -490,6 +500,7 @@ class OPDTrainer:
                     "--max-logprobs",
                     str(top_k + 1),
                     "--enforce-eager",
+                    *(["--trust-remote-code"] if teacher.trust_remote_code else []),
                     *map(str, teacher.vllm_args),
                 ],
             )

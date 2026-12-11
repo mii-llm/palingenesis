@@ -114,18 +114,35 @@ def to_rank_order(full: torch.Tensor, cp_size: int) -> torch.Tensor:
 # ── collectives (autograd-aware) ───────────────────────────────────────────────
 
 
-def _all_gather(x: torch.Tensor, group, size: int) -> torch.Tensor:
-    """[N, *x.shape]: every rank's `x`, in rank order."""
+def _all_gather_async(x: torch.Tensor, group, size: int):
+    """Launch an all-gather of `x`; return a callable that waits and returns `[N, *x.shape]`."""
     x = x.contiguous()
     if size == 1:
-        return x.unsqueeze(0)
+        return lambda: x.unsqueeze(0)
     if dist.get_backend(group) == "nccl":
         out = x.new_empty((size, *x.shape))
-        dist.all_gather_into_tensor(out, x, group=group)
-        return out
+        work = dist.all_gather_into_tensor(out, x, group=group, async_op=True)
+
+        def finish():
+            work.wait()
+            _ = x  # keep input alive until the async NCCL kernel finishes reading it
+            return out
+
+        return finish
     parts = [torch.empty_like(x) for _ in range(size)]
-    dist.all_gather(parts, x, group=group)
-    return torch.stack(parts)
+    work = dist.all_gather(parts, x, group=group, async_op=True)
+
+    def finish():
+        work.wait()
+        _ = x
+        return torch.stack(parts)
+
+    return finish
+
+
+def _all_gather(x: torch.Tensor, group, size: int) -> torch.Tensor:
+    """[N, *x.shape]: every rank's `x`, in rank order."""
+    return _all_gather_async(x, group, size)()
 
 
 def _reduce_scatter(parts: torch.Tensor, group, rank: int) -> torch.Tensor:
@@ -181,13 +198,19 @@ class _GatheredCausalAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, cp: ContextParallel, scale: float):
         chunk = q.shape[2] // 2
-        keys, values = cp.gather(k), cp.gather(v)
+        # Start one fused async K/V all-gather, then overlap both local diagonal causal blocks with the transfer.
+        wait_kv = cp.gather_pair_async(k, v)
+        ranges = cp._key_ranges(chunk, None)
+        diag_results = []
+        for half in range(2):
+            rows = slice(half * chunk, (half + 1) * chunk)
+            diag_results.append(_block_forward(q[:, :, rows], k[:, :, rows], v[:, :, rows], True, scale))
+        keys, values = wait_kv()
         outs, lses, auxes = [], [], []
-        for half, (_, hi) in enumerate(cp._key_ranges(chunk, None)):
-            qh = q[:, :, half * chunk : (half + 1) * chunk]
-            out, lse, aux = _block_forward(qh, keys[:, :, hi - chunk : hi], values[:, :, hi - chunk : hi], True, scale)
+        for half, ((_, hi), (out, lse, aux)) in enumerate(zip(ranges, diag_results)):
             prefix_aux = None
             if hi > chunk:
+                qh = q[:, :, half * chunk : (half + 1) * chunk]
                 o, l_, prefix_aux = _block_forward(
                     qh, keys[:, :, : hi - chunk], values[:, :, : hi - chunk], False, scale
                 )
@@ -206,29 +229,43 @@ class _GatheredCausalAttention(torch.autograd.Function):
         cp, scale = ctx.cp, ctx.scale
         chunk = q.shape[2] // 2
         dout = dout.to(q.dtype).contiguous()
-        keys, values = cp.gather(k), cp.gather(v)
+        # Overlap both local diagonal backward blocks with the fused async K/V all-gather.
+        wait_kv = cp.gather_pair_async(k, v)
+        ranges = cp._key_ranges(chunk, None)
         dq = torch.empty(q.shape, dtype=torch.float32, device=q.device)
-        dkeys = torch.zeros(keys.shape, dtype=torch.float32, device=k.device)
-        dvalues = torch.zeros(values.shape, dtype=torch.float32, device=v.device)
-        for half, ((_, hi), (aux, prefix_aux)) in enumerate(zip(cp._key_ranges(chunk, None), ctx.auxes)):
+        diag_grads = []
+        for half, (aux, _) in enumerate(ctx.auxes):
             rows = slice(half * chunk, (half + 1) * chunk)
-            args = (dout[:, :, rows], q[:, :, rows].contiguous())
-            merged = (out[:, :, rows].contiguous(), lse[:, :, rows].contiguous())
-            diag = slice(hi - chunk, hi)
             dqh, dkh, dvh = _block_backward(
-                args[0].contiguous(), args[1], keys[:, :, diag], values[:, :, diag], *merged, True, scale, aux
+                dout[:, :, rows].contiguous(),
+                q[:, :, rows].contiguous(),
+                k[:, :, rows].contiguous(),
+                v[:, :, rows].contiguous(),
+                out[:, :, rows].contiguous(),
+                lse[:, :, rows].contiguous(),
+                True,
+                scale,
+                aux,
             )
             dq[:, :, rows] = dqh
+            diag_grads.append((dkh, dvh))
+        keys, values = wait_kv()
+        dkeys = torch.zeros(keys.shape, dtype=torch.float32, device=k.device)
+        dvalues = torch.zeros(values.shape, dtype=torch.float32, device=v.device)
+        for half, ((_, hi), (_, prefix_aux), (dkh, dvh)) in enumerate(zip(ranges, ctx.auxes, diag_grads)):
+            diag = slice(hi - chunk, hi)
             dkeys[:, :, diag] += dkh
             dvalues[:, :, diag] += dvh
             if prefix_aux is not None:
+                rows = slice(half * chunk, (half + 1) * chunk)
                 prefix = slice(0, hi - chunk)
                 dqh, dkh, dvh = _block_backward(
-                    args[0].contiguous(),
-                    args[1],
+                    dout[:, :, rows].contiguous(),
+                    q[:, :, rows].contiguous(),
                     keys[:, :, prefix],
                     values[:, :, prefix],
-                    *merged,
+                    out[:, :, rows].contiguous(),
+                    lse[:, :, rows].contiguous(),
                     False,
                     scale,
                     prefix_aux,
@@ -236,9 +273,8 @@ class _GatheredCausalAttention(torch.autograd.Function):
                 dq[:, :, rows] += dqh
                 dkeys[:, :, prefix] += dkh
                 dvalues[:, :, prefix] += dvh
-        dk = cp.scatter_gradient(dkeys).to(k.dtype)
-        dv = cp.scatter_gradient(dvalues).to(v.dtype)
-        return dq.to(q.dtype), dk, dv, None, None
+        dk, dv = cp.scatter_gradient_pair(dkeys, dvalues)
+        return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, None
 
 
 def incoming_states(states: torch.Tensor, blocks: tuple[int, ...], value_dim: int) -> torch.Tensor:
@@ -304,10 +340,37 @@ class ContextParallel:
         """[B, H, L, D] this rank's tokens -> [B, H, N*L, D], the group's in sequence order."""
         return to_global_order(_all_gather(x, self.group, self.size))
 
+    def gather_pair_async(self, k: torch.Tensor, v: torch.Tensor):
+        """Launch a fused async all-gather of `(k, v)` when shapes and dtypes match (stacking along
+        batch keeps both slices contiguous after `to_global_order`), halving collective launches and
+        letting local diagonal attention overlap the transfer."""
+        if k.shape == v.shape and k.dtype == v.dtype:
+            b = k.shape[0]
+            wait = _all_gather_async(torch.cat((k, v), dim=0), self.group, self.size)
+
+            def finish() -> tuple[torch.Tensor, torch.Tensor]:
+                kv = to_global_order(wait())
+                return kv[:b], kv[b:]
+
+            return finish
+        wait_k = _all_gather_async(k, self.group, self.size)
+        wait_v = _all_gather_async(v, self.group, self.size)
+        return lambda: (to_global_order(wait_k()), to_global_order(wait_v()))
+
     def scatter_gradient(self, grad: torch.Tensor) -> torch.Tensor:
         """Inverse of `gather` for gradients: [B, H, T, D] from every rank, summed over the group, ->
         this rank's [B, H, T/N, D]."""
         return _reduce_scatter(to_rank_order(grad, self.size), self.group, self.rank)
+
+    def scatter_gradient_pair(
+        self, dkeys: torch.Tensor, dvalues: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Inverse of `gather_pair_async`: fuse `(dkeys, dvalues)` into one reduce-scatter when shapes match."""
+        if dkeys.shape == dvalues.shape and dkeys.dtype == dvalues.dtype:
+            b = dkeys.shape[0]
+            dkv = _reduce_scatter(to_rank_order(torch.cat((dkeys, dvalues), dim=0), self.size), self.group, self.rank)
+            return dkv[:b], dkv[b:]
+        return self.scatter_gradient(dkeys), self.scatter_gradient(dvalues)
 
     # -- attention
 

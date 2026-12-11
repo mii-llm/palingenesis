@@ -1074,3 +1074,18 @@ def test_vllm_server_close_closes_its_log(tmp_path):
     remote = VLLMServer.__new__(VLLMServer)  # a server reached at a url opened no log
     remote.process = None
     remote.close()
+
+
+def test_opd_trust_remote_code_config(tmp_path):
+    from palingenesis.opd.config import OPDConfig
+
+    p = tmp_path / "opd.yaml"
+    p.write_text(
+        "model:\n  student: org/student\n  trust_remote_code: true\n"
+        "teachers:\n  q4:\n    model: org/q4\n    backend: vllm\n    url: http://127.0.0.1:8194\n"
+        "    trust_remote_code: true\n"
+        "sources:\n  s:\n    path: data.jsonl\n    teacher: q4\n"
+    )
+    cfg = OPDConfig.from_yaml(p)
+    assert cfg.model.trust_remote_code is True
+    assert cfg.teachers["q4"].trust_remote_code is True
