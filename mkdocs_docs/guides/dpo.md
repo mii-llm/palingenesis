@@ -166,6 +166,7 @@ where $y_w$ is the chosen answer, $y_l$ the rejected one, $\pi$ the policy, $\pi
 | `ipo` | $\big(\Delta_{\text{avg}} - \frac{1}{2\beta}\big)^2$ | IPO ([arXiv:2310.12036](https://arxiv.org/abs/2310.12036)) |
 | `robust` | $\dfrac{(1-\varepsilon)\,\ell(\Delta) - \varepsilon\,\ell(-\Delta)}{1-2\varepsilon}$, with $\ell(x) = -\log\sigma(\beta x)$ and $\varepsilon$ = `label_smoothing` | rDPO ([arXiv:2403.00409](https://arxiv.org/abs/2403.00409)) |
 | `sigmoid_norm` | $-\log \sigma(\beta\Delta_{\text{avg}})$ | Length-normalised DPO |
+| `prod` | $-\log \sigma\big(\beta\,(\frac{1}{|y_w|}\log\pi(y_w) - \frac{1}{|y_l|}\log\pi(y_l)) - f(y_l, y_w)\big)$ | ProD ([arXiv:2610.19439](https://arxiv.org/abs/2610.19439)), reference-free |
 
 Two modifiers combine with any of them:
 
@@ -185,6 +186,28 @@ A row may carry its own `sft_weight` field in [0, 1] (default 1), which scales t
     Leave it at `1.0` when the defect you are training against **is** the tail, for example a rejected answer that loops. Down-weighting the tail would blunt exactly the signal you want.
 
 The reference model is frozen: `dpo.reference_model`, or the starting policy when that is empty. Dropout in the policy is disabled by default (`dpo.disable_dropout`). Otherwise its log-probabilities would be noisy against a deterministic reference, and the implicit reward would carry that noise.
+
+### ProD: stagnation-aware, reference-free distillation
+
+```yaml
+dpo:
+  enabled: true
+  loss_type: prod          # reference-free: no frozen reference model loaded or forwarded
+  beta: 2.0
+  prod_c0: 1.0             # adaptive margin scale c_0
+  prod_alpha: 0.5          # stagnation weight alpha vs failure indicator (1 - alpha)
+  sft_weight: 0.30         # anchors the chosen trajectory's log-probabilities
+  packing: tree            # supported: shares each pair's prompt prefix once
+```
+
+ProD ([arXiv:2610.19439](https://arxiv.org/abs/2610.19439)) trains an agent directly on pairs of verified teacher (or on-policy passing) trajectories $y_w$ over the student's own failed or looping trajectories $y_l$, without a frozen reference model (`REFERENCE_FREE_LOSS_TYPES = ("prod",)` skips loading and forwarding $\pi_{\text{ref}}$, cutting weight memory and forward compute roughly in half). Its adaptive per-pair margin widens when the rejected trajectory stagnates (repeats earlier turns or identical failing tool calls):
+
+$$
+S(\tau) = \frac{1}{T - 1}\sum_{t=1}^{T-1}\max_{0 \le j < t}\text{ROUGE-L}_{\text{F1}}(\tau_t, \tau_j), \qquad
+f(y_l, y_w) = c_0\Big(\alpha\,\max\big(0,\, S(y_l) - S(y_w)\big) + (1 - \alpha)\,\mathbb{I}_{\text{fail}}\Big)
+$$
+
+where $\tau_t$ combines turn $t$'s reasoning (`reasoning` / `reasoning_content`), assistant text and normalised tool calls (with ephemeral call IDs stripped and argument JSON canonicalised so repeated identical calls score 1.0). Set `data.last_turn_only: false` for multi-turn pairs. A row may set `"rejected_correct": true` when both trajectories passed and only the stagnation gap should drive the margin, or supply a precomputed `"margin"` scalar to override $f$. Because `prod` has no reference KL penalty, pair it with `dpo.sft_weight` (0.25–0.5), conservative learning rates (`4e-7–1e-6`), and/or weight interpolation with the starting checkpoint when preserving broad non-agentic behaviour matters.
 
 ## Precision: keep fp32 weights
 

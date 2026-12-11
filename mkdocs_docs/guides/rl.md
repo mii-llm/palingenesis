@@ -385,6 +385,23 @@ $$
 
 where $p_v = \pi_\theta(v)$, $q_v = \mu(v)$ (the engine's processed log-probs) and $\rho_v = p_v / q_v$; the tail term uses $\sum_{\text{tail}} \pi \nabla \log \pi = -\sum_{V_t} p_v \nabla \log \pi(v)$. The loss becomes $-\sum w\, S\, (\operatorname{sg}(\text{coef}_t) \log \pi_\theta(y_t) - A\, c_t)$. With `icepop` it is TRL's formula. The centered gradient averages to exactly 0 over the sampler when $V_t$ holds the support or the ratio is constant on the tail. With top-p / top-k, $\pi_\theta$ is the renormalised $\pi_S$. Logged: `sampling/sampler_mass` (the mean $\sum_{V_t} q_v$: how much of the sampler the estimate sees). Costs the same candidates as truncated sampling (`score_centering_k` log-probs per sampled token). Not for `gspo` (sequence-level) or `reinforce` (no ratio).
 
+### Adaptive Entropy Modulation (AEM)
+
+```yaml
+loss:
+  aem_strength: 0.35       # 0.0 (default) = off; range [0, 1)
+```
+
+In multi-turn trajectories, group-level advantages assign the same scalar $A_i$ to every assistant turn of trajectory $i$, regardless of whether a turn was confident or exploratory. Adaptive Entropy Modulation ([arXiv:2605.00425](https://arxiv.org/abs/2605.00425)) scales each assistant turn's advantage by the policy's relative confidence in that turn within its prompt group, using the rollout engine's sampled log-probabilities directly (zero extra forward passes):
+
+$$
+s_{i,t} = -\frac{1}{|T_{i,t}|}\sum_{k \in T_{i,t}} \log \mu(y_{i,k}), \qquad
+z_{i,t} = \frac{s_{i,t} - \bar{s}_g}{\sigma_g}, \qquad
+A_{i,t} = \big(1 - \gamma \tanh(z_{i,t})\big)\, A_i
+$$
+
+where $s_{i,t}$ is the mean negative log-probability (surprisal) of turn $t$, standardised across all assistant turns of the group, and $\gamma$ is `loss.aem_strength`. Low-surprisal (high-confidence) turns receive weight $> 1$ (amplifying confident successes and more strongly penalising overconfident failure loops), while high-surprisal (uncertain, exploratory) turns receive weight $< 1$ (protecting exploration on failures). Works with all `loss.type` choices, `train.packing: padded | varlen | tree`, and `seco_tree`.
+
 ## Sampler/trainer agreement
 
 vLLM and the trainer compute the same policy with different kernels, so the log-probability of a sampled token differs slightly between them even with identical weights. The importance ratio $\rho = \pi_\theta / \mu$ absorbs the difference, but every unit of it is noise in the gradient, and it grows on long sequences and recurrent layers. The two agreement metrics are, over the trained tokens,
@@ -599,6 +616,19 @@ a 20-step `pgs rl` smoke per mode:
 ```bash
 PGS_PY=.venv/bin/python PGS_SRC=src bash scripts/gpu_checks/rl_packing.sh /tmp/rl_packing_check
 ```
+
+### Variance-adaptive rollout budgeting (DUET)
+
+```yaml
+rollout:
+  group_size: 8            # target mean rollouts per prompt
+  duet: true               # allocate rollouts proportionally to online reward std
+  duet_min_group: 2        # floor per prompt (>= 2 so variance stays defined)
+  duet_max_group: 12       # ceiling per prompt (0 = 2 * group_size)
+  duet_ema: 0.3            # EMA smoothing of within-prompt reward std
+```
+
+Fixed `group_size` spends the same rollout compute on prompts the policy already solves 100% of the time (zero variance, zero gradient) and on frontier prompts where outcomes vary widely. DUET ([arXiv:2605.08441](https://arxiv.org/abs/2605.08441)) tracks an online exponential moving average $\hat\sigma_q$ of each prompt's within-group reward standard deviation and allocates $n_q \propto \hat\sigma_q$ within `[duet_min_group, duet_max_group]`, normalised so the batch preserves its target mean budget `rollout.group_size`. Unseen prompts default to `group_size` on their first visit and adapt on subsequent epochs / revisits. Steps log `duet/mean_group_size`, `duet/min_group_size`, `duet/max_group_size` and `duet/tracked_prompts`.
 
 ### Rollout concurrency
 

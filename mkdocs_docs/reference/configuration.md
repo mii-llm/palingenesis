@@ -298,8 +298,10 @@ Preference optimization (DPO and variants), a mode of `pgs train`. When `enabled
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `enabled` | bool | `false` | Train on preference pairs instead of SFT conversations. |
-| `loss_type` | str | `sigmoid` | `sigmoid` (DPO), `hinge` (SLiC-HF), `ipo`, `robust` (rDPO), `sigmoid_norm` (length-normalised). |
-| `beta` | float | `0.1` | Inverse temperature $\beta$ of the implicit reward $\beta\,(\log \pi - \log \pi_{\text{ref}})$. |
+| `loss_type` | str | `sigmoid` | `sigmoid` (DPO), `hinge` (SLiC-HF), `ipo`, `robust` (rDPO), `sigmoid_norm` (length-normalised), `prod` (ProD, reference-free stagnation-aware preference distillation, arXiv:2610.19439). |
+| `beta` | float | `0.1` | Inverse temperature $\beta$ of the implicit reward $\beta\,(\log \pi - \log \pi_{\text{ref}})$ (or length-normalised policy margin for `prod`). |
+| `prod_c0` | float | `1.0` | `prod` only: scale $c_0$ of the adaptive stagnation margin $f(\tilde\tau, \tau)$. `0` disables the margin. |
+| `prod_alpha` | float | `0.5` | `prod` only: weight $\alpha \in [0, 1]$ on the turn-level ROUGE-L stagnation gap vs the failure indicator $(1 - \alpha)$. |
 | `label_smoothing` | float | `0.0` | Assumed label-flip rate, `robust` only. Must be < 0.5. |
 | `ld_alpha` | float | `1.0` | LD-DPO: weight of the longer answer's tail beyond the shared length. `1.0` = off. |
 | `sft_weight` | float | `0.0` | Adds `sft_weight` × mean NLL of the chosen answer, anchoring it (RPO). |
@@ -466,6 +468,9 @@ not with `lora.rank`); `cmr` is described [below](#cmr).
 | `max_new_tokens` | int | `2048` | Tokens per assistant turn. |
 | `max_completion_tokens` | int | `0` | Tokens over a whole trajectory, all turns (0 = `max_new_tokens`). |
 | `max_refill` | float | `2.0` | Dynamic sampling: groups whose rewards are all equal carry no gradient; more prompts are drawn until `batch_prompts` informative groups are collected, at most this multiple of `batch_prompts` extra (0 = never refill). |
+| `duet` | bool | `false` | Variance-adaptive rollout budgeting (DUET, arXiv:2605.08441): allocate each prompt's rollouts in `[duet_min_group, duet_max_group]` proportionally to its online within-group reward std EMA, keeping the mean near `group_size`. See [RL: DUET](../guides/rl.md#variance-adaptive-rollout-budgeting-duet). |
+| `duet_min_group`, `duet_max_group` | int | `2`, `0` | `duet`: per-prompt rollout floor (≥ 2) and ceiling (`0` = `2 × group_size`). |
+| `duet_ema` | float | `0.3` | `duet`: EMA decay factor for each prompt's reward standard deviation estimate. |
 | `think_skip` | float | `0.0` | On rows in thinking mode whose generation prompt opens the think block, this share of each group starts with `think_skip_prefix` forced (an immediately closed think block), so skipping the reasoning is sampled and can be reinforced (AdaptThink, arXiv:2505.13417). First assistant turn only. 0 = off. |
 | `think_skip_prefix` | str | `"</think>\n\n"` | The forced prefix. |
 | `stop_resample` | int | `0` | Evaluation and `run_episodes` only (refused in a training config): when a turn ends without a tool call, sample it again up to this many times and keep the first sample that calls a tool. 0 = off. |
@@ -611,6 +616,7 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 | `observation_exclude` | list | `[]` | Regular expressions of text inside observations that is not the environment's output (left out of the observation targets). |
 | `score_centering` | str | `off` | `topk`: subtract each token's expected policy gradient under the sampler, estimated over its top `score_centering_k` tokens (arXiv:2609.20807). `masked_is`, `cispo`, `icepop`, `ipo` (and `decoupled` with `proximal: step`). Not yet validated: compare against `off` before use ([status](status.md)). See [RL: score centering](../guides/rl.md#score-centering). |
 | `score_centering_k` | int | `8` | The sampler's most likely tokens per position the centering is estimated over. |
+| `aem_strength` | float | `0.0` | Adaptive Entropy Modulation (AEM, arXiv:2605.00425): scale each assistant turn's advantage by $1 - \gamma\tanh(z_{i,t})$ from its standardised turn surprisal within the group. `0.0` = off; range `[0, 1)`. See [RL: AEM](../guides/rl.md#adaptive-entropy-modulation-aem). |
 
 ### train
 

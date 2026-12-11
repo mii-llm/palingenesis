@@ -42,6 +42,9 @@ or helps training on a real model.
 | Margin surgery ([guide](../guides/surgery.md#limits)) | `pgs surgery` | One small model size; single device | Other model sizes; calibrated int4 quantizers (GPTQ, AWQ) | none |
 | Common-mode rejection ([guide](../guides/cmr.md)) | `cmr:` in `pgs rl` and `pgs distill` | CPU tests (`tests/test_cmr.py`); single GPU only | Its effect on decision benchmarks | none |
 | Observation loss ([guide](../guides/agentic-training.md#observation-loss-include_observations)) | `data.include_observations` in `pgs train`, `loss.observation_weight` in `pgs rl` | CPU tests of the loss (`tests/test_observation_loss.py`) | Its effect on SFT and RL quality | none |
+| ProD stagnation-aware distillation ([guide](../guides/dpo.md#prod-stagnation-aware-reference-free-distillation)) | `dpo.loss_type: prod`, `dpo.prod_c0`, `dpo.prod_alpha` | CPU tests in float64 against exact reference (`tests/test_dpo.py`); one A100 run on Qwen3.5-0.8B with `dpo.packing: tree` (~25k–27k tok/s) | Multi-seed and multi-family sweeps | none |
+| Adaptive Entropy Modulation ([guide](../guides/rl.md#adaptive-entropy-modulation-aem)) | `loss.aem_strength` | CPU tests (`tests/test_rl.py`: turn surprisal standardisation, `token_advantages`, multi-segment views); one A100 multi-turn RL run on Qwen3.5-0.8B | Controlled A/B ablation across seeds and model scales | none |
+| Variance-adaptive rollout budgeting ([guide](../guides/rl.md#variance-adaptive-rollout-budgeting-duet)) | `rollout.duet`, `duet_min_group`, `duet_max_group`, `duet_ema` | CPU tests (`tests/test_rl.py`: proportional budget allocation and bounds); one A100 multi-turn RL run on Qwen3.5-0.8B | Controlled A/B wall-clock efficiency comparison against fixed `group_size` | none |
 | Stable softmax ([reference](configuration.md#train)) | `train.stable_softmax` | CPU tests (`tests/test_stable_softmax.py`) | Its effect on training quality | none |
 
 ## Environments, evaluation and tooling

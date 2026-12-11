@@ -272,6 +272,9 @@ Use `--json` flag (where available) for structured output suitable for programma
 | Repetition loops after SFT | `data.loop_recovery: 0.2`, `data.reasoning_loop_recovery: 0.2`; `data.repeat_unlikelihood: 20`, `data.stop_unlikelihood: 5` (these two need `memory.seco: true`, without `data.pretokenize`) |
 | Agent drifts on its own errors | OPD `sources.<name>.format: agent_traces` on the student's episodes + `onset_branches`, `error_patterns`, `cutoff_logp` |
 | DPO steps slow, pairs share long prompts (each prompt is forwarded four times) | `dpo.packing: tree` (+ `dpo.micro_tokens`), with `model.attn_implementation: sdpa`, `model.compile: false`; watch `train/dpo/forwarded_share`; check on your setup with `scripts/gpu_checks/dpo_tree.sh` (see the DPO guide) |
+| Agent repeats failing tool calls / stagnates in multi-turn preference distillation | `dpo.loss_type: prod` (reference-free ProD, `dpo.prod_c0`, `dpo.prod_alpha`, `dpo.sft_weight: 0.3`, `data.last_turn_only: false`; works with `dpo.packing: tree`, use `model.torch_dtype: float32`) |
+| Multi-turn RL: overconfident failure loops or uniform turn credit | `loss.aem_strength: 0.35` (AEM turn-level advantage modulation from rollout surprisal; zero extra forward pass) |
+| RL spends too many rollouts on easy/solved prompts across epochs | `rollout.duet: true`, `duet_min_group: 2`, `duet_max_group: 12` (DUET variance-adaptive rollout budgeting; watch `duet/*`) |
 | Off-policy KD: teacher too large | `distill.teachers.<name>.placement: shard` (FSDP), or `pgs distill-cache` once and `cache: <dir>` |
 | Off-policy KD: "no teacher target" | rebuild the cache with the training config, or `distill.missing: skip` + `distill.ce_weight: 0.1` |
 | LoRA (many adapters, model too big for full-weight optimizer state) | `plugins.custom: [{class: palingenesis.lora:LoRA, args: {rank: 16, alpha: 32}}]`, `train.learning_rate` ~10x the full fine-tune's (see the LoRA guide) |
