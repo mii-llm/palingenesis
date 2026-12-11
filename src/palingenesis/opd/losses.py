@@ -79,21 +79,44 @@ class _ChunkedHead(torch.autograd.Function):
         grad_params = [torch.zeros_like(p) if p.requires_grad else None for p in params]
         inputs_of = [p for p in params if p.requires_grad]
         total = hidden.new_zeros((), dtype=torch.promote_types(hidden.dtype, torch.float32))
+        # Cast fp32 linear head weight once across all slices under CUDA autocast instead of per slice.
+        w_leaf = None
+        if (
+            len(bounds) > 1
+            and type(head) is nn.Linear
+            and head.bias is None
+            and len(params) == 1
+            and params[0] is head.weight
+            and hidden.device.type == "cuda"
+            and torch.is_autocast_enabled("cuda")
+        ):
+            ac_dtype = torch.get_autocast_dtype("cuda")
+            if head.weight.dtype != ac_dtype and hidden.dtype == ac_dtype:
+                w_leaf = head.weight.detach().to(ac_dtype).requires_grad_(head.weight.requires_grad)
+        w_grad_acc = None
         for a, b in bounds:
             with torch.enable_grad():
                 h = hidden[a:b].detach().requires_grad_(hidden.requires_grad)
-                loss, slice_stats = fn(_upcast(head(h)), a, b)
+                logits = F.linear(h, w_leaf) if w_leaf is not None else head(h)
+                loss, slice_stats = fn(_upcast(logits), a, b)
             if loss.requires_grad:
-                grads = list(
-                    torch.autograd.grad(loss, ([h] if hidden.requires_grad else []) + inputs_of, allow_unused=True)
+                slice_inputs = ([h] if hidden.requires_grad else []) + (
+                    ([w_leaf] if w_leaf.requires_grad else []) if w_leaf is not None else inputs_of
                 )
+                grads = list(torch.autograd.grad(loss, slice_inputs, allow_unused=True))
                 if hidden.requires_grad and (g := grads.pop(0)) is not None:
                     grad_hidden[a:b] = g
-                for i, p in enumerate(params):
-                    if p.requires_grad and (g := grads.pop(0)) is not None:
-                        grad_params[i] += g
+                if w_leaf is not None:
+                    if w_leaf.requires_grad and (g := grads.pop(0)) is not None:
+                        w_grad_acc = g if w_grad_acc is None else w_grad_acc + g
+                else:
+                    for i, p in enumerate(params):
+                        if p.requires_grad and (g := grads.pop(0)) is not None:
+                            grad_params[i] += g
             total += loss.detach()
             _accumulate(stats, slice_stats)
+        if w_grad_acc is not None:
+            grad_params[0] = w_grad_acc.to(params[0].dtype)
         ctx.has_grad = [grad_hidden is not None] + [g is not None for g in grad_params]
         ctx.save_for_backward(*(g if g is not None else torch.empty(0) for g in [grad_hidden, *grad_params]))
         return total
@@ -162,9 +185,15 @@ def _accumulate(stats: dict, new: dict) -> None:
 
 
 def _to_host(stats: dict) -> None:
-    """The summed statistics as floats, in place: the call's host sync."""
+    """The summed statistics as floats, in place: one batched host sync for all device scalars."""
+    tensor_keys = [k for k, v in stats.items() if isinstance(v, Tensor)]
+    if len(tensor_keys) > 1:
+        vals = torch.stack([stats[k].detach().to(torch.float64) for k in tensor_keys]).tolist()
+        for k, val in zip(tensor_keys, vals):
+            stats[k] = float(val)
     for k, v in stats.items():
-        stats[k] = float(v)
+        if not isinstance(v, float):
+            stats[k] = float(v)
 
 
 def _log1mexp(x: Tensor) -> Tensor:
