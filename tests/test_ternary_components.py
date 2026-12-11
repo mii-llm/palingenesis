@@ -536,3 +536,105 @@ def test_merge_cli_and_errors(tmp_path, capsys):
         merge_ternary(models, tmp_path / "x")
     merge_ternary(models, tmp_path / "x", group_size=16)
     assert check_ternary(tmp_path / "x")["ok"]
+
+
+def test_bf16_effective_weight_is_exact_ternary_and_zero_copy():
+    torch.manual_seed(0)
+    lin = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16)
+    t = TernaryLinear(lin, group_size=16)
+    t._fast_strength = 1.0
+    t.refresh_quantized()
+    eff = t.effective_weight()
+    assert eff.data_ptr() == t._wq.data_ptr()
+    assert torch.equal(eff.detach(), t.quantize(lin.weight))
+    assert is_ternary(eff.detach(), 16)
+    # In eval mode, cached _wq is bypassed so external weight swaps (e.g. ScheduleFree) take effect
+    t.eval()
+    with torch.no_grad():
+        lin.weight.mul_(-1.0)
+    assert torch.equal(t.effective_weight().detach(), t.quantize(lin.weight))
+
+
+@pytest.mark.parametrize("scale", ["absmean", "absmax", "twn", "mse"])
+def test_fp16_all_zero_group_no_nan(scale):
+    w = torch.zeros(4, 16, dtype=torch.float16, requires_grad=True)
+    spec = TernarySpec(8, scale=scale)
+    eff = spec.effective(w, 1.0)
+    assert torch.isfinite(eff).all()
+    eff.sum().backward()
+    assert torch.isfinite(w.grad).all()
+
+
+def test_clipped_ste_learned_scale_gradient_on_outliers():
+    lin = nn.Linear(8, 1, bias=False)
+    with torch.no_grad():
+        lin.weight.fill_(5.0)
+    t = TernaryLinear(lin, 8, spec=TernarySpec(8, "absmean", ste="clipped"), scale_mode="learned")
+    with torch.no_grad():
+        t.scale_alpha.fill_(1.0)
+        t.scale_delta.fill_(0.5)
+    t.effective_weight().sum().backward()
+    # Every weight is +5 > clip * alpha (1.0): d(w_q)/d(w) = 0, d(w_q)/d(log_scale) = +alpha * code = +1 each
+    assert torch.allclose(lin.weight.grad, torch.zeros_like(lin.weight))
+    assert float(t.log_scale.grad) > 0
+
+
+def test_rollout_weights_skips_aux_keys_and_matches_quantize_in_bf16():
+    model = H.tiny_llama(64, hidden=32).to(torch.bfloat16)
+    plugin = TernaryQAT(group_size=16, scale_mode="learned")
+    plugin.transform_model(model, _ctx())
+    plugin.on_train_start(model, _ctx())
+    out = dict(plugin.rollout_weights(model.state_dict().items(), _ctx()))
+    assert not any(k.endswith(("scale_alpha", "scale_delta", "log_scale")) for k in out)
+    k = "model.layers.0.mlp.up_proj.weight"
+    m = plugin.modules["model.layers.0.mlp.up_proj"]
+    assert torch.equal(out[k], m.quantize(model.state_dict()[k]))
+
+
+def test_state_dict_roundtrips_frozen_and_learned_scales():
+    model = H.tiny_llama(64, hidden=32)
+    p1 = TernaryQAT(group_size=16, scale_mode="learned")
+    p1.transform_model(model, _ctx())
+    p1.on_train_start(model, _ctx())
+    with torch.no_grad():
+        for m in p1.modules.values():
+            m.log_scale.fill_(0.35)
+    saved = p1.state_dict()
+    model2 = H.tiny_llama(64, hidden=32)
+    p2 = TernaryQAT(group_size=16, scale_mode="learned")
+    p2.transform_model(model2, _ctx())
+    p2.load_state_dict(saved)
+    p2.on_train_start(model2, _ctx())
+    for name, m in p2.modules.items():
+        torch.testing.assert_close(m.log_scale, p1.modules[name].log_scale)
+
+
+def test_reference_weights_suspends_cached_wq():
+    from palingenesis.plugins import ReferenceWeights
+
+    torch.manual_seed(0)
+    model = H.tiny_llama(64, hidden=32)
+    plugin = TernaryQAT(group_size=16, cache_quantized=True)
+    plugin.transform_model(model, _ctx())
+    plugin.on_train_start(model, _ctx())
+    ref = ReferenceWeights(model)
+    ids = torch.randint(0, 64, (1, 8))
+    with torch.no_grad():
+        expected_ref = model(input_ids=ids).logits.clone()
+        for p in model.parameters():
+            p.mul_(-1.0)
+    plugin.on_after_optimizer_step(model, None, _ctx())
+    with torch.no_grad():
+        live = model(input_ids=ids).logits
+        with ref.active():
+            got_ref = model(input_ids=ids).logits
+    assert not torch.allclose(live, expected_ref)
+    torch.testing.assert_close(got_ref, expected_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_merge_ternary_records_overridden_scale(tmp_path):
+    models = [_export(tmp_path, f"s{i}", seed=i) for i in range(2)]
+    merge_ternary(models, tmp_path / "ov", method="vote", scale="absmean")
+    layout = json.loads((tmp_path / "ov" / "ternary_config.json").read_text())
+    assert layout["quantizer"]["scale"] == "absmean"
+

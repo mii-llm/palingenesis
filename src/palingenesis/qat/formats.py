@@ -327,15 +327,36 @@ def lsq_fake_quantize(
     return out if inv is None else out * inv
 
 
+class _StraightThrough(torch.autograd.Function):
+    """Forward returns `x_q` directly (zero ops, zero extra weight copy); backward passes grad to `x`."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, x_q: Tensor) -> Tensor:
+        return x_q
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        return grad_output, None
+
+
 def straight_through(x: Tensor, x_q: Tensor, strength: Tensor | float = 1.0) -> Tensor:
     """strength * x_q + (1 - strength) * x with the gradient of x (straight-through estimator), in x's dtype.
 
     Written so that strength 1 gives exactly x_q (x + (x_q - x) would round twice in bf16, and the training
     forward would then differ from the exported weights by an ulp) and strength 0 exactly x."""
-    xd = x.detach()
-    s = strength.to(x.dtype) if isinstance(strength, Tensor) else strength
     wq = x_q if x_q.dtype == x.dtype else x_q.to(x.dtype)
-    return (s * wq + (1 - s) * xd) + (x - xd)
+    if not isinstance(strength, Tensor):
+        if strength == 1.0:
+            return _StraightThrough.apply(x, wq)
+        if strength == 0.0:
+            return x
+        with torch.no_grad():
+            blended = strength * wq + (1.0 - strength) * x.detach()
+        return _StraightThrough.apply(x, blended)
+    with torch.no_grad():
+        s = strength.to(x.dtype)
+        blended = s * wq + (1 - s) * x.detach()
+    return _StraightThrough.apply(x, blended)
 
 
 def quantize_activation(

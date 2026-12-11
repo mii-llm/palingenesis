@@ -855,3 +855,38 @@ def test_trainer_packed_seco_matches_packed_training(tmp_path, chunk_size):
         config.memory.seco_chunk_size = chunk_size
         losses[seco] = H.run_cpu(config).metrics["train/loss"]
     assert losses[True] == pytest.approx(losses[False], rel=1e-4)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_kv_store_offload_sequence_major_layout_and_roundtrip(batch):
+    """Offloaded KVStore stores [S, B, Hkv, D] so every slice [start:end] is contiguous for async DMA."""
+    from palingenesis.seco_attention import KVStore, reset_host_budget
+
+    reset_host_budget()
+    k = torch.randn(batch, 4, 24, 16)
+    v = torch.randn(batch, 4, 24, 16)
+    store = KVStore(k[:, :, :8, :], seq_len=24, offload=True)
+    assert store.k.shape == (24, batch, 4, 16)
+    assert store.k[4:12].is_contiguous()
+    store.write(0, k[:, :, :8, :], v[:, :, :8, :])
+    store.write(8, k[:, :, 8:24, :], v[:, :, 8:24, :])
+    lk, lv = store.load(4, 20)
+    assert lk.shape == (batch, 4, 16, 16)
+    assert lk.stride(-1) == 1
+    torch.testing.assert_close(lk, k[:, :, 4:20, :])
+    torch.testing.assert_close(lv, v[:, :, 4:20, :])
+
+
+def test_seco_host_budget_prefers_memavailable(monkeypatch):
+    """Linux page cache shrinks SC_AVPHYS_PAGES (MemFree) while MemAvailable stays high."""
+    from palingenesis import accelerator, seco_attention
+
+    gib = 1 << 30
+    monkeypatch.setattr(
+        seco_attention, "_host_bytes", lambda name: 128 * gib if name == "SC_PHYS_PAGES" else 1 * gib
+    )
+    monkeypatch.setattr(accelerator, "host_available_bytes", lambda: 64 * gib)
+    seco_attention.check_host_budget(32 * gib)
+    with pytest.raises(RuntimeError, match="seco_kv_offload would hold"):
+        seco_attention.check_host_budget(60 * gib)
+

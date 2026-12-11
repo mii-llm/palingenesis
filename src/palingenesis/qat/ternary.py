@@ -38,6 +38,11 @@ from torch import Tensor
 EPS = 1e-8
 
 
+def _eps(dtype: torch.dtype) -> float:
+    """Scale floor safe in `dtype`: 1e-8 underflows to 0 in float16 (smallest normal is 6.1e-5)."""
+    return 1e-4 if dtype == torch.float16 else EPS
+
+
 def group_view(w: Tensor, group_size: int) -> Tensor:
     """w [rows, cols] as [rows, n_groups, g] (group_size > 0), [rows, 1, cols] (-1: per row),
     or [1, 1, rows * cols] (0: per tensor)."""
@@ -53,12 +58,12 @@ def group_view(w: Tensor, group_size: int) -> Tensor:
 
 
 def scale_absmean(g: Tensor) -> tuple[Tensor, Tensor]:
-    alpha = g.abs().mean(-1, keepdim=True).clamp(min=EPS)
+    alpha = g.abs().mean(-1, keepdim=True).clamp(min=_eps(g.dtype))
     return alpha, 0.5 * alpha
 
 
 def scale_absmax(g: Tensor, ratio: float = 2.0 / 3.0) -> tuple[Tensor, Tensor]:
-    alpha = (ratio * g.abs().amax(-1, keepdim=True)).clamp(min=EPS)
+    alpha = (ratio * g.abs().amax(-1, keepdim=True)).clamp(min=_eps(g.dtype))
     return alpha, 0.5 * alpha
 
 
@@ -67,7 +72,7 @@ def scale_twn(g: Tensor, factor: float = 0.7) -> tuple[Tensor, Tensor]:
     delta = factor * mag.mean(-1, keepdim=True)
     kept = mag > delta
     alpha = (mag * kept).sum(-1, keepdim=True) / kept.sum(-1, keepdim=True).clamp(min=1)
-    return alpha.clamp(min=EPS), delta
+    return alpha.clamp(min=_eps(g.dtype)), delta
 
 
 def scale_mse(g: Tensor) -> tuple[Tensor, Tensor]:
@@ -78,7 +83,7 @@ def scale_mse(g: Tensor) -> tuple[Tensor, Tensor]:
     csum = mag.cumsum(-1)
     k = torch.arange(1, mag.shape[-1] + 1, device=g.device, dtype=csum.dtype)
     best = (csum.pow(2) / k).argmax(-1, keepdim=True)
-    alpha = (csum.gather(-1, best) / (best + 1)).clamp(min=EPS).to(g.dtype)
+    alpha = (csum.gather(-1, best) / (best + 1)).clamp(min=_eps(g.dtype)).to(g.dtype)
     return alpha, 0.5 * alpha
 
 
@@ -209,15 +214,28 @@ class TernarySpec:
             args["sharpness"] = sharpness
         surrogate = STES[self.ste](g, a, delta, **args)
         if log_scale is None:
-            w_q = surrogate + (a * codes - surrogate).detach()
+            if self.ste == "identity":
+                from palingenesis.qat.formats import straight_through
+
+                return straight_through(w, (a * codes).reshape(w.shape).to(w.dtype), strength)
+            w_q = (surrogate + (a * codes - surrogate).detach()).reshape(w.shape)
+        elif self.ste == "clipped":
+            # LSQ with clipped weights: clamping u = g / alpha in [-clip, clip] gives d/d(alpha) = codes
+            # on clipped outliers (|g| > clip * alpha) instead of cancelling alpha against detached `a`.
+            clip = float(args.get("clip", 1.0))
+            u = (g / alpha).clamp(-clip, clip)
+            w_q = (alpha * (u + (codes - u).detach())).reshape(w.shape)
         else:
             # alpha * (u + (code - u).detach()), u = surrogate / alpha: d / d alpha = code - u (LSQ)
             u = surrogate / alpha
-            w_q = alpha * (u + (codes - u).detach())
-        w_q = w_q.reshape(w.shape)
+            w_q = (alpha * (u + (codes - u).detach())).reshape(w.shape)
+        if _is_one(strength):
+            return w_q
+        if not isinstance(strength, Tensor) and strength == 0.0:
+            return w
         if isinstance(strength, Tensor):
             strength = strength.to(w.dtype)
-        return w + strength * (w_q - w) if not _is_one(strength) else w_q
+        return w + strength * (w_q - w)
 
 
 def _is_one(strength) -> bool:

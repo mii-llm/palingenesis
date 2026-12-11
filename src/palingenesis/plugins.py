@@ -780,6 +780,7 @@ class ReferenceWeights:
     def __init__(self, model: nn.Module):
         self._live = [_local(p) for p in model.parameters()]
         self._saved = [t.detach().clone() for t in self._live]
+        self._wq_modules = [m for m in model.modules() if hasattr(m, "_wq")]
 
     @torch.no_grad()
     def _swap(self) -> None:
@@ -792,11 +793,18 @@ class ReferenceWeights:
 
     @contextlib.contextmanager
     def active(self):
+        # Suspend cached quantized weights (_wq) on QAT modules so the reference forward computes from the
+        # swapped-in reference parameters instead of stale live _wq buffers.
+        saved_wq = [(m, m._wq) for m in self._wq_modules if m._wq is not None]
+        for m, _ in saved_wq:
+            m._wq = None
         self._swap()
         try:
             yield
         finally:
             self._swap()
+            for m, wq in saved_wq:
+                m._wq = wq
 
 
 def _local(p: torch.Tensor) -> torch.Tensor:

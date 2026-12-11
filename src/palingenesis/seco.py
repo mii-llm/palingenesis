@@ -1008,10 +1008,12 @@ def _offload(state: dict, offload: bool) -> dict:
     """Move a snapshotted state to pinned CPU memory (stage 1, with kv_offload)."""
     if not offload:
         return state
+    from palingenesis.accelerator import should_pin_memory
+
     out = {}
     for path, v in state.items():
         if torch.is_tensor(v) and v.is_cuda:
-            host = torch.empty(v.shape, dtype=v.dtype, pin_memory=True)
+            host = torch.empty(v.shape, dtype=v.dtype, pin_memory=should_pin_memory(v.device))
             host.copy_(v, non_blocking=True)
             v = host
         out[path] = v

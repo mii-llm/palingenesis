@@ -152,6 +152,9 @@ class _FloatQuantMixin:
         # W_q cached between optimizer steps (plain attribute: not in state_dict, refreshed by the plugin)
         self._wq: Tensor | None = None
         self._wq_versions: tuple[int, ...] = ()
+        # Exact endpoint strength (0.0 or 1.0) set by FloatQAT._set_strength: lets straight_through skip
+        # blending kernels and extra weight copies when strength is not mid-ramp.
+        self._fast_strength: float | None = None
 
     def clip_factor(self, clip: Tensor | None = None) -> Tensor | None:
         clip = self.qat_clip if clip is None else clip
@@ -236,20 +239,23 @@ class _FloatQuantMixin:
     def drop_quantized(self) -> None:
         self._wq, self._wq_versions = None, ()
 
+    def _strength_arg(self) -> Tensor | float:
+        return self.strength if self._fast_strength is None else self._fast_strength
+
     def effective_weight(self) -> Tensor:
         w = self.weight
         if self.freeze_pending:
             self._freeze(w)
             self.drop_quantized()
         if self._wq is not None and self.training:
-            return straight_through(w, self._wq, self.strength)
+            return straight_through(w, self._wq, self._strength_arg())
         if self.frozen_scale is None and self.scales == "learned":
             w_q = lsq_fake_quantize(w, self.spec, self.clip_factor(), self.global_amax(), self.mx_rounding)
             s = self.strength.to(w.dtype)
             return s * w_q.to(w.dtype) + (1 - s) * w  # exactly w_q at strength 1 (see straight_through)
         with torch.no_grad():
             w_q = self.quantize_now(w, self.global_amax(), statistics=False).dequantize()
-        return straight_through(w, w_q, self.strength)
+        return straight_through(w, w_q, self._strength_arg())
 
 
 class FloatQuantLinear(_FloatQuantMixin, nn.Module):
@@ -286,7 +292,7 @@ class FloatQuantLinear(_FloatQuantMixin, nn.Module):
             with torch.no_grad():
                 torch.maximum(self.act_amax, x.detach().abs().amax().float(), out=self.act_amax)
         x_q = quantize_activation(x, spec, self.act_global_amax, self.mx_rounding)
-        return straight_through(x, x_q, self.strength)
+        return straight_through(x, x_q, self._strength_arg())
 
     def extra_repr(self) -> str:
         act = self.activation.name if self.activation is not None else "none"
@@ -315,7 +321,7 @@ class FloatQuantEmbedding(_FloatQuantMixin, nn.Module):
             # Only the looked-up rows are mixed, not the entire vocabulary table.
             rows = F.embedding(ids, self.weight, self.padding_idx)
             rows_q = F.embedding(ids, self._wq, self.padding_idx)
-            return straight_through(rows, rows_q, self.strength)
+            return straight_through(rows, rows_q, self._strength_arg())
         return F.embedding(ids, self.effective_weight(), self.padding_idx)
 
 
@@ -655,8 +661,10 @@ class FloatQAT(TrainerPlugin):
 
     def _set_strength(self, ctx: PluginContext) -> None:
         value = float(self.strength(ctx.progress))
+        fast = value if value in (0.0, 1.0) else None
         for m in self.modules.values():
             m.strength.fill_(value)
+            m._fast_strength = fast
 
     @torch.no_grad()
     def _project_clips(self) -> None:

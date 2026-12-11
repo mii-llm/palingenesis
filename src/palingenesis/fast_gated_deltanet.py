@@ -65,6 +65,18 @@ def _compute_gates(a: torch.Tensor, b: torch.Tensor, a_log: torch.Tensor, dt_bia
     return _deltanet_gates(a, b, a_log, dt_bias)
 
 
+def _tail_conv_state(x: torch.Tensor, width: int) -> torch.Tensor:
+    """Last `width` columns of `x`, left-zero-padded when `x` is shorter.
+
+    Uses slicing instead of negative `F.pad` when `x.shape[-1] >= width` so autograd
+    avoids `ConstantPadNdBackward0` over the full chunk length during SeCO backward.
+    """
+    n = x.shape[-1]
+    if n >= width:
+        return x[..., -width:]
+    return F.pad(x, (width - n, 0))
+
+
 def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
     """transformers 5.12.1's Qwen3_5GatedDeltaNet.forward, except where marked: the cached multi-token convolution."""
     apply_mask_to_padding_states = sys.modules[type(self).__module__].apply_mask_to_padding_states
@@ -105,7 +117,7 @@ def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwarg
             # the new conv state: the last `width` input columns (through the old state when the chunk is shorter),
             # the values transformers stores
             joined = mixed_qkv if seq_len >= width else torch.cat([conv_state, mixed_qkv], dim=-1)
-            cache_params.update_conv_state(F.pad(joined, (width - joined.shape[-1], 0)), self.layer_idx)
+            cache_params.update_conv_state(_tail_conv_state(joined, width), self.layer_idx)
         # the outputs read the last width - 1 cached columns; the kernel takes them channel-last, like x
         initial_states = conv_state[:, :, -(width - 1) :].transpose(1, 2).contiguous().transpose(1, 2)
         mixed_qkv = self.causal_conv1d_fn(
@@ -120,7 +132,7 @@ def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwarg
         if use_precomputed_states:
             mixed_qkv = torch.cat([conv_state, mixed_qkv], dim=-1)
         if cache_params is not None:
-            new_conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
+            new_conv_state = _tail_conv_state(mixed_qkv, self.conv_kernel_size)
             cache_params.update_conv_state(new_conv_state, self.layer_idx)
         if self.causal_conv1d_fn is not None:
             mixed_qkv = self.causal_conv1d_fn(

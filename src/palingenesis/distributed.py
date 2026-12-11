@@ -304,9 +304,11 @@ def apply_fsdp(
         reduce_dtype=torch.float32,
     )
 
-    # Pinned (page-locked) host memory only speeds up the copies to a GPU, and pinning needs a CUDA device: without
-    # one (a CPU run on a CUDA build of PyTorch) `pin_memory()` raises "No CUDA GPUs are available".
-    offload_policy = CPUOffloadPolicy(pin_memory=torch.cuda.is_available()) if config.cpu_offload else None
+    # Pinned (page-locked) host memory only speeds up copies to a discrete GPU; on CPU runs `pin_memory()`
+    # raises, and on unified-memory GPUs (DGX Spark GB10) pinning locks RAM that CPU and GPU already share.
+    from palingenesis.accelerator import should_pin_memory
+
+    offload_policy = CPUOffloadPolicy(pin_memory=should_pin_memory()) if config.cpu_offload else None
 
     fsdp_kwargs = dict(
         mesh=dp_mesh,

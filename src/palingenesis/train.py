@@ -1090,6 +1090,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             use_chunked_loss
             and cce_available()
             and not _needs_logits
+            and type(head) is torch.nn.Linear
             and not isinstance(head, PostProcessedHead)
             and _cce_supported(config.memory.float32_matmul_precision)
         ):
@@ -1159,6 +1160,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             cce_available()
             and not config.model.compile
             and not _needs_logits
+            and type(lm_head) is torch.nn.Linear
             and not isinstance(lm_head, PostProcessedHead)
             and _cce_supported(config.memory.float32_matmul_precision)
         ):
@@ -1245,9 +1247,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     # ── Best Model Tracker (saves best eval-loss checkpoint) ──────────────
     # Driven by either the single eval_dataset OR the multi-source composite score.
-    def _export_to(path: Path):
+    def _export_to(path: Path | None):
         """The export function of a model saved at `path`: without distillation projections, then the
-        plugins' export hooks (which see `path` as ctx.export_dir)."""
+        plugins' export hooks (which see `path` as ctx.export_dir, or "" for in-memory pushes)."""
 
         def export(state: dict) -> dict:
             state = {k: v for k, v in state.items() if not _is_aux(k)}
@@ -1255,13 +1257,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 state = tp.canonical_state_dict(state)
             if not plugin_mgr:
                 return state
-            plugin_ctx.export_dir = str(path)
+            plugin_ctx.export_dir = str(path) if path is not None else ""
             try:
                 return plugin_mgr.export_state_dict(state, model)
             finally:
                 plugin_ctx.export_dir = ""
 
-        if plugin_mgr:
+        if path is not None and plugin_mgr:
             export.after_save = plugin_mgr.on_export_saved  # files next to the written model (a quantised copy)
         return export
 
@@ -1285,9 +1287,18 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         through the export (tensor-parallel layout, plugins); see palingenesis.eval.async_eval.full_weights."""
         from palingenesis.eval.async_eval import full_weights
 
-        export = _export_to(Path(config.train.output_dir) / "eval_tasks" / ".export")
-        with _averaged_weights():
-            return full_weights(model, fsdp=is_fsdp and dist.is_initialized(), main=is_main(), export=export)
+        export = _export_to(None)
+        try:
+            with _averaged_weights():
+                return full_weights(model, fsdp=is_fsdp and dist.is_initialized(), main=is_main(), export=export)
+        finally:
+            if plugin_mgr:
+                # In-memory push never calls on_export_saved; release any sidecar export buffers staged for disk.
+                for p in plugin_mgr.plugins:
+                    for attr in ("_pending", "_latent_state"):
+                        staged = getattr(p, attr, None)
+                        if isinstance(staged, dict) and staged:
+                            staged.clear()
 
     _best_tracker = (
         BestModelTracker(
@@ -1511,6 +1522,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             return out
         return {}
 
+    # Initialise plugins (e.g. QAT calibration, step-0 strength, caches) before step-0 baseline eval so the
+    # baseline measures the exact initial training state and compiled graphs do not recompile on step 1.
+    plugin_ctx.step = start_step
+    if plugin_mgr:
+        plugin_mgr.on_train_start(model)
+
     # The model before any update: the baseline every later eval compares against.
     if has_eval and start_step == 0:
         baseline = _evaluate()
@@ -1530,9 +1547,6 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     )
     if start_step > 0:
         logger.info(f"Resuming from step {start_step} — {max(total_steps - start_step, 0)} steps remaining")
-    plugin_ctx.step = start_step
-    if plugin_mgr:
-        plugin_mgr.on_train_start(model)
     if pipe is not None:
         pipe.train(True)
     # ranks holding the same rows (pipeline stages; tensor-parallel ranks under pipelining) count their tokens once

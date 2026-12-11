@@ -260,7 +260,10 @@ def merge_ternary(
         extra=extra,
         per_tensor=fn,
     )
-    out_layout = {**layout, "tensors": tensors, "export": "folded"}
+    out_quantizer = dict(layout.get("quantizer") or {})
+    if scale is not None:
+        out_quantizer["scale"] = scale
+    out_layout = {**layout, "tensors": tensors, "export": "folded", **({"quantizer": out_quantizer} if out_quantizer else {})}
     (Path(report.out) / TERNARY_CONFIG).write_text(json.dumps(out_layout, indent=2))
     n = max(stats.get("total", 0), 1)
     summary = {

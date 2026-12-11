@@ -732,8 +732,10 @@ def gram_matrix(
         return out
 
     if mode in ("device", "cpu"):
+        from palingenesis.accelerator import should_pin_memory
+
         stored: list[torch.Tensor] = []
-        pin = device.type == "cuda"
+        pin = device.type == "cuda" and should_pin_memory(device)
         for i in range(K):
             flat = grad_flat(i)
             for j, s in enumerate(stored):
@@ -930,7 +932,9 @@ class _Editor:
         self.rounding, self.seed = rounding, seed
         # fp32 working weights saved in fp32: the parameters are their own master (no copy)
         self.alias = work_dtype == torch.float32 and save_dtype == torch.float32
-        pin = self.device.type == "cuda"
+        from palingenesis.accelerator import should_pin_memory
+
+        pin = self.device.type == "cuda" and should_pin_memory(self.device)
         self._master: list[torch.Tensor] = []
         if not self.alias:
             mdev = self.device if master == "device" else torch.device("cpu")
@@ -1125,7 +1129,9 @@ def run_surgery(config: SurgeryConfig) -> dict:
     logger.info("surgery: editing %d tensors, %d of %d parameters", len(params), p_edit, p_total)
 
     # exact θ0 of the edited parameters (and the source values of the frozen ones, if the save cast changes them)
-    pin = device.type == "cuda"
+    from palingenesis.accelerator import should_pin_memory
+
+    pin = device.type == "cuda" and should_pin_memory(device)
     if source_dtype == work_dtype:
         src_params = dict(model.named_parameters())
         theta0 = [p.detach().to("cpu", copy=True) for p in params]

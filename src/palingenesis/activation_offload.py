@@ -334,13 +334,16 @@ class ActivationOffloader:
         self._first_kept = len(self.layers) - self.options.keep_last
         cuda = self.device.type == "cuda"
         self.copies = copies if copies is not None else (StreamCopies(self.device) if cuda else SyncCopies())
-        self.arena = (
-            arena
-            if arena is not None
-            else HostArena(
-                pin=cuda, limit_bytes=host_limit_bytes(), headroom_bytes=host_headroom_bytes() if cuda else None
+        if arena is not None:
+            self.arena = arena
+        else:
+            from palingenesis.accelerator import should_pin_memory
+
+            self.arena = HostArena(
+                pin=cuda and should_pin_memory(self.device),
+                limit_bytes=host_limit_bytes(),
+                headroom_bytes=host_headroom_bytes() if cuda else None,
             )
-        )
         # 2-D trained weights, by shape: a cast copy of one (fp32 masters under autocast, inside a compiled graph)
         # is not an activation
         shapes = {tuple(p.shape) for p in params if p.ndim == 2 and p.requires_grad}

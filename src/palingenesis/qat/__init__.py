@@ -95,9 +95,12 @@ def _groups(w: Tensor, group_size: int) -> Tensor:
     return w.reshape(rows, cols // group_size, group_size)
 
 
-def absmean_scale(w: Tensor, group_size: int, eps: float = 1e-8) -> Tensor:
+def absmean_scale(w: Tensor, group_size: int, eps: float | None = None) -> Tensor:
     """Per-group mean |w| (detached), shaped to broadcast against _groups(w)."""
-    return _groups(w.detach(), group_size).abs().mean(-1, keepdim=True).clamp(min=eps)
+    from palingenesis.qat.ternary import _eps
+
+    floor = _eps(w.dtype) if eps is None else eps
+    return _groups(w.detach(), group_size).abs().mean(-1, keepdim=True).clamp(min=floor)
 
 
 def ternary(w: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
@@ -132,6 +135,8 @@ class _TernaryMixin:
         # W_q cached between optimizer steps (a plain attribute: not in the state dict, refreshed by the plugin)
         self._wq: Tensor | None = None
         self._wq_version = -1
+        # Exact endpoint strength (0.0 or 1.0) set by TernaryQAT._set_strength for zero-copy STE.
+        self._fast_strength: float | None = None
         sharpness = float(self.spec.ste_args.get("sharpness", 4.0))
         self.register_buffer("sharpness", torch.full((), sharpness), persistent=False)
         if scale_mode != "dynamic":
@@ -186,19 +191,25 @@ class _TernaryMixin:
     def drop_quantized(self) -> None:
         self._wq, self._wq_version = None, -1
 
+    def _strength_arg(self) -> Tensor | float:
+        return self.strength if self._fast_strength is None else self._fast_strength
+
     def effective_weight(self) -> Tensor:
+        from palingenesis.qat.formats import straight_through
+
         w = self.weight
-        if self._wq is not None:
-            return w + self.strength.to(w.dtype) * (self._wq - w).detach()
+        s = self._strength_arg()
+        if self._wq is not None and self.training:
+            return straight_through(w, self._wq, s)
         if self._default:
             w_q = quantize_weight(w, self.group_size)
-            return w + self.strength.to(w.dtype) * (w_q - w).detach()
+            return straight_through(w, w_q, s)
         fixed = None
         if self.scale_mode != "dynamic":
             fixed = (self.scale_alpha.to(w.dtype), self.scale_delta.to(w.dtype))
         return self.spec.effective(
             w,
-            self.strength,
+            s,
             fixed=fixed,
             log_scale=self.log_scale if self.scale_mode == "learned" else None,
             sample=self.training and self.spec.quantizer == "stochastic",
@@ -249,10 +260,12 @@ class TernaryEmbedding(_TernaryMixin, nn.Module):
         self._init_quant(group_size, 0, spec, scale_mode)
 
     def forward(self, ids: Tensor) -> Tensor:
-        if self._wq is not None:  # only the looked-up rows are mixed, not the whole table
+        if self._wq is not None and self.training:  # only the looked-up rows are mixed, not the whole table
+            from palingenesis.qat.formats import straight_through
+
             rows = F.embedding(ids, self.weight, self.padding_idx)
             rows_q = F.embedding(ids, self._wq, self.padding_idx)
-            return rows + self.strength.to(rows.dtype) * (rows_q - rows).detach()
+            return straight_through(rows, rows_q, self._strength_arg())
         return F.embedding(ids, self.effective_weight(), self.padding_idx)
 
 
@@ -270,12 +283,20 @@ def _local(t: Tensor) -> Tensor:
 
 def _scale_local(p: Tensor, group_size: int) -> Tensor:
     """absmean scale for the local rows of p; per-tensor scale reduced over the shards."""
+    from palingenesis.qat.ternary import _eps
+
     w = _local(p.detach())
     if group_size != 0 or not hasattr(p, "to_local"):
         return absmean_scale(w, group_size)
-    total = torch.stack([w.abs().sum().float(), torch.tensor(float(w.numel()), device=w.device)])
-    dist.all_reduce(total, group=p.device_mesh.get_group())
-    return (total[0] / total[1].clamp(min=1)).clamp(min=1e-8).reshape(1, 1, 1).to(w.dtype)
+    group = p.device_mesh.get_group()
+    comm_dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if w.device.type == "cpu" and torch.cuda.is_available() and dist.get_backend(group) == "nccl"
+        else w.device
+    )
+    total = torch.stack([w.abs().sum().float(), torch.tensor(float(w.numel()), device=w.device)]).to(comm_dev)
+    dist.all_reduce(total, group=group)
+    return (total[0] / total[1].clamp(min=1)).clamp(min=_eps(w.dtype)).reshape(1, 1, 1).to(device=w.device, dtype=w.dtype)
 
 
 def _local_codes(p: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
@@ -406,6 +427,7 @@ class TernaryQAT(TrainerPlugin):
         self.metrics_every = max(1, metrics_every)
         self.modules: dict[str, nn.Module] = {}
         self._initial_codes: dict[str, Tensor] = {}
+        self._restored_scales: dict[str, dict[str, Tensor]] = {}
         self._grid_value = 0.0
         self._tied_keys: tuple[str, str] | None = None
 
@@ -518,6 +540,20 @@ class TernaryQAT(TrainerPlugin):
         alpha, delta = m.fixed_scales() or m.spec.scales(g)
         return g, alpha, m.spec.codes(g, alpha, delta)
 
+    @staticmethod
+    def _scales_only(m) -> tuple[Tensor, Tensor]:
+        """(weight in group layout, alpha) of a module's local rows without computing codes."""
+        w = _local(m.weight.detach())
+        if m._default:
+            scale = _scale_local(m.weight, m.group_size)
+            if w.numel() == 0:
+                empty = w.reshape(0, 1, 1)
+                return empty, empty
+            return _groups(w, m.group_size), scale
+        g = group_view(w, m.group_size)
+        alpha, _ = m.fixed_scales() or m.spec.scales(g)
+        return g, alpha
+
     def on_train_start(self, model: nn.Module, ctx: PluginContext) -> None:
         unsupported = (
             not m._default and (m.scale_mode != "dynamic" or m.group_size == 0) for m in self.modules.values()
@@ -527,6 +563,18 @@ class TernaryQAT(TrainerPlugin):
                 "ternary_qat: under FSDP, frozen / learned scales and per-tensor scales of a scheme other than "
                 "absmean are not supported (use group_size > 0 or -1 with scale_mode: dynamic)"
             )
+        if self._restored_scales:
+            with torch.no_grad():
+                for name, saved in self._restored_scales.items():
+                    m = self.modules.get(name)
+                    if m is None:
+                        continue
+                    for key in _AUX_KEYS:
+                        t = saved.get(key)
+                        cur = getattr(m, key, None)
+                        if t is not None and isinstance(cur, Tensor) and cur.shape == t.shape:
+                            cur.copy_(t.to(device=cur.device, dtype=cur.dtype))
+            self._restored_scales.clear()
         self._set_strength(ctx)
         # sharded weights (FSDP) keep the per-forward path: a full-size buffer would not follow the shards
         self._caching = self.cache_quantized and not ctx.is_fsdp and ctx.world_size == 1
@@ -543,9 +591,11 @@ class TernaryQAT(TrainerPlugin):
 
     def _set_strength(self, ctx: PluginContext) -> None:
         value = float(self.strength(ctx.progress))
+        fast = value if value in (0.0, 1.0) else None
         sharp = float(self.ste_sharpness(ctx.progress)) if self.ste_sharpness is not None else None
         for m in self.modules.values():
             m.strength.fill_(value)
+            m._fast_strength = fast
             if sharp is not None:
                 m.sharpness.fill_(sharp)
 
@@ -571,26 +621,31 @@ class TernaryQAT(TrainerPlugin):
         if lam <= 0:
             self._grid_value = 0.0
             return
-        value = 0.0
+        total_sq: Tensor | None = None
         for m in self._unique_modules():
             p = m.weight
             if p.grad is None:
                 continue
-            g, scale, codes = self._codes(m)
-            residual = g - codes * scale  # W - W_q
-            _local(p.grad).add_((2.0 * lam * residual).reshape(_local(p.grad).shape).to(p.grad.dtype))
-            value += lam * float(residual.float().pow(2).sum())
-        self._grid_value = value
+            grad = _local(p.grad)
+            if m._wq is not None and m._wq_version == p._version and m._wq.shape == grad.shape:
+                residual = _local(p.detach()) - m._wq
+            else:
+                g, scale, codes = self._codes(m)
+                residual = (g - codes * scale).reshape(grad.shape)
+            grad.add_(residual.to(grad.dtype), alpha=2.0 * lam)
+            sq = residual.float().pow(2).sum()
+            total_sq = sq if total_sq is None else total_sq + sq
+        self._grid_value = lam * float(total_sq) if total_sq is not None else 0.0
 
     @torch.no_grad()
     def on_after_optimizer_step(self, model: nn.Module, optimizer, ctx: PluginContext) -> None:
         if self.clamp > 0:
             for m in self._unique_modules():
-                g, scale, _ = self._codes(m)
+                g, scale = self._scales_only(m)
                 if g.numel():
                     bound = self.clamp * scale
-                    g.copy_(torch.maximum(torch.minimum(g, bound), -bound))
-                    _local(m.weight.data).copy_(g.reshape(_local(m.weight.data).shape))
+                    # group_view / _groups returns a view of _local(m.weight.data); clamp in place directly.
+                    g.clamp_(min=-bound, max=bound)
         # the weights are final for this step: whatever runs next (an evaluation, the next forward) reads fresh W_q
         self._refresh_cache(force=True)
 
@@ -604,27 +659,46 @@ class TernaryQAT(TrainerPlugin):
         out = {"strength": float(self.strength(ctx.progress)), "grid_reg": self._grid_value}
         if ctx.step % self.metrics_every and ctx.step != ctx.total_steps:
             return out
-        changed = zeros = total = bound = 0
-        scale_sum = 0.0
+        # Accumulate per-layer stats on-device so we pay one sync at the end instead of 4 per layer.
+        changed_t = zeros_t = bound_t = scale_t = None
+        total = 0
+        seen_weights: set[int] = set()
         for name, m in self.modules.items():
+            if id(m.weight) in seen_weights:
+                continue
+            seen_weights.add(id(m.weight))
             g, alpha, codes = self._codes(m)
+            n = codes.numel()
+            total += n
+            z = (codes == 0).sum().to(torch.float64)
+            zeros_t = z if zeros_t is None else zeros_t + z
             start = self._initial_codes.get(name)
             if start is not None and start.shape == codes.shape:
-                changed += int((codes.to(torch.int8).cpu() != start).sum())
-            zeros += int((codes == 0).sum())
-            total += codes.numel()
+                c = (codes.to(torch.int8) != start.to(codes.device, non_blocking=True)).sum().to(torch.float64)
+                changed_t = c if changed_t is None else changed_t + c
             if g.numel():
                 # latents sitting at the clamp bound, and the mean scale: together they show whether clamping to a
                 # multiple of a scale that is recomputed from the clamped weights is compressing the tensors
                 if self.clamp > 0:
-                    bound += int((g.abs() >= self.clamp * alpha * (1 - 1e-6)).sum())
-                scale_sum += float(alpha.float().mean()) * codes.numel()
-        counts = torch.tensor([changed, zeros, total, bound, scale_sum], dtype=torch.float64)
+                    b = (g.abs() >= self.clamp * alpha * (1 - 1e-6)).sum().to(torch.float64)
+                    bound_t = b if bound_t is None else bound_t + b
+                s = alpha.float().mean().to(torch.float64) * n
+                scale_t = s if scale_t is None else scale_t + s
+        dev = zeros_t.device if zeros_t is not None else torch.device("cpu")
+        zero = torch.zeros((), dtype=torch.float64, device=dev)
+        counts = torch.stack(
+            [
+                changed_t if changed_t is not None else zero,
+                zeros_t if zeros_t is not None else zero,
+                torch.tensor(float(total), dtype=torch.float64, device=dev),
+                bound_t if bound_t is not None else zero,
+                scale_t if scale_t is not None else zero,
+            ]
+        )
         if dist.is_available() and dist.is_initialized() and ctx.is_fsdp:
             counts = counts.to(ctx.device)
             dist.all_reduce(counts)
-            counts = counts.cpu()
-        changed, zeros, total, bound, scale_sum = counts.tolist()
+        changed, zeros, total, bound, scale_sum = counts.cpu().tolist()
         out["codes_changed"] = changed / max(total, 1)
         out["zero_share"] = zeros / max(total, 1)
         out["at_bound"] = bound / max(total, 1)
@@ -635,21 +709,29 @@ class TernaryQAT(TrainerPlugin):
 
     def rollout_weights(self, named, ctx: PluginContext):
         """The engine samples from the policy the trainer computes with: each ternary module's weight replaced by
-        W + strength * (W_q - W), the forward's effective weight (W_q itself at strength 1), from the whole tensor
-        (per-tensor scales included). What an engine cannot be given stays as trained: activation quantisation
-        (activation_bits), and a tied embedding / head of which only one is quantised (one tensor serves both)."""
+        strength * W_q + (1 - strength) * W (exact W_q at strength 1, exact W at strength 0), from the whole tensor
+        (per-tensor scales included). Auxiliary scale keys (scale_alpha, scale_delta, log_scale) are omitted."""
         from palingenesis.qat.fp import _clean_name
 
         keys = {f"{name}.weight": m for name, m in self.modules.items()}
+        aux = {f"{name}.{k}" for name in self.modules for k in _AUX_KEYS}
         for name, tensor in named:
-            module = keys.get(_clean_name(name))
+            clean = _clean_name(name)
+            if clean in aux:
+                continue
+            module = keys.get(clean)
             if module is None:
                 yield name, tensor
                 continue
             with torch.no_grad():
                 w = tensor.detach()
-                strength = module.strength.to(device=w.device, dtype=w.dtype)
-                yield name, w + strength * (module.quantize(w) - w)
+                if module._fast_strength == 1.0:
+                    yield name, module.quantize(w)
+                elif module._fast_strength == 0.0:
+                    yield name, w
+                else:
+                    s = module.strength.to(device=w.device, dtype=w.dtype)
+                    yield name, s * module.quantize(w) + (1 - s) * w
 
     # -- export and resume
 
@@ -715,6 +797,7 @@ class TernaryQAT(TrainerPlugin):
                     shutil.copy(f, target / f.name)
             renamed = saved_names(self._latent_state, on_disk)
             extra = {renamed.get(k, k): v for k, v in self._latent_state.items()}
+            appended_aux: list[str] = []
             for i, shard in enumerate(shards):
                 tensors = load_file(str(shard))
                 for key in tensors:
@@ -722,18 +805,42 @@ class TernaryQAT(TrainerPlugin):
                         tensors[key] = extra.pop(key).to(tensors[key].dtype).contiguous()
                 if i == len(shards) - 1:  # scale buffers / parameters have no slot in the folded files (a weight
                     # left over is the second name of a tied tensor, which the model file stores once)
-                    tensors.update({k: v.contiguous() for k, v in extra.items() if k.endswith(_AUX_KEYS)})
+                    aux_items = {k: v.contiguous() for k, v in extra.items() if k.endswith(_AUX_KEYS)}
+                    appended_aux = list(aux_items)
+                    tensors.update(aux_items)
                 save_file(tensors, str(target / shard.name), metadata={"format": "pt"})
+            index_file = target / "model.safetensors.index.json"
+            if appended_aux and index_file.exists() and shards:
+                idx = json.loads(index_file.read_text())
+                wmap = idx.get("weight_map")
+                if isinstance(wmap, dict):
+                    last_shard = shards[-1].name
+                    for k in appended_aux:
+                        wmap[k] = last_shard
+                    index_file.write_text(json.dumps(idx, indent=2))
             (target / TERNARY_CONFIG).write_text(json.dumps({**layout, "export": "latent"}, indent=2))
         finally:
             self._latent_state = {}
         logger.info(f"ternary_qat: latent weights -> {target}")
 
     def state_dict(self) -> dict:
-        return {"initial_codes": self._initial_codes}
+        scales: dict[str, dict[str, Tensor]] = {}
+        for name, m in self.modules.items():
+            entry = {
+                key: getattr(m, key).detach().cpu()
+                for key in _AUX_KEYS
+                if isinstance(getattr(m, key, None), Tensor)
+            }
+            if entry:
+                scales[name] = entry
+        out: dict = {"initial_codes": self._initial_codes}
+        if scales:
+            out["scales"] = scales
+        return out
 
     def load_state_dict(self, state: dict) -> None:
         self._initial_codes = dict(state.get("initial_codes", {}))
+        self._restored_scales = dict(state.get("scales", {}))
 
 
 # FP4 / FP8 QAT (palingenesis.qat.fp), importable from here: palingenesis.qat:FloatQAT

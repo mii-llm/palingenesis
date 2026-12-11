@@ -468,6 +468,18 @@ def test_options_and_description():
     assert "keeps" not in describe(OffloadOptions(boundaries_only=True), "selective", True)
 
 
+def test_offloader_skips_pinning_on_unified_memory(monkeypatch):
+    from palingenesis import accelerator
+
+    monkeypatch.setattr(accelerator, "should_pin_memory", lambda *_a, **_kw: False)
+    off = ActivationOffloader([nn.Identity()], "cuda:0", copies=SyncCopies())
+    try:
+        assert off.arena.pin is False
+    finally:
+        off.close()
+
+
+
 # ── config and trainer ──────────────────────────────────────────────────────────────────────────────────────────
 
 

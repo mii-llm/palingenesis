@@ -51,9 +51,17 @@ def reset_host_budget() -> None:
 HOST_BUDGET_FRACTION = 0.4
 
 
+def _available_host_bytes() -> int | None:
+    """Available host RAM (reclaimable page cache included on Linux), falling back to SC_AVPHYS_PAGES."""
+    from palingenesis.accelerator import host_available_bytes
+
+    avail = host_available_bytes()
+    return avail if avail is not None else _host_bytes("SC_AVPHYS_PAGES")
+
+
 def check_host_budget(need: int) -> None:
     """Raise unless `need` bytes of K/V can live in host memory on this machine."""
-    total, available = _host_bytes("SC_PHYS_PAGES"), _host_bytes("SC_AVPHYS_PAGES")
+    total, available = _host_bytes("SC_PHYS_PAGES"), _available_host_bytes()
     limit = min(HOST_BUDGET_FRACTION * total if total else float("inf"), available or float("inf"))
     if need > limit:
         raise RuntimeError(
@@ -71,8 +79,10 @@ def _host_tensor(shape, dtype: torch.dtype) -> torch.Tensor:
     total is checked against the machine's RAM; going past it makes the host swap
     and everything crawls (the GPU then waits on page faults)."""
     global _HOST_USED
+    from palingenesis.accelerator import should_pin_memory
+
     need = math.prod(shape) * torch.finfo(dtype).bits // 8
-    total, available = _host_bytes("SC_PHYS_PAGES"), _host_bytes("SC_AVPHYS_PAGES")
+    total, available = _host_bytes("SC_PHYS_PAGES"), _available_host_bytes()
     limit = min(HOST_BUDGET_FRACTION * total if total else float("inf"), (available or float("inf")) + _HOST_USED)
     if _HOST_USED + need > limit:
         raise RuntimeError(
@@ -82,8 +92,9 @@ def _host_tensor(shape, dtype: torch.dtype) -> torch.Tensor:
             "sequence, a smaller batch, or turn offloading off."
         )
     _HOST_USED += need
+    pin = should_pin_memory()
     try:
-        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=torch.cuda.is_available())
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pin)
     except RuntimeError as exc:  # pinning can fail (locked-memory limits): plain host memory still works
         logger.warning("SeCO: could not pin host memory for the K/V store (%s); using pageable memory", exc)
         return torch.empty(shape, dtype=dtype, device="cpu")
@@ -93,34 +104,49 @@ class KVStore:
     """One attention layer's K/V for the whole sequence, [B, Hkv, S, D].
 
     Stage 1 writes each chunk's K/V; stage 2 reads prefixes block by block.
-    With `offload`, the store lives in pinned CPU memory. The gradient buffer
-    (stage 2) always lives on the compute device: every chunk adds to the whole
-    prefix's gradient, so it cannot be streamed."""
+    With `offload`, the store lives in pinned CPU memory in sequence-major
+    layout [S, B, Hkv, D] so every chunk write and prefix block load is a single
+    contiguous async DMA transfer instead of a strided bounce-buffer copy. The
+    gradient buffer (stage 2) always lives on the compute device in [B, Hkv, S, D]:
+    every chunk adds to the whole prefix's gradient, so it cannot be streamed."""
 
     def __init__(self, like: torch.Tensor, seq_len: int, offload: bool):
         shape = (like.shape[0], like.shape[1], seq_len, like.shape[3])
         self.device, self.dtype = like.device, like.dtype
+        self.batch_size = like.shape[0]
+        self.offload = offload
+        self._grad_shape = shape
         if not offload:
             self.k = torch.empty(shape, dtype=like.dtype, device=like.device)
             self.v = torch.empty(shape, dtype=like.dtype, device=like.device)
         else:
-            self.k, self.v = _host_tensor(shape, like.dtype), _host_tensor(shape, like.dtype)
+            host_shape = (seq_len, like.shape[0], like.shape[1], like.shape[3])
+            self.k, self.v = _host_tensor(host_shape, like.dtype), _host_tensor(host_shape, like.dtype)
         self.grad_k = self.grad_v = None
 
     def write(self, lo: int, k: torch.Tensor, v: torch.Tensor) -> None:
         n = k.shape[-2]
-        self.k[..., lo : lo + n, :].copy_(k.detach(), non_blocking=True)
-        self.v[..., lo : lo + n, :].copy_(v.detach(), non_blocking=True)
+        if self.offload:
+            self.k[lo : lo + n].copy_(k.detach().permute(2, 0, 1, 3).contiguous(), non_blocking=True)
+            self.v[lo : lo + n].copy_(v.detach().permute(2, 0, 1, 3).contiguous(), non_blocking=True)
+        else:
+            self.k[..., lo : lo + n, :].copy_(k.detach(), non_blocking=True)
+            self.v[..., lo : lo + n, :].copy_(v.detach(), non_blocking=True)
 
     def load(self, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.offload:
+            return (
+                self.k[start:end].to(self.device, non_blocking=True).permute(1, 2, 0, 3),
+                self.v[start:end].to(self.device, non_blocking=True).permute(1, 2, 0, 3),
+            )
         return (
             self.k[..., start:end, :].to(self.device, non_blocking=True),
             self.v[..., start:end, :].to(self.device, non_blocking=True),
         )
 
     def start_gradients(self) -> None:
-        self.grad_k = torch.zeros(self.k.shape, dtype=self.dtype, device=self.device)
-        self.grad_v = torch.zeros(self.v.shape, dtype=self.dtype, device=self.device)
+        self.grad_k = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
+        self.grad_v = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
 
     def nbytes_on_device(self) -> int:
         grads = 0 if self.grad_k is None else 2 * self.grad_k.numel() * self.grad_k.element_size()
@@ -225,7 +251,7 @@ class ChunkAttention(torch.autograd.Function):
         rows = q.shape[0]
         prefixes = [prefix] * rows if isinstance(prefix, int) else list(prefix)
         max_p = max(prefixes, default=0)
-        shared = store is not None and store.k.shape[0] != rows  # one stored row serving every query row
+        shared = store is not None and store.batch_size != rows  # one stored row serving every query row
         # Fast path: no stored prefix (first chunk) — skip fp32 promotion and _merge completely.
         if max_p == 0:
             out, lse, aux_local = _block_forward(q, k, v, True, scale)

@@ -1026,3 +1026,22 @@ def test_cache_quantized_matches_uncached_and_refreshes_per_step():
                 pc.grad = pp.grad = None
     p_cached.on_train_end(m_cached, _ctx(step=2, total_steps=4))
     assert all(m._wq is None for m in p_cached.modules.values())
+
+
+def test_straight_through_zero_copy_at_endpoints():
+    from palingenesis.qat.formats import straight_through
+
+    x = torch.randn(4, 4, requires_grad=True)
+    xq = torch.randn(4, 4)
+    y1 = straight_through(x, xq, 1.0)
+    assert y1.data_ptr() == xq.data_ptr()
+    g = torch.randn(4, 4)
+    y1.backward(g)
+    torch.testing.assert_close(x.grad, g, rtol=0, atol=0)
+
+    x.grad = None
+    y0 = straight_through(x, xq, 0.0)
+    assert y0.data_ptr() == x.data_ptr()
+    y0.backward(g)
+    torch.testing.assert_close(x.grad, g, rtol=0, atol=0)
+
