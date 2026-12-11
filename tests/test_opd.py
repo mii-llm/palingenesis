@@ -128,7 +128,19 @@ def test_bridge_rejects_student_smaller_than_teacher():
 
     student, teacher = make_pair()
     with pytest.raises(TokenBridgeError, match="smaller"):
-        TokenBridge.from_tokenizers(teacher, student)  # swapped roles
+        TokenBridge.from_tokenizers(teacher, student)  # teacher eos (IM_END) lies past student vocab
+
+
+def test_bridge_allows_teacher_with_extra_reserved_tail_tokens():
+    """Same-family teacher extending the shared vocab with extra tail tokens (e.g. Qwen3.5 <- Qwen4)
+    shares 0..len(student)-1 when the teacher's EOS lies inside the shared base vocabulary."""
+    from palingenesis.opd.token_bridge import TokenBridge, check_compatible
+
+    student = FakeTokenizer(vocab_size=SHARED, eos_token="<|im_end|>", tokens={"<|im_end|>": EOT_ID})
+    teacher = FakeTokenizer(vocab_size=SHARED + 243, eos_token="<|im_end|>", tokens={"<|im_end|>": EOT_ID})
+    bridge = TokenBridge.from_tokenizers(student, teacher)
+    assert bridge.shared_vocab_size == SHARED and bridge.swap == {}
+    check_compatible(student, teacher, bridge)
 
 
 # ---------------------------------------------------------------------------

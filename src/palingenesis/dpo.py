@@ -446,6 +446,7 @@ def token_logps(
     num_chunks: int = 1,
     *,
     compiled: bool | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """log pi(y_t | y_<t) at every scored position, 0 elsewhere. [B, S] float32.
 
@@ -457,17 +458,25 @@ def token_logps(
     out = torch.zeros(shifted_labels.shape, dtype=dtype, device=hidden.device)
     flat_h = hidden.reshape(-1, hidden.shape[-1])
     flat_labels = shifted_labels.reshape(-1)
-    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
-    if rows.numel() == 0:
-        return out
-    all_valid = rows.numel() == flat_h.shape[0]
-    targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+    if all_valid:
+        n_valid = flat_h.shape[0]
+        if n_valid == 0:
+            return out
+        rows = None
+        targets = flat_labels
+    else:
+        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+        n_valid = rows.numel()
+        if n_valid == 0:
+            return out
+        all_valid = n_valid == flat_h.shape[0]
+        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
     slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
     use_compiled = hidden.is_cuda if compiled is None else compiled
-    valid_logps = torch.empty(rows.numel(), dtype=dtype, device=hidden.device)
+    valid_logps = torch.empty(n_valid, dtype=dtype, device=hidden.device)
     # Single-cast weight when fp32 master weights run under autocast across multiple slices.
     w_cast = None
-    starts = range(0, rows.numel(), slice_rows)
+    starts = range(0, n_valid, slice_rows)
     if (
         len(starts) > 1
         and type(lm_head) is nn.Linear
@@ -479,7 +488,7 @@ def token_logps(
         if lm_head.weight.dtype != ac_dtype and flat_h.dtype == ac_dtype:
             w_cast = lm_head.weight.to(ac_dtype)
     for start in starts:
-        end = min(start + slice_rows, rows.numel())
+        end = min(start + slice_rows, n_valid)
         h_slice = flat_h[start:end] if all_valid else flat_h.index_select(0, rows[start:end])
         logits = F.linear(h_slice, w_cast) if w_cast is not None else lm_head(h_slice)
         valid_logps[start:end] = -precise_cross_entropy(logits, targets[start:end], reduction="none", compiled=use_compiled)
@@ -581,9 +590,13 @@ class PackedPairs:
         targets: torch.Tensor,
         inverse: torch.Tensor,
         sequence_tokens: int,
+        valid_flat: torch.Tensor | None = None,
     ):
         self.row = row
         self.valid = valid  # [2P, S] bool: the scored tokens (shifted labels)
+        self.valid_flat = (
+            valid_flat if valid_flat is not None else valid.reshape(-1).nonzero(as_tuple=False).flatten()
+        )
         self.positions = positions  # [U] packed position of each distinct term's hidden state
         self.targets = targets  # [U] its target token
         self.inverse = inverse  # [T] the term of each scored token, in valid's row-major order
@@ -597,25 +610,37 @@ class PackedPairs:
         unshifted). share: tree (True) or varlen (False)."""
         if input_ids.shape[0] % 2:
             raise PackingError(f"a preference batch holds chosen and rejected rows, got {input_ids.shape[0]} rows")
-        mask = attention_mask.bool()
-        if bool((mask[:, 1:] & ~mask[:, :-1]).any()):
+        device = labels.device
+        # Run all small index bookkeeping on CPU to avoid ~6 CUDA host syncs (bool/tolist/nonzero/unique).
+        mask_cpu = attention_mask.detach().to("cpu", dtype=torch.bool)
+        if bool((mask_cpu[:, 1:] & ~mask_cpu[:, :-1]).any()):
             raise PackingError("packed preference pairs need right-padded rows")
-        ids = input_ids.cpu().numpy()
-        lengths = mask.sum(dim=1).tolist()
+        ids = input_ids.detach().cpu().numpy()
+        lengths = mask_cpu.sum(dim=1).tolist()
         num_pairs = ids.shape[0] // 2
         sequences = [ids[b, :n] for b, n in enumerate(lengths)]
         row = pack_groups(sequences, [b % num_pairs for b in range(len(sequences))], share)
         where = np.zeros(ids.shape, dtype=np.int64)
         for b, n in enumerate(lengths):
             where[b, :n] = row.positions(b)
-        shifted = shift_labels(labels)
-        valid = shifted != IGNORE_INDEX
-        if bool((valid & ~mask).any()):
+        shifted_cpu = shift_labels(labels.detach().cpu())
+        valid_cpu = shifted_cpu != IGNORE_INDEX
+        if bool((valid_cpu & ~mask_cpu).any()):
             raise PackingError("a preference batch scores a token past the end of its row")
-        where = torch.from_numpy(where).to(labels.device)
-        terms = torch.stack([where[valid], shifted[valid]], dim=1)  # [T, 2]
+        valid_flat_cpu = valid_cpu.reshape(-1).nonzero(as_tuple=False).flatten()
+        where_cpu = torch.from_numpy(where)
+        terms = torch.stack([where_cpu.reshape(-1)[valid_flat_cpu], shifted_cpu.reshape(-1)[valid_flat_cpu]], dim=1)
         unique, inverse = torch.unique(terms, dim=0, return_inverse=True)
-        return cls(row, valid, unique[:, 0], unique[:, 1], inverse, int(sum(lengths)))
+        nb = device.type == "cuda"
+        return cls(
+            row,
+            valid_cpu.to(device, non_blocking=nb),
+            unique[:, 0].to(device, non_blocking=nb),
+            unique[:, 1].to(device, non_blocking=nb),
+            inverse.to(device, non_blocking=nb),
+            int(sum(lengths)),
+            valid_flat_cpu.to(device, non_blocking=nb),
+        )
 
     @property
     def num_terms(self) -> int:
@@ -632,8 +657,10 @@ class PackedPairs:
         """log pi(y_t | y_<t) at every scored position, 0 elsewhere, [2P, S]: `token_logps` of padded rows."""
         out = torch.zeros(self.valid.shape, dtype=_loss_dtype(hidden), device=hidden.device)
         if self.num_terms:
-            logps = token_logps(self._term_hidden(hidden), self.targets.unsqueeze(0), lm_head, num_chunks)[0]
-            out[self.valid] = logps[self.inverse]
+            logps = token_logps(
+                self._term_hidden(hidden), self.targets.unsqueeze(0), lm_head, num_chunks, all_valid=True
+            )[0]
+            out.reshape(-1).index_copy_(0, self.valid_flat.to(hidden.device), logps[self.inverse.to(hidden.device)])
         return out
 
     def weighted_backward(
@@ -645,10 +672,13 @@ class PackedPairs:
         if not hidden.requires_grad or not self.num_terms:
             return loss_value
         term_weights = torch.zeros(self.num_terms, dtype=weights.dtype, device=weights.device)
-        term_weights.index_add_(0, self.inverse, weights[self.valid])
+        w_valid = weights.reshape(-1).index_select(0, self.valid_flat.to(weights.device))
+        term_weights.index_add_(0, self.inverse.to(weights.device), w_valid)
         term_hidden = self._term_hidden(hidden)
         targets = self.targets.unsqueeze(0)
-        return _weighted_logp_backward(term_hidden, targets, lm_head, term_weights.unsqueeze(0), loss_value, num_chunks)
+        return _weighted_logp_backward(
+            term_hidden, targets, lm_head, term_weights.unsqueeze(0), loss_value, num_chunks, all_valid=True
+        )
 
 
 @torch.no_grad()
@@ -820,6 +850,7 @@ def _weighted_logp_backward(
     num_chunks: int,
     *,
     compiled: bool | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """Backpropagate sum(weights * log pi) chunk by chunk and bridge the summed
     hidden-state gradient into the backbone's graph (as chunked CE does).
@@ -836,12 +867,21 @@ def _weighted_logp_backward(
     flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
     flat_labels = shifted_labels.reshape(-1)
     flat_w = weights.reshape(-1)
-    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
-    if rows.numel() == 0:
-        return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
-    all_valid = rows.numel() == flat_h.shape[0]
-    targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
-    row_w = flat_w if all_valid else flat_w.index_select(0, rows)
+    if all_valid:
+        n_valid = flat_h.shape[0]
+        if n_valid == 0:
+            return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
+        rows = None
+        targets = flat_labels
+        row_w = flat_w
+    else:
+        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+        n_valid = rows.numel()
+        if n_valid == 0:
+            return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
+        all_valid = n_valid == flat_h.shape[0]
+        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+        row_w = flat_w if all_valid else flat_w.index_select(0, rows)
     slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
     use_compiled = hidden.is_cuda if compiled is None else compiled
     grad_buffer = torch.empty_like(flat_h) if all_valid else torch.zeros_like(flat_h)
@@ -851,7 +891,7 @@ def _weighted_logp_backward(
         fsdp_head.set_reshard_after_backward(False)
         fsdp_head.set_requires_gradient_sync(False, recurse=False)
 
-    starts = range(0, rows.numel(), slice_rows)
+    starts = range(0, n_valid, slice_rows)
     w_cast = w_leaf = None
     if (
         not fsdp_enabled
@@ -868,7 +908,7 @@ def _weighted_logp_backward(
             w_leaf = w_cast.detach().requires_grad_(True)
 
     for start in starts:
-        end = min(start + slice_rows, rows.numel())
+        end = min(start + slice_rows, n_valid)
         if all_valid:
             h_slice = flat_h[start:end].detach().requires_grad_(True)
         else:

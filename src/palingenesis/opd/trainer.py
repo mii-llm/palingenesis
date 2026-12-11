@@ -1300,10 +1300,6 @@ def main():
         OPDTrainer(config).train()
 
 
-if __name__ == "__main__":
-    main()
-
-
 def _dump_record(tok, content: bool, item: dict) -> dict:
     """A dumped completion (OPDTrainer._dump_items) as a palingenesis.rollouts record (writer thread)."""
     text = tok.decode(item["ids"], skip_special_tokens=True)  # without dump_content, still judged for loops
@@ -1312,3 +1308,7 @@ def _dump_record(tok, content: bool, item: dict) -> dict:
     return completion_record(
         text, item["finish"], item["prompt_tokens"], item["logprobs"], item.get("prompt"), content, **fields
     )
+
+
+if __name__ == "__main__":
+    main()

@@ -63,12 +63,22 @@ class TokenBridge:
         often configure ``<|end_of_text|>`` while the conversational
         terminator is ``<|eot_id|>``).
         """
-        shared = len(teacher_tok)
-        if len(student_tok) < shared:
-            raise TokenBridgeError(
-                f"Student vocab ({len(student_tok)}) is smaller than teacher vocab ({shared}): "
-                "the teacher vocab is not a prefix of the student's."
+        s_len, t_len = len(student_tok), len(teacher_tok)
+        if s_len < t_len:
+            t_eos = teacher_tok.eos_token_id
+            if t_eos is not None and t_eos >= s_len:
+                raise TokenBridgeError(
+                    f"Student vocab ({s_len}) is smaller than teacher vocab ({t_len}) and cannot "
+                    f"represent the teacher's eos token ({teacher_tok.eos_token!r}, id {t_eos})."
+                )
+            logger.info(
+                "token_bridge: teacher vocab (%d) extends student vocab (%d) with extra tail tokens; "
+                "sharing base vocab 0..%d",
+                t_len,
+                s_len,
+                s_len - 1,
             )
+        shared = min(s_len, t_len)
 
         swap: dict[int, int] = {}
         if eos_map:
