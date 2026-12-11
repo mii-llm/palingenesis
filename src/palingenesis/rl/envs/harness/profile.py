@@ -106,7 +106,9 @@ class HarnessProfile:
     # "prompt" (an <available_skills> block in the instruction) or "none"; resume: the harness can continue its
     # session in the next step of a multi-step task (Harbor refuses resume_trajectory otherwise)
     mcp: str = "tools"
-    mcp_naming: str = "claude-code"  # claude-code: mcp__<server>__<tool>; single: <server>_<tool>; double: <server>__<tool>
+    mcp_naming: str = (
+        "claude-code"  # claude-code: mcp__<server>__<tool>; single: <server>_<tool>; double: <server>__<tool>
+    )
     skills: str = "prompt"
     resume: bool = False
 
@@ -338,7 +340,17 @@ class HarnessMix:
     def draw(self, row: dict, group: Any = None) -> HarnessProfile:
         if row.get("harness_profile"):
             return get_profile(str(row["harness_profile"]))
-        keys = list(self.weights)
+        weights = self.weights
+        allowed = row.get("harness_profiles")
+        if allowed:
+            allowed_set = {str(a) for a in allowed}
+            filtered = {
+                k: w
+                for k, w in self.weights.items()
+                if k in allowed_set or self.profiles[k].name in allowed_set or self.profiles[k].id in allowed_set
+            }
+            weights = filtered if filtered else {str(a): 1.0 for a in allowed}
+        keys = list(weights)
         if len(keys) == 1:
             return get_profile(keys[0])
         anchor = (
@@ -346,14 +358,16 @@ class HarnessMix:
             if group is not None
             else hashlib.sha256(
                 json.dumps(
-                    {k: v for k, v in row.items() if k != "harness_profile"}, sort_keys=True, default=str
+                    {k: v for k, v in row.items() if k not in ("harness_profile", "harness_profiles")},
+                    sort_keys=True,
+                    default=str,
                 ).encode()
             ).hexdigest()
         )
-        u = _unit(f"{self.seed}|{anchor}|{row.get('task_dir', '')}") * sum(self.weights.values())
+        u = _unit(f"{self.seed}|{anchor}|{row.get('task_dir', '')}") * sum(weights.values())
         acc = 0.0
         for k in keys:
-            acc += self.weights[k]
+            acc += weights[k]
             if u < acc:
                 return get_profile(k)
         return get_profile(keys[-1])

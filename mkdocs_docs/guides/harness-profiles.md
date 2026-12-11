@@ -32,7 +32,7 @@ Before each `reset`, the trainer sets `env.episode_group` to the GRPO group id. 
 
 - **All samples of a group share the profile.** The advantage compares policy samples under the same harness, not one harness against another.
 - **Successive groups vary**, so a batch mixes harnesses in proportion to the weights.
-- A row's own `harness_profile` field forces a profile (`"harness_profile": "pi@1.3.0"`), e.g. to pin a held-out evaluation split.
+- A row's own `harness_profile` field forces a profile (`"harness_profile": "pi@1.3.0"`), e.g. to pin a held-out evaluation split. A row's `harness_profiles` list restricts the draw to that subset (preserving the mix's relative weights), e.g. restricting reply-graded answer/ask tasks to profiles with a final-answer channel or non-`tmux` images away from `terminus-2`.
 - Outside the trainer (no group id), the row's content stands in for the group, so the draw stays deterministic.
 
 The drawn profile is recorded per rollout in `info["harness_profile"]` (the rollout dumps) and in the rewards as:

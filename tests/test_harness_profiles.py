@@ -1008,3 +1008,15 @@ def test_legacy_str_replace_rejects_a_no_op_edit(local_harbor):
     )
     assert env.call_tool("str_replace", {"path": "hello.txt", "old": "ciao", "new": "ciao!"}) == f"Edited {p}."
     assert Path(p).read_text() == "ciao!\n"
+
+
+def test_harness_mix_row_harness_profiles_subset():
+    mix = HarnessMix(profiles={"opencode": 1, "pi": 1, "mini-swe-agent": 2, "terminus-2": 2}, seed=7)
+    row = {"task_dir": "/tmp/answer_task", "harness_profiles": ["opencode", "pi"]}
+    drawn = {mix.draw(row, group=g).name for g in range(40)}
+    assert drawn == {"opencode", "pi"}
+    # Same group always gets the same profile
+    assert mix.draw(row, group=5).id == mix.draw(row, group=5).id
+    # Fallback when row specifies a profile outside the mix
+    row_ext = {"task_dir": "/tmp/x", "harness_profiles": ["goose"]}
+    assert mix.draw(row_ext, group=0).name == "goose"
