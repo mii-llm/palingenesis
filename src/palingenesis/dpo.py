@@ -103,8 +103,80 @@ from palingenesis.tree_packing import PackedRow, PackingError, forward_packed, g
 
 logger = logging.getLogger(__name__)
 
-LOSS_TYPES = ("sigmoid", "hinge", "ipo", "robust", "sigmoid_norm")
+LOSS_TYPES = ("sigmoid", "hinge", "ipo", "robust", "sigmoid_norm", "prod")
+REFERENCE_FREE_LOSS_TYPES = ("prod",)
 SFT_SCOPES = ("all", "edits")
+
+
+# ==============================================================================
+# ProD STAGNATION MARGIN (arXiv:2610.19439, NeurIPS 2026)
+# ==============================================================================
+
+
+def _rouge_l_f1(a: list[str], b: list[str], cap: int = 512) -> float:
+    """Token-level ROUGE-L F1 between two turns in O(min(|a|, |b|)) memory."""
+    if not a or not b:
+        return 0.0
+    a, b = a[:cap], b[:cap]
+    if len(a) < len(b):
+        a, b = b, a
+    prev = [0] * (len(b) + 1)
+    for tok in a:
+        curr = [0] * (len(b) + 1)
+        for j, btok in enumerate(b, 1):
+            curr[j] = prev[j - 1] + 1 if tok == btok else (curr[j - 1] if curr[j - 1] >= prev[j] else prev[j])
+        prev = curr
+    lcs = prev[-1]
+    if lcs == 0:
+        return 0.0
+    return (2.0 * lcs) / (len(a) + len(b))
+
+
+def _turn_tokens(message: dict[str, Any]) -> list[str]:
+    parts: list[str] = []
+    rc = message.get("reasoning_content")
+    if isinstance(rc, str) and rc.strip():
+        parts.append(rc)
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content)
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+    tc = message.get("tool_calls")
+    if tc:
+        parts.append(json.dumps(tc, sort_keys=True, ensure_ascii=False))
+    return " ".join(parts).split()
+
+
+def trajectory_stagnation(messages: list[dict[str, Any]]) -> float:
+    """Mean turn-level stagnation S(tau) in [0, 1] (ProD, arXiv:2610.19439): for each assistant
+    turn t >= 1, the maximum ROUGE-L F1 against any earlier assistant turn j < t."""
+    turns = [_turn_tokens(m) for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+    if len(turns) <= 1:
+        return 0.0
+    total = 0.0
+    for t in range(1, len(turns)):
+        cur = turns[t]
+        total += max(_rouge_l_f1(cur, turns[j]) for j in range(t))
+    return total / (len(turns) - 1)
+
+
+def prod_margin(
+    chosen: list[dict[str, Any]],
+    rejected: list[dict[str, Any]],
+    *,
+    c0: float = 1.0,
+    alpha: float = 0.5,
+    rejected_correct: bool = False,
+) -> float:
+    """ProD adaptive margin f(tau_tilde, tau) = c0 * (alpha * max(0, S(rejected) - S(chosen)) + (1 - alpha) * I_fail)."""
+    if c0 <= 0.0:
+        return 0.0
+    gap = max(0.0, trajectory_stagnation(rejected) - trajectory_stagnation(chosen))
+    fail = 0.0 if rejected_correct else 1.0
+    return float(c0 * (alpha * gap + (1.0 - alpha) * fail))
 
 
 # ==============================================================================
@@ -176,6 +248,8 @@ class PreferenceDataset(_Epochs, IterableDataset):
         train_on_reasoning: bool = True,
         truncate_rejected: bool = True,
         tools_field: str = "tools",
+        prod_c0: float = 0.0,
+        prod_alpha: float = 0.5,
         rank: int = 0,
         world_size: int = 1,
         shuffle_buffer: int = 0,
@@ -189,6 +263,8 @@ class PreferenceDataset(_Epochs, IterableDataset):
         self.chosen_field = chosen_field
         self.rejected_field = rejected_field
         self.truncate_rejected = truncate_rejected
+        self.prod_c0 = float(prod_c0)
+        self.prod_alpha = float(prod_alpha)
         self.rank = rank
         self.world_size = world_size
         self.shuffle_buffer = shuffle_buffer
@@ -258,8 +334,23 @@ class PreferenceDataset(_Epochs, IterableDataset):
         weight = float(weight)
         if not 0.0 <= weight <= 1.0 or weight != weight:
             raise ValueError(f"sft_weight must be in [0, 1], got {example.get('sft_weight')!r}")
+        raw_margin = example.get("margin")
+        if raw_margin is not None:
+            margin = float(raw_margin)
+            if margin != margin:
+                raise ValueError(f"margin must be finite, got {raw_margin!r}")
+        elif self.prod_c0 > 0.0:
+            margin = prod_margin(
+                convs[0],
+                convs[1],
+                c0=self.prod_c0,
+                alpha=self.prod_alpha,
+                rejected_correct=bool(example.get("rejected_correct", False)),
+            )
+        else:
+            margin = 0.0
         self.stats["pairs"] += 1
-        return {"chosen": chosen, "rejected": rejected, "sft_weight": weight}
+        return {"chosen": chosen, "rejected": rejected, "sft_weight": weight, "margin": margin}
 
 
 def collate_preferences(batch: list[dict], pad_id: int, pad_to_multiple: int = 1) -> dict[str, torch.Tensor]:
@@ -269,6 +360,9 @@ def collate_preferences(batch: list[dict], pad_id: int, pad_to_multiple: int = 1
     out = _collate_fn(rows, pad_id, pad_to_multiple)
     out["num_pairs"] = torch.tensor(len(batch))
     out["sft_pair_weight"] = torch.tensor([float(pair.get("sft_weight", 1.0)) for pair in batch])
+    margins = [float(pair.get("margin", 0.0)) for pair in batch]
+    if any(m != 0.0 for m in margins):
+        out["pair_margin"] = torch.tensor(margins, dtype=torch.float32)
     return out
 
 
@@ -300,6 +394,8 @@ def build_preference_dataloader(
         train_on_reasoning=data_config.train_on_reasoning,
         truncate_rejected=dpo_config.truncate_rejected,
         tools_field=getattr(data_config, "tools_field", "tools"),
+        prod_c0=getattr(dpo_config, "prod_c0", 1.0) if dpo_config.loss_type == "prod" else 0.0,
+        prod_alpha=getattr(dpo_config, "prod_alpha", 0.5),
         rank=rank,
         world_size=world_size,
         shuffle_buffer=streaming_shuffle_buffer,
@@ -701,19 +797,26 @@ def packed_reference_logps(
 
 def preference_loss(
     policy: torch.Tensor,
-    reference: torch.Tensor,
+    reference: torch.Tensor | None,
     lengths: torch.Tensor,
     *,
     loss_type: str = "sigmoid",
     beta: float = 0.1,
     label_smoothing: float = 0.0,
+    margin: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-pair loss [P] from per-sequence scores [2P] (chosen first)."""
     policy_c, policy_r = policy.chunk(2)
+    m = margin.to(device=policy.device, dtype=policy.dtype) if margin is not None else 0.0
+    if loss_type == "prod":
+        # Progress-Aware Distillation (NeurIPS 2026, arXiv:2610.19439): reference-free length-normalised
+        # preference loss with a stagnation-scaled adaptive margin f(rejected, chosen).
+        len_c, len_r = lengths.clamp(min=1.0).chunk(2)
+        return -F.logsigmoid(beta * (policy_c / len_c - policy_r / len_r) - m)
     ref_c, ref_r = reference.chunk(2)
     delta = (policy_c - ref_c) - (policy_r - ref_r)
     if loss_type == "sigmoid":
-        return -F.logsigmoid(beta * delta)
+        return -F.logsigmoid(beta * delta - m)
     if loss_type == "hinge":
         return torch.relu(1 - beta * delta)
     if loss_type == "robust":
@@ -727,7 +830,7 @@ def preference_loss(
         delta_avg = (policy_c - ref_c) / len_c - (policy_r - ref_r) / len_r
         if loss_type == "ipo":
             return (delta_avg - 1 / (2 * beta)) ** 2
-        return -F.logsigmoid(beta * delta_avg)
+        return -F.logsigmoid(beta * delta_avg - m)
     raise ValueError(f"unknown dpo.loss_type {loss_type!r}; expected one of {LOSS_TYPES}")
 
 
@@ -744,7 +847,7 @@ def preference_step(
     hidden: torch.Tensor,
     labels: torch.Tensor,
     lm_head: nn.Module,
-    ref_logps: torch.Tensor,
+    ref_logps: torch.Tensor | None,
     num_pairs: int,
     *,
     loss_type: str = "sigmoid",
@@ -758,6 +861,7 @@ def preference_step(
     sft_scope: str = "all",
     sft_edit_window: int = 8,
     sft_pair_weight: torch.Tensor | None = None,
+    pair_margin: torch.Tensor | None = None,
     packed: PackedPairs | None = None,
 ) -> PreferenceStep:
     """The DPO loss for one micro-batch, via two chunked passes (see module doc).
@@ -785,9 +889,15 @@ def preference_step(
 
     pair_denom = float(pair_denom if pair_denom is not None else num_pairs)
     scores = (policy_logps * a).sum(dim=1).requires_grad_(True)
-    ref_scores = (ref_logps * a).sum(dim=1)
+    ref_scores = (ref_logps * a).sum(dim=1) if ref_logps is not None else torch.zeros_like(scores)
     per_pair = preference_loss(
-        scores, ref_scores, lengths, loss_type=loss_type, beta=beta, label_smoothing=label_smoothing
+        scores,
+        ref_scores,
+        lengths,
+        loss_type=loss_type,
+        beta=beta,
+        label_smoothing=label_smoothing,
+        margin=pair_margin,
     )
     dpo_loss = per_pair.sum() / pair_denom
     (grad_scores,) = torch.autograd.grad(dpo_loss, scores)
@@ -811,7 +921,10 @@ def preference_step(
         loss = packed.weighted_backward(hidden, lm_head, weights, total, num_chunks)
 
     with torch.no_grad():
-        rewards = beta * (scores.detach() - ref_scores)
+        if loss_type == "prod":
+            rewards = beta * (scores.detach() / lengths.clamp(min=1.0))
+        else:
+            rewards = beta * (scores.detach() - ref_scores)
         r_c, r_r = rewards.chunk(2)
         logps_c, logps_r = scores.detach().chunk(2)
         stats_dtype = dpo_loss.dtype
@@ -1001,13 +1114,17 @@ class PreferenceEvaluator:
         was_training = model.training
         model.eval()
         with torch.amp.autocast("cuda", dtype=dtype, enabled=autocast):
+            ref_free = self.loss_type in REFERENCE_FREE_LOSS_TYPES or ref_model is None
             if self._ref_scores is None:
-                self._ref_scores = [
-                    self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches
-                ]
+                self._ref_scores = (
+                    [None] * len(self.batches)
+                    if ref_free
+                    else [self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches]
+                )
             losses, chosen, rejected, correct = [], [], [], []
             for batch, ref in zip(self.batches, self._ref_scores):
                 policy, lengths = self._scores(model, get_hidden, get_lm_head(model), batch, device)
+                margin = batch.get("pair_margin")
                 losses.append(
                     preference_loss(
                         policy,
@@ -1016,9 +1133,13 @@ class PreferenceEvaluator:
                         loss_type=self.loss_type,
                         beta=self.beta,
                         label_smoothing=self.label_smoothing,
+                        margin=margin,
                     )
                 )
-                r_c, r_r = (self.beta * (policy - ref)).chunk(2)
+                if self.loss_type == "prod":
+                    r_c, r_r = (self.beta * (policy / lengths.clamp(min=1.0))).chunk(2)
+                else:
+                    r_c, r_r = (self.beta * (policy - ref)).chunk(2)
                 chosen.append(r_c)
                 rejected.append(r_r)
                 correct.append((r_c > r_r).float())

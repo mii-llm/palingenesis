@@ -72,6 +72,8 @@ class Trajectory:
     rewards: dict[str, float | None] = field(default_factory=dict)
     reward: float = 0.0
     advantage: float = 0.0
+    # Optional per-assistant-turn modulated advantages (AEM, arXiv:2605.00425); empty = uniform t.advantage.
+    turn_advantages: list[float] = field(default_factory=list)
     scored: bool = True  # False: no reward (infrastructure failure); out of baseline and loss
     trained: bool = True  # False: out of the loss (unscored, or a masked truncation)
     forced: list[int] = field(default_factory=list)  # token indices trained with a forcing probability (think-skip)
@@ -236,26 +238,33 @@ class Trajectory:
         are the trajectory's). Segments without sampled tokens are left out."""
         if not self.segments:
             return [self]
-        views = [
-            dataclasses.replace(
-                self,
-                segments=[],
-                prompt_ids=segment.prompt_ids,
-                tokens=segment.tokens,
-                mask=segment.mask,
-                logprobs=segment.logprobs,
-                first_versions=segment.first_versions,
-                turn_starts=segment.turn_starts,
-                forced=segment.forced,
-                images=segment.images,
-                image_tokens=segment.image_tokens,
-                observation_targets=segment.observation_targets,
-                candidates=segment.candidates,
-                turn_versions=segment.turn_versions,
+        views = []
+        turn_offset = 0
+        for segment in self.segments:
+            n_turns = len(segment.turn_starts)
+            seg_adv = self.turn_advantages[turn_offset : turn_offset + n_turns] if self.turn_advantages else []
+            turn_offset += n_turns
+            views.append(
+                dataclasses.replace(
+                    self,
+                    segments=[],
+                    prompt_ids=segment.prompt_ids,
+                    tokens=segment.tokens,
+                    mask=segment.mask,
+                    logprobs=segment.logprobs,
+                    first_versions=segment.first_versions,
+                    turn_starts=segment.turn_starts,
+                    forced=segment.forced,
+                    images=segment.images,
+                    image_tokens=segment.image_tokens,
+                    observation_targets=segment.observation_targets,
+                    candidates=segment.candidates,
+                    turn_versions=segment.turn_versions,
+                    turn_advantages=seg_adv,
+                )
             )
-            for segment in self.segments
-        ]
-        views.append(dataclasses.replace(self, segments=[]))
+        rem_adv = self.turn_advantages[turn_offset:] if self.turn_advantages else []
+        views.append(dataclasses.replace(self, segments=[], turn_advantages=rem_adv))
         return [v for v in views if any(v.mask)]
 
     @property
@@ -285,6 +294,42 @@ class Trajectory:
                 if not self.mask[j]:  # the turn ended: context follows
                     break
                 out[j] = version if exact is None else exact[j - start]
+        return out
+
+    def turn_surprisals(self) -> list[float]:
+        """Mean response-level surprisal (-mean log mu) of each assistant turn across all segments (AEM)."""
+        out: list[float] = []
+        blocks = [(s.turn_starts, s.mask, s.logprobs) for s in self.segments] + [
+            (self.turn_starts, self.mask, self.logprobs)
+        ]
+        for starts, mask, logprobs in blocks:
+            if not starts:
+                continue
+            ends = starts[1:] + [len(mask)]
+            for start, end in zip(starts, ends):
+                total = 0.0
+                count = 0
+                for j in range(start, end):
+                    if not mask[j]:
+                        break
+                    total -= logprobs[j]
+                    count += 1
+                out.append(total / count if count else 0.0)
+        return out
+
+    def token_advantages(self, sampled: list[int]) -> list[float]:
+        """Advantage of each sampled token index in `sampled`: per-turn when `turn_advantages` is set, else scalar."""
+        if not self.turn_advantages or not self.turn_starts:
+            return [self.advantage] * len(sampled)
+        import bisect
+
+        starts = self.turn_starts
+        tadv = self.turn_advantages
+        n_adv = len(tadv)
+        out: list[float] = []
+        for j in sampled:
+            idx = bisect.bisect_right(starts, j) - 1
+            out.append(tadv[idx] if 0 <= idx < n_adv else self.advantage)
         return out
 
     @property

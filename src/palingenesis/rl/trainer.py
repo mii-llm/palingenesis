@@ -1066,6 +1066,7 @@ class RLTrainer:
                 reduce=reduce,
                 baseline=loss_config.baseline,
                 pass_k=loss_config.pass_k,
+                aem_strength=loss_config.aem_strength,
             )
             weights = token_weights(
                 groups,
@@ -1185,7 +1186,7 @@ class RLTrainer:
                 sampled_by += _sampled_by(t, sampled, current, stale_limit)
                 targets += [t.tokens[j] for j in sampled]
                 behaviour += [t.logprobs[j] for j in sampled]
-                advantage += [t.advantage] * len(sampled)
+                advantage += t.token_advantages(sampled)
                 weight += [weights[id(t)]] * len(sampled)
                 seq += [row] * len(sampled)
                 if self.candidates:
@@ -1400,7 +1401,7 @@ class RLTrainer:
                 rows = hidden[0, sampled]
                 targets = torch.tensor([t.tokens[j] for j in sampled], device=device)
                 floats = torch.tensor(
-                    [[t.logprobs[j] for j in sampled], [t.advantage] * len(sampled), [weights[id(t)]] * len(sampled)],
+                    [[t.logprobs[j] for j in sampled], t.token_advantages(sampled), [weights[id(t)]] * len(sampled)],
                     device=device,
                 )
                 inv_t = getattr(self, "inv_temperature", 1.0)  # applied to the fp32 logits

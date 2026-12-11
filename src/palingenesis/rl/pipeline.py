@@ -66,9 +66,44 @@ class RLBatch:
     timeline: list | None = None
 
 
+class DuetAllocator:
+    """DUET (NeurIPS 2026, arXiv:2605.08441) variance-proportional rollout allocator.
+
+    Tracks an online EMA of within-prompt reward standard deviation sigma_q per prompt index and
+    allocates n_q = clamp(round(base_group * (sigma_q + eps) / (mean_sigma + eps)), min_group, max_group).
+    Unseen prompts receive `base_group`; zero-variance (solved / impossible) prompts shrink to `min_group`,
+    freeing rollout budget for high-variance frontier prompts up to `max_group`.
+    """
+
+    def __init__(self, base_group: int, min_group: int = 2, max_group: int = 0, ema: float = 0.5, eps: float = 1e-3):
+        self.base_group = max(2, int(base_group))
+        self.min_group = max(2, int(min_group))
+        self.max_group = max(self.min_group, int(max_group) if max_group else max(self.base_group, 2 * self.base_group))
+        self.ema = float(ema)
+        self.eps = float(eps)
+        self.std_by_prompt: dict[int, float] = {}
+
+    def observe(self, index: int, rewards: list[float]) -> None:
+        if len(rewards) < 2:
+            return
+        mean = sum(rewards) / len(rewards)
+        sd = math.sqrt(sum((r - mean) ** 2 for r in rewards) / len(rewards))
+        prev = self.std_by_prompt.get(index)
+        self.std_by_prompt[index] = sd if prev is None else (1.0 - self.ema) * prev + self.ema * sd
+
+    def group_size(self, index: int) -> int:
+        sd = self.std_by_prompt.get(index)
+        if sd is None or not self.std_by_prompt:
+            return self.base_group
+        mean_sd = sum(self.std_by_prompt.values()) / len(self.std_by_prompt)
+        ratio = (sd + self.eps) / (mean_sd + self.eps)
+        return max(self.min_group, min(self.max_group, round(self.base_group * ratio)))
+
+
 class RLPipeline:
     vision = None  # a multimodal policy's image processor (palingenesis.multimodal), from the tokenizer
     allowance: TokenAllowance | None = None  # rollout.token_allowance (None: off)
+    duet: DuetAllocator | None = None  # rollout.duet (None: off)
     _warned_images = False
 
     def __init__(
@@ -113,6 +148,16 @@ class RLPipeline:
             )
         r = config.rollout
         self.allowance = TokenAllowance(r.token_allowance, r.group_size) if r.token_allowance > 0 else None
+        self.duet = (
+            DuetAllocator(
+                base_group=r.group_size,
+                min_group=r.duet_min_group,
+                max_group=r.duet_max_group or max(r.group_size, 2 * r.group_size),
+                ema=r.duet_ema,
+            )
+            if r.duet
+            else None
+        )
         self.lock = threading.RLock()
         self.group_ids = itertools.count()
         self.carry: list[list[Trajectory]] = []  # surplus informative groups (max_staleness > 0)
@@ -232,12 +277,17 @@ class RLPipeline:
         dumping = bool(every) and (self.batches + 1) % every == 0  # zero-variance groups are kept for dumps only
 
         finished: list[list[Trajectory]] = []  # every finished group (kept or not): unbiased pass@k / family stats
+        duet_sizes: list[int] = []
 
         def account(group: list[Trajectory]) -> bool:
             nonlocal dropped_tokens
             counts["groups"] += 1
             if self.allowance is not None:
                 self.allowance.observe([t.context_tokens for t in group])
+            if self.duet is not None and group:
+                row_idx = group[0].info.get("_duet_index")
+                if row_idx is not None:
+                    self.duet.observe(int(row_idx), [t.reward for t in group if t.scored])
             finished.append(group)
             if any(t.rewards.get("env/metric/verifier_failed") for t in group):
                 counts["verifier_failed"] += 1  # a broken verifier, not a failure of the policy (the queue skips it)
@@ -261,7 +311,12 @@ class RLPipeline:
                 index, row = self.sampler.draw(self.weights.version)
                 revisit = bool(getattr(self.sampler, "last_revisit", False))
                 counts["revisits"] += revisit
-                in_flight.add(asyncio.create_task(self._group(index, row, temperature, r.group_size, True, revisit)))
+                group_n = self.duet.group_size(index) if self.duet is not None else r.group_size
+                if self.duet is not None:
+                    duet_sizes.append(group_n)
+                in_flight.add(
+                    asyncio.create_task(self._group_tagged(index, row, temperature, group_n, True, revisit))
+                )
                 launched += 1
             if not in_flight:
                 break  # refill budget spent
@@ -295,6 +350,11 @@ class RLPipeline:
                 "_dropped_tokens": dropped_tokens,
             }
         )
+        if self.duet is not None and duet_sizes:
+            stats["duet/mean_group_size"] = sum(duet_sizes) / len(duet_sizes)
+            stats["duet/min_group_size"] = float(min(duet_sizes))
+            stats["duet/max_group_size"] = float(max(duet_sizes))
+            stats["duet/tracked_prompts"] = float(len(self.duet.std_by_prompt))
         if self.env_pool is not None:
             stats["groups/verifier_failed"] = counts["verifier_failed"]
         if hasattr(self.sampler, "metrics"):
@@ -304,6 +364,15 @@ class RLPipeline:
         return kept, stats
 
     # ------------------------------------------------------------------ groups
+
+    async def _group_tagged(
+        self, index: int, row: dict, temperature: float, n: int, training: bool = True, revisit: bool = False
+    ) -> list[Trajectory]:
+        group = await self._group(index, row, temperature, n, training, revisit)
+        if self.duet is not None:
+            for t in group:
+                t.info["_duet_index"] = index
+        return group
 
     async def _group(
         self, index: int, row: dict, temperature: float, size: int, training: bool, revisit: bool = False

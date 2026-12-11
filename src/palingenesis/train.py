@@ -581,23 +581,28 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         )
 
     # ── DPO reference policy (frozen; no activation checkpointing, no compile) ──
+    from palingenesis.dpo import REFERENCE_FREE_LOSS_TYPES
+
     dpo = config.dpo if config.dpo.enabled else None
     ref_model = None
     if dpo is not None:
-        ref_path = dpo.reference_model or config.model.name_or_path
-        logger.info(f"DPO: loading frozen reference model: {ref_path}")
-        ref_model = load_model(
-            ref_path,
-            torch_dtype=model_dtype,
-            attn_implementation=config.model.attn_implementation,
-            trust_remote_code=config.model.trust_remote_code,
-            low_cpu_mem_usage=True,
-        )
-        multimodal.disable_cache(ref_model)
-        ref_model.requires_grad_(False)
-        ref_model.eval()
-        if vision is not None:
-            multimodal.check_model(ref_model, vision, "the DPO reference model")
+        if dpo.loss_type not in REFERENCE_FREE_LOSS_TYPES:
+            ref_path = dpo.reference_model or config.model.name_or_path
+            logger.info(f"DPO: loading frozen reference model: {ref_path}")
+            ref_model = load_model(
+                ref_path,
+                torch_dtype=model_dtype,
+                attn_implementation=config.model.attn_implementation,
+                trust_remote_code=config.model.trust_remote_code,
+                low_cpu_mem_usage=True,
+            )
+            multimodal.disable_cache(ref_model)
+            ref_model.requires_grad_(False)
+            ref_model.eval()
+            if vision is not None:
+                multimodal.check_model(ref_model, vision, "the DPO reference model")
+        else:
+            logger.info(f"DPO ({dpo.loss_type}): reference-free objective (no frozen reference model)")
         if dpo.disable_dropout:
             n = disable_dropout(model)
             if n:
@@ -1339,6 +1344,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             train_on_reasoning=config.data.train_on_reasoning,
             truncate_rejected=dpo.truncate_rejected,
             tools_field=config.data.tools_field,
+            prod_c0=dpo.prod_c0 if dpo.loss_type == "prod" else 0.0,
+            prod_alpha=dpo.prod_alpha,
         )
         eval_pairs = []
         for pair in eval_pairs_ds:
@@ -1912,22 +1919,33 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         global_chosen, global_pairs = counts[0], int(counts[1].item())
                     else:
                         global_chosen = local_chosen
+                    pair_margin = batch.get("pair_margin")
+                    if pair_margin is not None:
+                        pair_margin = pair_margin.to(device, non_blocking=True)
                     if packed_pairs is not None:
-                        ref_logps = packed_reference_logps(
-                            ref_model, dpo_packing[1], packed_pairs, _get_lm_head(ref_model), num_chunks
+                        ref_logps = (
+                            packed_reference_logps(
+                                ref_model, dpo_packing[1], packed_pairs, _get_lm_head(ref_model), num_chunks
+                            )
+                            if ref_model is not None
+                            else None
                         )
                         hidden = forward_packed(model, dpo_packing[0], packed_pairs.row, input_ids.device)
                     else:
                         image_kwargs = multimodal.forward_kwargs(batch, {})
-                        ref_logps = reference_logps(
-                            ref_model,
-                            _get_hidden_states,
-                            _get_lm_head,
-                            input_ids,
-                            attention_mask,
-                            raw_labels,
-                            num_chunks,
-                            forward_kwargs=image_kwargs,
+                        ref_logps = (
+                            reference_logps(
+                                ref_model,
+                                _get_hidden_states,
+                                _get_lm_head,
+                                input_ids,
+                                attention_mask,
+                                raw_labels,
+                                num_chunks,
+                                forward_kwargs=image_kwargs,
+                            )
+                            if ref_model is not None
+                            else None
                         )
                         hidden = _get_hidden_states(model, input_ids, attention_mask, **image_kwargs)
                     step_out = preference_step(
@@ -1947,6 +1965,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         sft_scope=dpo.sft_scope,
                         sft_edit_window=dpo.sft_edit_window,
                         sft_pair_weight=sft_pair_weight,
+                        pair_margin=pair_margin,
                         packed=packed_pairs,
                     )
                     loss = step_out.loss
@@ -2701,7 +2720,7 @@ def _prepare_dpo_packing(config: Config, model, ref_model, device, router_balanc
             "row is [1, packed tokens]. Use dpo.packing padded."
         )
     try:
-        supports = prepare_model(model, device), prepare_model(ref_model, device)
+        supports = prepare_model(model, device), (prepare_model(ref_model, device) if ref_model is not None else None)
     except PackingError as error:
         raise ConfigError(f"dpo.packing {mode}: {error} Use dpo.packing padded.") from error
     if torch.device(device).type == "cuda" and not config.train.bf16:

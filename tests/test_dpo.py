@@ -275,6 +275,7 @@ def test_loss_formulas_match_their_definitions():
     delta_avg = (-10 + 12) / 4 - (-30 + 25) / 8
     expect["ipo"] = torch.tensor((delta_avg - 1 / (2 * beta)) ** 2)
     expect["sigmoid_norm"] = -F.logsigmoid(torch.tensor(beta * delta_avg))
+    expect["prod"] = -F.logsigmoid(torch.tensor(beta * (-10.0 / 4.0 - (-30.0) / 8.0)))
     for lt in LOSS_TYPES:
         got = preference_loss(policy, reference, lengths, loss_type=lt, beta=beta, label_smoothing=eps)
         assert torch.allclose(got, expect[lt].reshape(1), atol=1e-6), lt
@@ -541,3 +542,81 @@ def test_chunked_gradients_equal_naive_with_edit_scoped_sft(num_chunks):
     for n, p in model.named_parameters():
         scale = naive_grads[n].abs().max().clamp(min=1e-30)
         assert (p.grad - naive_grads[n]).abs().max() / scale < 1e-6, n
+
+
+def test_prod_stagnation_margin_increases_on_looping_rejected():
+    from palingenesis.dpo import prod_margin, trajectory_stagnation
+
+    clean = [
+        {"role": "user", "content": "Extract archive.zip"},
+        {"role": "assistant", "content": "run file archive.zip"},
+        {"role": "tool", "content": "gzip compressed data"},
+        {"role": "assistant", "content": "run tar -xzf archive.zip"},
+    ]
+    stagnant = [
+        {"role": "user", "content": "Extract archive.zip"},
+        {"role": "assistant", "content": "run unzip archive.zip"},
+        {"role": "tool", "content": "error: not a zip"},
+        {"role": "assistant", "content": "run unzip archive.zip"},
+        {"role": "tool", "content": "error: not a zip"},
+        {"role": "assistant", "content": "run unzip archive.zip"},
+    ]
+    non_stagnant_fail = [
+        {"role": "user", "content": "Extract archive.zip"},
+        {"role": "assistant", "content": "run unzip archive.zip"},
+        {"role": "tool", "content": "error"},
+        {"role": "assistant", "content": "done successfully"},
+    ]
+    assert trajectory_stagnation(stagnant) == pytest.approx(1.0)
+    assert trajectory_stagnation(clean) < 0.6
+    m_loop = prod_margin(clean, stagnant, c0=1.0, alpha=0.5, rejected_correct=False)
+    m_noloop = prod_margin(clean, non_stagnant_fail, c0=1.0, alpha=0.5, rejected_correct=False)
+    assert m_loop > m_noloop > 0.0
+    assert prod_margin(clean, clean, c0=1.0, alpha=0.5, rejected_correct=True) == 0.0
+
+
+def test_prod_reference_free_step_matches_exact_formula():
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    torch.manual_seed(7)
+    cfg = GPT2Config(vocab_size=32, n_embd=32, n_layer=1, n_head=2, n_positions=32)
+    model = GPT2LMHeadModel(cfg).double().eval()
+    P, S = 2, 12
+    ids = torch.randint(0, 32, (2 * P, S))
+    mask = torch.ones_like(ids)
+    labels = ids.clone()
+    labels[:, :4] = IGNORE_INDEX
+    margins = torch.tensor([0.5, 0.9], dtype=torch.float64)
+
+    logits = model(input_ids=ids, attention_mask=mask).logits.double()
+    shifted = shift_labels(labels)
+    logp = torch.log_softmax(logits, -1).gather(-1, shifted.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    logp = torch.where(shifted != IGNORE_INDEX, logp, 0.0)
+    a = score_weights(shifted, P, None).double()
+    scores = (logp * a).sum(1)
+    lengths = a.sum(1)
+    naive_pref = preference_loss(scores, None, lengths, loss_type="prod", beta=2.0, margin=margins).sum() / P
+    chosen_mask = sft_token_mask(shifted, P, "all").double()
+    naive = naive_pref + 0.3 * (-(logp * chosen_mask).sum() / chosen_mask.sum())
+    naive.backward()
+    naive_grads = {n: p.grad.clone() for n, p in model.named_parameters()}
+
+    model.zero_grad()
+    hidden = model.transformer(input_ids=ids, attention_mask=mask)[0]
+    step = preference_step(
+        hidden,
+        labels,
+        model.lm_head,
+        None,
+        P,
+        loss_type="prod",
+        beta=2.0,
+        sft_weight=0.3,
+        pair_margin=margins,
+    )
+    step.loss.backward()
+    assert torch.allclose(step.loss, naive, atol=1e-12, rtol=1e-10)
+    for n, p in model.named_parameters():
+        scale = naive_grads[n].abs().max().clamp(min=1e-30)
+        assert (p.grad - naive_grads[n]).abs().max() / scale < 1e-6, n
+

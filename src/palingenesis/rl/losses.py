@@ -745,14 +745,67 @@ def group_rewards(scored, pass_k: int = 1) -> list[float]:
     return pass_at_k_rewards(rewards, min(pass_k, len(rewards)))
 
 
+def apply_aem_modulation(groups, strength: float, eps: float = 1e-6) -> dict[str, float]:
+    """Adaptive Entropy Modulation (AEM, NeurIPS 2026, arXiv:2605.00425): rescale each assistant turn's advantage by
+    the policy's relative confidence in that turn within the prompt group.
+
+    For turn t of rollout i with mean response surprisal s_{i,t} = -mean(log mu):
+        z_{i,t} = (s_{i,t} - mean_group(s)) / (std_group(s) + eps)
+        alpha_{i,t} = 1 - strength * tanh(z_{i,t})   in [1 - strength, 1 + strength]
+        A_{i,t} = alpha_{i,t} * A_i
+    Confident turns (z < 0, alpha > 1) are reinforced more on successes (exploitation) and suppressed more on
+    failures (breaking overconfident loops), while uncertain turns (z > 0, alpha < 1) are protected on failures
+    (preserving exploration) and dampened on lucky successes.
+    """
+    if strength <= 0.0:
+        return {}
+    scales_all: list[float] = []
+    surprisals_all: list[float] = []
+    for group in groups:
+        scored = [t for t in group if t.scored]
+        if not scored:
+            continue
+        per_traj = [t.turn_surprisals() for t in scored]
+        flat = [s for vals in per_traj for s in vals]
+        if len(flat) < 2:
+            for t in scored:
+                t.turn_advantages = []
+            continue
+        mean_s = sum(flat) / len(flat)
+        var_s = sum((s - mean_s) ** 2 for s in flat) / len(flat)
+        sd_s = math.sqrt(var_s)
+        surprisals_all.extend(flat)
+        for t, vals in zip(scored, per_traj):
+            if not vals:
+                t.turn_advantages = []
+                continue
+            alphas = [1.0 - strength * math.tanh((s - mean_s) / (sd_s + eps)) for s in vals]
+            t.turn_advantages = [t.advantage * a for a in alphas]
+            scales_all.extend(alphas)
+    if not scales_all:
+        return {}
+    return {
+        "aem_scale_min": min(scales_all),
+        "aem_scale_max": max(scales_all),
+        "aem_surprisal_mean": sum(surprisals_all) / max(len(surprisals_all), 1),
+    }
+
+
 def assign_advantages(
-    groups, std: str = "batch", eps: float = 1e-6, reduce=None, baseline: str = "mean", pass_k: int = 1
+    groups,
+    std: str = "batch",
+    eps: float = 1e-6,
+    reduce=None,
+    baseline: str = "mean",
+    pass_k: int = 1,
+    aem_strength: float = 0.0,
 ) -> dict[str, float]:
     """Group-relative advantages in place: reward minus the group's baseline, divided by the batch's std of those
     values ("batch"), the group's ("group"), or not. The baseline is the mean reward of the group's scored rollouts
     ("mean") or of the other scored rollouts ("leave_one_out": n / (n - 1) x the former; a rollout alone in its
     group has no baseline and gets 0). `reduce` sums a list of floats over data-parallel ranks (the batch spans them).
     pass_k > 1 (loss.pass_k): the rewards are first replaced by their pass@k rewards (group_rewards).
+    aem_strength > 0 (loss.aem_strength): applies AEM per-turn confidence modulation (arXiv:2605.00425).
     """
     centered = []
     for group in groups:
@@ -764,6 +817,7 @@ def assign_advantages(
         scale = len(scored) / (len(scored) - 1) if baseline == "leave_one_out" and len(scored) > 1 else 1.0
         for t in group:
             t.advantage = (rewards[id(t)] - mean) * scale if t.scored else 0.0
+            t.turn_advantages = []
         if std == "group":
             sd = math.sqrt(sum(t.advantage**2 for t in scored) / len(scored))
             for t in scored:
@@ -777,7 +831,10 @@ def assign_advantages(
         for group in groups:
             for t in group:
                 t.advantage /= sd + eps
-    return {"advantage_abs": absolute / max(1, count)}
+    stats = {"advantage_abs": absolute / max(1, count)}
+    if aem_strength > 0.0:
+        stats.update(apply_aem_modulation(groups, aem_strength, eps))
+    return stats
 
 
 def token_weights(groups, aggregation: str, budget: int, sequence_level: bool = False, reduce=None) -> dict[int, float]:

@@ -273,6 +273,13 @@ class RLRolloutConfig:
     # their lengths are known. Set it when requests end far below max_model_len: the cap then starts at
     # kv_usage_high x KV-cache tokens / this.
     concurrency_request_tokens: int = 0
+    # DUET (NeurIPS 2026, arXiv:2605.08441): variance-proportional rollout budget per prompt (n_q proportional to
+    # estimated within-prompt reward std). Unseen prompts get group_size; low-variance (solved / zero-signal) prompts
+    # shrink toward duet_min_group, high-variance frontier prompts expand toward duet_max_group (0 = 2 * group_size).
+    duet: bool = False
+    duet_min_group: int = 2
+    duet_max_group: int = 0
+    duet_ema: float = 0.5
     # Token allowance: launches beyond what the batch being collected still needs (the speculative refills, and
     # with them what is carried into later batches) start only while the tokens the pipeline holds and has in
     # flight stay within (1 + token_allowance) x one batch's tokens (prompt and completion, measured on the
@@ -453,6 +460,11 @@ class RLLossConfig:
     # against "off" before relying on it.
     score_centering: str = "off"
     score_centering_k: int = 8
+    # Adaptive Entropy Modulation (AEM, NeurIPS 2026, arXiv:2605.00425): modulate each assistant turn's advantage by
+    # the policy's relative confidence in that turn within the group: alpha_{i,t} = 1 - aem_strength * tanh(z_{i,t}).
+    # 0.0 = off; 0.2-0.5 amplifies confident successes & suppresses overconfident failure loops while protecting
+    # exploratory uncertain turns.
+    aem_strength: float = 0.0
 
 
 @dataclass(slots=True)
@@ -1056,6 +1068,17 @@ class RLConfig:
             if spec.weight == 0:
                 warnings.append(f"rewards.{name}.weight is 0: it is logged but does not train.")
         uses_code = any(spec.fn == "code" for spec in self.rewards.values())
+        if not 0.0 <= loss.aem_strength < 1.0:
+            errors.append(f"loss.aem_strength must be in [0, 1) (got {loss.aem_strength}; 0 = off).")
+        if r.duet:
+            if r.duet_min_group < 2:
+                errors.append(f"rollout.duet_min_group must be >= 2 (got {r.duet_min_group}).")
+            if r.duet_max_group and r.duet_max_group < r.duet_min_group:
+                errors.append(
+                    f"rollout.duet_max_group ({r.duet_max_group}) must be >= rollout.duet_min_group ({r.duet_min_group})."
+                )
+            if not 0.0 < r.duet_ema <= 1.0:
+                errors.append(f"rollout.duet_ema must be in (0, 1] (got {r.duet_ema}).")
         if s.backend not in SANDBOX_BACKENDS:
             errors.append(f"sandbox.backend must be one of {SANDBOX_BACKENDS}, got {s.backend!r}.")
         if s.backend == "agent_sandbox" and uses_code and not s.warmpool:

@@ -530,8 +530,12 @@ class DPOConfig:
 
     enabled: bool = False
     # sigmoid (DPO) | hinge (SLiC) | ipo | robust | sigmoid_norm (length-normalised)
+    # | prod (ProD, NeurIPS 2026, arXiv:2610.19439: reference-free stagnation-margin preference distillation)
     loss_type: str = "sigmoid"
     beta: float = 0.1
+    # ProD (loss_type=prod): adaptive margin f(rejected, chosen) = c0 * (alpha * max(0, S_rej - S_ch) + (1 - alpha) * I_fail).
+    prod_c0: float = 1.0
+    prod_alpha: float = 0.5
     # Assumed preference-label noise; only used by loss_type=robust (must be < 0.5).
     label_smoothing: float = 0.0
     # LD-DPO (arxiv:2409.06411): weight of the longer answer's tail beyond the
@@ -1161,6 +1165,10 @@ class Config:
             errors.append(f"dpo.sft_scope={d.sft_scope!r} is not one of {', '.join(SFT_SCOPES)}.")
         if d.sft_edit_window < 0:
             errors.append(f"dpo.sft_edit_window must be >= 0 (got {d.sft_edit_window}).")
+        if d.prod_c0 < 0:
+            errors.append(f"dpo.prod_c0 must be >= 0 (got {d.prod_c0}).")
+        if not 0.0 <= d.prod_alpha <= 1.0:
+            errors.append(f"dpo.prod_alpha must be in [0, 1] (got {d.prod_alpha}).")
         # Features that assume one SFT sequence per row, or change the token stream.
         unsupported = {
             "data.packing": self.data.packing,

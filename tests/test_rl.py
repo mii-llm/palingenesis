@@ -2110,3 +2110,68 @@ def test_vllm_server_backend_without_ray_fails_at_startup(monkeypatch, tmp_path)
         config.set(key, value)
     with pytest.raises(RLConfigError, match="needs ray"):
         RLTrainer(config, rewards=[lambda completion, **row: 0.0], dataset=[{"prompt": "2+2?"}] * 4)
+
+
+def test_aem_turn_modulation_scales_turns_by_confidence():
+    from palingenesis.rl.losses import assign_advantages
+    from palingenesis.rl.trajectory import Trajectory
+
+    # Two rollouts in one group: rollout A succeeds (+adv), rollout B fails (-adv).
+    # Each has 2 turns: turn 0 confident (-logp = 0.05), turn 1 uncertain (-logp = 2.0).
+    def make(reward, lp_t0, lp_t1):
+        t = Trajectory(row={}, group=0, prompt_ids=[1, 2], messages=[])
+        t.append_generated([3, 4], [lp_t0, lp_t0], version=0)
+        t.append_context([9])  # tool output
+        t.append_generated([5, 6], [lp_t1, lp_t1], version=0)
+        t.reward = reward
+        return t
+
+    win = make(1.0, -0.05, -2.0)
+    lose = make(0.0, -0.05, -2.0)
+    stats = assign_advantages([[win, lose]], std="group", aem_strength=0.4)
+    assert stats["aem_scale_max"] > 1.0 and stats["aem_scale_min"] < 1.0
+    # Confident turn (turn 0) gets larger |advantage| than uncertain turn (turn 1) in BOTH win and lose:
+    # reinforces confident successes more (exploitation) and suppresses overconfident failures harder (anti-loop).
+    assert win.turn_advantages[0] > win.advantage > win.turn_advantages[1] > 0.0
+    assert lose.turn_advantages[0] < lose.advantage < lose.turn_advantages[1] < 0.0
+    sampled = [j for j, m in enumerate(win.mask) if m]
+    tok_adv = win.token_advantages(sampled)
+    assert tok_adv == [
+        win.turn_advantages[0],
+        win.turn_advantages[0],
+        win.turn_advantages[1],
+        win.turn_advantages[1],
+    ]
+    # Strength 0 leaves per-turn advantages empty (exact uniform advantage)
+    win0, lose0 = make(1.0, -0.05, -2.0), make(0.0, -0.05, -2.0)
+    stats0 = assign_advantages([[win0, lose0]], std="group", aem_strength=0.0)
+    assert "aem_scale_min" not in stats0 and win0.turn_advantages == []
+    assert win0.token_advantages(sampled) == [win0.advantage] * 4
+
+
+def test_duet_allocator_scales_group_size_by_reward_variance():
+    from palingenesis.rl.config import RewardConfig
+    from palingenesis.rl.pipeline import DuetAllocator
+
+    duet = DuetAllocator(base_group=8, min_group=2, max_group=16, ema=1.0)
+    # Unseen prompt receives base_group
+    assert duet.group_size(0) == 8
+    # Prompt 0: zero variance (all solved); Prompt 1: maximum binary variance (50/50)
+    duet.observe(0, [1.0, 1.0, 1.0, 1.0])
+    duet.observe(1, [0.0, 1.0, 0.0, 1.0])
+    assert duet.group_size(0) == 2
+    assert duet.group_size(1) == 16
+    # Config validation checks
+    cfg = RLConfig()
+    cfg.model.policy = "dummy"
+    cfg.data.dataset = "dummy.jsonl"
+    cfg.rewards = {"r": RewardConfig(fn="math")}
+    cfg.loss.aem_strength = 0.3
+    cfg.rollout.duet = True
+    cfg.rollout.duet_min_group = 2
+    cfg.rollout.duet_max_group = 12
+    cfg.validate()
+    cfg.loss.aem_strength = 1.0
+    with pytest.raises(RLConfigError, match="aem_strength"):
+        cfg.validate()
+
