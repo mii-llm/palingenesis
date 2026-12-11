@@ -1202,9 +1202,7 @@ class RLTrainer:
                     # Compute flat indices on CPU so gathering hidden states never triggers a GPU nonzero() sync.
                     pos_idx = positions.reshape(-1).nonzero().squeeze(1).to(device, non_blocking=True)
                     echo_idx = (
-                        echo_positions.reshape(-1).nonzero().squeeze(1).to(device, non_blocking=True)
-                        if echo
-                        else None
+                        echo_positions.reshape(-1).nonzero().squeeze(1).to(device, non_blocking=True) if echo else None
                     )
                     states = final_hidden_states(self.model, ids, None, **forward_kwargs)
                     flat_states = states.reshape(-1, states.shape[-1])
@@ -1943,7 +1941,14 @@ class RLTrainer:
             }
             if not self.parallel.fsdp:
                 local["optimizer"] = self.opt.state_dict()
-            torch.save(local, path / f"rank{self.parallel.rank}.pt")
+            rank_dst = path / f"rank{self.parallel.rank}.pt"
+            rank_tmp = path / f"rank{self.parallel.rank}.pt.tmp"
+            try:
+                torch.save(local, rank_tmp)
+                os.replace(rank_tmp, rank_dst)
+            except BaseException:
+                rank_tmp.unlink(missing_ok=True)
+                raise
             del local
             release_cuda_memory()  # on every rank, before the barrier: no collective in it
             self.parallel.barrier()  # every rank's files written before rank 0 marks the checkpoint complete
