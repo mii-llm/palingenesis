@@ -81,6 +81,18 @@ def test_arrow_row_sizes_count_extension_columns():
     values = pa.ExtensionArray.from_storage(pa.json_(), pa.array([texts[0], texts[1], texts[0]]))
     table = pa.table({"messages": pa.ListArray.from_arrays(pa.array([0, 1, 3], pa.int32()), values)})
     assert data_size.arrow_row_sizes(table) == [len(texts[0]), len(texts[1]) + len(texts[0])]
+    # Null list entries (e.g. mixed rows with/without `tools`) and sliced tables must also match
+    with_null = pa.table(
+        {
+            "tools": pa.ListArray.from_arrays(
+                pa.array([0, 1, 2, 3], pa.int32()),
+                values,
+                mask=pa.array([False, True, False]),
+            )
+        }
+    )
+    assert data_size.arrow_row_sizes(with_null) == [len(texts[0]), 0, len(texts[0])]
+    assert data_size.arrow_row_sizes(with_null.slice(1, 2)) == [0, len(texts[0])]
 
 
 def test_sampling_and_census_follow_a_datasets_index_mapping():

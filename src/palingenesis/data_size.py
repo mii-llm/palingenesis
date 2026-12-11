@@ -155,10 +155,26 @@ def arrow_row_sizes(table) -> "list[int]":
         t = array.type
         if pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t):
             lengths = pc.fill_null(pc.binary_length(array), 0).to_numpy(zero_copy_only=False)
-            np.add.at(total, owner, lengths)
+            if (owner >= 0).all():
+                np.add.at(total, owner, lengths)
+            else:
+                keep = owner >= 0
+                np.add.at(total, owner[keep], lengths[keep])
         elif pa.types.is_list(t) or pa.types.is_large_list(t):
-            parents = pc.list_parent_indices(array).to_numpy(zero_copy_only=False)
-            add(pc.list_flatten(array), owner[parents])
+            # Slice `values` via `offsets` directly instead of pc.list_flatten, which raises
+            # ArrowNotImplementedError on ExtensionArray elements (e.g. list<extension<arrow.json>>
+            # for heterogeneous `tools` schemas). Null list rows tag their span with -1.
+            if len(array) == 0:
+                return
+            offsets = array.offsets.to_numpy(zero_copy_only=False)
+            start, end = int(offsets[0]), int(offsets[-1])
+            if end == start:
+                return
+            counts = np.diff(offsets)
+            row_owner = (
+                np.where(array.is_null().to_numpy(zero_copy_only=False), -1, owner) if array.null_count else owner
+            )
+            add(array.values.slice(start, end - start), np.repeat(row_owner, counts))
         elif pa.types.is_struct(t):
             for i in range(t.num_fields):
                 add(pc.struct_field(array, [i]), owner)  # field() ignores a sliced chunk's offset
