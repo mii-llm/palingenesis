@@ -204,7 +204,7 @@ class TrainConfig:
     # STATUS: experimental — single paper, not ablated with DEFT/gradient_release
     ga_ramp_start: int = 0
     learning_rate: float = 2e-5
-    min_learning_rate: float = 2e-6
+    min_learning_rate: float | None = None  # None: 0.1 * learning_rate (never exceeds learning_rate)
     weight_decay: float = 0.1
     warmup_ratio: float = 0.05
     max_grad_norm: float = 1.0
@@ -874,6 +874,24 @@ class Config:
                 f"train.lr_scheduler={self.train.lr_scheduler!r} is not one of cosine, linear, "
                 "constant, power_decay, wsd."
             )
+        if self.train.min_learning_rate is not None:
+            if (
+                isinstance(self.train.min_learning_rate, bool)
+                or not isinstance(self.train.min_learning_rate, (int, float))
+                or not math.isfinite(self.train.min_learning_rate)
+                or self.train.min_learning_rate < 0
+            ):
+                errors.append(
+                    f"train.min_learning_rate must be a finite number >= 0 (or null for 0.1 * learning_rate), "
+                    f"got {self.train.min_learning_rate!r}."
+                )
+            elif self.train.lr_scheduler != "constant" and self.train.min_learning_rate > self.train.learning_rate:
+                errors.append(
+                    f"train.min_learning_rate ({self.train.min_learning_rate:g}) exceeds "
+                    f"train.learning_rate ({self.train.learning_rate:g}) with lr_scheduler="
+                    f"{self.train.lr_scheduler!r}: that would ramp the learning rate up instead of decaying it. "
+                    "Lower train.min_learning_rate or omit it (defaults to 0.1 * train.learning_rate)."
+                )
         if self.data.mix_epoch not in ("total", "first_exhausted"):
             errors.append(f"data.mix_epoch must be total or first_exhausted, got {self.data.mix_epoch!r}.")
         errors += self._source_errors()
@@ -1624,6 +1642,34 @@ def _accepts_none(section, key: str) -> bool:
     return type(None) in typing.get_args(declared)
 
 
+def _scalar_type(section, key: str, current):
+    """Scalar target type (`bool`, `int`, or `float`) for coercion, including `T | None` fields whose default is None."""
+    import dataclasses
+    import typing
+
+    if isinstance(current, bool):
+        return bool
+    if isinstance(current, int):
+        return int
+    if isinstance(current, float):
+        return float
+    if current is not None:
+        return None
+    declared = next(f.type for f in dataclasses.fields(section) if f.name == key)
+    if isinstance(declared, str):
+        parts = [p.strip() for p in declared.replace("Optional[", "").rstrip("]").split("|")]
+        non_none = [p for p in parts if p and p != "None"]
+        if len(non_none) == 1:
+            return {"bool": bool, "int": int, "float": float}.get(non_none[0])
+        return None
+    args = [a for a in typing.get_args(declared) if a is not type(None)]
+    if len(args) == 1 and args[0] in (bool, int, float):
+        return args[0]
+    if not args and declared in (bool, int, float):
+        return declared
+    return None
+
+
 def _set_option(section, section_name: str, key: str, value, where: str) -> None:
     """Set section.key = value, coerced to the option's type. Unknown or removed options
     are errors: a misspelt option silently keeping its default is a wrong training run."""
@@ -1647,24 +1693,26 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
             "%s: %s.%s has no effect: %s", where, section_name, key, _IGNORED_OPTIONS[(section_name, key)]
         )
     current = getattr(section, key)
+    target = _scalar_type(section, key, current)
     if isinstance(value, str):
         # YAML reads `2e-5` (no dot) as a string, and command-line values are strings.
         text = value.strip()
-        try:
-            if isinstance(current, bool):
-                if text.lower() not in ("true", "false", "1", "0", "yes", "no"):
-                    raise ValueError
-                value = text.lower() in ("true", "1", "yes")
-            elif isinstance(current, int):
-                value = int(text)
-            elif isinstance(current, float):
-                value = float(text)
-            elif (text.lower() in ("none", "null") and _accepts_none(section, key)) or (current is None and text == ""):
-                value = None  # an optional option's null, whatever its current value (`--train.resume_from null`)
-        except ValueError:
-            raise ConfigError(
-                f"{where}: {section_name}.{key}={value!r} is not a valid {type(current).__name__}."
-            ) from None
-    elif isinstance(current, float) and isinstance(value, int) and not isinstance(value, bool):
+        if (text.lower() in ("none", "null") and _accepts_none(section, key)) or (current is None and text == ""):
+            value = None  # an optional option's null, whatever its current value (`--train.resume_from null`)
+        else:
+            try:
+                if target is bool:
+                    if text.lower() not in ("true", "false", "1", "0", "yes", "no"):
+                        raise ValueError
+                    value = text.lower() in ("true", "1", "yes")
+                elif target is int:
+                    value = int(text)
+                elif target is float:
+                    value = float(text)
+            except ValueError:
+                raise ConfigError(
+                    f"{where}: {section_name}.{key}={value!r} is not a valid {target.__name__}."
+                ) from None
+    elif target is float and isinstance(value, int) and not isinstance(value, bool):
         value = float(value)
     setattr(section, key, value)

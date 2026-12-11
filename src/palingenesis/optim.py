@@ -441,6 +441,11 @@ def build_scheduler(
       - "wsd": warmup-stable-decay (optimal for "hard tasks", s < 1-1/β)
         Maintains peak LR for 80% of training, then decays with power profile.
     """
+    if scheduler_type != "constant" and not 0.0 <= min_lr_ratio <= 1.0:
+        raise ValueError(
+            f"min_lr_ratio must be in [0, 1] for {scheduler_type!r} schedule (got {min_lr_ratio:g}); "
+            "a ratio > 1 would ramp the learning rate up instead of decaying it."
+        )
     warmup_steps = int(num_steps * warmup_ratio)
 
     def lr_fn(step: int) -> float:

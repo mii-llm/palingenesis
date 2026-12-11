@@ -136,6 +136,60 @@ def test_scheduler_monotonicity():
     print("✓ test_scheduler_monotonicity PASSED\n")
 
 
+def test_min_learning_rate_default_and_validation(tmp_path):
+    """min_learning_rate defaults to None (0.1 * lr), coerces YAML strings, and rejects upward ramps."""
+    from palingenesis.config import Config, ConfigError
+    from palingenesis.optim import build_scheduler
+
+    # Default is None so low-LR runs (e.g. DPO 6e-7) never silently ramp up to a hardcoded 2e-6 floor.
+    cfg_path = tmp_path / "dpo_low_lr.yaml"
+    cfg_path.write_text("train:\n  learning_rate: 6e-7\n  lr_scheduler: cosine\n")
+    cfg = Config.from_yaml(cfg_path)
+    assert cfg.train.min_learning_rate is None
+    cfg.validate()
+
+    # Optional float | None coerces scientific-notation YAML strings (PyYAML reads `6e-8` as str) and CLI overrides.
+    cfg_path.write_text("train:\n  learning_rate: 6e-7\n  min_learning_rate: 6e-8\n")
+    cfg = Config.from_yaml(cfg_path)
+    assert isinstance(cfg.train.min_learning_rate, float)
+    assert abs(cfg.train.min_learning_rate - 6e-8) < 1e-12
+    cfg.validate()
+    cfg = Config.from_cli(["--config", str(cfg_path), "--train.min_learning_rate", "null"])
+    assert cfg.train.min_learning_rate is None
+    cfg = Config.from_cli(["--config", str(cfg_path), "--train.min_learning_rate", "5e-8"])
+    assert isinstance(cfg.train.min_learning_rate, float) and abs(cfg.train.min_learning_rate - 5e-8) < 1e-12
+
+    # min_learning_rate > learning_rate is rejected for decaying schedules, allowed for constant.
+    for sched in ("cosine", "linear", "power_decay", "wsd"):
+        bad = Config()
+        bad.train.learning_rate = 6e-7
+        bad.train.min_learning_rate = 2e-6
+        bad.train.lr_scheduler = sched
+        with pytest.raises(ConfigError, match="exceeds"):
+            bad.validate()
+    const_cfg = Config()
+    const_cfg.train.learning_rate = 6e-7
+    const_cfg.train.min_learning_rate = 2e-6
+    const_cfg.train.lr_scheduler = "constant"
+    const_cfg.validate()
+
+    # Negative min_learning_rate is rejected.
+    neg = Config()
+    neg.train.min_learning_rate = -1e-7
+    with pytest.raises(ConfigError, match="min_learning_rate"):
+        neg.validate()
+
+    # build_scheduler itself rejects min_lr_ratio > 1 or < 0 on decaying schedules.
+    model = nn.Linear(4, 4)
+    opt = torch.optim.AdamW(model.parameters(), lr=6e-7)
+    with pytest.raises(ValueError, match="min_lr_ratio"):
+        build_scheduler(opt, "cosine", num_steps=100, warmup_ratio=0.1, min_lr_ratio=2e-6 / 6e-7)
+    with pytest.raises(ValueError, match="min_lr_ratio"):
+        build_scheduler(opt, "linear", num_steps=100, warmup_ratio=0.1, min_lr_ratio=-0.1)
+    # Constant schedule ignores min_lr_ratio.
+    build_scheduler(opt, "constant", num_steps=100, warmup_ratio=0.1, min_lr_ratio=3.0)
+
+
 # ==============================================================================
 # RL-READINESS ENTROPY MONITORING TESTS
 # ==============================================================================

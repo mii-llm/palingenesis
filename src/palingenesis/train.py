@@ -981,12 +981,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             fused=config.train.fused_optimizer,
         )
         _override_groups(optimizer)
+        _min_lr = (
+            config.train.min_learning_rate
+            if config.train.min_learning_rate is not None
+            else 0.1 * config.train.learning_rate
+        )
         scheduler = build_scheduler(
             optimizer,
             config.train.lr_scheduler,
             total_steps,
             config.train.warmup_ratio,
-            config.train.min_learning_rate / config.train.learning_rate,
+            _min_lr / config.train.learning_rate,
         )
 
     # ── AdamC: Corrected Weight Decay (prevents end-of-training gradient explosion) ──
