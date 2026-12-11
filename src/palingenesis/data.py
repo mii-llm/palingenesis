@@ -3009,13 +3009,15 @@ def _dataloader_from_dataset(
     batch_size: int,
     batch_transform=None,
 ) -> DataLoader:
+    from palingenesis.accelerator import should_pin_memory
+
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     return DataLoader(
         final_ds,
         batch_size=batch_size,
         collate_fn=_Collate(pad_id, batch_transform),
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=should_pin_memory(),
         drop_last=True,
         prefetch_factor=2 if num_workers > 0 else None,
     )

@@ -324,8 +324,12 @@ def _kernels() -> dict:
 
 
 def _to_device(rows: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    from palingenesis.accelerator import should_pin_memory
+
     host = torch.tensor(rows, dtype=dtype)
-    return host.pin_memory().to(device, non_blocking=True)
+    if should_pin_memory(device):
+        return host.pin_memory().to(device, non_blocking=True)
+    return host.to(device, non_blocking=device.type == "cuda")
 
 
 def _on(scale: torch.Tensor, device: torch.device) -> torch.Tensor:

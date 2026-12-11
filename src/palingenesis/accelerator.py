@@ -91,6 +91,15 @@ def is_unified_memory(device: int | torch.device = 0) -> bool:
     return bool(getattr(torch.cuda.get_device_properties(device), "is_integrated", False))
 
 
+def should_pin_memory(device: int | torch.device = 0) -> bool:
+    """Whether host-to-device transfers benefit from CUDA page-locked (pinned) memory.
+
+    True on discrete GPUs (enables async PCIe DMA). False on CPU/MPS (avoids PyTorch warnings)
+    and on unified-memory GPUs like DGX Spark GB10 (CPU and GPU share physical RAM, so pinning
+    duplicates pages and locks RAM that the OS cannot reclaim)."""
+    return torch.cuda.is_available() and not is_unified_memory(device)
+
+
 def host_available_bytes(meminfo: str = "/proc/meminfo") -> int | None:
     """The kernel's MemAvailable: RAM a new allocation can get without swapping, reclaimable
     page cache included. None where it cannot be read (not Linux)."""

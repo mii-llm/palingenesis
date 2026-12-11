@@ -313,10 +313,15 @@ class BF16AdamW(torch.optim.Optimizer):
             hp = torch.tensor([self._scalars(g, s["step"]) for _, g, s in its], dtype=torch.float32)
             seeds = torch.tensor([self._step_seed(p, s["step"]) for p, _, s in its], dtype=torch.int64)
             if device.type == "cuda":
-                hp, seeds = (
-                    hp.pin_memory().to(device, non_blocking=True),
-                    seeds.pin_memory().to(device, non_blocking=True),
-                )
+                from palingenesis.accelerator import should_pin_memory
+
+                if should_pin_memory(device):
+                    hp, seeds = (
+                        hp.pin_memory().to(device, non_blocking=True),
+                        seeds.pin_memory().to(device, non_blocking=True),
+                    )
+                else:
+                    hp, seeds = hp.to(device, non_blocking=True), seeds.to(device, non_blocking=True)
             elif device.type != "cpu":
                 hp, seeds = hp.to(device), seeds.to(device)
             fn = self._update_fn(device)

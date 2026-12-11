@@ -70,7 +70,9 @@ class Staging:
     the copy to or from a GPU fast and asynchronous."""
 
     def __init__(self, pin: bool = False):
-        self.pin = pin and torch.cuda.is_available()
+        from palingenesis.accelerator import should_pin_memory
+
+        self.pin = pin and should_pin_memory()
         self.buffers: dict[str, torch.Tensor] = {}
 
     def buffer(self, name: str, dtype: torch.dtype, shape: list[int] | torch.Size) -> torch.Tensor:

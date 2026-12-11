@@ -491,7 +491,11 @@ def _chunkwise(
             b = int(torch.searchsorted(trained_cols, hi, right=False))
             flat = trained_rows[a:b] * (hi - lo) + (trained_cols[a:b] - lo)
             if device.type == "cuda":
-                return flat.pin_memory().to(device, non_blocking=True)
+                from palingenesis.accelerator import should_pin_memory
+
+                if should_pin_memory(device):
+                    return flat.pin_memory().to(device, non_blocking=True)
+                return flat.to(device, non_blocking=True)
             return flat.to(device)
 
         def chunk_loss(hidden, lo, hi, weight=1.0, with_repeat=True):

@@ -396,12 +396,15 @@ def measure_memory(config: Config, steps: int = 2) -> dict:
         cfg.logging.health_tier2_every = cfg.logging.health_tier3_every = 10**9
         torch.cuda.reset_peak_memory_stats()
         result = train(cfg)
+    from palingenesis.accelerator import memory_budget_bytes
+
     # GiB: GPUs are sold by GiB ("80 GB" A100 = 80 GiB), so the numbers match the card
+    # (on unified-memory GPUs like DGX Spark, use available RAM rather than raw total RAM).
     return {
         "measured_peak_gb": torch.cuda.max_memory_allocated() / 2**30,
         # of the last optimizer step: the first ones carry compilation and allocator warm-up
         "tokens_per_sec": result.metrics.get("train/tokens_per_sec"),
-        "gpu_total_gb": torch.cuda.get_device_properties(0).total_memory / 2**30,
+        "gpu_total_gb": memory_budget_bytes(0) / 2**30,
         "rows": config.train.per_device_batch_size * (2 if config.dpo.enabled else 1),
         "micro_batches": config.train.gradient_accumulation_steps,
         "evaluated": bool(config.data.eval_sources or config.data.eval_dataset),
@@ -478,9 +481,9 @@ def main():
         "--gpu_memory_gb",
         "--gpu",
         type=float,
-        default=80.0,
+        default=None,
         dest="gpu_memory_gb",
-        help="GPU memory in GiB, as GPUs are rated (default: 80)",
+        help="GPU memory in GiB (default: this GPU's budget when available, else 80)",
     )
     parser.add_argument("--measure", action="store_true", help="run two real optimizer steps and report the peak")
     parser.add_argument(
@@ -491,8 +494,14 @@ def main():
     )
     args = parser.parse_args()
 
+    from palingenesis.accelerator import memory_budget_bytes
+
+    gpu_gb = args.gpu_memory_gb
+    if gpu_gb is None:
+        gpu_gb = memory_budget_bytes(0) / 2**30 if torch.cuda.is_available() else 80.0
+
     config = Config.from_yaml(args.config)
-    est = estimate_memory(config, args.gpu_memory_gb, world_size=args.world_size)
+    est = estimate_memory(config, gpu_gb, world_size=args.world_size)
     print_report(est)
     if args.measure:
         m = measure_memory(config)

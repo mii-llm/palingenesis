@@ -309,13 +309,16 @@ def build_preference_dataloader(
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     num_workers = data_config.num_workers
     packing = getattr(dpo_config, "packing", "padded")
+    from palingenesis.accelerator import should_pin_memory
+
+    pin = should_pin_memory()
     budget = getattr(dpo_config, "micro_tokens", 0)
     if packing != "padded" and budget > 0:
         return DataLoader(
             PairBatches(pairs, budget, lambda b: collate_preferences(b, pad_id), share=packing == "tree"),
             batch_size=None,
             num_workers=num_workers,
-            pin_memory=True,
+            pin_memory=pin,
             prefetch_factor=2 if num_workers > 0 else None,
         )
     return DataLoader(
@@ -323,7 +326,7 @@ def build_preference_dataloader(
         batch_size=batch_size,
         collate_fn=lambda b: collate_preferences(b, pad_id, pad_to_multiple=1 if packing != "padded" else 64),
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=pin,
         drop_last=True,
         prefetch_factor=2 if num_workers > 0 else None,
     )

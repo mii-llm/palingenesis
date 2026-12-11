@@ -525,6 +525,8 @@ def _build_val_dataloader(
         # Fallback: use training split
         raw = _load_dataset_source(dataset_name, "train", streaming=True)
 
+    from palingenesis.accelerator import should_pin_memory
+
     ds = ChatDataset(raw, tokenizer, seq_length, rank=0, world_size=1)
     pad_id = tokenizer.pad_token_id or 0
     return DataLoader(
@@ -533,7 +535,7 @@ def _build_val_dataloader(
         drop_last=True,
         collate_fn=lambda b: collate_fn(b, pad_id),
         num_workers=2,
-        pin_memory=True,
+        pin_memory=should_pin_memory(),
     )
 
 

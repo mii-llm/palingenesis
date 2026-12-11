@@ -578,3 +578,9 @@ def test_device_scope(monkeypatch):
         with accelerator.device_scope(device):
             pass
     assert entered == ["cuda:1", "cuda:2"]  # a bare "cuda" or CPU keeps the current device
+
+
+@pytest.mark.parametrize("name,expected", [("h100", True), ("a100", True), ("gb10", False), (None, False)])
+def test_should_pin_memory(gpu, name, expected):
+    gpu(name)
+    assert accelerator.should_pin_memory() is expected
