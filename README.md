@@ -4,8 +4,7 @@
   <img src="https://raw.githubusercontent.com/mii-llm/palingenesis/main/assets/pgs.webp" alt="palingenesis" width="100%">
 </p>
 
-**Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and
-merging.**
+**Post-train LLMs from one config: SFT, Agentic RL, on-policy distillation, DPO/ProD, QAT, and merging.**
 
 [Documentation](https://mii-llm.github.io/palingenesis/) · [Quickstart](https://mii-llm.github.io/palingenesis/getting-started/quickstart/) · [Configs](https://github.com/mii-llm/palingenesis/tree/main/configs)
 
@@ -56,8 +55,8 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
 | | Command | Guide |
 |---|---|---|
 | **Supervised fine-tuning**, including agentic traces with tool calls and reasoning | `pgs train --config configs/quickstart.yaml` | [Data](https://mii-llm.github.io/palingenesis/guides/data/), [Agentic](https://mii-llm.github.io/palingenesis/guides/agentic-training/) |
-| **Reinforcement learning**: verifiable rewards, multi-turn tool use, GRPO / CISPO with AEM, DUET adaptive rollout budgeting, ECHO observation loss, and ScaleRL prompt retirement, vLLM / SGLang rollouts | `pgs rl --config configs/rl_math.yaml` | [RL](https://mii-llm.github.io/palingenesis/guides/rl/) |
-| **Agent environments & multi-role RL**: 14 built-in audited environments (`pgs env test`), Python classes, MCP servers, OpenEnv, NeMo Gym, Harbor tasks in Docker across 12 emulated harness dialects (`palingenesis-default@1..4`, opencode, pi, qwen-code, hermes, goose, OpenHands, kimi-cli, mini-swe-agent, swe-agent, terminus-2), and multi-role `scenario:` pipelines | `pgs rl --config configs/rl_harbor.yaml` | [Environments](https://mii-llm.github.io/palingenesis/guides/environments/), [Harbor](https://mii-llm.github.io/palingenesis/guides/harbor/), [Harness profiles](https://mii-llm.github.io/palingenesis/guides/harness-profiles/), [Multi-agent](https://mii-llm.github.io/palingenesis/guides/multi-agent/) |
+| **Agentic RL**: token-exact RLVR with GRPO / CISPO, AEM, DUET adaptive rollout budgeting, ECHO observation loss, and ScaleRL prompt retirement, on vLLM / SGLang | `pgs rl --config configs/rl_math.yaml` | [RL](https://mii-llm.github.io/palingenesis/guides/rl/) |
+| **Environments & harnesses**: 14 audited built-in envs (`pgs env test`), Python classes, MCP servers, OpenEnv, Verifiers, NeMo Gym, Docker Harbor across 12 emulated agent harnesses (`palingenesis-default@1..4`, opencode, pi, qwen-code, hermes, goose, OpenHands, kimi-cli, mini-swe-agent, swe-agent, terminus-2), and multi-role `scenario:` RL | `pgs rl --config configs/rl_harbor.yaml` | [Environments](https://mii-llm.github.io/palingenesis/guides/environments/), [Harbor](https://mii-llm.github.io/palingenesis/guides/harbor/), [Harness profiles](https://mii-llm.github.io/palingenesis/guides/harness-profiles/), [Multi-agent](https://mii-llm.github.io/palingenesis/guides/multi-agent/) |
 | **On-policy distillation**: the student samples, one or more teachers score those tokens, reverse KL | `pgs distill --config configs/distill_math.yaml` | [Distillation](https://mii-llm.github.io/palingenesis/guides/distillation/) |
 | **Off-policy distillation**: fixed data against one or more teachers' distributions (online, or a cached top-k), context distillation, hidden-state targets, multi-GPU, plugins for QAT | `pgs init kd && pgs train --config kd.yaml` | [Off-policy distillation](https://mii-llm.github.io/palingenesis/guides/offpolicy-distillation/) |
 | **Preference optimization**: DPO, IPO, SLiC-HF, robust and length-normalised DPO, stagnation-aware reference-free ProD (`dpo.loss_type: prod`), tree prompt-sharing packing, SFT anchor | `pgs train --config configs/dpo_qwen35_08b.yaml` | [DPO](https://mii-llm.github.io/palingenesis/guides/dpo/) |

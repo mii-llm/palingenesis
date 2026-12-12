@@ -1,7 +1,7 @@
 [project]
 name = "palingenesis"
 dynamic = ["version"]  # from src/palingenesis/__init__.py
-description = "Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging."
+description = "Post-train LLMs from one config: SFT, Agentic RL, on-policy distillation, DPO/ProD, QAT, and merging."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

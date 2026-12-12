@@ -1,7 +1,7 @@
 """
-palingenesis: post-train LLMs and agents from one config.
+palingenesis: post-train LLMs from one config.
 
-SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging.
+SFT, Agentic RL, on-policy distillation, DPO/ProD, QAT, and merging.
 """
 
 import os
