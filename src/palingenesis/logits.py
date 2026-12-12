@@ -90,8 +90,9 @@ def verify_output_head(
 
     fp32 weights with flash attention (flash_attention_2, Hub flash kernels) run the check
     under bf16 autocast, as training does: transformers otherwise hands the fp32 q/k/v to
-    the kernel, which accepts only fp16 / bf16."""
-    from palingenesis.accelerator import is_flash_varlen
+    the kernel, which accepts only fp16 / bf16. It runs with `device` current, for a model
+    on another GPU than the caller's (see accelerator.device_scope)."""
+    from palingenesis.accelerator import device_scope, is_flash_varlen
 
     device = device or next(model.parameters()).device
     dtype = next(model.parameters()).dtype
@@ -104,7 +105,10 @@ def verify_output_head(
     matmul_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")  # compare implementations, not TF32 noise
     try:
-        with torch.amp.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=flash_fp32):
+        with (
+            device_scope(device),
+            torch.amp.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=flash_fp32),
+        ):
             reference = model(input_ids=ids).logits.float()
             hidden = final_hidden_states(model, ids) if backbone is None else _last_hidden(backbone(input_ids=ids))
             ours = head(hidden).float()
