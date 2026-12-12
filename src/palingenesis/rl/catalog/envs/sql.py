@@ -30,6 +30,7 @@ MAX_STEPS = 2_000_000  # SQLite virtual-machine instructions per query
 MAX_ROWS = 10_000
 _DENIED_FUNCTIONS = {"load_extension", "randomblob", "zeroblob", "readfile", "writefile", "edit", "fts3_tokenizer"}
 _images: OrderedDict[str, bytes] = OrderedDict()
+_images_lock = threading.Lock()
 
 
 class SqlError(Exception):
@@ -46,7 +47,13 @@ def _authorize(action, arg1, arg2, database, source):
 
 def open_database(script: str) -> sqlite3.Connection:
     """A read-only in-memory database built by `script` (from a cached image after the first time)."""
-    image = _images.get(script)
+    can_serialize = hasattr(sqlite3.Connection, "serialize") and hasattr(sqlite3.Connection, "deserialize")
+    image = None
+    if can_serialize:
+        with _images_lock:
+            image = _images.get(script)
+            if image is not None:
+                _images.move_to_end(script)
     connection = sqlite3.connect(":memory:", check_same_thread=False)
     if image is None:
         try:
@@ -55,13 +62,16 @@ def open_database(script: str) -> sqlite3.Connection:
             connection.close()
             raise SqlError(f"the schema script does not run: {error}") from None
         connection.commit()
-        _images[script] = connection.serialize()
-        while len(_images) > 512:
-            _images.popitem(last=False)
+        if can_serialize:
+            raw = connection.serialize()
+            with _images_lock:
+                _images[script] = raw
+                while len(_images) > 512:
+                    _images.popitem(last=False)
     else:
-        _images.move_to_end(script)
         connection.deserialize(image)
-    connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+    if hasattr(connection, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
     connection.set_authorizer(_authorize)
     return connection
 
