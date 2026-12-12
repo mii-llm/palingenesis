@@ -50,6 +50,7 @@ Profile names are validated when the environment is built, not mid-run.
 |---|---|---|---|---|
 | `palingenesis-default@2` | native | read(path, offset, limit), write, edit(path, old, new, all), glob(pat, path), grep(pat, path), bash(cmd) | turn without a tool call | last text |
 | `palingenesis-default@3` | native | same as `@2`; a no-op edit or write is an error | turn without a tool call | last text |
+| `palingenesis-default@4` | native | same 6 tools as `@3`; `write` creates parent dirs, `grep` accepts single files and skips `.git`/`node_modules`, `read`/`glob`/`bash` cap huge output, `bash` runs `bash` and reports non-zero exit codes, 2-line inspect-edit-verify prompt | turn without a tool call | last text |
 | `palingenesis-default@1` | native | bash, read_file, write_file, str_replace, submit | submit | last text |
 | `mini-swe-agent@2.4.6` | native | bash(command), `/bin/sh` per call, 30 s | `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` | output after the sentinel |
 | `mini-swe-agent-text@2.4.6` | ```` ```mswea_bash_command ```` block, exactly one per turn | same | same | same |

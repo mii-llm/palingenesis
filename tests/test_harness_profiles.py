@@ -1020,3 +1020,41 @@ def test_harness_mix_row_harness_profiles_subset():
     # Fallback when row specifies a profile outside the mix
     row_ext = {"task_dir": "/tmp/x", "harness_profiles": ["goose"]}
     assert mix.draw(row_ext, group=0).name == "goose"
+
+
+def test_nanocode_default_4_fixes_file_grep_parent_dirs_exit_code_and_truncation(rt):
+    p2, p4 = get_profile("palingenesis-default@2"), get_profile("palingenesis-default@4")
+    assert get_profile("palingenesis-default").id == p2.id  # bare name stays @2
+    assert p4.name == p2.name and json.dumps(p4.schemas()) == json.dumps(p2.schemas())
+    assert "verify" in (p4.system or "").lower()
+    s4 = Session(p4, rt)
+    # 1. write creates missing parent directories and rejects identical no-op writes
+    assert s4.call_tool("write", {"path": "nested/dir/app.py", "content": "x = 1\ny = 2\n"}) == "ok"
+    assert s4.call_tool("write", {"path": "nested/dir/app.py", "content": "x = 1\ny = 2\n"}) == (
+        "error: content identical to the current file, nothing changed"
+    )
+    # 2. edit rejects no-op edits and applies valid edits
+    assert s4.call_tool("edit", {"path": "nested/dir/app.py", "old": "x = 1", "new": "x = 1"}) == (
+        "error: old and new are identical, nothing changed"
+    )
+    assert s4.call_tool("edit", {"path": "nested/dir/app.py", "old": "x = 1", "new": "x = 42"}) == "ok"
+    # 3. grep works on a single file path AND skips .git/node_modules
+    write(rt, ".git/config", "x = 42\n")
+    write(rt, "node_modules/pkg/index.js", "x = 42\n")
+    assert s4.call_tool("grep", {"pat": "x = 42", "path": "nested/dir/app.py"}) == "nested/dir/app.py:1:x = 42"
+    dir_grep = s4.call_tool("grep", {"pat": "x = 42"})
+    assert "nested/dir/app.py:1:x = 42" in dir_grep
+    assert ".git" not in dir_grep and "node_modules" not in dir_grep
+    # 4. glob skips .git/node_modules
+    g = s4.call_tool("glob", {"pat": "**/*"})
+    assert "nested/dir/app.py" in g and ".git" not in g and "node_modules" not in g
+    # 5. read caps long files cleanly with offset/limit hint
+    write(rt, "big.txt", "".join(f"line {i}\n" for i in range(1, 401)))
+    r = s4.call_tool("read", {"path": "big.txt"})
+    assert " 250| line 250" in r and "[150 more lines; use offset=250, limit=250]" in r
+    # 6. bash runs real bash, reports non-zero exit codes, and truncates huge output
+    assert s4.call_tool("bash", {"cmd": "[[ 1 -eq 1 ]] && echo bash_ok"}) == "bash_ok"
+    assert s4.call_tool("bash", {"cmd": "exit 7"}) == "[exit code 7]"
+    assert "[exit code 2]" in s4.call_tool("bash", {"cmd": "echo boom >&2; exit 2"})
+    noisy = s4.call_tool("bash", {"cmd": "python3 -c 'print(\"A\" * 20000)'"})
+    assert "chars omitted" in noisy and len(noisy) < 13_000

@@ -203,6 +203,139 @@ def edit(args):
 """
 _NANO3_PY = _NANO_FUNCS + _NANO3_FUNCS + _NANO_MAIN
 
+# palingenesis-default@4: minimal Claude Code v4 (same 6 tools as @2/@3, still a 2-line prompt) fixing real failure
+# modes observed in Docker Harbor episodes: write creates parent directories, grep works on single files as well as
+# directories and skips .git/node_modules, read/glob/bash bound large outputs cleanly, and bash runs bash (not /bin/sh)
+# and reports non-zero exit codes.
+NANO4_SYSTEM = (
+    "Concise coding assistant. cwd: {workdir}\n"
+    "Inspect files before editing, verify your changes (run tests or check outputs), and reply directly when done."
+)
+NANO4_BASH_CAP = 12_000
+NANO4_READ_DEFAULT_LIMIT = 250
+NANO4_READ_BYTE_CAP = 16_000
+NANO4_GLOB_CAP = 200
+_NANO4_FUNCS = r"""
+import glob as globlib, json, os, re, sys
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+def _is_skipped(p):
+    return any(part in _SKIP_DIRS for part in os.path.normpath(p).split(os.sep))
+def read(args):
+    with open(args["path"], encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    total = len(lines)
+    offset = max(0, int(args.get("offset", 0)))
+    default_limit = 250
+    limit = int(args["limit"]) if args.get("limit") is not None else default_limit
+    selected = lines[offset : offset + max(0, limit)]
+    out_parts = []
+    size = 0
+    shown = 0
+    for idx, line in enumerate(selected):
+        formatted = f"{offset + idx + 1:4}| {line}"
+        if out_parts and size + len(formatted) > 16000:
+            break
+        out_parts.append(formatted)
+        size += len(formatted)
+        shown += 1
+    out = "".join(out_parts)
+    remaining = total - (offset + shown)
+    if remaining > 0:
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += f"... [{remaining} more lines; use offset={offset + shown}, limit={default_limit}]"
+    return out
+def write(args):
+    path = args["path"]
+    try:
+        with open(path, newline="") as f:
+            same = f.read() == args["content"]
+    except Exception:
+        same = False
+    if same:
+        return "error: content identical to the current file, nothing changed"
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(args["content"])
+    return "ok"
+def edit(args):
+    with open(args["path"], encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    old, new = args["old"], args["new"]
+    if old not in text:
+        return "error: old_string not found"
+    count = text.count(old)
+    if not args.get("all") and count > 1:
+        return f"error: old_string appears {count} times, must be unique (use all=true)"
+    replacement = text.replace(old, new) if args.get("all") else text.replace(old, new, 1)
+    if replacement == text:
+        return "error: old and new are identical, nothing changed"
+    with open(args["path"], "w", encoding="utf-8") as f:
+        f.write(replacement)
+    return "ok"
+def glob(args):
+    base = args.get("path", ".")
+    pattern = (base + "/" + args["pat"]).replace("//", "/")
+    files = [f for f in globlib.glob(pattern, recursive=True) if not _is_skipped(f)]
+    files = sorted(files, key=lambda f: os.path.getmtime(f) if os.path.isfile(f) else 0, reverse=True)
+    if not files:
+        return "none"
+    if len(files) > 200:
+        return "\n".join(files[:200]) + f"\n... [{len(files) - 200} more paths omitted]"
+    return "\n".join(files)
+def grep(args):
+    pattern = re.compile(args["pat"])
+    target = args.get("path", ".")
+    if os.path.isfile(target):
+        candidates = [target]
+    else:
+        candidates = sorted(
+            f for f in globlib.glob(target + "/**", recursive=True) if os.path.isfile(f) and not _is_skipped(f)
+        )
+    hits = []
+    truncated = False
+    for filepath in candidates:
+        try:
+            with open(filepath, encoding="utf-8", errors="replace") as f:
+                for line_num, line in enumerate(f, 1):
+                    if pattern.search(line):
+                        hits.append(f"{filepath}:{line_num}:{line.rstrip()}")
+                        if len(hits) >= 50:
+                            truncated = True
+                            break
+        except Exception:
+            pass
+        if truncated:
+            break
+    if not hits:
+        return "none"
+    out = "\n".join(hits)
+    if truncated:
+        out += "\n... [truncated at 50 matches]"
+    return out
+"""
+_NANO4_PY = _NANO4_FUNCS + _NANO_MAIN
+
+
+def _nano4_bash(s, a):
+    if "cmd" not in a:
+        return "error: 'cmd'"
+    r = ops.exec_(s.ws, str(a["cmd"]), NANO_TIMEOUT, workdir=s.workdir, shell="bash")
+    s.last_exec = r
+    out = r.output
+    cut = ctx.head_tail_chars(out, NANO4_BASH_CAP, NANO4_BASH_CAP // 2, NANO4_BASH_CAP // 2)
+    if cut is not None:
+        head, tail, elided = cut
+        out = f"{head}\n... [{elided} chars omitted] ...\n{tail}"
+    out = out.strip()
+    if r.timed_out:
+        out = (out + "\n" if out else "") + f"(timed out after {NANO_TIMEOUT}s)"
+    elif r.exit_code != 0:
+        out = (out + "\n" if out else "") + f"[exit code {r.exit_code}]"
+    return out or "(empty)"
+
 
 def _nano_py(s, name: str, a: dict, script: str = _NANO_PY) -> str:
     """nanocode's run_tool for a file tool, run with the container's python3 in the working directory (arguments
@@ -261,6 +394,28 @@ def palingenesis_default_3() -> HarnessProfile:
         "3",
         _NANO3_PY,
         _NANO_EMULATES + "; changed on purpose: an edit or write that leaves the file unchanged is an error",
+    )
+
+
+def palingenesis_default_4() -> HarnessProfile:
+    tools = [
+        ToolSpec(NANO_TOOLS[n], _nano4_bash if n == "bash" else (lambda s, a, n=n: _nano_py(s, n, a, _NANO4_PY)))
+        for n, _, _ in _NANO_SPEC
+    ]
+    return HarnessProfile(
+        name="palingenesis-default",
+        version="4",
+        system=NANO4_SYSTEM,
+        tools=tools,
+        stop=NoCall(),
+        answer=LastText(),
+        exec_timeout=NANO_TIMEOUT,
+        unknown_tool=lambda name, names, args: f"error: {name!r}",
+        emulates=(
+            "palingenesis-default@3 hardened for real coding/workspace tasks: write creates parent dirs, grep accepts "
+            "single files and skips .git/node_modules, read/glob/bash cap huge outputs, bash runs bash and reports "
+            "non-zero exit codes, and a 2-line inspect-edit-verify system prompt"
+        ),
     )
 
 
@@ -1520,5 +1675,6 @@ for _f, _n, _v in (
 ):
     register(_n, _v, _f)
 register("palingenesis-default", "3", palingenesis_default_3, default=False)  # the bare name stays @2
+register("palingenesis-default", "4", palingenesis_default_4, default=False)
 
 from palingenesis.rl.envs.harness import profiles_more, terminus  # noqa: E402,F401 — phase 2 profiles
