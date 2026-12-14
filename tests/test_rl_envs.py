@@ -1151,3 +1151,40 @@ def test_replay_is_refused_in_training():
         pipeline.close()
     assert t.finish == "error" and "not for training" in t.info["error"] and engine.n == 0
     assert [entry[0] for entry in _Notes.log] == ["reset"]  # no recorded call ran
+
+
+def test_episode_info_can_override_generation_budgets():
+    """An environment can adjust max_new_tokens / max_completion_tokens per GRPO group via episode_info."""
+    from palingenesis.opd.teachers import end_of_turn_id
+    from palingenesis.rl.episodes import run_episodes
+    from tests.test_rl import tokenizer
+
+    seen_budgets: list[int] = []
+
+    class _BudgetSpyEngine(_SequenceEngine):
+        def generate(self, prompts, max_new_tokens, temperature):
+            seen_budgets.append(max_new_tokens)
+            return super().generate(prompts, max_new_tokens, temperature)
+
+    class _DynamicBudgetEnv:
+        episode_group = None
+
+        def tool_schemas(self):
+            return []
+
+        def reset(self, **row):
+            self.episode_info = {"max_new_tokens": 256, "max_completion_tokens": 512}
+
+        def get_reward(self, messages):
+            return 1.0
+
+    tok = tokenizer("Qwen/Qwen3-0.6B")
+    kwargs = {"enable_thinking": False}
+    engine = _BudgetSpyEngine(tok, end_of_turn_id(tok, kwargs), ["Done."])
+    rows = [{"prompt": "Solve it.", "max_new_tokens": 64, "max_completion_tokens": 64}]
+    [[t]] = run_episodes(
+        engine, tok, rows, _DynamicBudgetEnv, chat_template_kwargs=kwargs, max_turns=1, max_new_tokens=64
+    )
+    assert seen_budgets == [[256]]
+    assert t.info["budget"] == 512
+    assert t.reward == 1.0

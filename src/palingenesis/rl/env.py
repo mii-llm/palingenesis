@@ -26,8 +26,9 @@ An environment is any class. Per trajectory, the trainer takes an instance from 
     episode_group, episode_info                          optional attributes
         An environment with an episode_group attribute gets the GRPO group id before each reset (to vary something
         per group, the same for every sample of it: HarborEnv's harness profiles); a dict in episode_info after reset
-        is added to the rollout's info (in the rollout dumps), and its "chat_template_kwargs" apply to the episode
-        (over the model's; a row's own chat_template_kwargs win).
+        is added to the rollout's info (in the rollout dumps), its "chat_template_kwargs" apply to the episode
+        (over the model's; a row's own chat_template_kwargs win), and positive integer "max_new_tokens" /
+        "max_completion_tokens" override the episode's generation budgets (e.g. per-group thinking depth).
     tool_deadline                                        optional attribute
         An environment with a tool_deadline attribute gets, before each tool call, the time.monotonic() value at which
         the trainer stops waiting for that call (env.tool_timeout after it was issued), so a synchronous tool, which

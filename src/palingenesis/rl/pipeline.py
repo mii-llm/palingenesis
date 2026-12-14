@@ -469,18 +469,21 @@ class RLPipeline:
             trajectory.info["prompt"] = [dict(m) for m in messages]
             # a row may carry its own template kwargs (thinking or not) and generation budgets
             # (the environment's episode kwargs, e.g. a harness profile's enable_thinking, under the row's own)
-            episode = (
-                (getattr(env, "episode_info", None) or {}).get("chat_template_kwargs") if env is not None else None
-            )
+            ep_info = (getattr(env, "episode_info", None) or {}) if env is not None else {}
+            episode = ep_info.get("chat_template_kwargs")
             chat = self.chat.with_kwargs({**(episode or {}), **(row.get("chat_template_kwargs") or {})})
             rendered, shown = self._split_images(messages)
             trajectory.prompt_ids = encode_prompt(self.tok, rendered, schemas, chat.kwargs)
             self._add_images(trajectory, trajectory.prompt_ids, shown)
             vision = self.vision
-            image_results = (getattr(env, "episode_info", None) or {}).get("image_results") or e.image_results
-            # a row's own limits: positive integers (row_limit raises on anything else; the trainer checks at load)
-            budget = row_limit(row, "max_completion_tokens") or config.completion_budget
-            row_new_tokens = row_limit(row, "max_new_tokens") or r.max_new_tokens
+            image_results = ep_info.get("image_results") or e.image_results
+            # a row's own limits, or an episode_info override from reset() (e.g. per-group thinking budget)
+            budget = (
+                row_limit(ep_info, "max_completion_tokens")
+                or row_limit(row, "max_completion_tokens")
+                or config.completion_budget
+            )
+            row_new_tokens = row_limit(ep_info, "max_new_tokens") or row_limit(row, "max_new_tokens") or r.max_new_tokens
             trajectory.info["budget"] = budget
             # a row may raise or lower its own turn limit (long agentic tasks next to short ones in one mix); give it
             # max_completion_tokens too, or its turns share the default episode budget (check_row_limits warns)
