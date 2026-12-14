@@ -158,15 +158,7 @@ class _LinearTargetLogProbs(torch.autograd.Function):
         fused = head_kernels.available(h) and h.dtype == torch.bfloat16
         buffer = torch.empty(min(rows, h.shape[0]), w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
         starts = list(range(0, h.shape[0], rows))
-        # One batched host sync for all slices instead of one per slice.
-        active = (
-            torch.stack([grad_lp[a : a + rows].any() for a in starts]).tolist()
-            if len(starts) > 1
-            else [bool(grad_lp.any())]
-        )
-        for a, has_grad in zip(starts, active):
-            if not has_grad:
-                continue
+        for a in starts:
             g = grad_lp[a : a + rows].float()
             b = a + g.shape[0]
             if fused:  # one pass: softmax, one-hot, softcap / multiplier chain rule, bf16 out

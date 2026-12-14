@@ -100,7 +100,7 @@ def test_a_compile_failure_falls_back_to_eager_once(monkeypatch):
     torch.testing.assert_close(second, eager)
 
 
-def test_checkpointed_layers_are_compiled_inside_their_wrapper(monkeypatch):
+def test_checkpointed_layers_compile_outer_for_dense_and_inner_for_hybrid(monkeypatch):
     pytest.importorskip("transformers")
     from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -114,12 +114,14 @@ def test_checkpointed_layers_are_compiled_inside_their_wrapper(monkeypatch):
     for mode in ("full", "selective", "none"):
         compiled.clear()
         model = LlamaForCausalLM(config)
+        # Mark layer 1 as a hybrid recurrent layer (custom-op graph break -> must compile inner)
+        model.model.layers[1].linear_attn = torch.nn.Identity()
         apply_activation_checkpointing(model, mode=mode)
         _compile_layers(model)
         layers = list(model.model.layers)
         inner = [getattr(layer, "_checkpoint_wrapped_module", layer) for layer in layers]
-        assert compiled == inner, mode  # the decoder layers themselves, never the checkpoint wrappers
-        assert all(type(m).__name__ == "LlamaDecoderLayer" for m in compiled)
+        assert compiled[0] is layers[0], mode  # graph-clean dense layer: outer wrapper compiled so SAC sees GEMMs
+        assert compiled[1] is inner[1], mode  # hybrid/MoE layer: inner module compiled outside checkpoint wrapper
 
 
 def test_precomputed_rows_give_the_same_loss_and_gradients():

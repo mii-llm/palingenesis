@@ -20,10 +20,294 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from palingenesis import stable_softmax
+from palingenesis.logits import PostProcessedHead
 
 IGNORE_INDEX = -100
 
 logger = logging.getLogger(__name__)
+
+# Optional Triton for in-place fused chunked linear cross-entropy (~128 MiB peak buffer)
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover — CPU-only installs
+    triton = None
+    tl = None
+
+FUSED_CE_TARGET_BYTES = 128 * (1 << 20)  # 128 MiB single reusable logit/grad buffer
+_FUSED_CE_BLOCK = 4096
+
+
+def fused_ce_available() -> bool:
+    """Whether the in-place fused Triton linear cross-entropy kernel is available."""
+    return triton is not None
+
+
+if triton is not None:
+
+    @triton.jit
+    def _ce_transform(z, multiplier, softcap, HAS_SOFTCAP: tl.constexpr):
+        y = z * multiplier
+        if HAS_SOFTCAP:
+            # Overflow-free softcap * tanh(y / softcap) without external libdevice imports
+            x = y / softcap
+            e = tl.exp(-2.0 * tl.abs(x))
+            t = (1.0 - e) / (1.0 + e)
+            y = softcap * tl.where(x >= 0.0, t, -t)
+        return y
+
+    @triton.jit
+    def _ce_fwd_bwd_inplace_kernel(
+        Z,
+        stride_z,
+        TARGETS,
+        WEIGHTS,
+        LOSS_OUT,
+        V,
+        inv_scale,
+        multiplier,
+        softcap,
+        HAS_SOFTCAP: tl.constexpr,
+        HAS_WEIGHTS: tl.constexpr,
+        COMPUTE_GRAD: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Online fp32 LSE cross-entropy + in-place dL/dz overwrite into Z[row, :]."""
+        row = tl.program_id(0)
+        z_row = Z + row.to(tl.int64) * stride_z
+        target = tl.load(TARGETS + row)
+        valid_tgt = (target >= 0) & (target < V)
+        offsets = tl.arange(0, BLOCK)
+
+        # Pass 1: online log-sum-exp in fp32
+        m = tl.full([BLOCK], float("-inf"), tl.float32)
+        s = tl.zeros([BLOCK], tl.float32)
+        for start in range(0, V, BLOCK):
+            cols = start + offsets
+            valid = cols < V
+            z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
+            y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
+            y = tl.where(valid, y, float("-inf"))
+            m_new = tl.maximum(m, y)
+            resc = tl.where(m_new == float("-inf"), 0.0, tl.exp(m - m_new))
+            e = tl.where(valid, tl.exp(y - m_new), 0.0)
+            s = s * resc + e
+            m = m_new
+        row_max = tl.max(m, 0)
+        resc = tl.where(m == float("-inf"), 0.0, tl.exp(m - row_max))
+        total = tl.sum(s * resc, 0)
+        lse = row_max + tl.log(total)
+
+        safe_tgt = tl.where(valid_tgt, target, 0)
+        z_tgt = tl.load(z_row + safe_tgt).to(tl.float32)
+        y_tgt = _ce_transform(z_tgt, multiplier, softcap, HAS_SOFTCAP)
+        w = tl.load(WEIGHTS + row).to(tl.float32) if HAS_WEIGHTS else 1.0
+        g = tl.where(valid_tgt, w * inv_scale, 0.0)
+        tl.store(LOSS_OUT + row, tl.where(valid_tgt, (lse - y_tgt) * g, 0.0))
+
+        # Pass 2: overwrite Z[row, :] in-place with dL/dz in Z's dtype
+        if COMPUTE_GRAD:
+            for start in range(0, V, BLOCK):
+                cols = start + offsets
+                valid = cols < V
+                z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
+                y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
+                p = tl.exp(y - lse)
+                grad = g * (p - tl.where(cols == target, 1.0, 0.0))
+                if HAS_SOFTCAP:
+                    c = y / softcap
+                    grad = grad * (1.0 - c * c)
+                grad = grad * multiplier
+                tl.store(z_row + cols, grad.to(Z.dtype.element_ty), mask=valid)
+
+
+def _unwrap_linear_head(lm_head: nn.Module) -> tuple[nn.Linear, float, float] | None:
+    """Return (linear, multiplier, softcap) if `lm_head` is a bias-free Linear or PostProcessedHead around one."""
+    multiplier, softcap = 1.0, 0.0
+    head = lm_head
+    if isinstance(head, PostProcessedHead):
+        multiplier, softcap = float(head.multiplier), float(head.softcap or 0.0)
+        head = head.head
+    if type(head) is not nn.Linear or head.bias is not None:
+        return None
+    # DTensor (FSDP2 or Tensor Parallel): use the FSDP2-aware chunked path instead
+    if type(head.weight.data) is not torch.Tensor:
+        return None
+    return head, multiplier, softcap
+
+
+def _ce_slice_inplace_torch(
+    z: torch.Tensor,
+    targets: torch.Tensor,
+    weights: torch.Tensor | None,
+    inv_scale: float,
+    multiplier: float,
+    softcap: float,
+    compute_grad: bool,
+) -> torch.Tensor:
+    """Plain-PyTorch equivalent of `_ce_fwd_bwd_inplace_kernel` (CPU tests and non-Triton fallback)."""
+    zf = z.float()
+    y = zf * multiplier
+    if softcap:
+        y = torch.tanh(y / softcap) * softcap
+    valid_tgt = (targets >= 0) & (targets < z.shape[1])
+    safe_tgt = torch.where(valid_tgt, targets, torch.zeros_like(targets))
+    lse = torch.logsumexp(y, dim=-1)
+    y_tgt = y.gather(1, safe_tgt.unsqueeze(1)).squeeze(1)
+    w = weights.float() if weights is not None else torch.ones_like(lse)
+    g = torch.where(valid_tgt, w * inv_scale, torch.zeros_like(lse))
+    loss = torch.where(valid_tgt, (lse - y_tgt) * g, torch.zeros_like(lse))
+    if compute_grad:
+        p = torch.exp(y - lse.unsqueeze(1))
+        p.scatter_add_(1, safe_tgt.unsqueeze(1), -valid_tgt.float().unsqueeze(1))
+        grad = g.unsqueeze(1) * p
+        if softcap:
+            grad = grad * (1.0 - (y / softcap).square())
+        grad = grad * multiplier
+        z.copy_(grad.to(z.dtype))
+    return loss
+
+
+class _FusedLinearCEBridge(torch.autograd.Function):
+    """Connect pre-computed (grad_hidden, grad_weight) from chunked in-place CE to PyTorch autograd."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, weight, grad_hidden, grad_weight, total_loss):
+        ctx.has_w = grad_weight is not None
+        ctx.save_for_backward(grad_hidden, grad_weight if grad_weight is not None else torch.empty(0))
+        return total_loss
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_hidden, grad_weight = ctx.saved_tensors
+        return (
+            grad_hidden * grad_output,
+            grad_weight * grad_output if ctx.has_w else None,
+            None,
+            None,
+            None,
+        )
+
+
+def _fused_chunked_linear_ce(
+    hidden_states: torch.Tensor,
+    flat: torch.Tensor,
+    targets: torch.Tensor,
+    rows: torch.Tensor | None,
+    all_valid: bool,
+    row_weights: torch.Tensor | None,
+    head: nn.Linear,
+    multiplier: float,
+    softcap: float,
+    scale: float,
+    global_valid_tokens: float,
+    use_triton: bool = True,
+) -> torch.Tensor:
+    """In-place fused chunked linear cross-entropy with a single ~128 MiB reusable logit buffer."""
+    requires_grad = hidden_states.requires_grad
+    w_param = head.weight
+    want_w = requires_grad and w_param.requires_grad
+    n_rows = targets.shape[0]
+    vocab, hidden_dim = w_param.shape
+    device = flat.device
+
+    if device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+        c_dtype = torch.get_autocast_dtype("cuda")
+    elif flat.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        c_dtype = flat.dtype
+    else:
+        c_dtype = torch.float32
+
+    elem_bytes = torch.empty((), dtype=c_dtype).element_size()
+    # Size single reusable buffer to <= 128 MiB, aligned to 128 rows for Tensor Core efficiency
+    raw_rows = FUSED_CE_TARGET_BYTES // max(vocab * elem_bytes, 1)
+    chunk_rows = max(128, min(2048, (raw_rows // 128) * 128 or 128))
+    chunk_rows = min(chunk_rows, max(n_rows, 1))
+
+    w_compute = w_param.detach().to(c_dtype)
+    logit_buf = torch.empty((chunk_rows, vocab), device=device, dtype=c_dtype)
+    loss_buf = torch.empty((chunk_rows,), device=device, dtype=torch.float32)
+
+    grad_buffer = (torch.empty_like(flat) if all_valid else torch.zeros_like(flat)) if requires_grad else None
+    if want_w:
+        w_acc_dtype = torch.float32 if w_param.dtype == torch.float32 else c_dtype
+        grad_w = torch.zeros((vocab, hidden_dim), device=device, dtype=w_acc_dtype)
+    else:
+        grad_w = None
+
+    inv_scale = float(scale) / float(global_valid_tokens)
+    total_loss = torch.zeros((), device=device, dtype=loss_dtype(hidden_states.dtype))
+    run_triton = use_triton and triton is not None and device.type == "cuda"
+
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        m = end - start
+        if all_valid:
+            h_slice = flat[start:end]
+        else:
+            idx = rows[start:end]
+            h_slice = flat.index_select(0, idx)
+        h_c = h_slice if h_slice.dtype == c_dtype else h_slice.to(c_dtype)
+        z = logit_buf[:m]
+        torch.mm(h_c, w_compute.T, out=z)
+
+        slice_targets = targets[start:end]
+        slice_weights = row_weights[start:end] if row_weights is not None else None
+        if run_triton:
+            w_ptr = slice_weights.contiguous() if slice_weights is not None else loss_buf
+            _ce_fwd_bwd_inplace_kernel[(m,)](
+                z,
+                z.stride(0),
+                slice_targets.contiguous(),
+                w_ptr,
+                loss_buf,
+                vocab,
+                inv_scale,
+                multiplier,
+                softcap if softcap else 1.0,
+                HAS_SOFTCAP=bool(softcap),
+                HAS_WEIGHTS=slice_weights is not None,
+                COMPUTE_GRAD=requires_grad,
+                BLOCK=_FUSED_CE_BLOCK,
+                num_warps=16,
+            )
+            total_loss = total_loss + loss_buf[:m].sum().to(total_loss.dtype)
+        else:
+            row_losses = _ce_slice_inplace_torch(
+                z, slice_targets, slice_weights, inv_scale, multiplier, softcap, requires_grad
+            )
+            total_loss = total_loss + row_losses.sum().to(total_loss.dtype)
+
+        if requires_grad:
+            # z now holds dL/dz in-place
+            if all_valid and grad_buffer.dtype == c_dtype:
+                torch.mm(z, w_compute, out=grad_buffer[start:end])
+            else:
+                dh = torch.mm(z, w_compute)
+                if dh.dtype != grad_buffer.dtype:
+                    dh = dh.to(grad_buffer.dtype)
+                if all_valid:
+                    grad_buffer[start:end] = dh
+                else:
+                    grad_buffer.index_copy_(0, idx, dh)
+            if want_w:
+                if grad_w.dtype == torch.float32 and c_dtype == torch.bfloat16:
+                    try:
+                        torch.addmm(grad_w, z.T, h_c, out_dtype=torch.float32, out=grad_w)
+                    except TypeError:
+                        grad_w.add_(torch.mm(z.T, h_c))
+                elif grad_w.dtype == c_dtype:
+                    grad_w.addmm_(z.T, h_c)
+                else:
+                    grad_w.add_(torch.mm(z.T, h_c).to(grad_w.dtype))
+
+    del logit_buf, loss_buf, w_compute
+    if not requires_grad:
+        return total_loss
+    if grad_w is not None and grad_w.dtype != w_param.dtype:
+        grad_w = grad_w.to(w_param.dtype)
+    accumulated_grad = grad_buffer.view_as(hidden_states)
+    return _FusedLinearCEBridge.apply(hidden_states, w_param, accumulated_grad, grad_w, total_loss)
 
 # Try importing Cut Cross-Entropy (optional dependency)
 _CCE_AVAILABLE = False
@@ -323,6 +607,28 @@ def chunked_cross_entropy_loss(
         if weights is not None
         else None
     )
+
+    # Fast path: in-place fused Triton Linear CE (~128 MiB reusable buffer, zero separate d_logits
+    # allocation, supports PostProcessedHead multiplier/softcap and per-token weights).
+    if not stable and not fsdp_enabled and flat.device.type == "cuda" and triton is not None:
+        unwrapped = _unwrap_linear_head(lm_head)
+        if unwrapped is not None:
+            head_linear, mult, cap = unwrapped
+            return _fused_chunked_linear_ce(
+                hidden_states,
+                flat,
+                targets,
+                rows,
+                all_valid,
+                row_weights,
+                head_linear,
+                mult,
+                cap,
+                scale,
+                global_valid_tokens,
+                use_triton=True,
+            )
+
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))
 
     # Gradient of the hidden states, filled slice by slice (zero at untrained positions). In the hidden states' dtype:

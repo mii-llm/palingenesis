@@ -104,8 +104,10 @@ class GradientRelease:
         self.adagc = adagc
         self._hooks: list[Any] = []
         self._enabled = False
-        self._grad_norm_sq_accum = 0.0
+        self._grad_norm_sq_t: torch.Tensor | None = None
+        self._has_grad_accum = False
         self._last_norm = 0.0
+        self._adagc_ema_t: dict[str, torch.Tensor] = {}
 
         # Build param → param_group mapping for per-param optimizer step
         self._param_to_group: dict[int, dict] = {}
@@ -120,7 +122,9 @@ class GradientRelease:
             return
         self._enabled = False  # set True after hooks registered
         self._hooks.clear()
-        self._grad_norm_sq_accum = 0.0
+        self._grad_norm_sq_t = None
+        self._has_grad_accum = False
+        self._adagc_ema_t.clear()
 
         trainable_count = 0
         total_grad_memory = 0
@@ -176,20 +180,27 @@ class GradientRelease:
             if p.grad is None:
                 return
 
-            # Track gradient norm for monitoring
-            grad_norm = p.grad.data.float().norm().item()
-            self._grad_norm_sq_accum += grad_norm**2
+            # On-device norm accumulation (zero GPU-CPU syncs and zero fp32 gradient copy)
+            grad_norm_t = p.grad.data.norm(2, dtype=torch.float32)
+            if self._grad_norm_sq_t is None or self._grad_norm_sq_t.device != grad_norm_t.device:
+                self._grad_norm_sq_t = grad_norm_t.square()
+            elif not self._has_grad_accum:
+                self._grad_norm_sq_t.copy_(grad_norm_t.square())
+            else:
+                self._grad_norm_sq_t.add_(grad_norm_t.square())
+            self._has_grad_accum = True
 
-            # Per-tensor AdaGC clipping (if enabled)
+            # Per-tensor on-device AdaGC clipping (if enabled; zero host syncs)
             if self.adagc is not None:
-                ema = self.adagc._ema.get(name, grad_norm)
-                threshold = self.adagc.lambda_rel * ema
-                if grad_norm > threshold and grad_norm > 1e-12:
-                    p.grad.data.mul_(threshold / grad_norm)
-                    clipped_norm = threshold
-                else:
-                    clipped_norm = grad_norm
-                self.adagc._ema[name] = self.adagc.beta * ema + (1 - self.adagc.beta) * clipped_norm
+                ema_t = self._adagc_ema_t.get(name)
+                if ema_t is None or ema_t.device != grad_norm_t.device:
+                    ema_t = grad_norm_t.detach().clone()
+                    self._adagc_ema_t[name] = ema_t
+                threshold = ema_t * self.adagc.lambda_rel
+                scale = torch.clamp(threshold / grad_norm_t.clamp_min(1e-12), max=1.0)
+                p.grad.data.mul_(scale.to(p.grad.dtype))
+                clipped_norm = torch.minimum(grad_norm_t, threshold)
+                ema_t.mul_(self.adagc.beta).add_(clipped_norm, alpha=1.0 - self.adagc.beta)
 
             # Perform single-param optimizer step
             if group is not None:
@@ -214,26 +225,60 @@ class GradientRelease:
             self._step_adamw(param, group)
 
     def _step_adamw(self, param: nn.Parameter, group: dict):
-        """AdamW: decoupled weight decay + bias-corrected moments."""
+        """AdamW: decoupled weight decay + bias-corrected moments (single fused CUDA kernel when available)."""
         grad = param.grad.data
         state = self.optimizer.state.setdefault(param, {})
 
-        lr = group["lr"]
-        weight_decay = group.get("weight_decay", 0.0)
-        betas = group.get("betas", (0.9, 0.999))
-        eps = group.get("eps", 1e-8)
+        lr = float(group["lr"])
+        weight_decay = float(group.get("weight_decay", 0.0))
+        beta1, beta2 = group.get("betas", (0.9, 0.999))
+        eps = float(group.get("eps", 1e-8))
 
         # Initialize state on first call
         if len(state) == 0:
-            state["step"] = 0
+            state["step"] = torch.zeros((), dtype=torch.float32, device=param.device) if param.is_cuda else 0
             state["exp_avg"] = torch.zeros_like(param.data)
             state["exp_avg_sq"] = torch.zeros_like(param.data)
 
-        state["step"] += 1
-        step = state["step"]
         exp_avg = state["exp_avg"]
         exp_avg_sq = state["exp_avg_sq"]
-        beta1, beta2 = betas
+
+        # Fast path on CUDA: single fused kernel instead of 8 eager ops
+        if (
+            param.is_cuda
+            and grad.dtype == param.dtype
+            and exp_avg.dtype == param.dtype
+            and exp_avg_sq.dtype == param.dtype
+            and param.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and hasattr(torch, "_fused_adamw_")
+        ):
+            step_t = state["step"]
+            if not torch.is_tensor(step_t):
+                step_t = torch.tensor(float(step_t), dtype=torch.float32, device=param.device)
+                state["step"] = step_t
+            torch._fused_adamw_(
+                [param.data],
+                [grad],
+                [exp_avg],
+                [exp_avg_sq],
+                [],
+                [step_t],
+                amsgrad=False,
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                weight_decay=weight_decay,
+                eps=eps,
+                maximize=False,
+            )
+            return
+
+        if torch.is_tensor(state["step"]):
+            state["step"].add_(1.0)
+            step = int(state["step"].item())
+        else:
+            state["step"] += 1
+            step = state["step"]
 
         # AdamW update (decoupled weight decay)
         if weight_decay != 0:
@@ -288,9 +333,9 @@ class GradientRelease:
         the same cached value (a destructive read here previously caused
         grad_norm to always log as 0.0 — hasattr() consumed the value).
         """
-        if self._grad_norm_sq_accum > 0.0:
-            self._last_norm = self._grad_norm_sq_accum**0.5
-            self._grad_norm_sq_accum = 0.0  # reset accumulator for next backward
+        if self._has_grad_accum and self._grad_norm_sq_t is not None:
+            self._last_norm = float(self._grad_norm_sq_t.sqrt().item())
+            self._has_grad_accum = False
         return self._last_norm
 
     @property

@@ -103,9 +103,15 @@ if triton is not None:
         z_row = Z + row.to(tl.int64) * stride_z
         out_row = OUT + row.to(tl.int64) * stride_out
         g = tl.load(GRAD + row)
+        offsets = tl.arange(0, BLOCK)
+        if g == 0.0:
+            zeros = tl.zeros([BLOCK], dtype=OUT.dtype.element_ty)
+            for start in range(0, V, BLOCK):
+                cols = start + offsets
+                tl.store(out_row + cols, zeros, mask=cols < V)
+            return
         lse = tl.load(LSE + row)
         target = tl.load(TARGETS + row)
-        offsets = tl.arange(0, BLOCK)
         for start in range(0, V, BLOCK):
             cols = start + offsets
             valid = cols < V

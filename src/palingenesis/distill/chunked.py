@@ -17,8 +17,8 @@ from torch import Tensor, nn
 
 from palingenesis.loss import _BackwardBridge
 
-# fp32 elements of logits per slice and per side: 2^27 = 512 MB
-SLICE_ELEMENTS = 2**27
+# fp32 elements of logits per slice and per side: 2^25 = 128 MB (L2-friendly, 4x lower peak VRAM)
+SLICE_ELEMENTS = 2**25
 
 
 def rows_per_slice(vocab: int, configured: int = 0) -> int:
@@ -53,9 +53,10 @@ def chunked_rows_loss(
     requires_grad = hidden.requires_grad and torch.is_grad_enabled()
     fsdp_head = getattr(head, "head", head)
     fsdp = isinstance(fsdp_head, FSDPModule)
-    grad = torch.zeros_like(flat, dtype=torch.float32) if requires_grad else None
+    grad = torch.zeros_like(flat) if requires_grad else None
     source = flat.detach()
     bounds = [(a, min(a + slice_rows, n)) for a in range(0, n, slice_rows)]
+    gpu_stats: dict[str, Tensor] = {}
     if fsdp:
         fsdp_head.set_reshard_after_forward(False)
         fsdp_head.set_reshard_after_backward(False)
@@ -74,20 +75,28 @@ def chunked_rows_loss(
                 if scaled.requires_grad:
                     scaled.backward()
                     if h.grad is not None:
-                        grad.index_add_(0, idx, h.grad.float())
+                        grad.index_add_(0, idx, h.grad.to(grad.dtype))
             else:
                 with torch.no_grad():
                     loss, slice_stats = fn(head(h).float(), a, b)
                     scaled = loss / denom
             total = total + scaled.detach().float()
             for k, v in slice_stats.items():
-                stats[k] = stats.get(k, 0.0) + float(v)
+                if torch.is_tensor(v):
+                    vt = v.detach().float()
+                    gpu_stats[k] = gpu_stats[k] + vt if k in gpu_stats else vt
+                else:
+                    stats[k] = stats.get(k, 0.0) + float(v)
     finally:
         if fsdp:
             fsdp_head.set_reshard_after_forward(True)
             fsdp_head.set_reshard_after_backward(True)
             fsdp_head.set_requires_gradient_sync(True, recurse=False)
             fsdp_head.reshard()
+    if gpu_stats:
+        keys = list(gpu_stats)
+        for k, val in zip(keys, torch.stack([gpu_stats[k] for k in keys]).tolist()):
+            stats[k] = stats.get(k, 0.0) + float(val)
     if not requires_grad:
         return total
-    return _BackwardBridge.apply(hidden, grad.view_as(hidden).to(hidden.dtype), total)
+    return _BackwardBridge.apply(hidden, grad.view_as(hidden), total)

@@ -216,10 +216,30 @@ class LoRALinear(nn.Module):
         return F.linear(F.linear(h, a) * self.scaling, b)
 
     def dora_scale(self) -> Tensor:
-        """m / ||W + scaling B A||_row: the norm in float32 outside autocast, detached (DoRA, section 4.3)."""
+        """m / ||W + scaling B A||_row in O(out * r) memory (zero [out, in] fp32 copy), detached (DoRA, section 4.3)."""
         with torch.no_grad(), torch.autocast(self.weight.device.type, enabled=False):
-            w = self.weight.float() + self.scaling * (self.lora_B.float() @ self.lora_A.float())
-            norm = torch.linalg.vector_norm(w, dim=1).clamp_min(ROW_NORM_FLOOR)
+            # Cache ||W||_row^2 once (frozen base weight; invalidated if weight relocates/changes).
+            w_ptr = self.weight.data_ptr()
+            w_ver = self.weight._version
+            if (
+                getattr(self, "_dora_w_norm_sq", None) is None
+                or self._dora_w_norm_sq.device != self.weight.device
+                or getattr(self, "_dora_w_key", None) != (w_ptr, w_ver)
+            ):
+                # Compute ||W_i||^2 in row chunks to avoid materializing a full [out, in] fp32 copy.
+                out_f = self.weight.shape[0]
+                chunk = max(256, min(out_f, 4096))
+                parts = [self.weight[i : i + chunk].float().square().sum(dim=1) for i in range(0, out_f, chunk)]
+                self._dora_w_norm_sq = torch.cat(parts, dim=0)
+                self._dora_w_key = (w_ptr, w_ver)
+            a = self.lora_A.float()  # [r, in]
+            b = self.lora_B.float()  # [out, r]
+            s = float(self.scaling)
+            # Exact identity: ||W_i + s B_i A||^2 = ||W_i||^2 + 2s (B_i · (W A^T)_i) + s^2 (B_i · (B (A A^T))_i)
+            w_at = F.linear(self.weight, a.to(self.weight.dtype)).float()  # [out, r]
+            cross = (b * w_at).sum(dim=1)
+            quad = (b * (b @ (a @ a.T))).sum(dim=1)
+            norm = (self._dora_w_norm_sq + 2.0 * s * cross + (s * s) * quad).clamp_min(ROW_NORM_FLOOR**2).sqrt()
         return self.lora_magnitude / norm
 
     def forward(self, x: Tensor) -> Tensor:

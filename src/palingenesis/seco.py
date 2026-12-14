@@ -179,9 +179,21 @@ def _varlen_attention(query, key, value, cu_seqlens, max_len, scaling):
     return out.unsqueeze(0)  # [1, L, heads, D]: the layout attention interfaces return
 
 
+_ATTN_HELPERS: tuple | None = None
+
+
+def _attn_helpers():
+    global _ATTN_HELPERS
+    if _ATTN_HELPERS is None:
+        from torch.nn.attention.bias import causal_lower_right
+        from transformers.integrations.sdpa_attention import repeat_kv, sdpa_attention_forward
+
+        _ATTN_HELPERS = (causal_lower_right, repeat_kv, sdpa_attention_forward)
+    return _ATTN_HELPERS
+
+
 def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, is_causal=None, **kwargs):
-    from torch.nn.attention.bias import causal_lower_right
-    from transformers.integrations.sdpa_attention import repeat_kv, sdpa_attention_forward
+    causal_lower_right, repeat_kv, sdpa_attention_forward = _attn_helpers()
 
     packed = kwargs.get("pgs_packed")
     if packed is not None:  # a packed row (palingenesis.tree_packing): varlen documents or a prefix tree
@@ -906,7 +918,15 @@ def verify_chunked_forward(
         torch.set_float32_matmul_precision(matmul_precision)
         torch.backends.cudnn.allow_tf32 = cudnn_tf32
     diff = float((chunked - full).abs().max() / full.abs().max().clamp(min=1e-30))
-    if diff > tolerance:
+    if dtype in (torch.float32, torch.float64):
+        failed = diff > tolerance
+    else:
+        # In bf16/fp16 over 20M-40M logits, a single 2-3 ULP FlashAttention tile-merge outlier can
+        # exceed 2e-2 in max-norm while the distribution is identical (rel L2 < 2e-3). Check both
+        # relative L2 (strict) and max-norm (relaxed 3x) so broken recurrent models still fail fast.
+        rel_l2 = float((chunked - full).norm() / full.norm().clamp(min=1e-30))
+        failed = rel_l2 > min(tolerance, 1e-2) or diff > max(tolerance * 3.0, 6e-2)
+    if failed:
         raise NotImplementedError(
             f"SeCO: this model's cached, chunked forward differs from its full forward (relative difference "
             f"{diff:.1e} > {tolerance:.0e}), so chunk-wise training would not compute its gradient. This is a "

@@ -323,13 +323,47 @@ def _kernels() -> dict:
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def _to_device(rows: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    from palingenesis.accelerator import should_pin_memory
+_STAGING_SLOTS = 4
 
-    host = torch.tensor(rows, dtype=dtype)
-    if should_pin_memory(device):
-        return host.pin_memory().to(device, non_blocking=True)
-    return host.to(device, non_blocking=device.type == "cuda")
+
+class _StagingRing:
+    """Persistent pinned-host + device staging ring so per-step table transfers never call `pin_memory()`
+    on the hot path and never overwrite an in-flight async H2D copy."""
+
+    def __init__(self) -> None:
+        self._ring: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        self._cursor: dict[tuple, int] = {}
+
+    def copy(self, rows: list, dtype: torch.dtype, device: torch.device, tag: str) -> torch.Tensor:
+        from palingenesis.accelerator import should_pin_memory
+
+        src = torch.tensor(rows, dtype=dtype)
+        if device.type != "cuda":
+            return src.to(device)
+        key = (device, dtype, tuple(src.shape), tag)
+        ring = self._ring.get(key)
+        if ring is None:
+            pin = should_pin_memory(device)
+            ring = []
+            for _ in range(_STAGING_SLOTS):
+                h = torch.empty(src.shape, dtype=dtype, pin_memory=pin)
+                d = torch.empty(src.shape, dtype=dtype, device=device)
+                ring.append((h, d))
+            self._ring[key] = ring
+            self._cursor[key] = 0
+        idx = self._cursor[key]
+        self._cursor[key] = (idx + 1) % _STAGING_SLOTS
+        host_buf, dev_buf = ring[idx]
+        host_buf.copy_(src)
+        dev_buf.copy_(host_buf, non_blocking=True)
+        return dev_buf
+
+
+_STAGING = _StagingRing()
+
+
+def _to_device(rows: list, dtype: torch.dtype, device: torch.device, tag: str = "default") -> torch.Tensor:
+    return _STAGING.copy(rows, dtype, device, tag)
 
 
 def _on(scale: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -432,8 +466,9 @@ def adamw_bf16(rows: list[Bf16Row], scale: torch.Tensor | None = None) -> int:
             [[a, b, c, d, e, r.seed] for a, b, c, d, e, r in zip(offs_p, offs_g, offs_m, offs_v, offs_c, bucket)],
             torch.int64,
             device,
+            tag=f"bf16_tbl_{g_dtype}_{kahan}",
         )
-        hp = _to_device([r.hp for r in bucket], torch.float32, device)
+        hp = _to_device([r.hp for r in bucket], torch.float32, device, tag=f"bf16_hp_{g_dtype}_{kahan}")
         m = _MAPS.get(device, tuple(r.p.numel() for r in bucket))
         first = bucket[0]
         _Launcher.run(
@@ -462,8 +497,13 @@ def adamw(rows: list[Fp32Row], scale: torch.Tensor | None = None) -> int:
         [r for r in rows if r.p.numel()], lambda r: (r.p.device, r.p.dtype, r.g.dtype)
     ).items():
         offs = [_offsets([getattr(r, a) for r in bucket]) for a in ("p", "g", "m", "v")]
-        table = _to_device([list(cols) for cols in zip(*(o for o, _ in offs))], torch.int64, device)
-        hp = _to_device([r.hp for r in bucket], torch.float32, device)
+        table = _to_device(
+            [list(cols) for cols in zip(*(o for o, _ in offs))],
+            torch.int64,
+            device,
+            tag=f"fp32_tbl_{p_dtype}_{g_dtype}",
+        )
+        hp = _to_device([r.hp for r in bucket], torch.float32, device, tag=f"fp32_hp_{p_dtype}_{g_dtype}")
         m = _MAPS.get(device, tuple(r.p.numel() for r in bucket))
         first = bucket[0]
         _Launcher.run(
@@ -498,7 +538,7 @@ def sum_of_squares(grads: list[torch.Tensor], device: torch.device, triton: bool
     kernel = _kernels()["sumsq"]
     for (where, _dtype), bucket in _buckets(grads, lambda g: (g.device, g.dtype)).items():
         offs, aligned = _offsets(bucket)
-        table = _to_device(offs, torch.int64, where)
+        table = _to_device(offs, torch.int64, where, tag=f"sumsq_{_dtype}")
         m = _MAPS.get(where, tuple(g.numel() for g in bucket))
         partial = torch.empty(m.blocks, dtype=torch.float32, device=where)
         _Launcher.run(

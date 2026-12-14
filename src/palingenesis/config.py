@@ -257,6 +257,9 @@ class TrainConfig:
     # palingenesis.stable_softmax). A few extra element-wise passes over the logits; not measured on quality.
     stable_softmax: bool = False
     gradient_checkpointing: Literal["full", "selective", "none"] = "selective"  # STATUS: proven
+    # Leave the last N transformer layers uncheckpointed (partial checkpointing for continuous
+    # memory/speed tradeoffs between full/selective GC and none). 0 checkpoints all layers.
+    gradient_checkpointing_keep_layers: int = 0
     spike_detection: bool = True  # STATUS: validated — ZClip-inspired adaptive spike skipping
     spike_z_threshold: float = 5.0  # z-score threshold (higher = fewer skips)
     adagc: bool = False  # STATUS: experimental — AdaGC per-tensor adaptive gradient clipping (ICML 2026)
@@ -369,6 +372,8 @@ class MemoryConfig:
 
     chunked_loss: bool = True  # STATUS: proven — never OOMs on large vocab
     loss_num_chunks: int = 8  # no effect (accepted for old configs): the chunk count is computed per batch
+    # Sequence-tiled MLP for ultra-long contexts (262k-1M): 0 = off, -1 = auto (~256 MiB/tile), >0 = tile tokens.
+    tiled_mlp: int = 0
     float32_matmul_precision: Literal["highest", "high", "medium"] = "high"
     float8_training: bool = False  # STATUS: validated — enable float8 (H100+ only, 1.2-1.5x speed)
     # STATUS: experimental — Gradient Release (FORGE, arxiv:2606.22932)

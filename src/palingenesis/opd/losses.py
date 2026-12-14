@@ -38,8 +38,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-# Rows of [rows, V] fp32 logits per slice: 2^27 elements = 512 MB.
-SLICE_ELEMENTS = 2**27
+# Rows of [rows, V] fp32 logits per slice: 2^25 elements = 128 MB (L2-friendly, 4x lower peak VRAM).
+SLICE_ELEMENTS = 2**25
 # Floor on a tail bucket's probability: a teacher top-k that holds all the mass
 # would otherwise give log(0) and an infinite reverse KL.
 TAIL_FLOOR = 1e-6

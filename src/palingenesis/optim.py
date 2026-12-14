@@ -65,11 +65,14 @@ def build_optimizer(
     if optimizer_name in ("adamw8bit", "lion8bit", "paged_adamw8bit"):
         return _build_bnb_optimizer(model, lr, weight_decay, optimizer_name)
 
+    if optimizer_name == "adamw_bf16":
+        # Auto-enable the multi-tensor Triton kernel on CUDA so adamw_bf16 launches 1 kernel
+        # per dtype bucket instead of ~310 per-parameter torch.compile calls per step.
+        bf16_multi = _fused_kernels_usable(model, "adamw_bf16")
+        return _build_bf16_adamw(model, lr, weight_decay, llrd_decay, seed, bf16_rounding, multi_tensor=bf16_multi)
+
     if fused:
         fused = _fused_kernels_usable(model, optimizer_name)
-
-    if optimizer_name == "adamw_bf16":
-        return _build_bf16_adamw(model, lr, weight_decay, llrd_decay, seed, bf16_rounding, multi_tensor=fused)
 
     if any(p.requires_grad and p.dtype == torch.bfloat16 for p in model.parameters()):
         logger.info(

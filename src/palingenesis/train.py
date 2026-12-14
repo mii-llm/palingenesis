@@ -154,9 +154,9 @@ from palingenesis.tree_packing import forward_packed
 logger = logging.getLogger(__name__)
 
 
-# fp32 logits budget per loss chunk. 2GB → a 16×4096 batch of a 152K-vocab
-# model runs 20 chunks instead of 64; a length-grouped 16×512 batch runs 3.
-LOSS_CHUNK_TARGET_GB = 2.0
+# Logits budget per fallback loss chunk (FSDP2 / gated / non-Triton; CUDA bias-free
+# linear heads use the 128 MiB in-place fused Triton Linear CE kernel directly).
+LOSS_CHUNK_TARGET_GB = 0.25
 
 
 def _dynamic_num_chunks(
@@ -371,12 +371,17 @@ def train(config: Config, plugins: list | None = None) -> TrainResult:
 
 
 def _train(config: Config, run: dict) -> TrainResult:
-    # ── CUDA allocator: expandable segments ───────────────────────────────
+    # ── CUDA allocator: expandable segments + GC threshold ────────────────
     # Variable-length batches fragment the caching allocator (tens of GB
     # "reserved but unallocated" → spurious OOM despite free memory).
-    # Must be set before the first CUDA allocation; user env wins if set.
+    # Set env and also apply dynamically for script/notebook callers that imported torch first.
     if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ and "PYTORCH_ALLOC_CONF" not in os.environ:
-        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        _alloc_conf = "expandable_segments:True,garbage_collection_threshold:0.8"
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = _alloc_conf
+        try:
+            torch.cuda.memory._set_allocator_settings(_alloc_conf)
+        except Exception:  # noqa: BLE001 — older PyTorch or already initialized with incompatible backend
+            pass
 
     # ── Distributed ───────────────────────────────────────────────────────
     rank, local_rank, world_size = setup_distributed()
@@ -634,6 +639,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
         apply_float8_training(model)
 
+    # ── Sequence-Tiled MLP (bounds peak MLP intermediate to ~256 MiB at 262k-1M tokens) ──
+    if config.memory.tiled_mlp != 0:
+        from palingenesis.tiled_mlp import apply_tiled_mlp
+
+        apply_tiled_mlp(model, tile_tokens=config.memory.tiled_mlp)
+
     # ── Activation Checkpointing (before FSDP, before compile) ────────────
     # Activation offload with selective checkpointing: what the policy keeps goes through the offload hooks too
     # (on torch versions that support it), unless only the layers' inputs are to move.
@@ -642,6 +653,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         model,
         mode=config.train.gradient_checkpointing,
         respect_saved_tensors_hooks=(not config.memory.activation_offload_boundaries_only) if offload_sac else None,
+        keep_layers=config.train.gradient_checkpointing_keep_layers,
     )
 
     # ── Packing: documents must stay apart in every layer type (palingenesis.packing) ──
@@ -649,20 +661,46 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     flatten_packed = False
     if config.data.packing and not config.memory.seco:
         check_packing_support(model, config.model.attn_implementation)
-        flatten_packed = accelerator.is_flash_varlen(config.model.attn_implementation) or has_linear_attention(model)
+        _, _, _pack_head_dim = accelerator.attention_heads(model.config)
+        _sdpa_varlen_ok = (
+            config.model.attn_implementation == "sdpa"
+            and device.type == "cuda"
+            and config.train.bf16
+            and _pack_head_dim > 0
+            and _pack_head_dim <= 256
+            and _pack_head_dim % 8 == 0
+            and not getattr(model.config, "sliding_window", None)
+            and not getattr(model.config, "attn_logit_softcapping", None)
+        )
+        flatten_packed = (
+            accelerator.is_flash_varlen(config.model.attn_implementation)
+            or has_linear_attention(model)
+            or _sdpa_varlen_ok
+        )
     if pipe is not None:
         pipe.flatten_packed = flatten_packed
 
     # ── sdpa: fused attention kernels under autocast (see seco.use_chunk_attention) ──
+    # Only route through seco._attention when actually needed (SeCO, packed varlen/tree,
+    # head_dim > 128 GQA, fp32, or explicit FA3/FA4 override); standard bf16 dense SDPA
+    # uses native HF SDPA directly so torch.compile traces a single clean graph per layer.
     if config.model.attn_implementation == "sdpa":
-        rerouted = use_chunk_attention(model)
         heads, kv_heads, head_dim = accelerator.attention_heads(model.config)
+        _need_chunk_attn = (
+            config.memory.seco
+            or flatten_packed
+            or (dpo is not None and dpo.packing != "padded")
+            or head_dim > 128
+            or not config.train.bf16
+            or config.model.flash_kernel != "builtin"
+        )
+        rerouted = use_chunk_attention(model) if _need_chunk_attn else False
         split = tp.size if tp is not None else 1  # this rank's heads under tensor parallelism
         kernel = accelerator.activate_flash_kernel(
             config.model.flash_kernel, "sdpa", heads // split, kv_heads // split, head_dim, device=device
         )
         logger.info(
-            f"attention: {'fused (flash) path' if rerouted else 'sdpa as configured'} "
+            f"attention: {'fused (flash) path' if rerouted else 'native sdpa'} "
             f"({getattr(model.config, '_attn_implementation', None)}), flash kernel: {kernel}"
         )
 
@@ -1184,7 +1222,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             )
             kind = {"deft": "DEFT", "dft": "DFT", "info_sft": "InfoSFT", "cadft": "CADFT"}.get(_chunked_objective, "CE")
             logger.info(
-                f"Chunked {kind} loss: dynamic chunking (per-batch, ≤{LOSS_CHUNK_TARGET_GB:.0f}GB fp32 "
+                f"Chunked {kind} loss: dynamic chunking (per-batch, ≤{LOSS_CHUNK_TARGET_GB:.2f}GB "
                 f"logits per chunk; worst case {worst_case} chunks at seq {config.data.max_seq_length})"
             )
 
@@ -1194,6 +1232,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if lm_head is not None:
         diff = verify_output_head(model, lm_head)
         logger.info(f"Output head verified against the model's forward (relative difference {diff:.1e})")
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     # ── Tracker ───────────────────────────────────────────────────────────
     tracker = Tracker(config, is_main=is_main())
@@ -1615,7 +1655,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
         # Wrap dataloader with CUDA prefetcher for overlapped H2D transfer
         loader = (
-            CUDAPrefetcher(dataloader, device, keep_cpu=("labels", "attention_mask"))
+            CUDAPrefetcher(dataloader, device, keep_cpu=("labels", "attention_mask", "position_ids"))
             if device.type == "cuda"
             else _on_device(dataloader, device)
         )
@@ -1667,7 +1707,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     observed = tp.pad(observed) if observed is not None else None
                 # Packed: forward arguments that keep the documents apart (palingenesis.packing)
                 packed = PackedBatch.build(
-                    input_ids, labels, position_ids, flatten_packed, config.model.attn_implementation, loss_weights
+                    input_ids,
+                    labels,
+                    position_ids,
+                    flatten_packed,
+                    config.model.attn_implementation,
+                    loss_weights,
+                    cpu_position_ids=cpu_batch.get("position_ids") if tp is None else None,
                 )
                 input_ids, labels, loss_weights = packed.input_ids, packed.labels, packed.loss_weights
                 fwd_kwargs = {"input_ids": input_ids, **packed.forward_kwargs}
@@ -2007,25 +2053,43 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     hidden = _get_hidden_states(model, **fwd_kwargs)
                     _ce_bpl = 2 if (_compiled_loss and compute_dtype in (torch.bfloat16, torch.float16)) else 4
                     # Compute trained row indices from the prefetched CPU labels when available:
-                    # avoids a GPU-CPU nonzero() sync on every micro-batch.
+                    # avoids a GPU-CPU nonzero() sync on every micro-batch. For full-sequence
+                    # pretrain/CPT batches (all columns except the always-masked last column are
+                    # valid), slice [:, :-1] directly with all_valid=True (zero scatter/gather).
+                    _ce_hidden = hidden
+                    _ce_labels = labels
+                    _ce_weights = loss_weights
                     _ce_rows = None
                     _ce_all_valid = False
                     _cpu_lbl = cpu_batch.get("labels")
-                    if _cpu_lbl is not None and cp is None and tp is None and position_ids is None:
-                        _cpu_shifted = shift_labels(_cpu_lbl)
-                        if _cpu_shifted.shape == labels.shape:
-                            _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
-                            if bool(_cpu_valid.all()):
-                                _ce_all_valid = True
-                            else:
-                                _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
+                    if _cpu_lbl is not None and cp is None and tp is None:
+                        _cpu_pos = cpu_batch.get("position_ids") if position_ids is not None else None
+                        if position_ids is None:
+                            _cpu_shifted = shift_labels(_cpu_lbl)
+                            if _cpu_shifted.shape == labels.shape:
+                                if labels.shape[1] > 1 and bool((_cpu_shifted[:, :-1] != IGNORE_INDEX).all()):
+                                    _ce_hidden = hidden[:, :-1]
+                                    _ce_labels = labels[:, :-1]
+                                    _ce_weights = loss_weights[:, :-1] if loss_weights is not None else None
+                                    _ce_all_valid = True
+                                else:
+                                    _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
+                                    _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
+                        elif _cpu_pos is not None:
+                            _cpu_shifted = shift_labels(_cpu_lbl, _cpu_pos)
+                            if _cpu_shifted.numel() == labels.numel():
+                                _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
+                                if bool(_cpu_valid.all()):
+                                    _ce_all_valid = True
+                                else:
+                                    _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
                     loss = chunked_cross_entropy_loss(
-                        hidden,
-                        labels,
+                        _ce_hidden,
+                        _ce_labels,
                         lm_head,
                         num_chunks=_dynamic_num_chunks(input_ids.numel(), _loss_vocab_size, bytes_per_logit=_ce_bpl),
                         global_valid_tokens=loss_denom,
-                        weights=loss_weights,
+                        weights=_ce_weights,
                         stable=config.train.stable_softmax,
                         compiled=_compiled_loss,
                         rows=_ce_rows,
@@ -2165,11 +2229,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             # ── Optimizer Step ────────────────────────────────────────
             if is_last_micro:
                 _accum_counter = 0  # reset for next accumulation window
+                gn_val: float | None = None
 
                 # With gradient_release: optimizer already stepped during backward.
                 # Spike detection is handled by AdaGC at per-tensor level inside backward.
                 if _grad_release is not None:
-                    grad_norm = _grad_release.last_grad_norm
+                    grad_norm = 0.0
                     global_step += 1
                     if scheduler is not None:
                         scheduler.step()
@@ -2177,6 +2242,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             _adamc.step()
                     if _ema is not None and global_step % config.train.ema_every == 0:
                         _ema.update()
+                    if global_step % config.train.logging_steps == 0 or (
+                        has_eval and (global_step % config.data.eval_every == 0 or global_step == total_steps)
+                    ):
+                        grad_norm = _grad_release.last_grad_norm
+                        gn_val = float(grad_norm)
                 else:
                     if plugin_mgr:
                         plugin_mgr.on_before_optimizer_step(model, optimizer)
@@ -2194,9 +2264,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     else:
                         grad_norm = _grad_norm(model)
 
-                    # Spike Detection (ZClip-inspired): skip if grad is anomalous
-                    gn_val = grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
-                    spike_detected = _spike_detector.check(gn_val) if _spike_detector else False
+                    # Spike Detection (ZClip-inspired): only sync grad_norm before optimizer.step() when
+                    # spike_detection is enabled; otherwise enqueue optimizer.step() immediately with zero stall.
+                    gn_val: float | None = None
+                    if _spike_detector is not None:
+                        gn_val = grad_norm.item() if torch.is_tensor(grad_norm) else float(grad_norm)
+                        spike_detected = _spike_detector.check(gn_val)
+                    else:
+                        spike_detected = False
 
                     if spike_detected:
                         optimizer.zero_grad(set_to_none=True)
@@ -2220,21 +2295,46 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             scheduler.step()
                             if _adamc is not None:
                                 _adamc.step()
-                        # NOTE: zero_grad happens AFTER the health/logging block
-                        # below. Zeroing here made health's gradient metrics
-                        # (grad_cosine_sim, gw_ratio) permanently empty because
-                        # they inspect p.grad after the step.
                         global_step += 1
                         if _ema is not None and global_step % config.train.ema_every == 0:
                             _ema.update()
 
-                # Flush deferred per-microbatch GPU loss scalars in one batched read at the step boundary
-                if accum_loss_tensors:
-                    _flushed = torch.stack(accum_loss_tensors).tolist()
-                    accum_loss += sum(_flushed)
-                    for _lv_f in _flushed:
-                        health.record_microstep(_lv_f)
-                    accum_loss_tensors.clear()
+                # Compute whether this step logs / evaluates / inspects gradients in HealthMonitor.
+                is_eval_step = has_eval and (global_step % config.data.eval_every == 0 or global_step == total_steps)
+                is_log_step = global_step % config.train.logging_steps == 0 or is_eval_step
+                _needs_grads_for_health = (
+                    _grad_release is None
+                    and is_log_step
+                    and (
+                        global_step % health.tier2_every == 0
+                        or (global_step % health.tier3_every == 0 and global_step > 0)
+                    )
+                )
+                # Eagerly release gradients right after optimizer.step() whenever HealthMonitor
+                # does not inspect p.grad on this step (eliminates holding multi-GB grad buffers
+                # across validation and non-health steps).
+                if _grad_release is None and not _needs_grads_for_health:
+                    optimizer.zero_grad(set_to_none=True)
+
+                # Flush deferred per-microbatch GPU loss scalars (+ grad_norm) in ONE batched read
+                # only on logging steps (or when buffer exceeds 64 tensors to bound tensor refs).
+                if is_log_step or len(accum_loss_tensors) >= 64:
+                    _sync_gn = is_log_step and gn_val is None and torch.is_tensor(grad_norm)
+                    if accum_loss_tensors and _sync_gn:
+                        _vals = torch.stack([*accum_loss_tensors, grad_norm.detach().to(accum_loss_tensors[0].dtype)]).tolist()
+                        _flushed, gn_val = _vals[:-1], float(_vals[-1])
+                        accum_loss += sum(_flushed)
+                        for _lv_f in _flushed:
+                            health.record_microstep(_lv_f)
+                        accum_loss_tensors.clear()
+                    elif accum_loss_tensors:
+                        _flushed = torch.stack(accum_loss_tensors).tolist()
+                        accum_loss += sum(_flushed)
+                        for _lv_f in _flushed:
+                            health.record_microstep(_lv_f)
+                        accum_loss_tensors.clear()
+                    elif _sync_gn:
+                        gn_val = float(grad_norm.item())
 
                 dt = time.perf_counter() - t_step
                 plugin_ctx.step = global_step
@@ -2250,11 +2350,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 # ── Log (and evaluate) ────────────────────────────────
                 # Evaluation runs every eval_every steps and at the last step,
                 # whatever logging_steps is; its step is always logged.
-                is_eval_step = has_eval and (global_step % config.data.eval_every == 0 or global_step == total_steps)
-                if global_step % config.train.logging_steps == 0 or is_eval_step:
+                if is_log_step:
                     tok_s = accum_tokens / max(dt, 1e-6)
                     lr = scheduler.get_last_lr()[0] if scheduler is not None else config.train.learning_rate
-                    gn = grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
+                    if gn_val is not None:
+                        gn = gn_val
+                    else:
+                        gn = grad_norm.item() if torch.is_tensor(grad_norm) else float(grad_norm)
                     # Average per-token loss over the accumulation window.
                     # NOTE: with DEFT/DFT-family objectives this is the gated
                     # loss, numerically much smaller than a CE. train/ce_loss
@@ -2324,6 +2426,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     health_metrics = health.on_step(global_step, model)
                     if health_metrics:
                         metrics.update(health_metrics)
+                    # Free gradients BEFORE validation so _evaluate() never holds multi-GB grad buffers
+                    if _needs_grads_for_health:
+                        optimizer.zero_grad(set_to_none=True)
 
                     # ── Validation Loss ────────────────────────────────
                     if is_eval_step:
@@ -2374,11 +2479,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             f"tok/s={tok_s:.0f} grad_norm={gn:.3f} dt={dt:.2f}s{entropy_str}{RouterBalancer.summary(metrics)}{eval_str}"
                         )
 
-                # Deferred gradient zeroing: AFTER health/logging (which inspect
-                # p.grad for cosine-similarity / grad-weight-ratio metrics).
-                # No-op under gradient_release (grads freed in backward) and
-                # after spike-skip (already zeroed above).
-                if _grad_release is None:
+                # Gradients were already released right after optimizer.step() (or after health.on_step()).
+                if _grad_release is None and _needs_grads_for_health:
                     optimizer.zero_grad(set_to_none=True)
 
                 # eval_tasks async, push: a snapshot of this step's weights for the evaluator (every rank: it gathers)
@@ -2804,13 +2906,18 @@ def _compile_layers(model: torch.nn.Module, backend: str = "inductor", mode: str
         try:
             for part in attr_path.split("."):
                 obj = getattr(obj, part)
+            from palingenesis.kernels import layer_has_custom_graph_break
+
             for layer in obj:
-                # A checkpointed layer is compiled inside its checkpoint wrapper, so the recomputation runs outside
-                # the compiled code. Compiling the wrapper puts torch.utils.checkpoint in the graph, and one graph
-                # break inside it (Qwen3.5's causal-conv1d call) sends the whole layer back to eager: no fusion at all.
-                # Measured on an A100: Qwen3.5-2B +11% tokens/s with full checkpointing, +4% and 6.5 GiB less with
-                # selective; Qwen3-0.6B (dense) the same either way.
-                getattr(layer, "_checkpoint_wrapped_module", layer).compile(**compile_kwargs)
+                inner = getattr(layer, "_checkpoint_wrapped_module", layer)
+                if inner is not layer and layer_has_custom_graph_break(inner):
+                    # Hybrid/MoE layer (e.g. Gated DeltaNet / Mamba / routed MoE): compile inside the
+                    # checkpoint wrapper so a custom-op graph break never drops the whole layer to eager.
+                    inner.compile(**compile_kwargs)
+                else:
+                    # Graph-clean dense layer: compile the outer wrapper so selective AC sees every
+                    # aten.mm / aten.addmm GEMM and AOTAutograd fuses across the checkpoint boundary.
+                    layer.compile(**compile_kwargs)
             return
         except (AttributeError, TypeError):
             continue

@@ -8,6 +8,7 @@ Usage:
     palingenesis version
 """
 
+import os
 import sys
 
 from palingenesis import __version__
@@ -93,6 +94,15 @@ def main():
     cmd = sys.argv[1]
     # Remove the command from argv for downstream parsers
     sys.argv = [sys.argv[0]] + sys.argv[2:]
+
+    # Set CUDA allocator defaults BEFORE `import torch` for SFT/DPO/bench/fit/autopilot commands
+    # (never for rl/distill/eval, where vLLM's CuMemAllocator sleep mode manages its own pools).
+    if (
+        cmd in ("train", "bench", "fit", "autopilot")
+        and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        and "PYTORCH_ALLOC_CONF" not in os.environ
+    ):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,garbage_collection_threshold:0.8"
 
     match cmd:
         case "init":

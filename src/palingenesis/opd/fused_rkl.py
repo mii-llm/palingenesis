@@ -47,8 +47,8 @@ try:
 except ImportError:  # pragma: no cover — CPU-only installs
     triton = None
 
-# fp32 elements of one slice's logits, per model: 2^28 = 1 GiB (about 1080 rows at a 248k vocabulary).
-SLICE_ELEMENTS = 2**28
+# fp32 elements of one slice's logits, per model: 2^25 = 128 MiB (4x lower peak VRAM, better L2 reuse).
+SLICE_ELEMENTS = 2**25
 
 
 @dataclass(frozen=True)

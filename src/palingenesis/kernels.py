@@ -118,6 +118,8 @@ def model_type_of(name_or_path: str, trust_remote_code: bool = False) -> str | N
 def _save_ops() -> set:
     names = (
         ("aten", "mm"),
+        ("aten", "addmm"),
+        ("aten", "bmm"),
         ("aten", "_scaled_dot_product_flash_attention"),
         ("aten", "_scaled_dot_product_efficient_attention"),
         ("aten", "_scaled_dot_product_cudnn_attention"),
@@ -150,8 +152,27 @@ def sac_routes_saved_tensors_hooks() -> bool:
         return False
 
 
+def layer_has_custom_graph_break(layer: nn.Module) -> bool:
+    """Whether `layer` contains recurrent/SSM or MoE custom-op submodules known to graph-break inside
+    outer-compiled checkpoint wrappers (Gated DeltaNet, Mamba, MoE routed experts). Graph-clean dense
+    attention+MLP layers return False and should compile the outer checkpoint wrapper so SAC sees GEMMs."""
+    for name, mod in layer.named_modules():
+        if name == "":
+            continue
+        cls_name = type(mod).__name__.lower()
+        leaf = name.rsplit(".", 1)[-1].lower()
+        if leaf in ("linear_attn", "mamba", "ssm", "block_sparse_moe", "experts") or any(
+            tok in cls_name for tok in ("deltanet", "mamba", "sparsemoe", "moe")
+        ):
+            return True
+    return False
+
+
 def apply_activation_checkpointing(
-    model: nn.Module, mode: str = "selective", respect_saved_tensors_hooks: bool | None = None
+    model: nn.Module,
+    mode: str = "selective",
+    respect_saved_tensors_hooks: bool | None = None,
+    keep_layers: int = 0,
 ):
     """Apply activation checkpointing to transformer layers.
 
@@ -161,6 +182,8 @@ def apply_activation_checkpointing(
                        (inspired by torchtitan's SelectiveAC — best memory/compute tradeoff)
         - "none": No checkpointing
 
+    keep_layers: Leave the last `keep_layers` layers uncheckpointed (partial checkpointing for
+        continuous memory/speed tradeoffs between full GC and no GC).
     respect_saved_tensors_hooks (selective): whether the tensors selective checkpointing keeps go through the
     saved-tensor hooks active around the layer (activation offload: True moves them, False keeps them on the GPU).
     None: torch's default. Ignored on torch versions without the option (they never route them).
@@ -173,6 +196,13 @@ def apply_activation_checkpointing(
     if mode == "none":
         return
 
+    n_total = len(layers)
+    n_keep = max(0, min(int(keep_layers or 0), n_total))
+    target_layers = layers[: n_total - n_keep] if n_keep else layers
+    if not target_layers:
+        logger.info(f"Activation checkpointing skipped (keep_layers={n_keep} >= {n_total} layers)")
+        return
+
     sac_hooks = {}
     if respect_saved_tensors_hooks is not None and sac_routes_saved_tensors_hooks():
         sac_hooks["respect_saved_tensors_hooks"] = respect_saved_tensors_hooks
@@ -180,7 +210,7 @@ def apply_activation_checkpointing(
 
     # MoE layers: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts)
     moe = bool(find_moe_layers(model))
-    for layer_id, layer_module in layers:
+    for layer_id, layer_module in target_layers:
         if not any(True for _ in layer_module.parameters()):  # a layer of another pipeline stage: nothing to save
             continue
         if mode == "full":
@@ -204,7 +234,8 @@ def apply_activation_checkpointing(
         # Replace in parent
         _replace_layer(model, layer_id, wrapped)
 
-    logger.info(f"Applied {mode} activation checkpointing to {len(layers)} layers")
+    kept_note = f" (kept last {n_keep} layers uncheckpointed)" if n_keep else ""
+    logger.info(f"Applied {mode} activation checkpointing to {len(target_layers)}/{n_total} layers{kept_note}")
 
 
 def _combined_contexts(first: tuple, second: tuple | None) -> tuple:
@@ -229,10 +260,10 @@ def _selective_policy():
     whenever a layer has an odd number of matmuls.
     """
     counts = {"forward": 0, "recompute": 0}
-    mm = torch.ops.aten.mm.default
+    mm_ops = {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
 
     def policy(ctx, func, *args, **kwargs) -> CheckpointPolicy:
-        if func == mm:
+        if func in mm_ops:
             key = "recompute" if ctx.is_recompute else "forward"
             counts[key] += 1
             if counts[key] % 2 == 0:

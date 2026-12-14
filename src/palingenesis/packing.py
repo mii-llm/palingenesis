@@ -98,6 +98,7 @@ class PackedBatch:
         flatten: bool,
         attn_implementation: str,
         loss_weights: torch.Tensor | None = None,
+        cpu_position_ids: torch.Tensor | None = None,
     ) -> "PackedBatch":
         """`labels` (and `loss_weights`) must already be shifted (per row); `flatten`
         joins the rows."""
@@ -105,26 +106,40 @@ class PackedBatch:
             input_ids, labels = input_ids.reshape(1, -1), labels.reshape(1, -1)
             if loss_weights is not None:
                 loss_weights = loss_weights.reshape(1, -1)
-        kwargs = packed_forward_kwargs(position_ids, flatten)
+        kwargs = packed_forward_kwargs(position_ids, flatten, cpu_position_ids=cpu_position_ids)
         return cls(input_ids=input_ids, labels=labels, forward_kwargs=kwargs, loss_weights=loss_weights)
 
 
-def packed_forward_kwargs(position_ids: torch.Tensor, flatten: bool) -> dict:
+def packed_forward_kwargs(
+    position_ids: torch.Tensor, flatten: bool, *, cpu_position_ids: torch.Tensor | None = None
+) -> dict:
     """The forward arguments of packed rows [B, S] from their position ids alone (a pipeline stage past the
     first has no token ids): the position ids, flattened to one row with the documents' boundaries when
-    `flatten`."""
+    `flatten`. When `cpu_position_ids` (matching `position_ids`'s shape) is provided, boundary indices and
+    `max_length` are computed on CPU and transferred asynchronously — zero GPU-CPU syncs."""
     kwargs: dict = {"attention_mask": None}
     if flatten:
+        device = position_ids.device
         position_ids = position_ids.reshape(1, -1)
-        starts = position_ids[0] == 0
+        use_cpu = (
+            cpu_position_ids is not None
+            and cpu_position_ids.device.type == "cpu"
+            and cpu_position_ids.numel() == position_ids.numel()
+        )
+        src = cpu_position_ids.reshape(1, -1) if use_cpu else position_ids
+        starts = src[0] == 0
         starts[0] = True
         bounds = torch.nonzero(starts).flatten()
-        cu_seqlens = torch.cat([bounds, bounds.new_tensor([position_ids.shape[1]])]).to(torch.int32)
-        kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = cu_seqlens
-        kwargs["seq_idx"] = (torch.cumsum(starts.to(torch.int32), 0) - 1).to(torch.int32)[None]
+        cu_seqlens = torch.cat([bounds, bounds.new_tensor([src.shape[1]])]).to(torch.int32)
+        seq_idx = (torch.cumsum(starts.to(torch.int32), 0) - 1).to(torch.int32)[None]
         # the variable-length flash kernels (flash_attention_2, and sdpa's routed through
         # seco._varlen_attention) take the longest document
         longest = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
+        if use_cpu and device.type != "cpu":
+            cu_seqlens = cu_seqlens.to(device, non_blocking=True)
+            seq_idx = seq_idx.to(device, non_blocking=True)
+        kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = cu_seqlens
+        kwargs["seq_idx"] = seq_idx
         kwargs["max_length_q"] = kwargs["max_length_k"] = longest
     kwargs["position_ids"] = position_ids
     return kwargs
