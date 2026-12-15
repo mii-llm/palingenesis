@@ -1,6 +1,6 @@
 ---
 template: home.html
-description: "Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments, on-policy distillation, DPO and merging."
+description: "Post-train LLMs from one config: SFT, Agentic RL, on-policy distillation, DPO/ProD, QAT, and merging."
 hide:
   - navigation
   - toc
@@ -26,11 +26,11 @@ pgs train --config configs/quickstart.yaml
 
 </div>
 
-<div class="pg-recipe" data-group="Train" data-keys="rl rlvr grpo rewards rollouts policy" markdown>
+<div class="pg-recipe" data-group="Train" data-keys="rl rlvr agentic grpo cispo rewards rollouts policy" markdown>
 
-### Reinforcement learning
+### Agentic RL
 
-Verifiable rewards, multi-turn tool use, GRPO-style groups, vLLM rollouts.
+Verifiable rewards, multi-turn tool use, GRPO/CISPO with AEM & DUET, vLLM and SGLang rollouts.
 
 ```bash
 pgs rl --config configs/rl_math.yaml
@@ -86,7 +86,7 @@ pgs init kd && pgs train --config kd.yaml
 
 ### Preference optimization
 
-DPO, IPO, SLiC-HF, robust and length-normalised DPO, SFT anchor.
+DPO, ProD, IPO, SLiC-HF, robust and length-normalised DPO, SFT anchor, tree prefix-sharing packing.
 
 ```bash
 pgs train --config configs/dpo_qwen35_08b.yaml
