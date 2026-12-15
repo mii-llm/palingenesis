@@ -1,6 +1,18 @@
 {% extends "base.html" %}
 
 {% block extrahead %}
+  {% set og_title = (config.site_name ~ " - Post-train LLMs from one config") if page.is_homepage else (page.title ~ " - " ~ config.site_name) %}
+  {% set og_desc = page.meta.description if (page and page.meta and page.meta.description) else config.site_description %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name }}">
+  <meta property="og:title" content="{{ og_title }}">
+  <meta property="og:description" content="{{ og_desc }}">
+  {% if page and page.canonical_url %}
+  <meta property="og:url" content="{{ page.canonical_url }}">
+  {% endif %}
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{ og_title }}">
+  <meta name="twitter:description" content="{{ og_desc }}">
   <link rel="preload" href="{{ 'assets/fonts/geist-latin-wght.woff2' | url }}" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="{{ 'assets/fonts/newsreader-latin-wght.woff2' | url }}" as="font" type="font/woff2" crossorigin>
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eeeee9">
