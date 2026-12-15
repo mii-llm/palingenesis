@@ -56,6 +56,11 @@ class RLModelConfig:
     gradient_checkpointing: str = "auto"
     # Liger's fused kernels (RMSNorm, SwiGLU, RoPE, ...) in the policy, on CUDA.
     use_liger_kernel: bool = True
+    # Compile each transformer layer in place with dynamic=True for variable rollout lengths.
+    # Takes precedence over use_liger_kernel (inductor fuses the same ops). Off by default.
+    compile: bool = False
+    # Sequence-tiled MLP for long rollouts: 0 = off, -1 = auto (~256 MiB/tile), >0 = tile tokens.
+    tiled_mlp: int = 0
     # The gated RMSNorm of linear-attention layers (Qwen3.5, Qwen3-Next, OLMo hybrid) computed in fp32 and rounded
     # once, as vLLM's RMSNormGated and flash-linear-attention's fused kernel do. transformers' pure-torch fallback
     # (used without flash-linear-attention) rounds to bf16 after the norm, after the weight and after the gate.
@@ -797,6 +802,15 @@ class RLConfig:
 
         if not m.policy:
             errors.append("model.policy is required (see configs/rl_*.yaml).")
+        if isinstance(m.tiled_mlp, bool) or not isinstance(m.tiled_mlp, int) or m.tiled_mlp < -1:
+            errors.append(
+                f"model.tiled_mlp must be an integer >= -1 (0 = off, -1 = auto, >0 = tile tokens), got {m.tiled_mlp!r}."
+            )
+        if m.compile and t.packing != "padded":
+            warnings.append(
+                f"model.compile with train.packing={t.packing!r}: packed micro-batches carry variable layout metadata "
+                "which may trigger extra recompilations."
+            )
         if r.backend not in ROLLOUT_BACKENDS:
             errors.append(f"rollout.backend must be one of {ROLLOUT_BACKENDS}, got {r.backend!r}.")
         if r.batch_prompts < 1 or r.group_size < 1:

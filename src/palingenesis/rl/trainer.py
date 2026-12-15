@@ -355,7 +355,11 @@ class RLTrainer:
         if r.backend == "sglang_server":
             self.server = self._sglang_server()
         model_type = model_type_of(m.policy) if m.match_vllm_norm or m.use_liger_kernel else None
-        if m.use_liger_kernel and self.device.startswith("cuda") and model_type:
+        if m.use_liger_kernel and m.compile:
+            logger.info(
+                "Liger Kernel not applied: model.compile fuses the same ops (set model.compile: false to use Liger)"
+            )
+        elif m.use_liger_kernel and self.device.startswith("cuda") and model_type:
             apply_liger_kernel(model_type)  # patches classes: before the model loads
         if m.match_vllm_norm:
             match_vllm_gated_norm(model_type)  # also patches a class
@@ -430,6 +434,10 @@ class RLTrainer:
             self.routing_replay = False
         if not fsdp:
             self.model.to(self.device)
+        if m.tiled_mlp != 0:
+            from palingenesis.tiled_mlp import apply_tiled_mlp
+
+            apply_tiled_mlp(self.model, tile_tokens=m.tiled_mlp)
         checkpointing = m.gradient_checkpointing
         if checkpointing == "auto":
             checkpointing = "full" if t.cpu_offload else "none"
@@ -459,6 +467,11 @@ class RLTrainer:
                     p.data = p.data.to(torch.bfloat16)
         if self.adapters is not None:
             self.adapters.start(self.model)  # logs the trainable-parameter count
+        if m.compile:
+            from palingenesis.kernels import compile_layers
+
+            n_compiled = compile_layers(self.model, dynamic=True)
+            logger.info("Compiled %d policy transformer layers (dynamic=True)", n_compiled)
         self.head = output_head(self.model)
         self.head_weight = LowPrecisionWeight()  # bf16 copy of the head, cast once per optimizer step
         # The policy is the one that samples: vLLM samples (and reports behaviour log-probs) at rollout.temperature,

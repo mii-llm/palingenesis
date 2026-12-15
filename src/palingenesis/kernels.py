@@ -173,6 +173,7 @@ def apply_activation_checkpointing(
     mode: str = "selective",
     respect_saved_tensors_hooks: bool | None = None,
     keep_layers: int = 0,
+    offload_manager=None,
 ):
     """Apply activation checkpointing to transformer layers.
 
@@ -187,6 +188,9 @@ def apply_activation_checkpointing(
     respect_saved_tensors_hooks (selective): whether the tensors selective checkpointing keeps go through the
     saved-tensor hooks active around the layer (activation offload: True moves them, False keeps them on the GPU).
     None: torch's default. Ignored on torch versions without the option (they never route them).
+    offload_manager (full): optional `BoundaryOffloadManager` — wraps each layer with
+        `OffloadedCheckpointWrapper` instead of `ptd_checkpoint_wrapper` so boundary `hidden_states`
+        offload asynchronously to `HostArena` with zero saved-tensor hooks and zero compile graph breaks.
     """
     layers = _find_layers(model)
     if not layers:
@@ -210,15 +214,28 @@ def apply_activation_checkpointing(
 
     # MoE layers: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts)
     moe = bool(find_moe_layers(model))
+    use_boundary_offload = mode == "full" and offload_manager is not None
+    if use_boundary_offload:
+        from palingenesis.activation_offload import OffloadedCheckpointWrapper
+
     for layer_id, layer_module in target_layers:
         if not any(True for _ in layer_module.parameters()):  # a layer of another pipeline stage: nothing to save
             continue
         if mode == "full":
-            wrapped = ptd_checkpoint_wrapper(
-                layer_module,
-                preserve_rng_state=True,
-                **({"context_fn": checkpoint_contexts} if moe else {}),
-            )
+            if use_boundary_offload:
+                wrapped = OffloadedCheckpointWrapper(
+                    layer_module,
+                    offload_manager,
+                    int(layer_id),
+                    preserve_rng_state=True,
+                    context_fn=checkpoint_contexts if moe else None,
+                )
+            else:
+                wrapped = ptd_checkpoint_wrapper(
+                    layer_module,
+                    preserve_rng_state=True,
+                    **({"context_fn": checkpoint_contexts} if moe else {}),
+                )
         elif mode == "selective":
             wrapped = ptd_checkpoint_wrapper(
                 layer_module,
@@ -235,7 +252,10 @@ def apply_activation_checkpointing(
         _replace_layer(model, layer_id, wrapped)
 
     kept_note = f" (kept last {n_keep} layers uncheckpointed)" if n_keep else ""
-    logger.info(f"Applied {mode} activation checkpointing to {len(target_layers)}/{n_total} layers{kept_note}")
+    offload_note = " with boundary host offload" if use_boundary_offload else ""
+    logger.info(
+        f"Applied {mode} activation checkpointing{offload_note} to {len(target_layers)}/{n_total} layers{kept_note}"
+    )
 
 
 def _combined_contexts(first: tuple, second: tuple | None) -> tuple:
@@ -301,3 +321,137 @@ def _replace_layer(model: nn.Module, layer_id: str, new_module: nn.Module):
                 return
         except (AttributeError, TypeError, ValueError):
             continue
+
+
+# ─── Per-layer torch.compile (shared by SFT / DPO / RL / OPD) ───────────────
+
+
+def compile_layers(
+    model: nn.Module,
+    backend: str = "inductor",
+    mode: str = "default",
+    *,
+    dynamic: bool | None = None,
+) -> int:
+    """Compile each transformer layer individually in place (like torchtitan).
+
+    In-place `nn.Module.compile()` preserves the module tree and parameter names (no `_orig_mod.`
+    prefix added to state_dict / vLLM weight-push names). Graph-clean checkpointed layers compile
+    the outer wrapper so selective AC sees every `aten.mm` / `aten.addmm`; layers with custom-op
+    graph breaks (DeltaNet, Mamba, MoE) or `OffloadedCheckpointWrapper` (`_compile_inner=True`)
+    compile the inner layer so compilation stays unbroken inside.
+
+    Returns the number of layers compiled.
+    """
+    for flag in ("capture_scalar_outputs", "skip_fwd_side_effects_in_bwd_under_checkpoint"):
+        if hasattr(torch._dynamo.config, flag):
+            setattr(torch._dynamo.config, flag, True)
+        else:
+            logger.debug(f"torch._dynamo.config.{flag} not available in torch {torch.__version__}; skipping")
+
+    torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 24)
+
+    compile_kwargs: dict = {"backend": backend, "fullgraph": False}
+    if mode != "default":
+        compile_kwargs["mode"] = mode
+    if dynamic is not None:
+        compile_kwargs["dynamic"] = dynamic
+
+    root = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
+    for attr_path in ("model.language_model.layers", "model.layers", "transformer.h", "transformer.layers"):
+        obj = root
+        try:
+            for part in attr_path.split("."):
+                obj = getattr(obj, part)
+            if not hasattr(obj, "__iter__"):
+                continue
+            count = 0
+            for layer in obj:
+                inner = getattr(layer, "_checkpoint_wrapped_module", layer)
+                if inner is not layer and (
+                    getattr(layer, "_compile_inner", False) or layer_has_custom_graph_break(inner)
+                ):
+                    inner.compile(**compile_kwargs)
+                else:
+                    layer.compile(**compile_kwargs)
+                count += 1
+            return count
+        except (AttributeError, TypeError):
+            continue
+    return 0
+
+
+# ─── Activation-lean SwiGLU (eager no-GC without Liger) ─────────────────────
+
+
+class _SwiGLUMulFunction(torch.autograd.Function):
+    """`silu(gate) * up` saving only `(gate, up)` and recomputing `silu(gate)` in backward.
+
+    In eager mode (`model.compile=False`, `use_liger_kernel=False`, `gradient_checkpointing="none"`),
+    PyTorch's unfused `F.silu(gate) * up` saves three `[B, S, intermediate]` tensors (`gate`,
+    `silu(gate)`, `up`); recomputing `silu(gate)` eliminates one full intermediate tensor per layer
+    (~25% MLP activation reduction). Under `torch.compile`, AOTAutograd's Min-Cut partitioner
+    already recomputes `silu(gate)` automatically, and this function compiles cleanly with
+    `fullgraph=True` (zero graph breaks).
+    """
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(gate, up)
+        return nn.functional.silu(gate) * up
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up = ctx.saved_tensors
+        sig = torch.sigmoid(gate)
+        silu_g = gate * sig
+        d_up = grad_out * silu_g
+        d_gate = grad_out * up * (sig * (1.0 + gate * (1.0 - sig)))
+        return d_gate, d_up
+
+
+def _is_silu_act(act_fn) -> bool:
+    if act_fn is nn.functional.silu:
+        return True
+    if isinstance(act_fn, nn.SiLU):
+        return True
+    return type(act_fn).__name__ in ("SiLU", "SiLUActivation")
+
+
+def apply_lean_swiglu(model: nn.Module) -> int:
+    """Replace standard SwiGLU `down_proj(silu(gate_proj(x)) * up_proj(x))` forwards with
+    `_SwiGLUMulFunction` when running eager without Liger or gradient checkpointing.
+
+    Skips Liger-patched MLPs, tiled MLPs, and non-SiLU MLPs. Returns number of MLPs wrapped.
+    """
+    import functools
+
+    wrapped = 0
+    for name, mod in model.named_modules():
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf not in ("mlp", "feed_forward", "shared_expert"):
+            continue
+        if getattr(mod, "_pgs_tiled_mlp", False) or getattr(mod, "_pgs_lean_swiglu", False):
+            continue
+        if type(mod).__name__.startswith("Liger"):
+            continue
+        if not (
+            hasattr(mod, "gate_proj")
+            and hasattr(mod, "up_proj")
+            and hasattr(mod, "down_proj")
+            and hasattr(mod, "act_fn")
+            and _is_silu_act(mod.act_fn)
+        ):
+            continue
+        orig_forward = mod.forward
+
+        @functools.wraps(orig_forward)
+        def lean_forward(x: torch.Tensor, _mod=mod) -> torch.Tensor:
+            return _mod.down_proj(_SwiGLUMulFunction.apply(_mod.gate_proj(x), _mod.up_proj(x)))
+
+        mod.forward = lean_forward
+        mod._pgs_lean_swiglu = True
+        wrapped += 1
+    if wrapped:
+        logger.info(f"Activation-lean SwiGLU enabled on {wrapped} MLP module(s)")
+    return wrapped

@@ -205,7 +205,16 @@ def estimate_memory(config: Config, gpu_memory_gb: float = 80.0, world_size: int
     else:  # full: layer inputs kept + one layer recomputed
         activations_gb = (layers * live_tokens * hidden * act_bytes + per_layer) / GB
     offload_host_gb = 0.0
-    if config.memory.activation_offload:
+    from palingenesis.accelerator import is_unified_memory
+    from palingenesis.activation_offload import resolve_activation_offload
+
+    offload_active = resolve_activation_offload(
+        config.memory.activation_offload,
+        max_seq_length=seq,
+        unified_memory=is_unified_memory(),
+        is_cuda=True,
+    )
+    if offload_active:
         # palingenesis.activation_offload: what a layer saves leaves the GPU, except in the last layer, the layers
         # whose copies are in flight (forward) or prefetched (backward), and the one computing
         offloaded = _offloaded_per_layer(config, ckpt, per_layer, live_tokens * hidden * act_bytes)

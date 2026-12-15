@@ -211,7 +211,11 @@ class OPDTrainer:
         elif rollout.backend == "sglang_server":
             server = self._sglang_server()
 
-        if config.model.use_liger_kernel and self.device == "cuda":  # patches classes: before any model loads
+        if config.model.use_liger_kernel and config.model.compile:
+            logger.info(
+                "Liger Kernel not applied: model.compile fuses the same ops (set model.compile: false to use Liger)"
+            )
+        elif config.model.use_liger_kernel and self.device == "cuda":  # patches classes: before any model loads
             for model_type in sorted(
                 {
                     model_type_of(m)
@@ -239,6 +243,10 @@ class OPDTrainer:
         # current distribution on its own samples, it has no importance ratio against the rollout engine.
         self.router_balancer = RouterBalancer.attach(self.student, config.moe)
         self._moe_micro_batches = 1
+        if config.model.tiled_mlp != 0:
+            from palingenesis.tiled_mlp import apply_tiled_mlp
+
+            apply_tiled_mlp(self.student, tile_tokens=config.model.tiled_mlp)
         if config.model.gradient_checkpointing:
             # MoE students: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts,
             # which needs the non-reentrant checkpoint); others keep transformers' default
@@ -260,6 +268,11 @@ class OPDTrainer:
                 )
                 use_chunk_attention(teachers[name].model)
         self._enable_packing(teachers)
+        if config.model.compile:
+            from palingenesis.kernels import compile_layers
+
+            n_compiled = compile_layers(self.student, dynamic=True)
+            logger.info("Compiled %d student transformer layers (dynamic=True)", n_compiled)
 
         if rollout.backend == "hf":
             engine = HFRollout(self.student, self.stop_ids, self.pad_id, rollout.micro_seqs)

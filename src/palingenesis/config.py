@@ -291,6 +291,14 @@ class TrainConfig:
 @dataclass(slots=True)
 class ParallelConfig:
     fsdp: bool = True
+    # Data-parallel strategy: "auto" (respects parallel.fsdp; picks "ddp" for LoRA when it fits on one GPU,
+    # "hsdp" across multiple nodes when nnodes > 1, else "fsdp"), "fsdp" (FSDP2), "hsdp" (2D FSDP2:
+    # shard inside each node, replicate across nodes), or "ddp" (DistributedDataParallel: zero weight
+    # AllGather, ideal for LoRA and small models on PCIe multi-GPU).
+    strategy: str = "auto"
+    # Gradient reduction dtype for FSDP2/HSDP MixedPrecisionPolicy and DDP comm hook:
+    # "float32" (exact accumulation, default) or "bfloat16" (halves gradient comms bandwidth).
+    reduce_dtype: str = "float32"
     # Split every sequence over a group of ranks (palingenesis.context_parallel): exact attention
     # across them (K/V all-gather), head-tail load balancing. Needs fsdp: true.
     context_parallel: bool = False
@@ -376,6 +384,9 @@ class MemoryConfig:
     tiled_mlp: int = 0
     float32_matmul_precision: Literal["highest", "high", "medium"] = "high"
     float8_training: bool = False  # STATUS: validated — enable float8 (H100+ only, 1.2-1.5x speed)
+    # Float8 recipe: "auto" (mxfp8 on Blackwell SM100+ when TorchAO supports it, else rowwise),
+    # "rowwise", "tensorwise", or "mxfp8".
+    float8_recipe: str = "auto"
     # STATUS: experimental — Gradient Release (FORGE, arxiv:2606.22932)
     # Eliminates the gradient buffer entirely — only 1 param's gradient lives at a time.
     # Saves ~16 GB for 8B model. ONLY works when gradient_accumulation_steps = 1.
@@ -406,9 +417,11 @@ class MemoryConfig:
     # Activation offload (palingenesis.activation_offload): the activations the transformer layers save for the
     # backward wait in pinned host memory, copied out in the forward and back in the backward on a side CUDA stream,
     # overlapped with other layers' compute. Exact. What moves depends on train.gradient_checkpointing: every saved
-    # activation (none), each layer's input (full), or its input plus what selective checkpointing keeps (selective).
+    # activation (none), each layer's input (full, via OffloadedCheckpointFunction with zero saved-tensor hooks),
+    # or its input plus what selective checkpointing keeps (selective). Accepts true, false, or "auto" (enables
+    # boundary offload on discrete GPUs when data.max_seq_length >= 32768 and not unified memory).
     # The last layer stays on the GPU. Host memory: about the activations' size, at most 40% of RAM.
-    activation_offload: bool = False
+    activation_offload: bool | str = False
     activation_offload_min_bytes: int = 1 << 20  # smaller tensors stay on the GPU
     # layers whose device-to-host copies may still run while later layers compute (each keeps its activations on the
     # GPU until done); layers fetched ahead of the backward (0: fetched when their backward starts)
@@ -867,6 +880,10 @@ class Config:
             errors.append(f"train.bf16_rounding must be stochastic or kahan, got {self.train.bf16_rounding!r}.")
         errors += self._fused_optimizer_errors()
         errors += self._activation_offload_errors(warnings)
+        if self.memory.float8_recipe not in ("auto", "rowwise", "tensorwise", "mxfp8"):
+            errors.append(
+                f"memory.float8_recipe must be one of auto, rowwise, tensorwise, mxfp8, got {self.memory.float8_recipe!r}."
+            )
         if self.train.optimizer == "adamw_bf16":
             if self.model.torch_dtype != "bfloat16":
                 errors.append(
@@ -1229,7 +1246,7 @@ class Config:
             "lay out)": self.multimodal.enabled,
             "model.compile (a packed row's layout is a new forward argument every micro-batch, which compiled "
             "layers would recompile for: set model.compile: false)": self.model.compile,
-            "memory.activation_offload (not validated with packed rows)": self.memory.activation_offload,
+            "memory.activation_offload (not validated with packed rows)": self.memory.activation_offload is True,
         }
         for name, on in unsupported.items():
             if on:
@@ -1321,6 +1338,34 @@ class Config:
     def _context_parallel_errors(self) -> list[str]:
         p = self.parallel
         errors: list[str] = []
+        if p.strategy not in ("auto", "fsdp", "hsdp", "ddp"):
+            errors.append(f"parallel.strategy must be one of auto, fsdp, hsdp, ddp, got {p.strategy!r}.")
+        if p.reduce_dtype not in ("float32", "bfloat16"):
+            errors.append(f"parallel.reduce_dtype must be float32 or bfloat16, got {p.reduce_dtype!r}.")
+        if p.strategy == "ddp":
+            ddp_unsupported = {
+                "parallel.context_parallel": p.context_parallel,
+                "parallel.expert_parallel": p.expert_parallel,
+                "parallel.cpu_offload": p.cpu_offload,
+                "parallel.tp_degree > 1": p.tp_degree > 1,
+                "parallel.pp_degree > 1": p.pp_degree > 1,
+            }
+            errors += [
+                f"parallel.strategy=ddp does not support {name} (use strategy: fsdp)."
+                for name, on in ddp_unsupported.items()
+                if on
+            ]
+        elif p.strategy == "hsdp":
+            hsdp_unsupported = {
+                "parallel.context_parallel": p.context_parallel,
+                "parallel.tp_degree > 1": p.tp_degree > 1,
+                "parallel.pp_degree > 1": p.pp_degree > 1,
+            }
+            errors += [
+                f"parallel.strategy=hsdp does not support {name} (use strategy: fsdp)."
+                for name, on in hsdp_unsupported.items()
+                if on
+            ]
         if p.cp_degree < 0:
             errors.append(f"parallel.cp_degree must be >= 0 (got {p.cp_degree}; 0 = automatic).")
         if p.cp_rotate_method != "allgather":
@@ -1403,7 +1448,7 @@ class Config:
             "memory.gradient_release (it steps inside the backward, per parameter)": self.memory.gradient_release,
             "memory.activation_offload (its layer hooks and host copies have only run on whole layers in one "
             "process: not with sequence-parallel activations or a pipeline schedule's backward)": (
-                self.memory.activation_offload
+                self.memory.activation_offload is True
             ),
             "train.fused_optimizer (its multi-tensor kernels have only run on one process: not on parameters "
             "split over tensor-parallel shards or pipeline stages; the per-parameter optimizer steps those)": (
@@ -1505,6 +1550,11 @@ class Config:
     def _activation_offload_errors(self, warnings: list[str]) -> list[str]:
         m = self.memory
         errors: list[str] = []
+        if not isinstance(m.activation_offload, bool) and m.activation_offload != "auto":
+            errors.append(
+                f"memory.activation_offload must be true, false, or 'auto', got {m.activation_offload!r}."
+            )
+            return errors
         if m.activation_offload_min_bytes < 0:
             errors.append(f"memory.activation_offload_min_bytes must be >= 0, got {m.activation_offload_min_bytes}.")
         if m.activation_offload_in_flight < 1:
@@ -1514,7 +1564,7 @@ class Config:
             )
         if m.activation_offload_prefetch < 0:
             errors.append(f"memory.activation_offload_prefetch must be >= 0, got {m.activation_offload_prefetch}.")
-        if not m.activation_offload:
+        if m.activation_offload is False:
             tuned = (
                 m.activation_offload_min_bytes != 1 << 20
                 or m.activation_offload_in_flight != 1
@@ -1524,13 +1574,13 @@ class Config:
             if tuned:
                 warnings.append("memory.activation_offload_* options are set but memory.activation_offload is false.")
             return errors
-        if m.activation_offload_boundaries_only and self.train.gradient_checkpointing == "none":
+        if m.activation_offload is True and m.activation_offload_boundaries_only and self.train.gradient_checkpointing == "none":
             errors.append(
                 "memory.activation_offload_boundaries_only offloads the inputs of checkpointed layers; "
                 "train.gradient_checkpointing is none. Set it to selective or full, or offload every activation "
                 "(activation_offload_boundaries_only: false)."
             )
-        if m.seco and m.seco_kv_offload:
+        if m.activation_offload is True and m.seco and m.seco_kv_offload:
             warnings.append(
                 "memory.activation_offload with memory.seco_kv_offload: both stream over PCIe in the same backward; "
                 "measure the step time against either alone (pgs fit)."
@@ -1655,6 +1705,28 @@ def _accepts_none(section, key: str) -> bool:
     return type(None) in typing.get_args(declared)
 
 
+def _accepts_str(section, key: str) -> bool:
+    """Whether the option's declared type allows a string (e.g. `bool | str`)."""
+    import dataclasses
+    import typing
+
+    declared = next(f.type for f in dataclasses.fields(section) if f.name == key)
+    if isinstance(declared, str):
+        return "str" in declared
+    return declared is str or str in typing.get_args(declared)
+
+
+def _accepts_bool(section, key: str) -> bool:
+    """Whether the option's declared type allows a bool (e.g. `bool | str`)."""
+    import dataclasses
+    import typing
+
+    declared = next(f.type for f in dataclasses.fields(section) if f.name == key)
+    if isinstance(declared, str):
+        return "bool" in declared
+    return declared is bool or bool in typing.get_args(declared)
+
+
 def _scalar_type(section, key: str, current):
     """Scalar target type (`bool`, `int`, or `float`) for coercion, including `T | None` fields whose default is None."""
     import dataclasses
@@ -1666,6 +1738,8 @@ def _scalar_type(section, key: str, current):
         return int
     if isinstance(current, float):
         return float
+    if isinstance(current, str):
+        return bool if _accepts_bool(section, key) else None
     if current is not None:
         return None
     declared = next(f.type for f in dataclasses.fields(section) if f.name == key)
@@ -1715,9 +1789,12 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
         else:
             try:
                 if target is bool:
-                    if text.lower() not in ("true", "false", "1", "0", "yes", "no"):
+                    if text.lower() in ("true", "false", "1", "0", "yes", "no"):
+                        value = text.lower() in ("true", "1", "yes")
+                    elif _accepts_str(section, key):
+                        value = text
+                    else:
                         raise ValueError
-                    value = text.lower() in ("true", "1", "yes")
                 elif target is int:
                     value = int(text)
                 elif target is float:

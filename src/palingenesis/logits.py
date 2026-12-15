@@ -64,13 +64,18 @@ def _transform(model: nn.Module) -> tuple[float, float | None]:
     return multiplier, (float(softcap) if softcap else None)
 
 
+def _unwrap_ddp(model: nn.Module) -> nn.Module:
+    return model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
+
+
 def output_head(model: nn.Module) -> nn.Module | None:
     """The module mapping final hidden states to the logits the model's forward
     returns: the raw `lm_head` when the model applies no transform."""
-    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else getattr(model, "lm_head", None)
+    raw = _unwrap_ddp(model)
+    head = raw.get_output_embeddings() if hasattr(raw, "get_output_embeddings") else getattr(raw, "lm_head", None)
     if head is None:
         return None
-    multiplier, softcap = _transform(model)
+    multiplier, softcap = _transform(raw)
     if multiplier == 1.0 and softcap is None:
         return head
     return PostProcessedHead(head, multiplier, softcap)
@@ -142,7 +147,7 @@ def final_hidden_states(
     from torch.distributed.fsdp import FSDPModule
 
     backbone = backbone_of(model)
-    if not isinstance(model, FSDPModule):
+    if not isinstance(model, (FSDPModule, nn.parallel.DistributedDataParallel)):
         return _last_hidden(backbone(input_ids=input_ids, attention_mask=attention_mask, **kwargs))
     captured = {}
 
@@ -162,10 +167,11 @@ def final_hidden_states(
 
 def backbone_of(model: nn.Module) -> nn.Module:
     """The model minus its output head (what produces the final hidden states)."""
-    backbone = getattr(model, "model", None) or getattr(model, "transformer", None)
+    raw = _unwrap_ddp(model)
+    backbone = getattr(raw, "model", None) or getattr(raw, "transformer", None)
     if backbone is None:
-        base = getattr(model, "base_model", None)
-        backbone = base if base is not model else None
+        base = getattr(raw, "base_model", None)
+        backbone = base if base is not raw else None
     if backbone is None:
         raise RuntimeError("Cannot find the model backbone (model.model / model.transformer / model.base_model).")
     return backbone

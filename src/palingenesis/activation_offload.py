@@ -511,10 +511,20 @@ class ActivationOffloader:
         return dev
 
 
-def describe(options: OffloadOptions, checkpointing: str, sac_hooks: bool) -> str:
+def describe(
+    options: OffloadOptions,
+    checkpointing: str,
+    sac_hooks: bool,
+    *,
+    boundary_wrapper: bool = False,
+) -> str:
     """One line for the log: what is offloaded under this checkpointing mode."""
     if checkpointing == "full":
-        what = "each layer's input (full checkpointing saves nothing else)"
+        what = (
+            "each layer's boundary input via OffloadedCheckpointFunction (no saved-tensor hooks)"
+            if boundary_wrapper
+            else "each layer's input (full checkpointing saves nothing else)"
+        )
     elif checkpointing == "selective":
         what = (
             "each layer's input"
@@ -527,3 +537,455 @@ def describe(options: OffloadOptions, checkpointing: str, sac_hooks: bool) -> st
         f"activation offload: {what}, tensors >= {options.min_bytes / MiB:g} MiB; {options.in_flight} layer(s) in "
         f"flight, {options.prefetch} prefetched; the last {options.keep_last} layer(s) stay on the GPU"
     )
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Boundary-offloading checkpoint wrapper (full GC + activation offload, zero saved-tensor hooks / zero graph breaks)
+# ----------------------------------------------------------------------------------------------------------------
+
+AUTO_OFFLOAD_MIN_SEQ_LENGTH = 32768
+
+
+def resolve_activation_offload(
+    setting: bool | str,
+    *,
+    max_seq_length: int,
+    unified_memory: bool = False,
+    is_cuda: bool = True,
+) -> bool:
+    """Resolve `memory.activation_offload` (`bool` or `"auto"`) to an effective boolean.
+
+    `"auto"` enables boundary activation offload on discrete CUDA GPUs when
+    `max_seq_length >= 32768` and never on unified-memory GPUs (e.g. DGX Spark GB10).
+    """
+    if isinstance(setting, bool):
+        return setting
+    if setting == "auto":
+        return bool(is_cuda and not unified_memory and max_seq_length >= AUTO_OFFLOAD_MIN_SEQ_LENGTH)
+    raise ValueError(f"memory.activation_offload must be true, false, or 'auto', got {setting!r}")
+
+
+class _BoundaryHandle:
+    """An offloaded layer-boundary input: host copy in HostArena, transient device copy during backward prefetch."""
+
+    __slots__ = (
+        "layer_idx",
+        "host",
+        "chunk",
+        "arena",
+        "dtype",
+        "shape",
+        "stride",
+        "device",
+        "dev",
+        "event",
+        "__weakref__",
+    )
+
+    def __init__(self, layer_idx, host, chunk, arena, dtype, shape, stride, device):
+        self.layer_idx = layer_idx
+        self.host = host
+        self.chunk = chunk
+        self.arena = arena
+        self.dtype = dtype
+        self.shape = shape
+        self.stride = stride
+        self.device = device
+        self.dev: torch.Tensor | None = None
+        self.event = None
+
+    def __del__(self):
+        arena = getattr(self, "arena", None)
+        if arena is not None:
+            try:
+                arena.release(self.chunk)
+            except Exception:  # noqa: BLE001 - interpreter shutdown
+                pass
+
+
+class BoundaryOffloadManager:
+    """Schedules async D2H offload and backward H2D prefetch for `OffloadedCheckpointWrapper` layers.
+
+    Reuses `HostArena` and `StreamCopies` without `torch.autograd.graph.saved_tensors_hooks` or
+    `torch.compiler.disable` layer hooks, keeping `torch.compile` intact inside every wrapped layer.
+    """
+
+    def __init__(
+        self,
+        num_layers: int,
+        device: torch.device | str,
+        options: OffloadOptions | None = None,
+        *,
+        copies=None,
+        arena: HostArena | None = None,
+    ):
+        self.options = options or OffloadOptions()
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        self.num_layers = num_layers
+        self._first_kept = max(0, num_layers - self.options.keep_last)
+        cuda = self.device.type == "cuda"
+        self.copies = copies if copies is not None else (StreamCopies(self.device) if cuda else SyncCopies())
+        if arena is not None:
+            self.arena = arena
+        else:
+            from palingenesis.accelerator import should_pin_memory
+
+            self.arena = HostArena(
+                pin=cuda and should_pin_memory(self.device),
+                limit_bytes=host_limit_bytes(),
+                headroom_bytes=host_headroom_bytes() if cuda else None,
+            )
+        self._phase = "idle"
+        self._pending: deque = deque()  # (layer_idx, src_gpu_tensor, d2h_event)
+        self._pass_handles: dict[int, list[weakref.ref]] = {}
+        self.tensors = 0
+        self.bytes = 0
+        self.last_pass_tensors = 0
+        self.last_pass_bytes = 0
+
+    @contextlib.contextmanager
+    def saving(self):
+        """Reset per-pass scheduling state around a forward pass (no saved_tensors_hooks)."""
+        self._new_pass()
+        yield self
+
+    def close(self) -> None:
+        self.finalize(None)
+        self._pass_handles.clear()
+        self.arena.clear()
+
+    def stats(self) -> dict:
+        return {
+            "tensors": self.last_pass_tensors,
+            "gb": self.last_pass_bytes / 2**30,
+            "host_reserved_gb": self.arena.reserved_bytes / 2**30,
+        }
+
+    def _new_pass(self) -> None:
+        self.finalize(None)
+        self.tensors = self.bytes = 0
+        self._pass_handles.clear()
+        self._phase = "forward"
+
+    def finalize(self, before: int | None) -> None:
+        """Wait for D2H copies of layers `< before` (or all when `before is None`) and drop their GPU refs."""
+        while self._pending and (before is None or self._pending[0][0] < before):
+            _, _, event = self._pending.popleft()
+            self.copies.wait(event)
+
+    def should_offload(self, layer_idx: int, t: torch.Tensor) -> bool:
+        if layer_idx >= self._first_kept:
+            return False
+        if type(t) is not torch.Tensor or t.layout != torch.strided or t.device != self.device:
+            return False
+        nbytes = t.numel() * t.element_size()
+        return max(self.options.min_bytes, 1) <= nbytes <= t.untyped_storage().nbytes()
+
+    def offload(self, layer_idx: int, t: torch.Tensor) -> _BoundaryHandle:
+        if self._phase == "backward":
+            self._new_pass()
+        self.finalize(layer_idx - self.options.in_flight)
+        nbytes = t.numel() * t.element_size()
+        buf, chunk = self.arena.take(nbytes)
+        stride = _layout(t)
+        host = buf.view(t.dtype).as_strided(t.shape, stride)
+        event = self.copies.to_host(t, host)
+        handle = _BoundaryHandle(layer_idx, host, chunk, self.arena, t.dtype, t.shape, stride, t.device)
+        self._pending.append((layer_idx, t, event))
+        self._pass_handles.setdefault(layer_idx, []).append(weakref.ref(handle))
+        self.tensors += 1
+        self.bytes += nbytes
+        return handle
+
+    def _fetch(self, handles: list[_BoundaryHandle]) -> None:
+        pairs = [(h.host, torch.empty_strided(h.shape, h.stride, dtype=h.dtype, device=h.device)) for h in handles]
+        event = self.copies.to_device(pairs)
+        for h, (_, dev) in zip(handles, pairs):
+            h.dev, h.event = dev, event
+
+    def _prefetch_layer(self, layer_idx: int) -> None:
+        stack = self._pass_handles.get(layer_idx)
+        while stack:
+            h = stack[-1]()
+            if h is None:
+                stack.pop()
+                continue
+            if h.dev is None:
+                self._fetch([h])
+            return
+
+    def enter_backward(self, layer_idx: int, handle: _BoundaryHandle | None) -> None:
+        if self._phase != "backward":
+            self.finalize(None)
+            self._phase = "backward"
+            self.last_pass_tensors, self.last_pass_bytes = self.tensors, self.bytes
+        if handle is not None:
+            stack = self._pass_handles.get(layer_idx)
+            if stack and stack[-1]() is handle:
+                stack.pop()
+        for k in range(1, self.options.prefetch + 1):
+            target = layer_idx - k
+            if target >= 0:
+                self._prefetch_layer(target)
+
+    def fetch(self, handle: _BoundaryHandle) -> torch.Tensor:
+        if handle.dev is None:
+            self._fetch([handle])
+        self.copies.wait(handle.event)
+        dev = handle.dev
+        # Clear device refs immediately so the GPU buffer frees as soon as this layer's backward finishes.
+        handle.dev, handle.event = None, None
+        return dev
+
+
+def _capture_rng(device: torch.device):
+    cpu_state = torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    return cpu_state, cuda_state
+
+
+@contextlib.contextmanager
+def _restore_rng(device: torch.device, rng_state):
+    cpu_state, cuda_state = rng_state
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices, enabled=True):
+        torch.set_rng_state(cpu_state)
+        if cuda_state is not None:
+            torch.cuda.set_rng_state(cuda_state, device)
+        yield
+
+
+def _capture_autocast(device: torch.device):
+    cuda_on = torch.is_autocast_enabled("cuda") if device.type == "cuda" else False
+    cuda_dtype = torch.get_autocast_dtype("cuda") if cuda_on else None
+    cpu_on = torch.is_autocast_enabled("cpu")
+    cpu_dtype = torch.get_autocast_dtype("cpu") if cpu_on else None
+    return cuda_on, cuda_dtype, cpu_on, cpu_dtype
+
+
+@contextlib.contextmanager
+def _restore_autocast(device: torch.device, state):
+    cuda_on, cuda_dtype, cpu_on, cpu_dtype = state
+    cuda_ctx = (
+        torch.amp.autocast("cuda", dtype=cuda_dtype, enabled=cuda_on)
+        if device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    cpu_ctx = torch.amp.autocast("cpu", dtype=cpu_dtype, enabled=cpu_on)
+    with cuda_ctx, cpu_ctx:
+        yield
+
+
+class OffloadedCheckpointFunction(torch.autograd.Function):
+    """Full-layer activation checkpoint that offloads the boundary `hidden_states` to `HostArena`."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        module: nn.Module,
+        manager: BoundaryOffloadManager,
+        layer_idx: int,
+        context_fn,
+        preserve_rng_state: bool,
+        in_spec,
+        tensor_positions: tuple[int, ...],
+        template_leaves: list,
+        primary_idx: int,
+        has_dummy: bool,
+        out_meta: dict,
+        *tensor_args: torch.Tensor,
+    ):
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+
+        real_tensors = tensor_args[:-1] if has_dummy else tensor_args
+        device = real_tensors[primary_idx].device if primary_idx >= 0 else manager.device
+
+        ctx.module = module
+        ctx.manager = manager
+        ctx.layer_idx = layer_idx
+        ctx.preserve_rng_state = preserve_rng_state
+        ctx.in_spec = in_spec
+        ctx.tensor_positions = tensor_positions
+        ctx.template_leaves = template_leaves
+        ctx.primary_idx = primary_idx
+        ctx.has_dummy = has_dummy
+        ctx.tensor_requires_grad = tuple(t.requires_grad for t in real_tensors)
+        ctx.rng_state = _capture_rng(device) if preserve_rng_state else None
+        ctx.autocast_state = _capture_autocast(device)
+        ctx.device = device
+
+        if primary_idx >= 0 and manager.should_offload(layer_idx, real_tensors[primary_idx]):
+            handle = manager.offload(layer_idx, real_tensors[primary_idx])
+            saved = [None if i == primary_idx else t for i, t in enumerate(real_tensors)]
+        else:
+            manager.finalize(layer_idx - manager.options.in_flight)
+            handle = None
+            saved = list(real_tensors)
+        ctx.handle = handle
+        ctx.save_for_backward(*saved)
+
+        leaves = list(template_leaves)
+        for pos, t in zip(tensor_positions, real_tensors):
+            leaves[pos] = t
+        args, kwargs = tree_unflatten(leaves, in_spec)
+
+        fwd_ctx, bwd_ctx = context_fn() if context_fn is not None else (contextlib.nullcontext(), contextlib.nullcontext())
+        ctx.bwd_ctx = bwd_ctx
+        with torch.no_grad(), fwd_ctx:
+            out = module(*args, **kwargs)
+
+        if isinstance(out, torch.Tensor):
+            out_meta["single"] = True
+            ctx.out_is_single = True
+            return out
+
+        out_leaves, out_spec = tree_flatten(out)
+        out_tensor_positions = tuple(i for i, v in enumerate(out_leaves) if isinstance(v, torch.Tensor))
+        out_tensors = tuple(out_leaves[i] for i in out_tensor_positions)
+        out_template = [None if isinstance(v, torch.Tensor) else v for v in out_leaves]
+        out_meta["single"] = False
+        out_meta["spec"] = out_spec
+        out_meta["tensor_positions"] = out_tensor_positions
+        out_meta["template"] = out_template
+        ctx.out_is_single = False
+        ctx.out_tensor_positions = out_tensor_positions
+        non_diff = tuple(t for t in out_tensors if not t.is_floating_point() and not t.is_complex())
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return out_tensors
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+
+        ctx.manager.enter_backward(ctx.layer_idx, ctx.handle)
+        saved = list(ctx.saved_tensors)
+        if ctx.handle is not None:
+            saved[ctx.primary_idx] = ctx.manager.fetch(ctx.handle)
+
+        recompute_tensors = [
+            t.detach().requires_grad_(req) if (t is not None and req) else (t.detach() if t is not None else None)
+            for t, req in zip(saved, ctx.tensor_requires_grad)
+        ]
+        # Drop handle-restored reference from `saved` immediately so it only lives in `recompute_tensors`.
+        saved.clear()
+
+        leaves = list(ctx.template_leaves)
+        for pos, t in zip(ctx.tensor_positions, recompute_tensors):
+            leaves[pos] = t
+        args, kwargs = tree_unflatten(leaves, ctx.in_spec)
+
+        rng_ctx = _restore_rng(ctx.device, ctx.rng_state) if ctx.preserve_rng_state else contextlib.nullcontext()
+        with torch.enable_grad(), rng_ctx, _restore_autocast(ctx.device, ctx.autocast_state), ctx.bwd_ctx:
+            out = ctx.module(*args, **kwargs)
+
+        if ctx.out_is_single:
+            out_tensors = (out,)
+        else:
+            out_leaves, _ = tree_flatten(out)
+            out_tensors = tuple(out_leaves[i] for i in ctx.out_tensor_positions)
+
+        grad_targets = []
+        grad_values = []
+        for o, g in zip(out_tensors, grad_outputs):
+            if isinstance(o, torch.Tensor) and o.requires_grad and g is not None:
+                grad_targets.append(o)
+                grad_values.append(g)
+        if grad_targets:
+            torch.autograd.backward(grad_targets, grad_values)
+
+        in_grads = tuple(
+            t.grad if (t is not None and req) else None for t, req in zip(recompute_tensors, ctx.tensor_requires_grad)
+        )
+        del recompute_tensors, out, out_tensors, grad_targets, grad_values
+        if ctx.has_dummy:
+            in_grads = (*in_grads, None)
+        return (None,) * 11 + in_grads
+
+
+class OffloadedCheckpointWrapper(nn.Module):
+    """Per-layer wrapper using `OffloadedCheckpointFunction` under `full` GC + activation offload.
+
+    Stores the wrapped layer under `_checkpoint_wrapped_module` (matching PyTorch's
+    `CheckpointWrapper`), so state-dict unwrapping, checkpointing, and per-layer compilation
+    handle it uniformly. Sets `_compile_inner = True` so `compile_layers` compiles the inner
+    layer with zero internal graph breaks.
+    """
+
+    _compile_inner = True
+
+    def __init__(
+        self,
+        module: nn.Module,
+        manager: BoundaryOffloadManager,
+        layer_idx: int,
+        *,
+        preserve_rng_state: bool = True,
+        context_fn=None,
+    ):
+        super().__init__()
+        self._checkpoint_wrapped_module = module
+        self._offload_manager = manager
+        self._layer_idx = layer_idx
+        self._preserve_rng_state = preserve_rng_state
+        self._context_fn = context_fn
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._checkpoint_wrapped_module, name)
+
+    def forward(self, *args, **kwargs):
+        if not torch.is_grad_enabled():
+            return self._checkpoint_wrapped_module(*args, **kwargs)
+
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+
+        leaves, in_spec = tree_flatten((args, kwargs))
+        tensor_positions = tuple(i for i, v in enumerate(leaves) if isinstance(v, torch.Tensor))
+        tensors = [leaves[i] for i in tensor_positions]
+        template_leaves = [None if isinstance(v, torch.Tensor) else v for v in leaves]
+
+        primary_idx = -1
+        if args and isinstance(args[0], torch.Tensor):
+            primary_idx = 0
+        elif isinstance(kwargs.get("hidden_states"), torch.Tensor):
+            target_h = kwargs["hidden_states"]
+            for idx, t in enumerate(tensors):
+                if t is target_h:
+                    primary_idx = idx
+                    break
+
+        any_in_grad = any(t.requires_grad for t in tensors)
+        has_dummy = False
+        if not any_in_grad:
+            if not any(p.requires_grad for p in self._checkpoint_wrapped_module.parameters()):
+                return self._checkpoint_wrapped_module(*args, **kwargs)
+            ref_device = tensors[primary_idx].device if primary_idx >= 0 else self._offload_manager.device
+            tensors.append(torch.zeros((), device=ref_device, requires_grad=True))
+            has_dummy = True
+
+        out_meta: dict = {}
+        result = OffloadedCheckpointFunction.apply(
+            self._checkpoint_wrapped_module,
+            self._offload_manager,
+            self._layer_idx,
+            self._context_fn,
+            self._preserve_rng_state,
+            in_spec,
+            tensor_positions,
+            template_leaves,
+            primary_idx,
+            has_dummy,
+            out_meta,
+            *tensors,
+        )
+        if out_meta.get("single", True):
+            return result
+        out_leaves = list(out_meta["template"])
+        for pos, t in zip(out_meta["tensor_positions"], result):
+            out_leaves[pos] = t
+        return tree_unflatten(out_leaves, out_meta["spec"])

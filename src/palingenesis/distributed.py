@@ -164,13 +164,69 @@ def release_cuda_memory() -> None:
         torch.cuda.empty_cache()
 
 
-def build_mesh(world_size: int, config: ParallelConfig) -> DeviceMesh | None:
-    """The device mesh for FSDP2 and, optionally, context, tensor and pipeline parallelism.
+PARALLEL_STRATEGIES = ("auto", "fsdp", "hsdp", "ddp")
+REDUCE_DTYPES = ("float32", "bfloat16")
+
+
+def resolve_parallel_strategy(
+    config: ParallelConfig,
+    world_size: int,
+    *,
+    has_lora: bool = False,
+    fits_single_gpu: bool = False,
+    local_world_size: int | None = None,
+) -> str:
+    """Resolve `parallel.strategy` to one of `'none'`, `'ddp'`, `'fsdp'`, or `'hsdp'`.
+
+    Preserves backwards compatibility with `parallel.fsdp: true/false`:
+    - Single rank: `'fsdp'` only when `cpu_offload=True`, else `'none'`.
+    - Explicit `'ddp'`, `'fsdp'`, `'hsdp'`: returned directly on `world_size > 1`.
+    - `'auto'` on `world_size > 1`:
+      - Respects `fsdp=False` (returns `'none'`, caught as an error by the trainer unless `strategy='ddp'`).
+      - Picks `'ddp'` for pure-DP LoRA when the model fits comfortably on one GPU (avoids frozen-weight AllGather).
+      - Picks `'hsdp'` across multiple nodes (`1 < local_world_size < world_size`) for pure DP.
+      - Otherwise `'fsdp'`.
+    """
+    strategy = getattr(config, "strategy", "auto")
+    if strategy not in PARALLEL_STRATEGIES:
+        raise ValueError(f"parallel.strategy must be one of {PARALLEL_STRATEGIES}, got {strategy!r}")
+    if world_size <= 1:
+        return "fsdp" if config.cpu_offload else "none"
+    if strategy in ("ddp", "fsdp", "hsdp"):
+        return strategy
+    if not config.fsdp and not config.cpu_offload:
+        return "none"
+    pure_dp = not (
+        config.context_parallel
+        or config.tp_degree > 1
+        or config.pp_degree > 1
+        or config.expert_parallel
+        or config.cpu_offload
+    )
+    if pure_dp and has_lora and fits_single_gpu:
+        return "ddp"
+    lws = local_world_size if local_world_size is not None else int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    if pure_dp and 1 < lws < world_size and world_size % lws == 0:
+        return "hsdp"
+    return "fsdp"
+
+
+def build_mesh(
+    world_size: int,
+    config: ParallelConfig,
+    *,
+    strategy: str | None = None,
+    local_world_size: int | None = None,
+) -> DeviceMesh | None:
+    """The device mesh for FSDP2 / HSDP and, optionally, context, tensor and pipeline parallelism.
 
     Dimensions, outermost first (palingenesis.parallel_dims): "pp" (pipeline stages), "dp" (different data),
     "cp" (ranks splitting the same sequences, palingenesis.context_parallel) and "tp" (ranks splitting every
     layer, palingenesis.tensor_parallel; innermost, so a group is one node's consecutive GPUs). "dp" is always
     there (FSDP2 shards over it, also when it has one rank); the others only when enabled.
+
+    For HSDP across multiple nodes (`nnodes > 1`, pure DP), builds a 2-D mesh `("dp_replicate", "dp_shard")`
+    so FSDP2 shards within each node and replicates/AllReduces across nodes. For DDP, returns None.
 
     Without context, tensor or pipeline parallelism: a 1-D mesh ("dp",) over every rank. One process: no mesh,
     except with parallel.cpu_offload (FSDP2's CPU offload on a single GPU), which gets a mesh of one rank.
@@ -181,6 +237,10 @@ def build_mesh(world_size: int, config: ParallelConfig) -> DeviceMesh | None:
     """
     from palingenesis.config import ConfigError
     from palingenesis.parallel_dims import ParallelDims
+
+    eff_strategy = strategy or getattr(config, "strategy", "auto")
+    if eff_strategy == "ddp":
+        return None
 
     tp, pp = config.tp_degree, config.pp_degree
     if world_size <= 1 and not config.cpu_offload:
@@ -210,6 +270,20 @@ def build_mesh(world_size: int, config: ParallelConfig) -> DeviceMesh | None:
     if tp == 1 and pp == 1:
         if config.context_parallel:
             return init_device_mesh(device, (dims.dp, cp_degree), mesh_dim_names=("dp", "cp"))
+        lws = (
+            local_world_size
+            if local_world_size is not None
+            else int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+        )
+        want_hsdp = eff_strategy == "hsdp" or (
+            eff_strategy == "auto" and not config.expert_parallel and not config.cpu_offload
+        )
+        if want_hsdp and 1 < lws < world_size and world_size % lws == 0:
+            dp_replicate = world_size // lws
+            logger.info(f"Device mesh: HSDP ({dp_replicate}x{lws}, dp_replicate x dp_shard) ({world_size} processes)")
+            return init_device_mesh(device, (dp_replicate, lws), mesh_dim_names=("dp_replicate", "dp_shard"))
+        if eff_strategy == "hsdp":
+            logger.info(f"parallel.strategy=hsdp on 1 node ({world_size} ranks): using 1-D FSDP2 mesh")
         return init_device_mesh(device, (world_size,), mesh_dim_names=("dp",))
     shape, names = [], []
     for name, size in (("pp", pp), ("dp", dims.dp), ("cp", cp_degree), ("tp", tp)):
@@ -232,7 +306,8 @@ def _flat(mesh: DeviceMesh, names: tuple[str, ...]) -> DeviceMesh:
 
 
 def fsdp_mesh(mesh: DeviceMesh) -> DeviceMesh:
-    """The mesh FSDP2 shards the layers over: "dp" and "cp", flattened to one dimension.
+    """The mesh FSDP2 shards the layers over: "dp" and "cp" flattened to one dimension, or the 2-D
+    HSDP mesh `("dp_replicate", "dp_shard")` directly.
 
     Under context parallelism the ranks of a "cp" group hold different tokens of the same
     sequences, so their gradients must be summed like those of data-parallel ranks; sharding over
@@ -240,6 +315,8 @@ def fsdp_mesh(mesh: DeviceMesh) -> DeviceMesh:
     ranks hold different slices of the same parameters (the "tp" dimension of their DTensors) and
     pipeline ranks different layers: neither is part of it."""
     names = mesh.mesh_dim_names or ()
+    if "dp_replicate" in names and "dp_shard" in names:
+        return mesh["dp_replicate", "dp_shard"] if len(names) > 2 else mesh
     return _flat(mesh, tuple(n for n in ("dp", "cp") if n in names))
 
 
@@ -249,13 +326,18 @@ def sequence_mesh(mesh: DeviceMesh) -> DeviceMesh:
     (palingenesis.tensor_parallel): each tensor-parallel rank applies them to its slice of the sequence, so
     their gradients are summed over the tensor-parallel group as well, and FSDP2 shards them over all of it."""
     names = mesh.mesh_dim_names or ()
+    if "dp_replicate" in names and "dp_shard" in names and "tp" not in names and "cp" not in names:
+        return mesh["dp_replicate", "dp_shard"] if len(names) > 2 else mesh
     return _flat(mesh, tuple(n for n in ("dp", "cp", "tp") if n in names))
 
 
 def data_coordinates(mesh: DeviceMesh | None, rank: int, world_size: int) -> tuple[int, int]:
     """(index, count) of this rank's data shard: the ranks of a context-, tensor- or pipeline-parallel group
-    read the same rows; only the "dp" dimension holds different data."""
-    if mesh is None or len(mesh.mesh_dim_names or ()) <= 1:
+    read the same rows; only the "dp" (or HSDP `dp_replicate x dp_shard`) dimensions hold different data."""
+    names = mesh.mesh_dim_names or () if mesh is not None else ()
+    if mesh is None or len(names) <= 1:
+        return rank, world_size
+    if "dp_replicate" in names and "dp_shard" in names and not any(n in names for n in ("cp", "tp", "pp")):
         return rank, world_size
     return mesh["dp"].get_local_rank(), mesh["dp"].size()
 
@@ -298,10 +380,13 @@ def apply_fsdp(
     root_mesh = sequence_mesh(mesh) if "tp" in (mesh.mesh_dim_names or ()) else dp_mesh
 
     # bf16=False: parameters stay in the model's dtype (no float16: without a
-    # gradient scaler, fp16 training over/underflows)
+    # gradient scaler, fp16 training over/underflows).
+    # reduce_dtype defaults to float32 for exact accumulation; "bfloat16" halves gradient comms bandwidth.
+    reduce_dtype_name = getattr(config, "reduce_dtype", "float32")
+    reduce_dt = torch.bfloat16 if reduce_dtype_name == "bfloat16" else torch.float32
     mp_policy = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16 if bf16 else None,
-        reduce_dtype=torch.float32,
+        reduce_dtype=reduce_dt,
     )
 
     # Pinned (page-locked) host memory only speeds up copies to a discrete GPU; on CPU runs `pin_memory()`
@@ -362,8 +447,58 @@ def apply_fsdp(
     return model
 
 
+def _ddp_sum_comm_hook(reduce_dtype: torch.dtype | None, bucket: dist.GradBucket):
+    """DDP comm hook: plain SUM reduction across ranks (matching global_valid_tokens normalization and
+    FSDP2's `set_gradient_divide_factor(1.0)`), optionally reducing in `reduce_dtype` (e.g. bfloat16)."""
+    tensor = bucket.buffer()
+    if reduce_dtype is not None and tensor.dtype != reduce_dtype:
+        reduced = tensor.to(reduce_dtype)
+        fut = dist.all_reduce(reduced, op=dist.ReduceOp.SUM, async_op=True).get_future()
+
+        def _restore(f):
+            tensor.copy_(f.value()[0].to(tensor.dtype))
+            return tensor
+
+        return fut.then(_restore)
+    fut = dist.all_reduce(tensor, op=dist.ReduceOp.SUM, async_op=True).get_future()
+    return fut.then(lambda f: f.value()[0])
+
+
+def apply_ddp(
+    model: torch.nn.Module,
+    device: torch.device,
+    config: ParallelConfig,
+    *,
+    bucket_cap_mb: int = 25,
+    find_unused_parameters: bool = False,
+) -> torch.nn.parallel.DistributedDataParallel:
+    """Wrap `model` in `DistributedDataParallel(..., gradient_as_bucket_view=True)` with SUM reduction.
+
+    Ideal for multi-GPU LoRA and small/medium models on PCIe multi-GPU (e.g. 2x RTX 5090): zero frozen-weight
+    AllGather traffic, communicating only trainable gradients (optionally in bfloat16 via `parallel.reduce_dtype`).
+    """
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    model = model.to(device)
+    device_ids = [device.index] if device.type == "cuda" else None
+    ddp = DDP(
+        model,
+        device_ids=device_ids,
+        output_device=device.index if device.type == "cuda" else None,
+        bucket_cap_mb=bucket_cap_mb,
+        gradient_as_bucket_view=True,
+        find_unused_parameters=find_unused_parameters,
+    )
+    reduce_dtype_name = getattr(config, "reduce_dtype", "float32")
+    reduce_dt = torch.bfloat16 if reduce_dtype_name == "bfloat16" else None
+    ddp.register_comm_hook(state=reduce_dt, hook=_ddp_sum_comm_hook)
+    return ddp
+
+
 def _find_transformer_layers(model: torch.nn.Module) -> list[torch.nn.Module]:
     """Find repeated transformer layers in HF models."""
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        model = model.module
     # model.language_model.layers: a multimodal model's language model (its vision tower's blocks
     # are palingenesis.multimodal.vision_layers)
     for attr_path in ("model.language_model.layers", "model.layers", "transformer.h", "transformer.layers"):

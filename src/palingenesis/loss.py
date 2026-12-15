@@ -612,9 +612,9 @@ def chunked_cross_entropy_loss(
         else None
     )
 
-    # Fast path: in-place fused Triton Linear CE (~128 MiB reusable buffer, zero separate d_logits
-    # allocation, supports PostProcessedHead multiplier/softcap and per-token weights).
-    if not stable and not fsdp_enabled and flat.device.type == "cuda" and triton is not None:
+    # Fast path: in-place fused chunked Linear CE (~320 MiB reusable buffer, zero separate d_logits
+    # allocation, single outer backward pass so DDP/tied weights mark lm_head ready exactly once).
+    if not stable and not fsdp_enabled:
         unwrapped = _unwrap_linear_head(lm_head)
         if unwrapped is not None:
             head_linear, mult, cap = unwrapped
@@ -630,7 +630,7 @@ def chunked_cross_entropy_loss(
                 cap,
                 scale,
                 global_valid_tokens,
-                use_triton=True,
+                use_triton=(flat.device.type == "cuda" and triton is not None),
             )
 
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))

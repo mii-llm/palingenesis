@@ -63,6 +63,7 @@ from palingenesis.data import (
 )
 from palingenesis.distributed import (
     _find_transformer_layers,
+    apply_ddp,
     apply_fsdp,
     barrier,
     build_mesh,
@@ -74,6 +75,7 @@ from palingenesis.distributed import (
     is_main,
     main_value,
     rank_values,
+    resolve_parallel_strategy,
     setup_distributed,
 )
 from palingenesis.dpo import (
@@ -394,12 +396,12 @@ def _train(config: Config, run: dict) -> TrainResult:
     device = torch.device(f"cuda:{local_rank}")
 
     logger.info(f"rank={rank} local_rank={local_rank} world_size={world_size}")
-    if world_size > 1 and not config.parallel.fsdp:
-        # FSDP is the only data-parallel path (no DDP): without it each rank would train its
-        # own copy of the model on its shard of the data, with no gradient exchange.
+    if world_size > 1 and not config.parallel.fsdp and config.parallel.strategy == "auto":
+        # With parallel.strategy: auto, parallel.fsdp: false refuses multi-rank (use parallel.strategy: ddp
+        # or parallel.fsdp: true to exchange gradients across ranks).
         raise ConfigError(
             f"{world_size} ranks with parallel.fsdp: false would train {world_size} separate models: "
-            "set parallel.fsdp: true, or run one process."
+            "set parallel.fsdp: true, parallel.strategy: ddp, or run one process."
         )
     return _train_on(config, run, run.get("plugins"), rank, world_size, device)
 
@@ -430,6 +432,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # With torch.compile, inductor fuses the same ops (norms, SwiGLU, RoPE) and was
     # faster in our measurements; dynamo also cannot trace through Liger's autograd
     # functions (compilation fails), so compile takes precedence.
+    liger_applied = False
     if config.model.use_liger_kernel and config.model.compile:
         logger.info(
             "Liger Kernel not applied: model.compile fuses the same ops (set model.compile: false to use Liger)"
@@ -438,7 +441,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         # its fused norm / SwiGLU / RoPE autograd functions take plain tensors; tensor-parallel norms run on DTensors
         logger.info("Liger Kernel not applied: parallel.tp_degree > 1 (use model.compile to fuse the same ops)")
     elif config.model.use_liger_kernel:
-        apply_liger_kernel(model_type_of(config.model.name_or_path, config.model.trust_remote_code))
+        liger_applied = apply_liger_kernel(model_type_of(config.model.name_or_path, config.model.trust_remote_code))
 
     # ── Tokenizer ─────────────────────────────────────────────────────────
     tokenizer = AutoTokenizer.from_pretrained(
@@ -515,16 +518,31 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             "router balancing and statistics"
         )
 
-    # ── Device mesh (FSDP2 / context parallel); sharded teachers use it too ──
-    mesh = build_mesh(world_size, config.parallel)
-    # FSDP2: several ranks, or one GPU with CPU offload (parameters, gradients and optimizer state in host memory)
-    # (cpu_offload implies FSDP2, as in pgs rl: parallel.fsdp: false with cpu_offload on one GPU used to be a no-op)
-    is_fsdp = (config.parallel.fsdp or config.parallel.cpu_offload) and mesh is not None
+    # ── Data-parallel strategy & device mesh (DDP / FSDP2 / HSDP / CP / TP / PP) ──
+    from palingenesis.lora import LoRALinear
+
+    has_lora = any(isinstance(m, LoRALinear) for m in model.modules())
+    fits_single_gpu = False
+    if world_size > 1 and device.type == "cuda":
+        _base_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+        _train_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+        fits_single_gpu = (_base_bytes + 4 * _train_bytes) < 0.6 * accelerator.memory_budget_bytes(device)
+    parallel_strategy = resolve_parallel_strategy(
+        config.parallel,
+        world_size,
+        has_lora=has_lora,
+        fits_single_gpu=fits_single_gpu,
+    )
+    mesh = build_mesh(world_size, config.parallel, strategy=parallel_strategy)
+    is_ddp = parallel_strategy == "ddp" and world_size > 1
+    # FSDP2 / HSDP: several ranks, or one GPU with CPU offload (parameters, gradients and optimizer state in host memory)
+    is_fsdp = parallel_strategy in ("fsdp", "hsdp") and mesh is not None
+    is_distributed = is_fsdp or is_ddp
     # Ranks that hold different data. The ranks of a context-, tensor- or pipeline-parallel group split the
     # same rows, so they read the same shard of the data.
     data_rank, data_world = data_coordinates(mesh, rank, world_size)
     plugin_ctx.is_fsdp = is_fsdp
-    plugin_ctx.dp_world_size = _dp_world_size(mesh) if is_fsdp else 1
+    plugin_ctx.dp_world_size = _dp_world_size(mesh) if is_fsdp else (world_size if is_ddp else 1)
 
     # ── Pipeline parallel: this rank keeps its stages' layers only (palingenesis.pipeline_parallel); `model` is
     # from here on this rank's part of it (optimizer, checkpoints, export), the stage modules share its layers ──
@@ -633,27 +651,79 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 "dispatch (several times slower on small models). Set model.compile: true."
             )
 
-    # ── Float8 Training (H100+ speedup, before AC and FSDP) ─────────────
+    # ── Float8 / Blackwell MXFP8 Training (H100+/B200 speedup, before AC and FSDP) ──
     if config.memory.float8_training:
         from palingenesis.float8 import apply_float8_training
 
-        apply_float8_training(model)
+        apply_float8_training(model, recipe=config.memory.float8_recipe)
 
     # ── Sequence-Tiled MLP (bounds peak MLP intermediate to ~256 MiB at 262k-1M tokens) ──
     if config.memory.tiled_mlp != 0:
         from palingenesis.tiled_mlp import apply_tiled_mlp
 
         apply_tiled_mlp(model, tile_tokens=config.memory.tiled_mlp)
+    elif not liger_applied and not config.model.compile and config.train.gradient_checkpointing == "none":
+        # Eager no-GC without Liger: recompute silu(gate) in backward (~25% MLP activation savings).
+        from palingenesis.kernels import apply_lean_swiglu
+
+        apply_lean_swiglu(model)
+
+    # ── Resolve activation offload (supports bool or "auto") ─────────────
+    from palingenesis.activation_offload import (
+        BoundaryOffloadManager,
+        OffloadOptions,
+        resolve_activation_offload,
+    )
+
+    _unified_mem = accelerator.is_unified_memory()
+    _auto_offload_compat = (
+        config.parallel.tp_degree == 1
+        and config.parallel.pp_degree == 1
+        and (dpo is None or dpo.packing == "padded")
+    )
+    offload_active = resolve_activation_offload(
+        config.memory.activation_offload,
+        max_seq_length=config.data.max_seq_length,
+        unified_memory=_unified_mem,
+        is_cuda=device.type == "cuda",
+    ) and (config.memory.activation_offload is True or _auto_offload_compat)
+    offload_options = (
+        OffloadOptions(
+            min_bytes=config.memory.activation_offload_min_bytes,
+            in_flight=config.memory.activation_offload_in_flight,
+            prefetch=config.memory.activation_offload_prefetch,
+            boundaries_only=config.memory.activation_offload_boundaries_only,
+        )
+        if offload_active
+        else None
+    )
+
+    # For full GC + activation offload on discrete GPUs (not unified memory), wrap each layer with
+    # OffloadedCheckpointWrapper so boundary hidden_states stream to HostArena with zero saved-tensor
+    # hooks and zero internal compile graph breaks.
+    use_boundary_offload = (
+        offload_active
+        and config.train.gradient_checkpointing == "full"
+        and not _unified_mem
+    )
+    boundary_offloader = None
+    if use_boundary_offload:
+        n_ckpt_layers = len(_find_transformer_layers(model))
+        if not n_ckpt_layers:
+            raise ConfigError("memory.activation_offload: no transformer layers found in the model to offload from.")
+        boundary_offloader = BoundaryOffloadManager(n_ckpt_layers, device, offload_options)
+        run["offloader"] = boundary_offloader
 
     # ── Activation Checkpointing (before FSDP, before compile) ────────────
     # Activation offload with selective checkpointing: what the policy keeps goes through the offload hooks too
     # (on torch versions that support it), unless only the layers' inputs are to move.
-    offload_sac = config.memory.activation_offload and config.train.gradient_checkpointing == "selective"
+    offload_sac = offload_active and config.train.gradient_checkpointing == "selective"
     apply_activation_checkpointing(
         model,
         mode=config.train.gradient_checkpointing,
         respect_saved_tensors_hooks=(not config.memory.activation_offload_boundaries_only) if offload_sac else None,
         keep_layers=config.train.gradient_checkpointing_keep_layers,
+        offload_manager=boundary_offloader,
     )
 
     # ── Packing: documents must stay apart in every layer type (palingenesis.packing) ──
@@ -720,13 +790,16 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
         apply_selective_diff_v2(model)
 
-    # ── FSDP2 ─────────────────────────────────────────────────────────────
+    # ── FSDP2 / HSDP / DDP ───────────────────────────────────────────────
     if is_fsdp and pipe is not None:
         logger.info("Applying FSDP2 (fully_shard) to each pipeline stage")
         # a stage keeps its layers gathered across its micro-batches (torchtitan's default under pipelining)
         pipe.build(device, lambda m: apply_fsdp(m, mesh, config.parallel, bf16=config.train.bf16, reshard_layers=False))
     elif is_fsdp:
-        logger.info("Applying FSDP2 (fully_shard)")
+        logger.info(
+            f"Applying {'HSDP' if parallel_strategy == 'hsdp' else 'FSDP2'} "
+            f"(fully_shard, reduce_dtype={config.parallel.reduce_dtype})"
+        )
         # Expert parallel: the experts stay on their rank, sharded on the same mesh, outside FSDP's gathers
         expert_parallel = None
         if config.parallel.expert_parallel:
@@ -747,6 +820,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         )
         if ref_model is not None:
             ref_model = apply_fsdp(ref_model, mesh, config.parallel, bf16=config.train.bf16)
+    elif is_ddp:
+        logger.info(
+            f"Applying DDP (gradient_as_bucket_view=True, reduce_dtype={config.parallel.reduce_dtype}, "
+            f"world_size={world_size})"
+        )
+        model = apply_ddp(model, device, config.parallel)
+        if ref_model is not None:
+            ref_model = ref_model.to(device)
     else:
         if config.parallel.expert_parallel:
             logger.warning("parallel.expert_parallel: one process (or no FSDP), nothing to split; training without it")
@@ -781,11 +862,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         _compile_layers(model, backend=config.model.compile_backend, mode=config.model.compile_mode)
 
     # ── Activation offload: saved activations in pinned host memory (palingenesis.activation_offload) ──
-    if accelerator.is_unified_memory():
+    if _unified_mem:
         _offloads = [
             name
             for name, on in (
-                ("memory.activation_offload", config.memory.activation_offload),
+                ("memory.activation_offload", config.memory.activation_offload is True),
                 ("memory.seco_kv_offload", config.memory.seco and config.memory.seco_kv_offload),
                 ("parallel.cpu_offload", config.parallel.cpu_offload),
             )
@@ -796,17 +877,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 f"{', '.join(_offloads)} on a unified-memory GPU (shared with host RAM) saves no memory: the "
                 "offloaded copy draws from the same physical RAM pool and only adds copy traffic. Turn it off."
             )
-    offloader = None
-    if config.memory.activation_offload:
-        from palingenesis.activation_offload import ActivationOffloader, OffloadOptions, describe
+    offloader = boundary_offloader
+    if boundary_offloader is not None:
+        from palingenesis.activation_offload import describe
+
+        logger.info(
+            describe(offload_options, config.train.gradient_checkpointing, False, boundary_wrapper=True)
+        )
+    elif offload_active:
+        from palingenesis.activation_offload import ActivationOffloader, describe
         from palingenesis.kernels import sac_routes_saved_tensors_hooks
 
-        offload_options = OffloadOptions(
-            min_bytes=config.memory.activation_offload_min_bytes,
-            in_flight=config.memory.activation_offload_in_flight,
-            prefetch=config.memory.activation_offload_prefetch,
-            boundaries_only=config.memory.activation_offload_boundaries_only,
-        )
         offload_layers = _find_transformer_layers(model)
         if not offload_layers:
             raise ConfigError("memory.activation_offload: no transformer layers found in the model to offload from.")
@@ -1786,6 +1867,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             is_last_micro = _accum_counter >= current_ga
             if is_fsdp and pipe is None:  # a pipeline stage reduces at the end of every schedule step
                 model.set_requires_gradient_sync(is_last_micro)
+            elif is_ddp:
+                model.require_backward_grad_sync = is_last_micro
 
             # ── Forward ───────────────────────────────────────────────
             # Count valid tokens for this micro-batch (local); observation targets are not counted.
@@ -1799,14 +1882,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 and tp is None
                 and observed is None
             )
-            if _cpu_labels_ok and not is_fsdp:
+            if _cpu_labels_ok and not is_distributed:
                 _local_valid_int = int((cpu_batch["labels"][:, 1:] != IGNORE_INDEX).sum().item())
                 local_valid = None
                 global_valid_tokens = max(_local_valid_int, 1)
             else:
                 _local_valid_int = None
                 local_valid = counted_tokens(labels, observed)
-                if is_fsdp:
+                if is_distributed:
                     global_valid = local_valid.clone()
                     dist.all_reduce(global_valid, op=dist.ReduceOp.SUM)
                     global_valid_tokens = max(
@@ -1959,7 +2042,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         )
                     # (the ranks' pairs too: under dpo.micro_tokens a micro-batch's pairs follow their lengths)
                     global_pairs = num_pairs * world_size
-                    if is_fsdp:
+                    if is_distributed:
                         counts = torch.stack([local_chosen, local_chosen.new_tensor(num_pairs)])
                         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
                         global_chosen, global_pairs = counts[0], int(counts[1].item())
@@ -2191,6 +2274,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 router_balancer.sync()  # the ranks' expert counts, before the routers' backward (SeCO: done inside)
             if not backward_done:
                 loss.backward()
+            if is_ddp:
+                model.require_backward_grad_sync = True
             if cp is not None:
                 cp.deactivate()
 
@@ -2363,7 +2448,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     # (when available) is the comparable cross-entropy.
                     step_loss = accum_loss / max(accum_micro, 1)
                     ce_loss = accum_ce / accum_ce_micro if accum_ce_micro else None
-                    if is_fsdp:
+                    if is_distributed:
                         # A token loss is this rank's share of the global per-token loss (its
                         # sum over the global valid-token count; under context parallel, over its
                         # slice of the rows): the ranks' values add up. DPO's loss and the CE side
@@ -2406,7 +2491,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     if accum_dpo_micro:
                         keys = sorted(accum_dpo)
                         vals = torch.tensor([accum_dpo[k] / accum_dpo_micro for k in keys], device=device)
-                        if is_fsdp:
+                        if is_distributed:
                             dist.all_reduce(vals, op=dist.ReduceOp.SUM)
                             vals /= world_size
                         metrics.update({f"train/{k}": float(v) for k, v in zip(keys, vals.tolist())})
@@ -2864,63 +2949,16 @@ def _teacher_packed_inputs(
     return out
 
 
-def _compile_layers(model: torch.nn.Module, backend: str = "inductor", mode: str = "default"):
-    """Compile each transformer layer individually (like torchtitan).
+def _compile_layers(
+    model: torch.nn.Module,
+    backend: str = "inductor",
+    mode: str = "default",
+    dynamic: bool | None = None,
+):
+    """Compile each transformer layer individually (delegates to `palingenesis.kernels.compile_layers`)."""
+    from palingenesis.kernels import compile_layers
 
-    Modes:
-      - "default": standard inductor compilation
-      - "reduce-overhead": minimizes CPU overhead (good for small batches)
-      - "max-autotune": autotuning for each GEMM shape (5-15% faster, longer compile)
-    """
-    # Dynamo config for MoE compatibility (aligned with torchtitan):
-    # capture_scalar_outputs: needed for data-dependent dynamic shapes in MoE dispatch
-    # skip_fwd_side_effects: avoids breaking AC recompute under compile (RoPE cache etc.)
-    # Flags vary across torch versions (e.g. skip_fwd_side_effects... doesn't
-    # exist in 2.8) and dynamo's config module raises on unknown names — guard.
-    for flag in ("capture_scalar_outputs", "skip_fwd_side_effects_in_bwd_under_checkpoint"):
-        if hasattr(torch._dynamo.config, flag):
-            setattr(torch._dynamo.config, flag, True)
-        else:
-            logger.debug(f"torch._dynamo.config.{flag} not available in torch {torch.__version__}; skipping")
-
-    # All wrapped layers share ONE code object (the layer class / AC-wrapper
-    # forward) and Dynamo's recompile cache is per code object. Hybrid models
-    # (Qwen3.5: DeltaNet + full attention) legitimately need many entries:
-    # {Long 2D linear-attn mask, Bool 4D causal mask, None for dense batches}
-    # × {static, dynamic seq} × {train, eval batch size}. The default limit
-    # of 8 gets exhausted mid-warmup and Dynamo silently falls back to EAGER
-    # ("expected Long, actual Bool" recompile spam, then nothing).
-    torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 24)
-
-    # fullgraph=False: hybrid architectures route through custom linear-attention
-    # ops (fla) where a graph break must degrade gracefully, not hard-error.
-    compile_kwargs = {"backend": backend, "fullgraph": False}
-    if mode != "default":
-        compile_kwargs["mode"] = mode
-
-    # In place (nn.Module.compile): the module tree and parameter names stay those of
-    # the architecture. Wrapping each layer in torch.compile's OptimizedModule would
-    # add "_orig_mod." to every name in the state dict.
-    for attr_path in ("model.language_model.layers", "model.layers", "transformer.h", "transformer.layers"):
-        obj = model
-        try:
-            for part in attr_path.split("."):
-                obj = getattr(obj, part)
-            from palingenesis.kernels import layer_has_custom_graph_break
-
-            for layer in obj:
-                inner = getattr(layer, "_checkpoint_wrapped_module", layer)
-                if inner is not layer and layer_has_custom_graph_break(inner):
-                    # Hybrid/MoE layer (e.g. Gated DeltaNet / Mamba / routed MoE): compile inside the
-                    # checkpoint wrapper so a custom-op graph break never drops the whole layer to eager.
-                    inner.compile(**compile_kwargs)
-                else:
-                    # Graph-clean dense layer: compile the outer wrapper so selective AC sees every
-                    # aten.mm / aten.addmm GEMM and AOTAutograd fuses across the checkpoint boundary.
-                    layer.compile(**compile_kwargs)
-            return
-        except (AttributeError, TypeError):
-            continue
+    return compile_layers(model, backend=backend, mode=mode, dynamic=dynamic)
 
 
 def _cce_supported(matmul_precision: str) -> bool:

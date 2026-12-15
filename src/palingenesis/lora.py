@@ -179,6 +179,7 @@ class LoRALinear(nn.Module):
             self.lora_magnitude = nn.Parameter(norm)
         else:
             self.register_parameter("lora_magnitude", None)
+        self._has_dropout = dropout > 0
         self.lora_dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         self.enabled = True  # False: the frozen base alone (LoRA.disabled: a reference policy without a copy)
         self.roles: nn.ModuleDict | None = None  # further adapters by name (add_adapter), chosen by use_adapter
@@ -208,12 +209,18 @@ class LoRALinear(nn.Module):
     def delta(self, x: Tensor, adapter: str | None = None) -> Tensor:
         """scaling * dropout(x) A^T B^T, computed in the activation's dtype (casting the tiny low-rank
         adapters instead of copying the full [B, S, D] activation tensor to float32)."""
-        h = self.lora_dropout(x)
+        h = self.lora_dropout(x) if self._has_dropout else x
         a, b = self.factors(adapter)
+        if self.scaling != 1.0:
+            # Fold scaling into the smaller low-rank factor in fp32 (before bf16 cast) to avoid
+            # allocating a scaled [B, S, rank] activation and avoid double bf16 rounding.
+            if a.numel() <= b.numel():
+                a = a * self.scaling
+            else:
+                b = b * self.scaling
         if not torch.is_autocast_enabled(h.device.type) and h.dtype != a.dtype:
             a, b = a.to(h.dtype), b.to(h.dtype)
-        # Scale the rank-wide intermediate [..., rank] instead of the [..., out] projection.
-        return F.linear(F.linear(h, a) * self.scaling, b)
+        return F.linear(F.linear(h, a), b)
 
     def dora_scale(self) -> Tensor:
         """m / ||W + scaling B A||_row in O(out * r) memory (zero [out, in] fp32 copy), detached (DoRA, section 4.3)."""
@@ -250,8 +257,26 @@ class LoRALinear(nn.Module):
             return F.linear(x, self.weight, self.bias)
         if self.lora_magnitude is None:
             out = F.linear(x, self.weight, self.bias)
-            d = self.delta(x, adapter)
-            return out + (d if d.dtype == out.dtype else d.to(out.dtype))
+            if out.numel() == 0:
+                return out
+            h = self.lora_dropout(x) if self._has_dropout else x
+            a, b = self.factors(adapter)
+            dtype = out.dtype
+            if h.dtype != dtype:
+                h = h.to(dtype)
+            if a.dtype != dtype:
+                a = a.to(dtype)
+            if b.dtype != dtype:
+                b = b.to(dtype)
+            h_a = F.linear(h, a)
+            # Fuse `out + scaling * (h_a @ b^T)` in one GEMM epilogue: avoids allocating a scaled
+            # [B, S, rank] tensor, a separate [B, S, out] delta tensor, and an extra elementwise add.
+            return torch.addmm(
+                out.reshape(-1, self.out_features),
+                h_a.reshape(-1, self.rank),
+                b.t(),
+                alpha=self.scaling,
+            ).reshape(out.shape)
         out = F.linear(x, self.weight)
         d = self.delta(x, adapter)
         y = ((out + (d if d.dtype == out.dtype else d.to(out.dtype))) * self.dora_scale()).to(out.dtype)

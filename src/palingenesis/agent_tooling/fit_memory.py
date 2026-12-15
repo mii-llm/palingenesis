@@ -121,7 +121,7 @@ def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidat
             merged = apply_overrides(config, c.overrides)
             merged.validate()
             if unified_memory and (
-                merged.memory.activation_offload
+                merged.memory.activation_offload is True
                 or (merged.memory.seco and merged.memory.seco_kv_offload)
                 or merged.parallel.cpu_offload
             ):

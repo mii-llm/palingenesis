@@ -37,10 +37,16 @@ DEFAULT_KEEP_LATEST_K = 5  # Auto-purge: keep only last 5 checkpoints
 _WRAPPER_PREFIXES = ("_orig_mod.", "_checkpoint_wrapped_module.", "_fsdp_wrapped_module.")
 
 
+def _unwrap_ddp(model):
+    return model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+
 def hf_state_dict(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """A state dict with the wrapper prefixes removed from every name."""
     clean = {}
     for name, tensor in state.items():
+        if name.startswith("module."):
+            name = name[7:]
         for prefix in _WRAPPER_PREFIXES:
             name = name.replace(prefix, "")
         clean[name] = tensor
@@ -81,6 +87,7 @@ def save_hf_model(
     reverts the load-time renaming too (model.language_model.*); resume maps the names back.
     """
     path.mkdir(parents=True, exist_ok=True)
+    model = _unwrap_ddp(model)
     state = hf_state_dict(state if state is not None else model.state_dict())
     if dtype is not None:
         from palingenesis.precision import cast_state_dict
@@ -244,8 +251,14 @@ def save_checkpoint(
 
     if is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
         _save_fsdp(model, tokenizer, optimizer, scheduler, step, epoch, micro_step, path, data_ranks, layout)
+    elif dist.is_initialized() and dist.get_world_size() > 1:
+        # DDP / replicated ranks: only rank 0 writes the replicated checkpoint
+        barrier()
+        if dist.get_rank() == 0:
+            _save_single(_unwrap_ddp(model), tokenizer, optimizer, scheduler, step, epoch, micro_step, path, data_ranks)
+        barrier()
     else:
-        _save_single(model, tokenizer, optimizer, scheduler, step, epoch, micro_step, path, data_ranks)
+        _save_single(_unwrap_ddp(model), tokenizer, optimizer, scheduler, step, epoch, micro_step, path, data_ranks)
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         logger.info(f"Checkpoint saved: step {step} -> {path}")
@@ -492,7 +505,7 @@ def _saved_names(model, own: dict[str, str]) -> dict[str, str]:
         from transformers.core_model_loading import revert_weight_conversion
     except ImportError:  # transformers < 5: save_pretrained keeps the model's names
         return {}
-    base = getattr(model, "_orig_mod", model)
+    base = getattr(_unwrap_ddp(model), "_orig_mod", _unwrap_ddp(model))
     state = hf_state_dict(model.state_dict())
     names = {}
     for clean, tensor in state.items():
@@ -511,6 +524,7 @@ def _load_single(model, optimizer, path, device):
     Only one shard is in RAM at a time. Every parameter of the model must be found
     in the checkpoint (a weight tied to another counts as found through it).
     """
+    model = _unwrap_ddp(model)
     model_path = path / "model"
     if model_path.exists():
         # Model names without wrapper prefixes -> the model's own names
@@ -726,9 +740,19 @@ def _save_gathered_or_local(model, tokenizer, path: Path, is_fsdp: bool, export=
         del state
         release_cuda_memory()  # the gather's GPU blocks, before the barrier's NCCL allocation
         barrier()
+    elif dist.is_initialized() and dist.get_world_size() > 1:
+        # DDP / replicated ranks: only rank 0 writes the final model
+        barrier()
+        if dist.get_rank() == 0:
+            raw = _unwrap_ddp(model)
+            state = export(hf_state_dict(raw.state_dict())) if export is not None else None
+            save_hf_model(raw, tokenizer, path, state=state, source_layout=True)
+            _after_save(export, path)
+        barrier()
     else:
-        state = export(hf_state_dict(model.state_dict())) if export is not None else None
-        save_hf_model(model, tokenizer, path, state=state, source_layout=True)
+        raw = _unwrap_ddp(model)
+        state = export(hf_state_dict(raw.state_dict())) if export is not None else None
+        save_hf_model(raw, tokenizer, path, state=state, source_layout=True)
         _after_save(export, path)
 
 

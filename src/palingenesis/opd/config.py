@@ -36,6 +36,11 @@ class OPDModelConfig:
     gradient_checkpointing: bool = False
     # Liger's fused kernels (RMSNorm, SwiGLU, RoPE, ...) in the student and hf teachers, on CUDA
     use_liger_kernel: bool = True
+    # Compile each student transformer layer in place with dynamic=True for variable rollout lengths.
+    # Takes precedence over use_liger_kernel (inductor fuses the same ops). Off by default.
+    compile: bool = False
+    # Sequence-tiled MLP on the student for long contexts: 0 = off, -1 = auto (~256 MiB/tile), >0 = tile tokens.
+    tiled_mlp: int = 0
     # Student tokens that end a completion besides its eos/generation-config eos,
     # e.g. ["<|end_of_text|>"].
     stop_tokens: list = field(default_factory=list)
@@ -526,6 +531,16 @@ class OPDConfig:
 
         if not self.model.student:
             errors.append("model.student is required (see configs/distill_*.yaml for worked examples).")
+        if isinstance(self.model.tiled_mlp, bool) or not isinstance(self.model.tiled_mlp, int) or self.model.tiled_mlp < -1:
+            errors.append(
+                "model.tiled_mlp must be an integer >= -1 (0 = off, -1 = auto, >0 = tile tokens), "
+                f"got {self.model.tiled_mlp!r}."
+            )
+        if self.model.compile and self.train.packing != "padded":
+            warnings.append(
+                f"model.compile with train.packing={self.train.packing!r}: packed micro-batches carry variable layout "
+                "metadata which may trigger extra recompilations."
+            )
         if not self.teachers:
             errors.append("at least one teacher is required: teachers: {<name>: {model: ...}}.")
         if not isinstance(self.plugins.custom, list):
