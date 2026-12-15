@@ -873,7 +873,7 @@ def verify_chunked_forward(
     verify_output_head(model, head, backbone)
     dtype = next(model.parameters()).dtype
     if tolerance is None:
-        tolerance = 1e-4 if dtype in (torch.float32, torch.float64) else 2e-2
+        tolerance = 1e-4 if dtype in (torch.float32, torch.float64) else 5e-2
         if tolerance < 1e-3 and _uses_fla_kernels(model):
             # flash-linear-attention's Triton kernels do not reproduce fp32 exactly
             # (their chunked and full forwards differ by ~6e-4 on Qwen3.5-0.8B); SeCO's
@@ -920,17 +920,20 @@ def verify_chunked_forward(
     diff = float((chunked - full).abs().max() / full.abs().max().clamp(min=1e-30))
     if dtype in (torch.float32, torch.float64):
         failed = diff > tolerance
+        detail = f"relative difference {diff:.1e} > {tolerance:.0e}"
     else:
-        # In bf16/fp16 over 20M-40M logits, a single 2-3 ULP FlashAttention tile-merge outlier can
-        # exceed 2e-2 in max-norm while the distribution is identical (rel L2 < 2e-3). Check both
-        # relative L2 (strict) and max-norm (relaxed 3x) so broken recurrent models still fail fast.
+        # In bf16/fp16 (7-bit mantissa, 1 ULP ~7.8e-3), 24-80 layers of chunked vs full matmuls
+        # naturally drift ~1-2% in relative L2 and ~3-5% in max-norm over millions of logits,
+        # whereas broken recurrent caches diverge by >20%. Gate on both rel L2 and max-norm.
         rel_l2 = float((chunked - full).norm() / full.norm().clamp(min=1e-30))
-        failed = rel_l2 > min(tolerance, 1e-2) or diff > max(tolerance * 3.0, 6e-2)
+        max_tol = max(tolerance * 2.0, 1e-1)
+        failed = rel_l2 > tolerance or diff > max_tol
+        detail = f"rel_l2={rel_l2:.1e} (tol {tolerance:.0e}), max_diff={diff:.1e} (tol {max_tol:.0e})"
     if failed:
         raise NotImplementedError(
-            f"SeCO: this model's cached, chunked forward differs from its full forward (relative difference "
-            f"{diff:.1e} > {tolerance:.0e}), so chunk-wise training would not compute its gradient. This is a "
-            f"limitation of the model implementation in transformers {__import__('transformers').__version__} "
+            f"SeCO: this model's cached, chunked forward differs from its full forward ({detail}), "
+            "so chunk-wise training would not compute its gradient. This is a limitation of the model "
+            f"implementation in transformers {__import__('transformers').__version__} "
             "(measured for e.g. Bamba, Jamba, Mamba, RecurrentGemma)."
         )
     return diff

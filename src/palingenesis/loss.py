@@ -34,8 +34,9 @@ except ImportError:  # pragma: no cover — CPU-only installs
     triton = None
     tl = None
 
-FUSED_CE_TARGET_BYTES = 128 * (1 << 20)  # 128 MiB single reusable logit/grad buffer
-_FUSED_CE_BLOCK = 4096
+FUSED_CE_TARGET_BYTES = 320 * (1 << 20)  # ~320 MiB single reusable logit/grad buffer (1024-1280 rows at 128k-152k vocab)
+_FUSED_CE_BLOCK = 8192
+_FUSED_CE_WARPS = 8
 
 
 def fused_ce_available() -> bool:
@@ -79,24 +80,23 @@ if triton is not None:
         valid_tgt = (target >= 0) & (target < V)
         offsets = tl.arange(0, BLOCK)
 
-        # Pass 1: online log-sum-exp in fp32
-        m = tl.full([BLOCK], float("-inf"), tl.float32)
-        s = tl.zeros([BLOCK], tl.float32)
+        # Pass 1: scalar online log-sum-exp in fp32 with hardware exp2 (half the SFU ops & minimal registers)
+        m = float("-inf")
+        s = 0.0
         for start in range(0, V, BLOCK):
             cols = start + offsets
             valid = cols < V
             z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
             y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
             y = tl.where(valid, y, float("-inf"))
-            m_new = tl.maximum(m, y)
-            resc = tl.where(m_new == float("-inf"), 0.0, tl.exp(m - m_new))
-            e = tl.where(valid, tl.exp(y - m_new), 0.0)
-            s = s * resc + e
+            bmax = tl.max(y, 0)
+            m_new = tl.maximum(m, bmax)
+            resc = tl.where(m_new == float("-inf"), 0.0, tl.math.exp2((m - m_new) * 1.4426950408889634))
+            e = tl.where(valid, tl.math.exp2((y - m_new) * 1.4426950408889634), 0.0)
+            s = s * resc + tl.sum(e, 0)
             m = m_new
-        row_max = tl.max(m, 0)
-        resc = tl.where(m == float("-inf"), 0.0, tl.exp(m - row_max))
-        total = tl.sum(s * resc, 0)
-        lse = row_max + tl.log(total)
+        lse = m + tl.log(s)
+        lse_log2 = lse * 1.4426950408889634
 
         safe_tgt = tl.where(valid_tgt, target, 0)
         z_tgt = tl.load(z_row + safe_tgt).to(tl.float32)
@@ -112,7 +112,7 @@ if triton is not None:
                 valid = cols < V
                 z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
                 y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
-                p = tl.exp(y - lse)
+                p = tl.math.exp2(y * 1.4426950408889634 - lse_log2)
                 grad = g * (p - tl.where(cols == target, 1.0, 0.0))
                 if HAS_SOFTCAP:
                     c = y / softcap
@@ -173,20 +173,24 @@ class _FusedLinearCEBridge(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden_states, weight, grad_hidden, grad_weight, total_loss):
-        ctx.has_w = grad_weight is not None
-        ctx.save_for_backward(grad_hidden, grad_weight if grad_weight is not None else torch.empty(0))
+        # Store detached precomputed gradients on ctx so backward can scale them in-place and
+        # immediately release references without allocating a second [V, H] weight-grad copy.
+        ctx._grad_hidden = grad_hidden
+        ctx._grad_weight = grad_weight
         return total_loss
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_hidden, grad_weight = ctx.saved_tensors
-        return (
-            grad_hidden * grad_output,
-            grad_weight * grad_output if ctx.has_w else None,
-            None,
-            None,
-            None,
-        )
+        grad_hidden = ctx._grad_hidden
+        grad_weight = ctx._grad_weight
+        ctx._grad_hidden = None
+        ctx._grad_weight = None
+        if grad_hidden is None:
+            raise RuntimeError("_FusedLinearCEBridge does not support retain_graph=True")
+        grad_hidden.mul_(grad_output)
+        if grad_weight is not None:
+            grad_weight.mul_(grad_output)
+        return grad_hidden, grad_weight, None, None, None
 
 
 def _fused_chunked_linear_ce(
@@ -269,7 +273,7 @@ def _fused_chunked_linear_ce(
                 HAS_WEIGHTS=slice_weights is not None,
                 COMPUTE_GRAD=requires_grad,
                 BLOCK=_FUSED_CE_BLOCK,
-                num_warps=16,
+                num_warps=_FUSED_CE_WARPS,
             )
             total_loss = total_loss + loss_buf[:m].sum().to(total_loss.dtype)
         else:

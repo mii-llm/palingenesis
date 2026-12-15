@@ -253,9 +253,11 @@ class GradientRelease:
             and hasattr(torch, "_fused_adamw_")
         ):
             step_t = state["step"]
-            if not torch.is_tensor(step_t):
+            if not torch.is_tensor(step_t) or step_t.device != param.device or step_t.dtype != torch.float32:
                 step_t = torch.tensor(float(step_t), dtype=torch.float32, device=param.device)
                 state["step"] = step_t
+            # torch._fused_adamw_ expects callers to increment state_steps first (step=0 divides by 1-beta^0=0 -> NaN)
+            step_t.add_(1.0)
             torch._fused_adamw_(
                 [param.data],
                 [grad],
