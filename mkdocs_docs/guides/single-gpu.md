@@ -115,7 +115,7 @@ What moves, per `train.gradient_checkpointing`:
 |---|---|---|
 | `none` | every activation the layers save (above `activation_offload_min_bytes`) | the last layer's, the layers in flight or prefetched |
 | `selective` | each layer's input, plus the outputs the selective policy keeps (attention, every other matmul) on torch versions whose checkpoint routes them through saved-tensor hooks (`respect_saved_tensors_hooks`); older torch: the layer inputs only (logged) | the recomputed rest |
-| `full` | each layer's input, the only thing full checkpointing saves | one layer's recompute |
+| `full` | each layer's input, via boundary-offload `OffloadedCheckpointFunction` (zero `saved_tensors_hooks`, zero internal graph breaks) | one layer's recompute |
 
 The schedule works per transformer layer, as Megatron-LM's offloading does:
 
@@ -128,7 +128,7 @@ The values come back bit-identical. The gradients are those of a run without off
 
 | Option | Default | Meaning |
 |---|---|---|
-| `memory.activation_offload` | `false` | turn it on |
+| `memory.activation_offload` | `false` | `false`, `true`, or `auto` (enables boundary offload on discrete GPUs when `data.max_seq_length >= 32768` and not unified memory) |
 | `memory.activation_offload_min_bytes` | `1048576` | smaller saved tensors stay on the GPU |
 | `memory.activation_offload_in_flight` | `1` | layers whose device-to-host copies may overlap later layers' forward (>= 1) |
 | `memory.activation_offload_prefetch` | `1` | layers fetched ahead of the backward (0: when their backward starts) |
@@ -163,6 +163,13 @@ What the table shows:
 - **On top of full checkpointing, offload is nearly free.** It saves what the layer inputs weigh: 4% of the peak at 4k. In the trainer at 16,384 tokens (full checkpointing, `adamw_bf16` on the multi-tensor kernels) the peak went from 19.1 GiB to 17.7 GiB (7%) at the same throughput (about 10,150 tokens/s either way).
 - **Gradients are unchanged.** With and without offload they differed by 2.5e-3 relative L2 at 4k under each mode, the same as two runs without offload.
 - **Compiled layers** (Qwen3-0.6B, selective, 4k): 0.236 s per step with offload against 0.195 s without (1.21x), and no new graph breaks.
+- **262,144-token context with boundary offload** (Qwen3-0.6B, `full` GC + `activation_offload: true`, one A100 80GB): **21.11 GiB** peak allocated VRAM at **1,213 tok/s** (2.85 GiB less reserved VRAM than saved-tensor hooks).
+
+### Sequence-tiled MLP (`memory.tiled_mlp`) and partial checkpointing
+
+For very long contexts (64k–1M tokens), the MLP gate/up projections can dominate activation memory even under full checkpointing. `memory.tiled_mlp: -1` (auto, ~256 MiB/tile) or a positive token tile size splits the MLP forward/backward along the sequence dimension without changing gradients.
+
+When full or selective checkpointing leaves spare VRAM on a GPU, `train.gradient_checkpointing_keep_layers: N` leaves the last `N` transformer layers uncheckpointed for a continuous memory/speed trade-off between checkpointed and uncheckpointed training.
 
 The 16k forward + backward without checkpointing peaks at 58.6 GiB; offloading all of it would pin about 51 GiB of host memory and was not measured.
 

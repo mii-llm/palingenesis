@@ -26,10 +26,25 @@ This is how communication overlaps with compute: each layer is an independent un
 
 ```yaml
 parallel:
+  strategy: auto               # auto | fsdp | hsdp | ddp
   fsdp: true
   reshard_after_forward: true  # the default: free each layer's gathered weights after its forward (less memory,
                                # one more all-gather in the backward); false keeps them (more memory, less traffic)
+  reduce_dtype: float32        # float32 (exact accumulation) or bfloat16 (halves gradient comms bandwidth)
 ```
+
+### Choosing a data-parallel strategy (`parallel.strategy`)
+
+- **`auto` (default):** respects `parallel.fsdp`; picks `ddp` for LoRA runs that fit on a single GPU, `hsdp` across multi-node runs (`nnodes > 1`), and `fsdp` otherwise.
+- **`ddp` (`DistributedDataParallel`):** keeps the base weights replicated with zero weight AllGathers. Best for LoRA and small models on PCIe multi-GPU machines (e.g. 2× RTX 5090), where FSDP AllGathers of frozen base weights would otherwise bottleneck PCIe.
+- **`fsdp` (FSDP2):** shards parameters, gradients, and optimizer states across all ranks.
+- **`hsdp` (2D FSDP2):** shards inside each node (fast NVLink) and replicates across nodes (slower InfiniBand/Ethernet).
+
+Setting `parallel.reduce_dtype: bfloat16` halves gradient reduction bandwidth across FSDP2, HSDP, and DDP.
+
+### Float8 recipes (`memory.float8_recipe`)
+
+When `memory.float8_training: true`, `memory.float8_recipe` selects the scaling recipe: `auto` (selects `mxfp8` on Blackwell SM100+ when TorchAO supports it, otherwise `rowwise`), `rowwise`, `tensorwise`, or `mxfp8`.
 
 ---
 
