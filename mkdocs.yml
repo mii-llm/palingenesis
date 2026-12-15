@@ -115,6 +115,13 @@ nav:
     - How Training Works: getting-started/how-training-works.md
     - Your First Training: getting-started/first-training.md
     - Training from a Notebook: getting-started/notebook.md
+  - Recipes:
+    - Overview: recipes/index.md
+    - Fast SFT & LoRA: recipes/sft-and-lora.md
+    - Long-Context Training (64k–256k+): recipes/long-context.md
+    - Agentic RL (Tools & Harbor): recipes/agentic-rl.md
+    - Reasoning & Steerable Thinking: recipes/reasoning-rl.md
+    - Distillation, ProD & QAT: recipes/distillation-and-qat.md
   - Guides:
     - Data Preparation: guides/data.md
     - Pretraining & Continued Pretraining: guides/pretraining.md
