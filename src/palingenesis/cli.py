@@ -23,8 +23,8 @@ BANNER = rf"""
 """
 
 HELP = f"""{BANNER}
-  Post-train LLMs and agents from one config: SFT, multi-turn RL in tool environments,
-  on-policy distillation, DPO and merging.
+  Post-train LLMs from one config: SFT, Agentic RL,
+  on-policy distillation, DPO/ProD, QAT, and merging.
 
   Alias: pgs (short form)
 
