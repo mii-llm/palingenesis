@@ -464,7 +464,12 @@ def test_handoff_pays_the_writer_for_what_its_note_adds():
     tight = pattern("handoff", {"max_note_chars": 3}, correct="qa_match")
     ((episode,),) = play(tight, rows[2:3], oracles(tight))
     assert by_role(episode, "writer")[0].rewards["metric/note_cut"] == 1.0
+    assert by_role(episode, "writer")[0].rewards["cut"] == 1.0
     assert by_role(episode, "writer")[0].rewards["readers"] == 0.0
+    # an explicit negative weight on `cut` penalizes notes that exceed max_note_chars
+    penalized = pattern("handoff", {"max_note_chars": 3, "weights": {"writer": {"cut": -0.2}}}, correct="qa_match")
+    ((episode,),) = play(penalized, rows[2:3], oracles(penalized))
+    assert penalized.reward("writer", by_role(episode, "writer")[0].rewards) == pytest.approx(-0.2)
     assert (
         scenario.advice(rows) == []
         and "best note is a copy" in pattern("handoff", {"max_note_chars": 5000}).advice(rows)[0]

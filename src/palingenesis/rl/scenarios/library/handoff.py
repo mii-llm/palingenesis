@@ -17,6 +17,8 @@ Reward components:
                             reward of the writer.
             readers         the mean reward of its readers. Weight 0 by default; the writer's reward when
                             `control` is off.
+            cut             1 when the note exceeded `max_note_chars` and was truncated, else 0. Weight 0 by default
+                            (set e.g. `scenario.args.weights: {writer: {cut: -0.15}}` to train clean self-truncation).
             metric/note_chars, metric/note_cut   the note's length as delivered, and whether it was cut.
   reader    correct         the rewards' weighted sum on its final answer; 0 without an answer.
             (the control's session is logged as metric/control and is not trained)
@@ -75,7 +77,7 @@ class Handoff(Pattern):
     name = "handoff"
     roles = ("writer", "reader")
     outcome = "reader"
-    weights = {"writer": {"lift": 1.0, "readers": 0.0}, "reader": {"correct": 1.0}}
+    weights = {"writer": {"lift": 1.0, "readers": 0.0, "cut": 0.0}, "reader": {"correct": 1.0}}
     hidden_options = ("prompt_field",)  # the question's column is question_field here
     fields = {
         "context": "the material only the writer sees (scenario.args.material_field)",
@@ -177,8 +179,10 @@ class Handoff(Pattern):
         writer = await episode.run("writer", [user(self.writer_prompt(row))])
         channel = episode.channel("note", max_chars=self.max_note_chars)
         note = channel.send(writer.text if writer.ok else "", "writer", "reader")
+        cut = episode.log[-1]["cut"]
         writer.reward("metric/note_chars", len(note))
-        writer.reward("metric/note_cut", episode.log[-1]["cut"])
+        writer.reward("metric/note_cut", cut)
+        writer.reward("cut", cut)
 
         async def read(branch: Episode):
             reader = await branch.run("reader", self.reader_messages(row, note))
