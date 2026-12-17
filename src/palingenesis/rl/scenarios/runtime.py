@@ -537,6 +537,7 @@ class Episode:
         max_new_tokens: int | None = None,
         max_completion_tokens: int | None = None,
         conversational: bool = True,
+        chat_template_kwargs: dict | None = None,
     ) -> LiveSession:
         """Start a session of `role` on `messages` (system and user messages). `slot` separates sessions of one
         role that play different parts at the same place of the episode (they are not compared with each other)."""
@@ -550,6 +551,7 @@ class Episode:
             "max_turns": max_turns,
             "max_new_tokens": max_new_tokens,
             "max_completion_tokens": max_completion_tokens,
+            "chat_template_kwargs": chat_template_kwargs,
         }
         live = await self.host.open(self, session, session.messages, tools, conversational, limits)
         self.live.append(live)

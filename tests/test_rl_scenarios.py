@@ -1390,3 +1390,42 @@ def test_the_trainer_s_adapter_reaches_a_forward_recomputed_on_another_thread():
     finally:
         set_adapter("")
     assert not torch.equal(layer(x).detach(), expected)
+
+
+def test_episode_open_forwards_per_session_chat_template_kwargs():
+    """Episode.run/open forwards per-session chat_template_kwargs in limits for dynamic reasoning_effort."""
+    from palingenesis.rl.scenarios.runtime import Episode, Host, LiveSession
+
+    seen_limits = []
+
+    class DummyLive(LiveSession):
+        def __init__(self, session):
+            self.session = session
+
+        async def say(self, reply=None):
+            return ""
+
+        async def done(self):
+            return self.session
+
+        async def close(self):
+            return self.session
+
+    class SpyHost(Host):
+        def model(self, role):
+            return "m"
+
+        async def open(self, episode, session, messages, tools, conversational, limits):
+            seen_limits.append(dict(limits))
+            return DummyLive(session)
+
+    ep = Episode(SpyHost(), {"prompt": "hi"})
+    asyncio.run(ep.run("writer", [{"role": "user", "content": "hi"}], chat_template_kwargs={"reasoning_effort": "low"}))
+    assert seen_limits == [
+        {
+            "max_turns": None,
+            "max_new_tokens": None,
+            "max_completion_tokens": None,
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        }
+    ]

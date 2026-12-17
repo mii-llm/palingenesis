@@ -287,9 +287,12 @@ class ScenarioPipeline(RLPipeline, Host):
         if port.schemas:
             session.info["tools"] = port.schemas
         view.env_pool = _PortPool(port)
-        row = {"messages": messages, **limits}
-        if spec.chat_template_kwargs:
-            row["chat_template_kwargs"] = spec.chat_template_kwargs
+        row = {"messages": messages, **{k: v for k, v in limits.items() if k != "chat_template_kwargs"}}
+        if spec.chat_template_kwargs or limits.get("chat_template_kwargs"):
+            row["chat_template_kwargs"] = {
+                **spec.chat_template_kwargs,
+                **dict(limits.get("chat_template_kwargs") or {}),
+            }
         if "max_turns" not in row and not tools and not conversational:
             row["max_turns"] = 1
 
