@@ -224,7 +224,9 @@ class GenerationClient:
                     prefix = self.prefixes.pop(request_id, None)
                     if prefix is not None:
                         rollouts = [_joined(prefix, rollouts[0])]
-                    resolved.append((inflight.pop(request_id), rollouts))
+                    waiters = inflight.pop(request_id, None)
+                    if waiters is not None:
+                        resolved.append((waiters, rollouts))
                 live = sum(len(w) for w in inflight.values())
             for waiters, rollouts in resolved:
                 self._resolve(waiters, rollouts)

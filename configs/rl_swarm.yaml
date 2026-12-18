@@ -1,0 +1,85 @@
+# Swarm environments: one lead, single-file workers, a shared workspace, five task families.
+#
+#   pgs scenario audit swarm --n 500                             # and each family: foundry, sweep, channels, witness, switchboard
+#   pgs scenario generate swarm --n 5000 --seed 0 --out data/swarm.jsonl \
+#       --params '{"families": ["foundry", "sweep", "channels", "witness"], "levels": {"foundry": [1, 2], "sweep": [1, 2], "channels": [1, 2], "witness": [1, 2]}}'
+#   pgs scenario generate swarm --n 500 --seed 9 --out data/swarm_eval.jsonl \
+#       --params '{"families": ["switchboard"], "levels": {"switchboard": [1, 2]}}'
+#   pgs scenario check --config configs/rl_swarm.yaml            # prints every role's prompt, audits your rows
+#   pgs rl --config configs/rl_swarm.yaml
+#
+# The held-out family is the point of the exercise: a gain on it is coordination, a gain only on the training
+# families may be their arithmetic. Rotate which family is held out.
+#
+# Curriculum: start every family at levels 1-2. A wrong answer costs 0.25 (1.0 in witness), so a level whose pass
+# rate starts under about 0.2 teaches the lead to answer UNKNOWN: move up by pass rate, family by family.
+
+model:
+  policy: Qwen/Qwen3.5-4B
+  chat_template_kwargs: {enable_thinking: false}
+
+data:
+  dataset: data/swarm.jsonl
+  eval_dataset: data/swarm_eval.jsonl
+  success_threshold: 1.0             # the lead's reward is 1.0 to 1.2 when the goal is reached, <= 0 otherwise
+  retire_above: 1.0                  # a row whose whole group reaches the goal has nothing left to teach
+
+scenario:
+  type: swarm                        # or one family: foundry | sweep | channels | witness | switchboard (drop args.families)
+  timeout: 900                       # seconds per episode
+  args:
+    families: [foundry, sweep, channels, witness, switchboard]   # leave one out here if you hold it out
+    peer_share: 0.25                 # the share of members played by the role `peer` (see roles.peer)
+    waste_cost: 0.5                  # effort of one wasted row, in worker sessions
+    faults: true                     # lost workers and garbled briefs
+    lead_turns: 64
+    worker_turns: 12
+    # wrong_penalty: 0.25            # set it and it replaces every family's own (witness uses 1.0: keep it)
+    # weights: {lead: {progress: 0.3}}   # shaping for the first steps only: it pays a lead that never answers
+
+roles:
+  # The protocol is in the scenario's own system messages (LEAD and WORKER in swarm/harness.py, plus each
+  # family's paragraph). `system_prompt` here is put in front: use it for house rules, not to restate them.
+  lead:
+    share: 1.0
+    max_turns: 64
+    max_completion_tokens: 2048
+  worker:
+    share: 1.0
+    max_turns: 12
+    max_completion_tokens: 1024
+  # `peer` does the worker's job for a quarter of the members. Left out, it is the trained policy too.
+  # With the frozen base in its place, briefs and files must stay readable by a teammate that was not trained
+  # with them. It needs lora.rank and one engine per model (rollout.backend: vllm_server, remote or hf).
+  # peer: {partner: base, max_turns: 12, max_completion_tokens: 1024}
+
+lora:
+  rank: 16
+  alpha: 32
+
+rollout:
+  backend: vllm
+  batch_prompts: 16                  # rows per step; each is group_size episodes of 3 to 25 sessions
+  group_size: 8
+  max_new_tokens: 512
+  max_completion_tokens: 2048
+  max_model_len: 16384               # the lead's conversation grows with every wait() and read()
+  gpu_memory_utilization: 0.35
+  max_staleness: 1
+
+loss:
+  advantage_std: role                # lead in [-1, 1.2], workers in [-1, 1.25]: scale each on its own
+  advantage_std_floor: 0.05
+  baseline: leave_one_out
+
+train:
+  output_dir: runs/swarm
+  steps: 400
+  learning_rate: 2.0e-6
+  eval_every: 25
+  eval_samples: 200
+  save_steps: 50
+
+logging:
+  dump_trajectories: 10
+  dump_groups: 30

@@ -151,6 +151,12 @@ BUILTIN = {
     "take_away": "palingenesis.rl.scenarios.library.take_away:TakeAway",
     "ledger_sum": "palingenesis.rl.scenarios.library.ledger_sum:LedgerSum",
     "checked_answer": "palingenesis.rl.scenarios.library.checked_answer:CheckedAnswer",
+    "swarm": "palingenesis.rl.scenarios.library.swarm.mix:Mix",
+    "foundry": "palingenesis.rl.scenarios.library.swarm.foundry:Foundry",
+    "sweep": "palingenesis.rl.scenarios.library.swarm.sweep:Sweep",
+    "channels": "palingenesis.rl.scenarios.library.swarm.channels:Channels",
+    "witness": "palingenesis.rl.scenarios.library.swarm.witness:Witness",
+    "switchboard": "palingenesis.rl.scenarios.library.swarm.switchboard:Switchboard",
     "solve_check": "palingenesis.rl.scenarios.library.solve_check:SolveCheck",
     "handoff": "palingenesis.rl.scenarios.library.handoff:Handoff",
     "lead_workers": "palingenesis.rl.scenarios.library.lead_workers:LeadWorkers",
@@ -158,7 +164,7 @@ BUILTIN = {
     "harbor_steps": "palingenesis.rl.scenarios.library.harbor_steps:HarborSteps",
 }
 # the built-ins that have a generator of their own, and those that run on a dataset you bring (patterns)
-GENERATED = ("take_away", "ledger_sum", "checked_answer")
+GENERATED = ("take_away", "ledger_sum", "checked_answer", "swarm", "foundry", "sweep", "channels", "witness", "switchboard")
 PATTERNS = ("solve_check", "handoff", "lead_workers", "plan_execute", "harbor_steps")
 
 
