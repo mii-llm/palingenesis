@@ -19,6 +19,7 @@ import torch
 from torch import Tensor, nn
 
 from palingenesis import multimodal
+from palingenesis.accelerator import device_scope
 from palingenesis.distill.config import TeacherSpec
 from palingenesis.logits import final_hidden_states, output_head, verify_output_head
 
@@ -121,20 +122,24 @@ class OnlineTeacher:
 
     @torch.no_grad()
     def hidden_states(self, input_ids: Tensor, forward_kwargs: dict, compute_dtype, autocast: bool) -> Tensor:
-        """Final hidden states [B, T, H] on the student's device (no gradient)."""
+        """Final hidden states [B, T, H] on the teacher's device (no gradient)."""
         ids = input_ids.to(self.device)
         kwargs = {
             k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in forward_kwargs.items() if k != "input_ids"
         }
         attention_mask = kwargs.pop("attention_mask", None)
-        with torch.amp.autocast(ids.device.type, dtype=compute_dtype, enabled=autocast and ids.is_cuda):
+        # `device` current: Triton kernels (Liger, flash-linear-attention) launch on the current GPU
+        with (
+            device_scope(self.device),
+            torch.amp.autocast(ids.device.type, dtype=compute_dtype, enabled=autocast and ids.is_cuda),
+        ):
             hidden = final_hidden_states(self.model, ids, attention_mask, **kwargs)
         return hidden
 
     def logits(self, hidden_rows: Tensor) -> Tensor:
         """Teacher logits (fp32) for hidden-state rows on its own device, returned where the rows were."""
         where = hidden_rows.device
-        with torch.no_grad():
+        with torch.no_grad(), device_scope(self.device):
             out = self.head(hidden_rows.to(self.device)).float()
         return out.to(where)
 
