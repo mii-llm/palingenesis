@@ -158,6 +158,7 @@ BUILTIN = {
     "witness": "palingenesis.rl.scenarios.library.swarm.witness:Witness",
     "switchboard": "palingenesis.rl.scenarios.library.swarm.switchboard:Switchboard",
     "solve_check": "palingenesis.rl.scenarios.library.solve_check:SolveCheck",
+    "critique_revise": "palingenesis.rl.scenarios.library.critique_revise:CritiqueRevise",
     "handoff": "palingenesis.rl.scenarios.library.handoff:Handoff",
     "lead_workers": "palingenesis.rl.scenarios.library.lead_workers:LeadWorkers",
     "plan_execute": "palingenesis.rl.scenarios.library.plan_execute:PlanExecute",
@@ -165,7 +166,7 @@ BUILTIN = {
 }
 # the built-ins that have a generator of their own, and those that run on a dataset you bring (patterns)
 GENERATED = ("take_away", "ledger_sum", "checked_answer", "swarm", "foundry", "sweep", "channels", "witness", "switchboard")
-PATTERNS = ("solve_check", "handoff", "lead_workers", "plan_execute", "harbor_steps")
+PATTERNS = ("solve_check", "critique_revise", "handoff", "lead_workers", "plan_execute", "harbor_steps")
 
 
 def scenario_class(spec: str) -> type[Scenario]:

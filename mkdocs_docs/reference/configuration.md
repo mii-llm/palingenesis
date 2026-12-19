@@ -681,11 +681,11 @@ RL configs run multi-role episodes when they have a `scenario:` section ([Multi-
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `scenario.type` | str | `""` | A pattern over your own RL dataset (`solve_check`, `handoff`, `lead_workers`: scored by the `rewards:` section; `plan_execute`: Harbor rows, scored by the task's tests; `harbor_steps`: Harbor rows, a session per step of a multi-step task, paid Harbor's trial reward), a scenario with its own generator and verifier (`take_away`, `ledger_sum`, `checked_answer`: no `rewards:` section), or `module:Class` / `path/to/file.py:Class`. Empty: single-agent RL. |
+| `scenario.type` | str | `""` | A pattern over your own RL dataset (`solve_check`, `critique_revise`, `handoff`, `lead_workers`: scored by the `rewards:` section; `plan_execute`: Harbor rows, scored by the task's tests; `harbor_steps`: Harbor rows, a session per step of a multi-step task, paid Harbor's trial reward), a scenario with its own generator and verifier (`take_away`, `ledger_sum`, `checked_answer`, `swarm`, `foundry`, `sweep`, `channels`, `witness`, `switchboard`: no `rewards:` section), or `module:Class` / `path/to/file.py:Class`. Empty: single-agent RL. |
 | `scenario.args` | dict | `{}` | The scenario's own options, e.g. `{weights: {lead: {coverage: 0.2}}}`. Patterns: `prompt_field`, `gold_field`, `answer_tag`, `language_field`, `language`, `threshold`, and each pattern's own (`pgs scenario patterns` lists them). |
 | `scenario.timeout` | float | `600` | Seconds an episode may take; a slower one is cancelled and left out of training. |
 | `scenario.outcome` | str | `""` | The role whose reward is the task's outcome (retire / retry, `outcome/*`); empty: the scenario's. |
-| `rewards` | dict | `{}` | With `solve_check`, `handoff` or `lead_workers`: required, used as in single-agent RL (the final answer is the completion). With any other scenario: refused. |
+| `rewards` | dict | `{}` | With `solve_check`, `critique_revise`, `handoff` or `lead_workers`: required, used as in single-agent RL (the final answer is the completion). With any other scenario: refused. |
 | `roles.<name>.adapter` | str | `""` | A LoRA adapter of its own on the policy's base (needs `lora.rank`). |
 | `roles.<name>.partner` | str | `""` | A frozen partner: `base`, `scripted:<name>`, an OpenAI-compatible endpoint URL or `module:callable`. |
 | `roles.<name>.partner_args` | dict | `{}` | Arguments for an endpoint or class partner. |

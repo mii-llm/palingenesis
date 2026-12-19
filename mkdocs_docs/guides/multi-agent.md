@@ -78,6 +78,7 @@ A pattern is a scenario with no generator and no verifier of its own. It reads a
 | Pattern | Roles | What happens | Rows need |
 |---|---|---|---|
 | `solve_check` | `solver`, `checker` | The solver answers. The checker judges two candidates per episode, one right and one wrong, and corrects the wrong one. | a prompt, a gold answer |
+| `critique_revise` | `proposer`, `critic`, `reviser` | Multi-effort proposer solves; anti-sycophancy critic inspects with a family-specific checklist (`VERDICT: KEEP` / `FIX`); reviser fixes or preserves. Supports reasoning, IF/edge-IF, tool-decision (`tools`), and grounded QA. | a prompt, optional `family`, `reasoning_effort`, `tools` |
 | `handoff` | `writer`, `reader` | The writer sees a text and writes a note without knowing the question. Readers answer from the note alone. | a text (`context`), a question, a gold answer |
 | `lead_workers` | `lead`, `worker` | The lead splits the task into `SUBTASK:` lines, workers answer them, the lead merges into the final answer. | a prompt, a gold answer |
 | `plan_execute` | `planner`, `executor` | The planner reads a [Harbor](harbor.md) task and writes a plan. The executor works in the task's container; the task's tests are the reward. | `task_dir`, `messages` (`pgs harbor rows`) |
@@ -198,6 +199,38 @@ In every episode the checker judges two candidates in two separate sessions: one
 | checker | `verdict` | accepting a right answer +1, accepting a wrong one −1, rejecting a right one −1, rejecting a wrong one +0.5 (+1 when its correction is right), no verdict −1 |
 
 Other options: `checker_samples` (2), `max_candidate_chars` (400). The candidates are final answers only, never the reasoning. One cue remains: a gold answer is written the way the dataset writes it, a solver's answer the way the model does. Watch `metric/twin_gold` against `metric/twin_slip`, `twin_distractor` and `twin_other_row`; the module docstring has the full analysis. Keep the answer line for this pattern: with `answer_tag: ""` the candidates are whole replies, and a gold answer next to a reply of a few sentences is told apart by its length.
+
+#### `critique_revise`
+
+```yaml
+rewards:
+  correct: {fn: "palingenesis.rl.edge_if:edge_if_reward"}  # or your own multi-family reward
+scenario:
+  type: critique_revise
+  args: {language_field: language, effort_field: reasoning_effort, family_field: family}
+roles:
+  proposer: {share: 0.45}
+  critic:   {share: 0.20}
+  reviser:  {share: 0.35}
+rollout:
+  group_size: 8
+  max_staleness: 0
+train:
+  lr_scheduler: cosine
+```
+
+Each episode runs three sessions: a `proposer` answers the row at its per-row `reasoning_effort` (`none`, `low`, `medium`, `auto`, `high`, with effort-matched token budgets up to 16,384 on `reasoning`), a `critic` audits the visible draft using a family-specific bilingual (EN/IT) rubric (`reasoning`, `if_vtask`, `tool_dec`, `grounded`) and emits `VERDICT: KEEP` or `VERDICT: FIX`, and a `reviser` produces the final response. When a row includes OpenAI tool schemas in `tools`, `critique_revise` wraps them as schema-bearing single-turn tools (`max_turns=1`) for both `proposer` and `reviser`, formats structured `tool_calls` for grading and critique, and accepts `session.finish == "turns"`.
+
+| Role | Component | Value |
+|---|---|---|
+| proposer | `correct` | the rewards' weighted sum on its answer |
+| proposer | `loop` (weight −0.5) | 1 on an n-gram repetition loop (exempted for exact-passing `edge_if:repeat_exact` answers) |
+| critic | `review` | right draft + `KEEP` + final right `+1.0` (`-0.15` if >400 chars); right draft + `FIX` `-1.0`; wrong draft + `FIX` + rescued `+2.0` (`+0.4` if still wrong); wrong draft + `KEEP` `-2.0`; missing verdict `-1.0` |
+| reviser | `revise` | `final_score + 0.25 * delta` (`+1` on 0→1 rescue, `-1` on 1→0 break) |
+
+Recommended training settings: set `roles` loss shares (e.g. `0.45 / 0.20 / 0.35`) so the 6-bucket critic does not dominate the binary proposer/reviser gradients, use `group_size: 8` to reduce zero-variance groups, `max_staleness: 0` so long reasoning episodes are not dropped as stale, and `lr_scheduler: cosine`. Per-family accuracy is logged automatically as `role/<proposer|reviser>/rewards/metric/fam_<family>`.
+
+**Deterministic edge-case IF generator (`palingenesis.rl.edge_if`).** Pair `critique_revise` (or single-agent RL) with `generate_edge_if_rows` and `palingenesis.rl.edge_if:edge_if_reward` to train verifiable EN/IT edge cases that commonly trigger small-model failures without a teacher: exact $N$-time repetition (`repeat_exact`, $N \in [5, 150]$, preventing infinite loops), alternating `spongebob_case`, `reverse_words`, `every_nth_upper`, `acronym_exact`, and `lipogram_exact`.
 
 #### `handoff`
 
