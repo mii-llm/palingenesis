@@ -20,8 +20,20 @@ import copy
 import random
 import re
 
-from .harness import LEAD_PARTNERS, SITES, UNREADABLE, WORKER_PARTNERS, Refused, Swarm, Workspace
-from .harness import as_integer, collect, member_of, send, table
+from .harness import (
+    LEAD_PARTNERS,
+    SITES,
+    UNREADABLE,
+    WORKER_PARTNERS,
+    Refused,
+    Swarm,
+    Workspace,
+    as_integer,
+    collect,
+    member_of,
+    send,
+    table,
+)
 
 ID = re.compile(r"\bC\d{3}\b")
 LEVELS = {

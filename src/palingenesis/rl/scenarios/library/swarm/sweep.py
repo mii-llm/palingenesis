@@ -18,8 +18,20 @@ import math
 import random
 import re
 
-from .harness import LEAD_PARTNERS, SITES, UNREADABLE, WORKER_PARTNERS, Refused, Swarm, Workspace
-from .harness import as_integer, collect, member_of, send, table
+from .harness import (
+    LEAD_PARTNERS,
+    SITES,
+    UNREADABLE,
+    WORKER_PARTNERS,
+    Refused,
+    Swarm,
+    Workspace,
+    as_integer,
+    collect,
+    member_of,
+    send,
+    table,
+)
 
 DRAWER = re.compile(r"\bD\d{2}\b")
 SPAN = re.compile(r"\b(D\d{2})\s*(?:-|–|\.\.+|to|through)\s*(D\d{2})\b")

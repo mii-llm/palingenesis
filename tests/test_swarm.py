@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from palingenesis.rl.scenarios.base import BUILTIN, GENERATED, build_scenario
 from palingenesis.rl.scenarios.library.swarm import (
-    Channels,
     Foundry,
-    Mix,
-    Sweep,
     Switchboard,
-    Witness,
     Workspace,
 )
 from palingenesis.rl.scenarios.runtime import play

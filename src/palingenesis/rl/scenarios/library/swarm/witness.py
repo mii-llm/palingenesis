@@ -19,8 +19,20 @@ from __future__ import annotations
 import random
 import re
 
-from .harness import LEAD_PARTNERS, SITES, UNREADABLE, WORKER_PARTNERS, Refused, Swarm
-from .harness import as_integer, collect, member_of, parse_table, send, table
+from .harness import (
+    LEAD_PARTNERS,
+    SITES,
+    UNREADABLE,
+    WORKER_PARTNERS,
+    Refused,
+    Swarm,
+    as_integer,
+    collect,
+    member_of,
+    parse_table,
+    send,
+    table,
+)
 
 FACT = re.compile(r"\bF\d{3}\b")
 ARCHIVE = "archive"

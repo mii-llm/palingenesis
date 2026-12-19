@@ -20,8 +20,7 @@ from __future__ import annotations
 import random
 import re
 
-from .harness import LEAD_PARTNERS, SITES, WORKER_PARTNERS, Refused, Swarm
-from .harness import collect, member_of, send, table
+from .harness import LEAD_PARTNERS, SITES, WORKER_PARTNERS, Refused, Swarm, collect, member_of, send, table
 
 CHANNEL = re.compile(r"\bch\d\b")
 LEVELS = {

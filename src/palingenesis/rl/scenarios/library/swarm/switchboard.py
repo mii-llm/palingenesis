@@ -18,8 +18,7 @@ from __future__ import annotations
 import random
 import re
 
-from .harness import LEAD_PARTNERS, SITES, WORKER_PARTNERS, Refused, Swarm
-from .harness import collect, member_of, send, table
+from .harness import LEAD_PARTNERS, SITES, WORKER_PARTNERS, Refused, Swarm, collect, member_of, send, table
 
 QKEY = re.compile(r"\bq\d+\b")
 LINE = re.compile(r"(?m)^\s*(q\d+)\s*[:.)\-]\s*(.+?)\s*$")
