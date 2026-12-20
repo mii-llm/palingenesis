@@ -7,6 +7,13 @@ interpolation back, soups), task arithmetic, and materializing partial checkpoin
     soup(models, out)                            w = mean_i W_i
     task_arithmetic(base, models, weights, out)  w = base + sum_i l_i (W_i - base) (add what each model learned on top of a
                                                                                     shared base; [1, l] = A + l (B - base))
+    transplant(anchor, deltas, out)              w = anchor + sum_i l_i (end_i - start_i) (multi-parent task arithmetic for
+                                                                                    branched lineages; Ilharco et al. 2023,
+                                                                                    arXiv 2212.04089; Ortiz-Jiménez et al.
+                                                                                    2023, arXiv 2305.12827)
+    delta_geometry(pairs, eps=1e-5)              streaming float64 norms, active share (|d| > eps), pairwise cosine and
+                                                 joint-active sign agreement across (start, end) task vectors before merging
+                                                 (McClendon 2026, arXiv 2607.16062; Yuan et al. 2026, arXiv 2601.13572)
     model_stock(base, models, out)               w = base + t (mean_i W_i - base), t per tensor from the mean pairwise
                                                  cosine c of the task vectors W_i - base: t = k c / (1 + (k - 1) c)
                                                  (Model Stock, Jang et al. 2024, arXiv 2403.19522; mergekit model_stock)
@@ -36,6 +43,8 @@ rounding to a 16-bit dtype a projection below 0.5 is logged as a warning.
     pgs merge linear A:0.7 B:0.3 -o out/
     pgs merge soup A B C -o out/
     pgs merge task-arithmetic --base Qwen/Qwen3.5-0.8B agent:1 expert:0.3 -o out/
+    pgs merge transplant --anchor runs/a runs/a:runs/b:0.8 runs/p:runs/c:0.35 -o out/
+    pgs merge geometry runs/p:runs/a runs/p:runs/c runs/a:runs/b [--eps 1e-5] [--json]
     pgs merge model-stock --base runs/start runs/a runs/b runs/c -o out/
     pgs merge ram --base runs/start runs/agent runs/web -o out/
     pgs merge ternary runs/a/final runs/b/final runs/c/final --method vote -o out/
@@ -418,6 +427,182 @@ def task_arithmetic(
     )
 
 
+def transplant(
+    anchor: str | Path,
+    deltas: list[tuple[str | Path, str | Path, float]],
+    out: str | Path,
+    *,
+    template: str | Path | None = None,
+    missing: str = "error",
+    dtype=None,
+    overwrite: bool = False,
+    extra: str = "error",
+    rounding: str = "nearest",
+    seed: int = 0,
+) -> MergeReport:
+    """Multi-parent task arithmetic for branched lineages:
+        w = anchor + sum_i weight_i * (end_i - start_i).
+
+    Generalizes task analogies (Ilharco et al., ICLR 2023, arXiv:2212.04089) in the low-KL tangent regime where task
+    vectors remain nearly disentangled (Ortiz-Jiménez et al., NeurIPS 2023, arXiv:2305.12827): a delta from a sibling
+    branch (end_i - start_i) can be grafted onto `anchor` without diluting what `anchor` learned from its own parent.
+    Template defaults to `anchor`; edit survival is measured against `anchor`."""
+    if not deltas:
+        raise MergeError("transplant needs at least one (start, end, weight) delta")
+    anc = anchor if isinstance(anchor, Checkpoint) else Checkpoint(anchor)
+    tpl = Checkpoint(template) if template is not None else anc
+    # Deduplicate checkpoints by resolved dir so shared parents are opened once, keeping anchor at index 0 for survival.
+    pool: list[Checkpoint] = [anc]
+    idx_of: dict[Path, int] = {anc.dir.resolve(): 0}
+
+    def _intern(m: str | Path) -> int:
+        ck = m if isinstance(m, Checkpoint) else Checkpoint(m)
+        key = ck.dir.resolve()
+        if key not in idx_of:
+            idx_of[key] = len(pool)
+            pool.append(ck)
+        return idx_of[key]
+
+    parsed = [(_intern(s), _intern(e), float(w)) for s, e, w in deltas]
+
+    def fn(name, w0, ws):
+        acc = w0.clone()
+        for si, ei, lam in parsed:
+            acc += lam * (ws[ei] - ws[si])
+        return acc
+
+    report = _combine(
+        "transplant",
+        [(c, 1.0 if i == 0 else 0.0) for i, c in enumerate(pool)],
+        out,
+        base=anc,
+        template=tpl,
+        missing=missing,
+        dtype=dtype,
+        overwrite=overwrite,
+        extra=extra,
+        per_tensor=fn,
+        rounding=rounding,
+        seed=seed,
+    )
+    meta = {
+        "anchor": anc.source,
+        "deltas": [{"start": pool[si].source, "end": pool[ei].source, "weight": lam} for si, ei, lam in parsed],
+    }
+    return _relabel(report, "transplant", meta)
+
+
+def delta_geometry(
+    pairs: list[tuple[str | Path, str | Path]],
+    *,
+    eps: float = 1e-5,
+    labels: list[str] | None = None,
+) -> dict:
+    """Streaming float64 geometry of task vectors (end - start) across arbitrary checkpoint pairs.
+
+    Computes per-delta L2 norm, RMS, active element share (|end - start| > eps), exact pairwise cosine similarity
+    matrix, and sign-agreement share on jointly-active elements — the diagnostics that decide between interpolation /
+    Model Stock (collinear), task arithmetic / transplant (near-orthogonal), and RAM (sparse-disjoint)
+    (Ortiz-Jiménez et al. 2023, arXiv:2305.12827; McClendon 2026, arXiv:2607.16062; Yuan et al. 2026, arXiv:2601.13572).
+    """
+    if not pairs:
+        raise MergeError("delta_geometry needs at least one (start, end) pair")
+    if labels is not None and len(labels) != len(pairs):
+        raise MergeError("labels must match pairs in length")
+    k = len(pairs)
+    ck_pairs = [
+        (s if isinstance(s, Checkpoint) else Checkpoint(s), e if isinstance(e, Checkpoint) else Checkpoint(e))
+        for s, e in pairs
+    ]
+    names = labels or [f"d{i}" for i in range(k)]
+    ref = ck_pairs[0][0]
+    keys = ref.keys()
+    for s, e in ck_pairs:
+        for ck in (s, e):
+            if set(ck.keys()) != set(keys):
+                raise MergeError(f"{ck.source}: tensor key set differs from {ref.source}")
+
+    dots = [[0.0] * k for _ in range(k)]
+    active = [0] * k
+    joint_active = [[0] * k for _ in range(k)]
+    joint_same = [[0] * k for _ in range(k)]
+    n_float = 0
+    n_changed = 0
+    total_elems = 0
+
+    for name in keys:
+        t0 = ref.tensor(name)
+        if not t0.is_floating_point():
+            continue
+        shape = list(t0.shape)
+        deltas = []
+        acts = []
+        any_changed = False
+        for i, (s, e) in enumerate(ck_pairs):
+            if s.shape(name) != shape or e.shape(name) != shape:
+                raise MergeError(f"tensor {name!r}: shape mismatch across geometry pairs")
+            d = e.tensor(name).double() - s.tensor(name).double()
+            a = d.abs() > eps
+            if a.any():
+                any_changed = True
+            active[i] += int(a.sum().item())
+            deltas.append(d)
+            acts.append(a)
+        n_float += 1
+        total_elems += t0.numel()
+        if any_changed:
+            n_changed += 1
+        for i in range(k):
+            di, ai = deltas[i], acts[i]
+            dots[i][i] += float((di * di).sum().item())
+            joint_active[i][i] += int(ai.sum().item())
+            joint_same[i][i] += int(ai.sum().item())
+            for j in range(i + 1, k):
+                dj, aj = deltas[j], acts[j]
+                v = float((di * dj).sum().item())
+                dots[i][j] += v
+                dots[j][i] += v
+                both = ai & aj
+                nb = int(both.sum().item())
+                if nb:
+                    same = int((((di > 0) == (dj > 0)) & both).sum().item())
+                    joint_active[i][j] += nb
+                    joint_active[j][i] += nb
+                    joint_same[i][j] += same
+                    joint_same[j][i] += same
+
+    norms = [math.sqrt(max(dots[i][i], 0.0)) for i in range(k)]
+    denom = max(total_elems, 1)
+    cosine = [[0.0] * k for _ in range(k)]
+    sign_agree = [[None] * k for _ in range(k)]
+    for i in range(k):
+        for j in range(k):
+            if norms[i] > 0 and norms[j] > 0:
+                cosine[i][j] = round(dots[i][j] / (norms[i] * norms[j]), 4)
+            if joint_active[i][j] > 0:
+                sign_agree[i][j] = round(joint_same[i][j] / joint_active[i][j], 4)
+
+    return {
+        "tensors": n_float,
+        "changed_tensors": n_changed,
+        "elements": total_elems,
+        "eps": eps,
+        "deltas": [
+            {
+                "label": names[i],
+                "start": ck_pairs[i][0].source,
+                "end": ck_pairs[i][1].source,
+                "l2_norm": round(norms[i], 6),
+                "rms": round(norms[i] / math.sqrt(denom), 8),
+                "active_share": round(active[i] / denom, 6),
+            }
+            for i in range(k)
+        ],
+        "cosine": cosine,
+        "sign_agreement": sign_agree,
+    }
+
+
 def stock_ratio(base: torch.Tensor, models: list[torch.Tensor], filter_wise: bool = False) -> torch.Tensor:
     """Model Stock interpolation ratio t for one tensor: c = mean pairwise cosine of the task vectors W_i - base (whole
     tensor, or per output row with filter_wise), t = k c / (1 + (k - 1) c), clamped to [0, 1] (a negative c, i.e.
@@ -603,6 +788,51 @@ def _model_weights(specs: list[str]) -> tuple[list[str], list[float]]:
     return models, weights
 
 
+def _delta_specs(specs: list[str]) -> list[tuple[str, str, float]]:
+    out = []
+    for s in specs:
+        rest, sep2, w = s.rpartition(":")
+        start, sep1, end = rest.rpartition(":")
+        try:
+            if not (sep1 and sep2 and start and end):
+                raise ValueError
+            out.append((start, end, float(w)))
+        except ValueError:
+            raise MergeError(f"expected START:END:WEIGHT, got {s!r}") from None
+    return out
+
+
+def _pair_specs(specs: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    pairs, labels = [], []
+    for i, s in enumerate(specs):
+        # Optional LABEL=START:END
+        if "=" in s:
+            label, _, rest = s.partition("=")
+        else:
+            label, rest = f"d{i}", s
+        start, sep, end = rest.rpartition(":")
+        if not (sep and start and end):
+            raise MergeError(f"expected [LABEL=]START:END, got {s!r}")
+        pairs.append((start, end))
+        labels.append(label)
+    return pairs, labels
+
+
+def _format_geometry(res: dict) -> str:
+    lines = [f"geometry: {res['changed_tensors']}/{res['tensors']} changed tensors (eps={res['eps']:g})"]
+    for d in res["deltas"]:
+        lines.append(
+            f"  {d['label']:<12} l2={d['l2_norm']:.4f}  rms={d['rms']:.6f}  active={100 * d['active_share']:5.2f}%"
+            f"  ({d['start']} -> {d['end']})"
+        )
+    labels = [d["label"] for d in res["deltas"]]
+    lines.append("cosine:")
+    lines.append("  " + " " * 12 + "".join(f"{lb:>10}" for lb in labels))
+    for i, lb in enumerate(labels):
+        lines.append("  " + f"{lb:<12}" + "".join(f"{res['cosine'][i][j]:>10.4f}" for j in range(len(labels))))
+    return "\n".join(lines)
+
+
 def _ternary_main(a) -> int:
     import sys
 
@@ -692,6 +922,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base", required=True)
     p.add_argument("models", nargs="+", metavar="MODEL:WEIGHT")
     common(p)
+    p = sub.add_parser("transplant", help="anchor + sum_i l_i (end_i - start_i) (START:END:WEIGHT ...)")
+    p.add_argument("--anchor", required=True)
+    p.add_argument("deltas", nargs="+", metavar="START:END:WEIGHT")
+    common(p)
+    p = sub.add_parser("geometry", help="streaming float64 norms, active share and cosine matrix of [LABEL=]START:END")
+    p.add_argument("pairs", nargs="+", metavar="[LABEL=]START:END")
+    p.add_argument("--eps", type=float, default=1e-5, help="|end - start| above this counts as active")
+    p.add_argument("--json", action="store_true", help="emit JSON")
     p = sub.add_parser("model-stock", help="base + t (mean_i W_i - base), t per tensor from task-vector agreement")
     p.add_argument("--base", required=True)
     p.add_argument("models", nargs="+")
@@ -727,6 +965,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
     if a.cmd == "ternary":
         return _ternary_main(a)
+    if a.cmd == "geometry":
+        try:
+            pairs, labels = _pair_specs(a.pairs)
+            res = delta_geometry(pairs, eps=a.eps, labels=labels)
+        except MergeError as e:
+            print(f"pgs merge: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2) if a.json else _format_geometry(res))
+        return 0
     kw = {"dtype": a.dtype, "overwrite": a.overwrite, "rounding": a.rounding, "seed": a.seed}
     if a.cmd != "materialize":
         kw.update(template=a.template, missing=a.missing)
@@ -743,6 +990,8 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "task-arithmetic":
             models, weights = _model_weights(a.models)
             report = task_arithmetic(a.base, models, weights, a.out, **kw)
+        elif a.cmd == "transplant":
+            report = transplant(a.anchor, _delta_specs(a.deltas), a.out, **kw)
         elif a.cmd == "ram":
             report = ram(a.base, a.models, a.out, eps=a.eps, **kw)
         elif a.cmd == "model-stock":

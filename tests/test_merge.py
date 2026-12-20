@@ -250,6 +250,92 @@ def test_ram_unique_kept_shared_averaged(tmp_path):
     )
 
 
+def test_transplant_multi_parent_and_cli(tmp_path, capsys):
+    # Branched tree: p -> s659, and p -> s660 -> s661
+    p = make(tmp_path / "p", 0, dtype=torch.float32)
+    s659 = make(tmp_path / "s659", 1, dtype=torch.float32)
+    s660 = make(tmp_path / "s660", 2, dtype=torch.float32)
+    s661 = make(tmp_path / "s661", 3, dtype=torch.float32)
+    report = M.transplant(
+        s660,
+        [(s660, s661, 0.8), (p, s659, 0.35)],
+        tmp_path / "out",
+        dtype="fp32",
+    )
+    wp, w59, w60, w61, wo = weights(p), weights(s659), weights(s660), weights(s661), weights(tmp_path / "out")
+    for n in NAMES:
+        expect = w60[n] + 0.8 * (w61[n] - w60[n]) + 0.35 * (w59[n] - wp[n])
+        assert wo[n].dtype == torch.float32 and torch.allclose(wo[n], expect, atol=1e-6)
+    cfg = json.loads((tmp_path / "out" / "merge_config.json").read_text())
+    assert cfg["method"] == "transplant" and cfg["anchor"] == str(s660) and len(cfg["deltas"]) == 2
+    assert cfg["deltas"][1]["weight"] == 0.35 and report.tensors == len(NAMES)
+    assert (
+        M.main(
+            [
+                "transplant",
+                "--anchor",
+                str(s660),
+                f"{s660}:{s661}:0.8",
+                f"{p}:{s659}:0.35",
+                "-o",
+                str(tmp_path / "cli"),
+                "--dtype",
+                "fp32",
+            ]
+        )
+        == 0
+    )
+    for n in NAMES:
+        assert torch.allclose(weights(tmp_path / "cli")[n], wo[n], atol=1e-6)
+    assert M.main(["transplant", "--anchor", str(s660), f"{s660}:{s661}", "-o", str(tmp_path / "bad")]) == 1
+    assert "START:END:WEIGHT" in capsys.readouterr().err
+
+
+def test_delta_geometry_norms_cosines_signs_and_cli(tmp_path, capsys):
+    base = make(tmp_path / "base", 0, dtype=torch.float32)
+    wb = weights(base)
+
+    def write_delta(name, fn):
+        d = tmp_path / name
+        d.mkdir()
+        save_file({n: wb[n] + fn(n) for n in NAMES}, str(d / "model.safetensors"))
+        (d / "config.json").write_text("{}")
+        return d
+
+    # d0: positive on row 0; d1: collinear 2*d0; d2: orthogonal on row 1; d3: opposite on row 0
+    def row_mask(n, row, val):
+        t = torch.zeros(SHAPES[n], dtype=torch.float32)
+        t[row, :] = val
+        return t
+
+    m0 = write_delta("m0", lambda n: row_mask(n, 0, 1.0))
+    m1 = write_delta("m1", lambda n: row_mask(n, 0, 2.0))
+    m2 = write_delta("m2", lambda n: row_mask(n, 1, 1.0))
+    m3 = write_delta("m3", lambda n: row_mask(n, 0, -1.0))
+
+    res = M.delta_geometry(
+        [(base, m0), (base, m1), (base, m2), (base, m3)],
+        eps=0.5,
+        labels=["d0", "d1", "d2", "d3"],
+    )
+    assert res["tensors"] == len(NAMES) and res["changed_tensors"] == len(NAMES)
+    assert pytest.approx(res["deltas"][1]["l2_norm"], rel=1e-5) == 2.0 * res["deltas"][0]["l2_norm"]
+    assert res["cosine"][0][1] == pytest.approx(1.0, abs=1e-4)
+    assert res["cosine"][0][2] == pytest.approx(0.0, abs=1e-4)
+    assert res["cosine"][0][3] == pytest.approx(-1.0, abs=1e-4)
+    assert res["sign_agreement"][0][1] == pytest.approx(1.0, abs=1e-4)
+    assert res["sign_agreement"][0][3] == pytest.approx(0.0, abs=1e-4)
+    assert res["sign_agreement"][0][2] is None  # disjoint active supports
+
+    assert M.main(["geometry", f"a={base}:{m0}", f"b={base}:{m2}", "--json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert [d["label"] for d in parsed["deltas"]] == ["a", "b"] and parsed["cosine"][0][1] == 0.0
+    assert M.main(["geometry", f"a={base}:{m0}", f"b={base}:{m1}"]) == 0
+    assert "cosine:" in capsys.readouterr().out
+    assert M.main(["geometry", "badspec"]) == 1
+    assert "START:END" in capsys.readouterr().err
+
+
 def test_output_that_is_an_input_is_refused_before_anything_is_deleted(tmp_path):
     a, b = make(tmp_path / "runs" / "a", 0), make(tmp_path / "runs" / "b", 1)
     before = weights(a)

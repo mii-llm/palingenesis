@@ -40,7 +40,7 @@ Commands:
   scenario    Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout
   harness     Harness profiles for Harbor tasks: list, record a real harness's requests (capture)
   quantize    Post-training FP4 / FP8 quantisation into a vLLM checkpoint (NVFP4, MXFP4, FP8; compressed-tensors)
-  merge       Weight-space merging: interpolate, linear, soup, task-arithmetic, model-stock, ram, materialize
+  merge       Weight-space merging: interpolate, linear, soup, task-arithmetic, transplant, geometry, model-stock, ram, materialize
   surgery     Margin surgery: a minimal weight edit restoring a decision's margins (run, margins, span)
   internals   Read the model's internals: capture, probes, lenses, compare checkpoints, steering, patching
   autopilot   Autonomous training: profile, sweep LR, train, monitor, stop

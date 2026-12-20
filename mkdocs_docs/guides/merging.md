@@ -14,6 +14,8 @@ checkpoints to combine; use [Margin Surgery](surgery.md) when one decision moved
 ```bash
 pgs merge interpolate runs/start/final runs/rl/final --lam 0.3 -o runs/rl_interp_0.3
 pgs merge task-arithmetic --base Qwen/Qwen3.5-0.8B runs/agent/final:1 runs/expert/final:0.3 -o runs/agent_plus_expert
+pgs merge transplant --anchor runs/s660 runs/s660:runs/s661:0.8 runs/s655:runs/s659:0.35 -o runs/v3
+pgs merge geometry cr3=runs/s655:runs/s660 cr2=runs/s655:runs/s659 harbor=runs/s660:runs/s661
 pgs merge soup runs/a/final runs/b/final runs/c/final -o runs/soup
 pgs merge linear runs/a/final:0.7 runs/b/final:0.3 -o runs/mix
 pgs merge materialize runs/sft/step-200/model --template runs/sft/final -o runs/sft_step200
@@ -38,7 +40,9 @@ the number of models, and $\lambda$, $a_i$, $l_i$ the coefficients you pass (`la
 | `interpolate(start, end, lam)` | $W = W_{\text{start}} + \lambda\,(W_{\text{end}} - W_{\text{start}})$ | keep part of a fine-tuning's gain and drop its side effects ($\lambda$ = .3–.5); $\lambda$ outside $[0, 1]$ extrapolates |
 | `linear(models, weights)` | $W = \sum_i a_i W_i$, with $\sum_i a_i = 1$ | weighted mixes of siblings (`unnormalized=True` allows other sums) |
 | `soup(models)` | $W = \frac{1}{k}\sum_i W_i$ | averaging same-origin runs (seeds, sibling stages) |
-| `task_arithmetic(base, models, weights)` | $W = W_{\text{base}} + \sum_i l_i\,(W_i - W_{\text{base}})$ | add each model's change from a shared base; with weights `[1, lam]`, model A keeps all of its own training and gains $\lambda$ of B's |
+| `task_arithmetic(base, models, weights)` | $W = W_{\text{base}} + \sum_i l_i\,(W_i - W_{\text{base}})$ | add each model's change from a shared base; with weights `[1, lam]`, model A keeps all of its own training and gains $\lambda$ of B's ([Ilharco et al., 2023](https://arxiv.org/abs/2212.04089)) |
+| `transplant(anchor, deltas)` | $W = W_{\text{anchor}} + \sum_i l_i\,(W_{\text{end},i} - W_{\text{start},i})$ | multi-parent task arithmetic for branched RL/SFT lineages: graft a sibling branch's delta from its own parent without diluting `anchor`'s training ([Ilharco et al., 2023](https://arxiv.org/abs/2212.04089); [Ortiz-Jiménez et al., 2023](https://arxiv.org/abs/2305.12827)) |
+| `delta_geometry(pairs, eps)` | streaming float64 $\lVert \Delta_i \rVert_2$, RMS, active share ($\lvert \Delta_i \rvert > \varepsilon$), pairwise cosine, and joint-active sign agreement | inspect task-vector alignment and sparsity before choosing a merge rule ([McClendon, 2026](https://arxiv.org/abs/2607.16062); [RAM](https://arxiv.org/abs/2601.13572)) |
 | `model_stock(base, models)` | $W = W_{\text{base}} + t\,\big(\tfrac{1}{k}\sum_i W_i - W_{\text{base}}\big)$, with $t$ per tensor (below) | several fine-tunes of one base: keeps what they agree on and shrinks toward the base where they disagree ([Model Stock](https://arxiv.org/abs/2403.19522)); `filter_wise=True` gives one $t$ per output row |
 | `ram(base, models, eps)` | per element: a change ($\lvert W_i - W_{\text{base}} \rvert > \varepsilon$, $\varepsilon$ = `eps`) made by one model is kept whole; changes made by several are averaged | combining RL-trained experts, whose task vectors are sparse and nearly orthogonal ([RAM](https://arxiv.org/abs/2601.13572)): averaging would dilute each one's unique changes by $1/k$ |
 | `materialize(checkpoint, template)` | the checkpoint's tensors + the template's other tensors and files | intermediate training saves that hold only the trained (text) weights and a training config |
@@ -58,7 +62,7 @@ by $1 - a$, undoing part of A's training. $A + \lambda\,(B - W_{\text{base}})$ a
 
 ### Which method for which situation
 
-Measure the task vectors $W_i - W_{\text{base}}$ before choosing. Two numbers decide: how many weights each model changed
+Measure the task vectors $W_i - W_{\text{base}}$ before choosing with `pgs merge geometry` (`delta_geometry`). Two numbers decide: how many weights each model changed
 (the share above a small threshold such as 1e-5), and how aligned the changes are (pairwise cosine, and the share of
 weights changed by both models whose signs agree). Typical patterns for short RL runs at a low learning rate:
 
@@ -71,6 +75,7 @@ weights changed by both models whose signs agree). Typical patterns for short RL
 |---|---|---|
 | A run overshot (general skills drifted) | `interpolate` toward the start (WiSE-FT); `soup` or `model_stock` of its checkpoints (checkpoints of one run agree, so Model Stock's $t$ is close to 1: a mild shrink of the checkpoint average) | `ram` and TIES: checkpoints share signs, so there is nothing to disentangle |
 | Combining experts trained separately from one base | `task_arithmetic` (keeps each whole; interference is low when the vectors are orthogonal); `ram` (also averages the overlapping elements) | `linear`, `soup`, `model_stock`: they divide each expert by about $k$ (for nearly orthogonal task vectors $c \approx 0$, so Model Stock's $t$ is small and the merge stays close to the base). TIES sign election at ~50% agreement is a coin flip. DARE's random drop + rescale adds noise to already sparse vectors |
+| Branched RL/SFT tree (sibling branch from an earlier ancestor + downstream stage) | `transplant` (`anchor + Σ l_i (end_i - start_i)`): keeps `anchor` undiluted, pulls back a downstream stage, and grafts a near-orthogonal sibling delta from its own parent (verified via `pgs merge geometry`) | `linear` / `soup` over the tree: mixes in the earlier ancestor and dilutes `anchor`'s own intermediate stage |
 
 A merge cannot remove a regression that an expert already has: check each expert alone before merging.
 
