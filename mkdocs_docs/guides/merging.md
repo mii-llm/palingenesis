@@ -79,6 +79,11 @@ weights changed by both models whose signs agree). Typical patterns for short RL
 
 A merge cannot remove a regression that an expert already has: check each expert alone before merging.
 
+!!! warning "Drift boundary of linear merging (validated empirically)"
+    Task arithmetic and `transplant` rely on staying close to the linearized tangent regime ([Ortiz-Jiménez et al., 2023](https://arxiv.org/abs/2305.12827)). On 0.8B RL lineages measured with `pgs merge geometry`:
+    - **Low-drift, complementary branches** ($L_2 \lesssim 0.38$, pairwise $\cos \ge 0.14$): `transplant` beats both raw endpoints, 2-way interpolation, and checkpoint soups simultaneously.
+    - **High cumulative drift across opposing decision boundaries** ($L_2 \gtrsim 0.45$, $>40\%$ active weights above $10^{-5}$, e.g. 100% tool-heavy coding RL followed by 100% abstention/calibration RL): linear merges can exhibit **concave boundary loss** (scoring below all endpoints on multi-turn agentic suites) even when global cosine is slightly positive. When `pgs merge geometry` shows high cumulative norm and active share across antagonistic stages, co-train both domains in the same RL batches instead of merging sequentially.
+
 ### Ternary models
 
 A linear merge of ternary models is not ternary. `pgs merge ternary` (`requantize`, `vote`, `ties`, `consensus`) writes a ternary model and verifies it: see [Ternary QAT: merging](ternary-qat.md#merging-ternary-models).
