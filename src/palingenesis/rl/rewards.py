@@ -428,6 +428,133 @@ def whitespace_reward(raw_contents: list[str] | None = None, **row) -> float:
     return -1.0 if whitespace_defects(raw_contents or []) else 0.0
 
 
+_ROOT_FIND = re.compile(r"(?:^|[;&|]\s*)find\s+/(?:\s|$|[;&|])")
+_ROOT_GREP = re.compile(r"(?:^|[;&|]\s*)(?:grep|egrep|fgrep|rg)\b[^\n;&|]*\s+/(?:\s|$|[;&|])")
+_ROOT_LS_R = re.compile(r"(?:^|[;&|]\s*)ls\b[^\n;&|]*-[a-zA-Z]*R[^\n;&|]*\s+/(?:\s|$|[;&|])")
+_CAT_DIR = re.compile(r"(?:^|[;&|]\s*)cat\s+[^\s;&|]+/(?:\s|$|[;&|])")
+
+
+def _extract_shell_commands(messages: list[dict[str, Any]] | None, prompt: Any) -> list[str]:
+    messages = messages or []
+    gen = messages[len(prompt) :] if isinstance(prompt, list) and len(prompt) <= len(messages) else messages
+    cmds: list[str] = []
+    for m in gen:
+        if m.get("role") != "assistant":
+            continue
+        for c in m.get("tool_calls") or []:
+            fn = c.get("function") or c
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"command": args}
+            if isinstance(args, dict):
+                cmd = args.get("command") or args.get("cmd") or args.get("script")
+                if isinstance(cmd, str) and cmd.strip():
+                    cmds.append(cmd)
+    return cmds
+
+
+def shell_hygiene_reward(
+    messages: list[dict[str, Any]] | None = None,
+    prompt: Any = None,
+    finish_reason: str | None = None,
+    task: str | None = None,
+    tasks: list[str] | tuple[str, ...] | None = None,
+    root_scan_penalty: float = -1.0,
+    cat_dir_penalty: float = -0.5,
+    **row,
+) -> float | None:
+    """Deterministic shell-hygiene penalty for multi-turn coding/shell RL.
+
+    Penalizes top-level root-filesystem scans (`find /`, `grep -r ... /`, `ls -R /`) that cause
+    container timeouts and blind wandering (without false-positiving on `/workdir`, `./`, or
+    `2>/dev/null`), and `cat` calls targeting a directory path (`cat /workdir/`). Returns 0.0
+    when all shell commands are clean, or None on errored/non-matching episodes.
+    """
+    if finish_reason in (None, "error"):
+        return None
+    if tasks is not None and task not in tasks:
+        return None
+    cmds = _extract_shell_commands(messages, prompt)
+    if not cmds:
+        return 0.0
+    pen = 0.0
+    for cmd in cmds:
+        if _ROOT_FIND.search(cmd) or _ROOT_GREP.search(cmd) or _ROOT_LS_R.search(cmd):
+            pen = min(pen, float(root_scan_penalty))
+            break
+        if _CAT_DIR.search(cmd):
+            pen = min(pen, float(cat_dir_penalty))
+    return pen
+
+
+def _trajectory_env_passed(traj: Any, pass_threshold: float) -> bool:
+    if getattr(traj, "finish", "") in ("length", "turns", "error"):
+        return False
+    rewards = getattr(traj, "rewards", None) or {}
+    for k in ("env/reward", "env"):
+        v = rewards.get(k)
+        if isinstance(v, (int, float)):
+            return float(v) >= pass_threshold
+    return False
+
+
+def group_turn_efficiency(
+    trajectories: list[Any],
+    row: dict[str, Any],
+    *,
+    beta: float = 0.25,
+    slack_frac: float = 0.25,
+    dominance_margin: float = 0.15,
+    pass_threshold: float = 0.5,
+    tasks: tuple[str, ...] | list[str] | None = None,
+) -> None:
+    """Pass-gated, floor-protected group-relative turn-efficiency shaper (`loss.group_shaping`).
+
+    Inspired by length/step-efficiency RL shaping (e.g. DLER, arXiv:2510.15110) while avoiding
+    dense-step proxy hacking:
+      - Strictly pass-gated: applies only to cleanly finished passing rollouts when >= 2 winners
+        exist in the group (single winners and failing rollouts receive 0.0 shaping).
+      - Floor-protected: never pushes a passing rollout below `max_fail_reward + dominance_margin`.
+      - Task-adaptive: compares turn count against the fastest passing rollout `T_min` in the same
+        group with relative slack `max(1, ceil(slack_frac * T_min))`, rescuing all-pass zero-variance
+        groups into a clean gradient favoring concise multi-turn execution.
+    """
+    if not trajectories:
+        return
+    if tasks is not None and row.get("task") not in tasks:
+        return
+    winners = [t for t in trajectories if getattr(t, "scored", True) and _trajectory_env_passed(t, pass_threshold)]
+    if len(winners) < 2:
+        for t in trajectories:
+            t.rewards["turn_eff"] = 0.0
+        return
+
+    losers = [t for t in trajectories if t not in winners and getattr(t, "scored", True)]
+    floor = (max(t.reward for t in losers) + dominance_margin) if losers else None
+
+    t_min = min(max(int(getattr(t, "turns", 0) or 1), 1) for t in winners)
+    slack = max(1, math.ceil(slack_frac * t_min))
+    denom = float(max(t_min, 4))
+
+    for t in trajectories:
+        if t not in winners:
+            t.rewards["turn_eff"] = 0.0
+            continue
+        turns = max(int(getattr(t, "turns", 0) or 1), 1)
+        excess = max(0, turns - (t_min + slack))
+        if excess == 0:
+            t.rewards["turn_eff"] = 0.0
+            continue
+        pen = -beta * min(1.0, excess / denom)
+        if floor is not None:
+            pen = max(pen, min(0.0, floor - t.reward))
+        t.rewards["turn_eff"] = round(pen, 6)
+        t.reward += pen
+
+
 BUILTINS: dict[str, Callable] = {
     "math": math_reward,
     "exact": exact_reward,
@@ -439,4 +566,5 @@ BUILTINS: dict[str, Callable] = {
     "judge": judge_reward,
     "equivalence": equivalence_reward,
     "whitespace": whitespace_reward,
+    "shell_hygiene": shell_hygiene_reward,
 }

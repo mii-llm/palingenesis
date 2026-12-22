@@ -100,6 +100,7 @@ rewards:
 | `judge` | A 0–10 quality score from an LLM judge behind any OpenAI-compatible endpoint (`url`, `model`, `template`) |
 | `equivalence` | A YES/NO judge: is the final answer equivalent to the reference? (free-form answers no rule can check) |
 | `whitespace` | -1 when a reply starts with one space or has a line indented by exactly one space, else 0 (reads `raw_contents`) |
+| `shell_hygiene` | -1 on root-filesystem scans (`find /`, `grep -r ... /`, `ls -R /`), -0.5 on `cat <dir>/`, else 0 (reads assistant shell tool calls; optional `tasks` filter) |
 
 `whitespace` is not on by default; add it to a run's rewards, for example at weight 0.2:
 
@@ -109,6 +110,15 @@ rewards:
 ```
 
 The parser, the graders and the chat template all strip the text, so no other reward sees a reply that starts with a space (`" Hello!"`) or a stray space at a line start (`"\n def"`, which breaks pasted code). On a small model such a habit can drift in during RL and spread to every task and to thinking-mode answers. The share of rollouts with a defect is logged on every run as `format/whitespace`, with or without the reward; when it rises above about 0.02, add the reward.
+
+For multi-turn shell/coding RL (e.g., Harbor Docker tasks), `shell_hygiene` removes root-filesystem scans (`find /`, `grep -r ... /`, `ls -R /`) that otherwise cause container timeouts, without flagging scoped paths like `/workdir` or `2>/dev/null`. Pair it optionally with pass-gated, floor-protected turn-efficiency shaping (`loss.group_shaping: palingenesis.rl.rewards:group_turn_efficiency`, inspired by [DLER](https://arxiv.org/abs/2510.15110)), which only compares turn counts among `>= 2` verified passing rollouts in the same group and never pushes a passing trajectory below `max_fail + 0.15`:
+
+```yaml
+rewards:
+  hygiene: {fn: shell_hygiene, weight: 0.25}
+loss:
+  group_shaping: palingenesis.rl.rewards:group_turn_efficiency
+```
 
 ## Code and the sandbox
 

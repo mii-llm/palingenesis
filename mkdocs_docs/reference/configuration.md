@@ -577,7 +577,7 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `fn` | str | `""` | A built-in (`math`, `exact`, `choice`, `boxed_choice`, `qa_match`, `regex`, `code`, `judge`, `equivalence`, `whitespace`) or `module:function`. |
+| `fn` | str | `""` | A built-in (`math`, `exact`, `choice`, `boxed_choice`, `qa_match`, `regex`, `code`, `judge`, `equivalence`, `whitespace`, `shell_hygiene`) or `module:function`. |
 | `weight` | float | `1.0` | Weight of the term. |
 | `args` | dict | `{}` | Keyword arguments bound to the function (e.g. `{field: answer}`). |
 
