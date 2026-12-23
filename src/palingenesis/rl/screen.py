@@ -87,6 +87,59 @@ def keep(record: dict, min_rate: float, max_rate: float) -> bool:
     return rate is not None and min_rate < rate < max_rate
 
 
+def triage(
+    records: list[tuple[dict, dict]],
+    families: list[str] | None = None,
+    zero_pass_warn: float = 0.5,
+) -> dict[str, Any]:
+    """Pre-RL curriculum triage: bucket rows into `too_easy` (pass=1), `frontier` (0<pass<1), `zero_pass` (pass=0),
+    and `failed`, per family, and emit actionable warnings when a family is dominated by zero-pass prompts."""
+
+    def _bucket(pairs: list[tuple[dict, dict]]) -> dict[str, Any]:
+        n = len(pairs)
+        counts = Counter(band(r) for _, r in pairs)
+        zp = counts.get("unsolved", 0)
+        fr = counts.get("partial", 0)
+        ez = counts.get("solved", 0)
+        fl = counts.get("failed", 0)
+        return {
+            "rows": n,
+            "frontier": fr,
+            "frontier_share": fr / n if n else 0.0,
+            "zero_pass": zp,
+            "zero_pass_share": zp / n if n else 0.0,
+            "too_easy": ez,
+            "too_easy_share": ez / n if n else 0.0,
+            "failed": fl,
+        }
+
+    report: dict[str, Any] = _bucket(records)
+    warnings: list[str] = []
+    if report["zero_pass_share"] >= zero_pass_warn and report["rows"] > 0:
+        warnings.append(
+            f"overall zero_pass share is {report['zero_pass_share']:.1%} ({report['zero_pass']}/{report['rows']}): "
+            "pure RL gets zero gradient on zero-pass groups; consider SFT/OPD seeding or rollout.hint_field."
+        )
+    if families:
+        from palingenesis.rl.pipeline import row_family
+
+        by: dict[str, list] = defaultdict(list)
+        for row, record in records:
+            by[row_family(row, families)].append((row, record))
+        fam_blocks = {}
+        for name, pairs in sorted(by.items()):
+            blk = _bucket(pairs)
+            fam_blocks[name] = blk
+            if blk["zero_pass_share"] >= zero_pass_warn and blk["rows"] > 0:
+                warnings.append(
+                    f"family {name!r}: {blk['zero_pass_share']:.1%} zero_pass ({blk['zero_pass']}/{blk['rows']}) — "
+                    "needs SFT/OPD seed or rollout.hint_field before RL."
+                )
+        report["families"] = fam_blocks
+    report["warnings"] = warnings
+    return report
+
+
 def summarize(records: list[tuple[dict, dict]], families: list[str] | None = None) -> dict[str, Any]:
     """Counts by band, kept share and pass-rate histogram over (row, screen record) pairs; per family with
     `families` (data.metrics_key)."""
@@ -269,6 +322,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", choices=("train", "eval", "all"), default="train")
     parser.add_argument("--rows", type=int, default=0, help="screen the first N rows only (0 = all)")
     parser.add_argument("--chunk", type=int, default=256, help="rows per batch of rollouts (and per write)")
+    parser.add_argument(
+        "--triage",
+        action="store_true",
+        help="also write <output>.zero_pass.jsonl and <output>.solved.jsonl with per-family RL readiness triage",
+    )
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     args, overrides = parser.parse_known_args(argv)
     setup_logging(rank=0)
@@ -377,6 +435,22 @@ def main(argv: list[str] | None = None) -> int:
                 f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
     summary = summarize(records, config.data.metrics_key)
     summary.update({"k": args.k, "model": model, "temperature": temperature, "kept_file": str(kept_path)})
+    if args.triage:
+        zp_path = output.with_name(output.name.removesuffix(".jsonl") + ".zero_pass.jsonl")
+        ez_path = output.with_name(output.name.removesuffix(".jsonl") + ".solved.jsonl")
+        with zp_path.open("w") as fz, ez_path.open("w") as fe:
+            for row, record in records:
+                b = band(record)
+                if b == "unsolved":
+                    fz.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+                elif b == "solved":
+                    fe.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        tri = triage(records, config.data.metrics_key)
+        tri["zero_pass_file"] = str(zp_path)
+        tri["solved_file"] = str(ez_path)
+        summary["triage"] = tri
+        for w in tri["warnings"]:
+            logger.warning("pgs screen triage: %s", w)
     if args.json:
         print(json.dumps(summary, indent=2))
     else:

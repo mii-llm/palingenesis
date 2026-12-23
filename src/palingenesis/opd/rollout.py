@@ -77,10 +77,16 @@ class Sampling:
     # Stop strings: the completion ends at the first one (vLLM detokenizes these requests; the tokens returned
     # may run a few past the match, so callers cut the text again). Evaluation of completion-style prompts.
     stop: tuple[str, ...] = ()
+    # Optional structured / grammar-guided decoding constraint (vLLM StructuredOutputsParams / GuidedDecodingParams)
+    # used during annealed rollout warmup (`rollout.guided_steps` / `rollout.guided_schema_field`).
+    guided_json: str = ""
+    guided_regex: str = ""
 
     def __post_init__(self):  # lists (a config, the engine pool's JSON header) become hashable tuples
         object.__setattr__(self, "allowed", tuple(int(t) for t in self.allowed))
         object.__setattr__(self, "stop", tuple(str(s) for s in self.stop))
+        object.__setattr__(self, "guided_json", str(self.guided_json or ""))
+        object.__setattr__(self, "guided_regex", str(self.guided_regex or ""))
 
     @property
     def truncated(self) -> bool:
@@ -756,6 +762,21 @@ class VLLMColocateRollout:
             from vllm.sampling_params import RequestOutputKind
 
             kwargs["output_kind"] = RequestOutputKind.DELTA if delta else RequestOutputKind.FINAL_ONLY
+        if sampling.guided_json or sampling.guided_regex:
+            try:
+                from vllm.sampling_params import StructuredOutputsParams
+
+                kwargs["structured_outputs"] = StructuredOutputsParams(
+                    json=sampling.guided_json or None,
+                    regex=sampling.guided_regex or None,
+                )
+            except ImportError:
+                from vllm.sampling_params import GuidedDecodingParams
+
+                kwargs["guided_decoding"] = GuidedDecodingParams(
+                    json=sampling.guided_json or None,
+                    regex=sampling.guided_regex or None,
+                )
         return self.SamplingParams(
             n=n,
             max_tokens=budget,

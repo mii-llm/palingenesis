@@ -19,6 +19,7 @@ import itertools
 import json
 import logging
 import math
+import random
 import re
 import threading
 import time
@@ -32,7 +33,7 @@ from palingenesis.audit.live import step_metrics
 from palingenesis.evalstats import pass_at_k
 from palingenesis.multimodal import MultimodalError, has_image_parts, load_image, split_images, vision_of
 from palingenesis.opd.orchestrator import PublishedWeights
-from palingenesis.opd.rollout import RolloutEngine
+from palingenesis.opd.rollout import RolloutEngine, Sampling, samplings
 from palingenesis.rl.chat import (
     TRUNCATION_MARKER,
     ChatFormat,
@@ -314,9 +315,7 @@ class RLPipeline:
                 group_n = self.duet.group_size(index) if self.duet is not None else r.group_size
                 if self.duet is not None:
                     duet_sizes.append(group_n)
-                in_flight.add(
-                    asyncio.create_task(self._group_tagged(index, row, temperature, group_n, True, revisit))
-                )
+                in_flight.add(asyncio.create_task(self._group_tagged(index, row, temperature, group_n, True, revisit)))
                 launched += 1
             if not in_flight:
                 break  # refill budget spent
@@ -325,6 +324,13 @@ class RLPipeline:
                 group = task.result()
                 if account(group):
                     (kept if len(kept) < target else self.carry if keep_surplus else []).append(group)
+                # Mid-episode forking / Tree-GRPO (rollout.branch_at_error): fork sibling continuations from failed
+                # multi-turn trajectories right before their first failing tool turn so shared prefixes collapse under
+                # train.packing: tree and advantages focus directly on the recovery decision.
+                if r.branch_at_error and r.branch_max_forks > 0 and self.env_pool is not None:
+                    for fork_group in await self._branch_from_errors(group, temperature):
+                        if account(fork_group):
+                            (kept if len(kept) < target else self.carry if keep_surplus else []).append(fork_group)
         if keep_surplus:
             self.continuing = in_flight  # partial rollouts: they finish during the next batch
         else:
@@ -393,6 +399,34 @@ class RLPipeline:
         finally:
             if self.env_pool is not None:
                 await asyncio.gather(*(self.env_pool.release(env) for env in envs if env is not None))
+        # Hint bootstrapping for zero-pass groups (rollout.hint_field): when a training group achieves 0 successes
+        # and the row supplies a hint, run `hint_rollouts` guided episodes on the hinted context (exact token-in =
+        # token-out logprobs) and replace failed trajectories with any rescued passing ones.
+        r = self.config.rollout
+        if training and r.hint_field and row.get(r.hint_field):
+            threshold = self.config.data.success_threshold
+            scored_now = [t for t in group if t.scored]
+            if scored_now and all(t.info.get("raw_reward", t.reward) < threshold for t in scored_now):
+                hinted_row = _with_hint(row, r.hint_field, r.hint_template, self.config.data.prompt_field)
+                n_hints = max(1, min(r.hint_rollouts, size))
+                hint_results = await asyncio.gather(
+                    *(self._episode(hinted_row, gid, temperature, training, False) for _ in range(n_hints))
+                )
+                hint_group = [t for t, _ in hint_results]
+                hint_envs = [env for _, env in hint_results]
+                try:
+                    await self._score(hint_group, hint_envs)
+                finally:
+                    if self.env_pool is not None:
+                        await asyncio.gather(*(self.env_pool.release(env) for env in hint_envs if env is not None))
+                rescued = [t for t in hint_group if t.scored and t.info.get("raw_reward", t.reward) >= threshold]
+                if rescued:
+                    for t in rescued:
+                        t.info["hint_rescued"] = True
+                    # Replace the lowest-reward failed trajectories in the group so group size stays fixed
+                    order = sorted(range(len(group)), key=lambda i: group[i].reward)
+                    for slot, rt in zip(order, rescued):
+                        group[slot] = rt
         if training:
             scored = [t for t in group if t.scored]
             if scored:
@@ -424,10 +458,50 @@ class RLPipeline:
             and not any(r.accepts_all or {"env", "envs"} & r.accepts for r in self.rewards)
         )
 
+    async def _branch_from_errors(self, group: list[Trajectory], temperature: Any) -> list[list[Trajectory]]:
+        """Spawn mid-episode forked groups from failed multi-turn trajectories right before their first error turn."""
+        r = self.config.rollout
+        threshold = self.config.data.success_threshold
+        prefixes: list[tuple[dict, list[dict]]] = []
+        for t in group:
+            if len(prefixes) >= r.branch_max_forks:
+                break
+            if not t.scored or t.info.get("raw_reward", t.reward) >= threshold:
+                continue
+            prefix = error_fork_prefix(t)
+            if prefix:
+                prefixes.append((t.row, prefix))
+        fork_groups: list[list[Trajectory]] = []
+        for row, prefix in prefixes:
+            fork_gid = next(self.group_ids)
+            results = await asyncio.gather(
+                *(
+                    self._episode(row, fork_gid, temperature, True, False, replay_prefix=prefix)
+                    for _ in range(r.branch_size)
+                )
+            )
+            fgroup = [t for t, _ in results]
+            fenvs = [env for _, env in results]
+            for t in fgroup:
+                t.info["forked_prefix_messages"] = len(prefix)
+            try:
+                await self._score(fgroup, fenvs)
+            finally:
+                if self.env_pool is not None:
+                    await asyncio.gather(*(self.env_pool.release(env) for env in fenvs if env is not None))
+            fork_groups.append(fgroup)
+        return fork_groups
+
     async def _episode(
-        self, row: dict, gid: int, temperature: float, training: bool, skip: bool = False
+        self,
+        row: dict,
+        gid: int,
+        temperature: Any,
+        training: bool,
+        skip: bool = False,
+        replay_prefix: list[dict] | None = None,
     ) -> tuple[Trajectory, Any]:
-        trajectory, env = await self._trajectory(row, gid, temperature, training, skip)
+        trajectory, env = await self._trajectory(row, gid, temperature, training, skip, replay_prefix=replay_prefix)
         if env is not None and trajectory.finish != "error" and self._early_release:
             try:
                 trajectory.info["_env_reward"] = await self._env_reward(env, trajectory)
@@ -437,7 +511,13 @@ class RLPipeline:
         return trajectory, env
 
     async def _trajectory(
-        self, row: dict, gid: int, temperature: float, training: bool, skip: bool = False
+        self,
+        row: dict,
+        gid: int,
+        temperature: Any,
+        training: bool,
+        skip: bool = False,
+        replay_prefix: list[dict] | None = None,
     ) -> tuple[Trajectory, Any]:
         config = self.config
         r, e = config.rollout, config.env
@@ -462,11 +542,17 @@ class RLPipeline:
             schemas = await self.env_pool.episode_schemas(env) if env is not None else None
             schemas = schemas or row_tools(row, config.data.tools_field)
             by_name = {s["function"]["name"]: s for s in schemas or []}
-            if row.get("replay_messages"):  # a recorded prefix: its calls run again, its messages join the prompt
+            if replay_prefix:
+                await self._replay(env, replay_prefix, set(by_name), messages, trajectory)
+            elif row.get("replay_messages"):  # a recorded prefix: its calls run again, its messages join the prompt
                 if training:
                     raise ValueError("replay_messages is for evaluation and data generation, not for training rows")
                 await self._replay(env, row["replay_messages"], set(by_name), messages, trajectory)
             trajectory.info["prompt"] = [dict(m) for m in messages]
+            # Annealed grammar/schema-guided warmup (rollout.guided_steps + rollout.guided_schema_field):
+            turn_sampling = _annealed_guided_sampling(temperature, row, r, self.weights.version, training)
+            if turn_sampling is not temperature:
+                trajectory.info["guided_warmup"] = True
             # a row may carry its own template kwargs (thinking or not) and generation budgets
             # (the environment's episode kwargs, e.g. a harness profile's enable_thinking, under the row's own)
             ep_info = (getattr(env, "episode_info", None) or {}) if env is not None else {}
@@ -483,7 +569,9 @@ class RLPipeline:
                 or row_limit(row, "max_completion_tokens")
                 or config.completion_budget
             )
-            row_new_tokens = row_limit(ep_info, "max_new_tokens") or row_limit(row, "max_new_tokens") or r.max_new_tokens
+            row_new_tokens = (
+                row_limit(ep_info, "max_new_tokens") or row_limit(row, "max_new_tokens") or r.max_new_tokens
+            )
             trajectory.info["budget"] = budget
             # a row may raise or lower its own turn limit (long agentic tasks next to short ones in one mix); give it
             # max_completion_tokens too, or its turns share the default episode budget (check_row_limits warns)
@@ -531,7 +619,7 @@ class RLPipeline:
                     out = await self.client.generate(
                         trajectory.prompt_ids + trajectory.tokens,
                         room,
-                        temperature,
+                        turn_sampling,
                         *([trajectory.images] if trajectory.images else []),  # only multimodal engines take images
                         **({"continuing": True} if gated else {}),
                     )
@@ -913,6 +1001,15 @@ class RLPipeline:
             "format/whitespace": sum(bool(whitespace_defects(t.info.get("raw_contents", []))) for t in trajectories)
             / n,
         }
+        hint_n = sum(bool(t.info.get("hint_rescued")) for t in trajectories)
+        if hint_n:
+            stats["rollout/hint_rescued"] = hint_n / n
+        fork_n = sum(bool(t.info.get("forked_prefix_messages")) for t in trajectories)
+        if fork_n:
+            stats["rollout/forked_share"] = fork_n / n
+        guided_n = sum(bool(t.info.get("guided_warmup")) for t in trajectories)
+        if guided_n:
+            stats["rollout/guided_share"] = guided_n / n
         if self.env_pool is not None:
             stats.update(
                 {
@@ -1182,3 +1279,114 @@ def _replay_plan(recorded: Any) -> tuple[list[dict], list[tuple[str, dict, str]]
                 (c["function"]["name"], c["function"]["arguments"], "\n".join(message_texts(result or results[k])))
             )
     return messages, plan
+
+
+def _with_hint(row: dict[str, Any], hint_field: str, hint_template: str, prompt_field: str) -> dict[str, Any]:
+    """Return a shallow copy of `row` with `hint_template` appended to its prompt for zero-pass bootstrapping."""
+    hint = str(row.get(hint_field) or "").strip()
+    if not hint:
+        return dict(row)
+    note = hint_template.format(hint=hint)
+    out = dict(row)
+    key = prompt_field or next((k for k in ("messages", "prompt", "question", "problem") if k in row), "prompt")
+    val = row.get(key)
+    if isinstance(val, list) and val:
+        msgs = [dict(m) for m in val]
+        for m in reversed(msgs):
+            if m.get("role") == "user":
+                cur = str(m.get("content") or "")
+                m["content"] = f"{cur}\n\n{note}" if cur else note
+                break
+        else:
+            msgs.append({"role": "user", "content": note})
+        out[key] = msgs
+    elif isinstance(val, str):
+        out[key] = f"{val}\n\n{note}" if val else note
+    else:
+        out["messages"] = [{"role": "user", "content": note}]
+    return out
+
+
+def error_fork_prefix(trajectory: Trajectory) -> list[dict[str, Any]] | None:
+    """Return the assistant/tool message prefix immediately before the first failing tool turn of `trajectory`.
+
+    Only forks when at least one earlier assistant+tool exchange exists (so the forked group shares a non-empty
+    environment state prefix) and all prefix assistant turns have matching tool messages suitable for `_replay`.
+    """
+    prompt_msgs = trajectory.info.get("prompt") or []
+    gen_msgs = trajectory.messages[len(prompt_msgs) :]
+    if not gen_msgs:
+        return None
+    timing_turns = (trajectory.info.get("timing") or {}).get("turns") or []
+    # Find the earliest turn index >= 1 where a tool failed, else the last turn if >= 2 turns ran.
+    err_turn = None
+    for idx, tinfo in enumerate(timing_turns):
+        if idx >= 1 and any(bool(tc.get("failed")) for tc in (tinfo.get("tools") or [])):
+            err_turn = idx
+            break
+    if err_turn is None and len(timing_turns) >= 2:
+        err_turn = len(timing_turns) - 1
+    if err_turn is None or err_turn < 1:
+        return None
+
+    # Slice gen_msgs strictly before assistant turn `err_turn`
+    seen_asst = 0
+    cut = 0
+    for i, m in enumerate(gen_msgs):
+        if m.get("role") == "assistant":
+            if seen_asst == err_turn:
+                cut = i
+                break
+            seen_asst += 1
+    else:
+        return None
+    prefix = [dict(m) for m in gen_msgs[:cut]]
+    if not prefix or not any(m.get("role") == "assistant" for m in prefix):
+        return None
+    # Verify the prefix is replayable by `_replay_plan`
+    try:
+        _replay_plan(prefix)
+    except ValueError:
+        return None
+    return prefix
+
+
+def _annealed_guided_sampling(
+    temperature: Any,
+    row: dict[str, Any],
+    rollout_cfg: Any,
+    version: int,
+    training: bool,
+) -> Any:
+    """Apply linearly annealed structured/grammar-guided decoding during the first `rollout.guided_steps` versions."""
+    if not training or rollout_cfg.guided_steps <= 0 or not rollout_cfg.guided_schema_field:
+        return temperature
+    if version >= rollout_cfg.guided_steps:
+        return temperature
+    spec = row.get(rollout_cfg.guided_schema_field)
+    if not spec:
+        return temperature
+    prob = max(0.0, 1.0 - version / float(rollout_cfg.guided_steps))
+    if random.random() >= prob:
+        return temperature
+    (base,) = samplings(temperature, 1)
+    if isinstance(spec, dict):
+        guided_json = json.dumps(spec, ensure_ascii=False)
+        guided_regex = ""
+    else:
+        s = str(spec).strip()
+        if s.startswith("{"):
+            guided_json, guided_regex = s, ""
+        else:
+            guided_json, guided_regex = "", s
+    return Sampling(
+        temperature=base.temperature,
+        top_p=base.top_p,
+        top_k=base.top_k,
+        presence_penalty=base.presence_penalty,
+        candidates=base.candidates,
+        allowed=base.allowed,
+        stop=base.stop,
+        guided_json=guided_json,
+        guided_regex=guided_regex,
+    )

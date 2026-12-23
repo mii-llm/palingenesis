@@ -531,7 +531,11 @@ class OPDConfig:
 
         if not self.model.student:
             errors.append("model.student is required (see configs/distill_*.yaml for worked examples).")
-        if isinstance(self.model.tiled_mlp, bool) or not isinstance(self.model.tiled_mlp, int) or self.model.tiled_mlp < -1:
+        if (
+            isinstance(self.model.tiled_mlp, bool)
+            or not isinstance(self.model.tiled_mlp, int)
+            or self.model.tiled_mlp < -1
+        ):
             errors.append(
                 "model.tiled_mlp must be an integer >= -1 (0 = off, -1 = auto, >0 = tile tokens), "
                 f"got {self.model.tiled_mlp!r}."
@@ -549,6 +553,8 @@ class OPDConfig:
             errors.append("at least one prompt source is required: sources: {<name>: {path: ...}}.")
         for name, teacher in self.teachers.items():
             where = f"teachers.{name}"
+            if teacher.model == "self" and self.model.student:
+                teacher.model = self.model.student
             if not teacher.model:
                 errors.append(f"{where}.model is required.")
             if teacher.backend not in TEACHER_BACKENDS:

@@ -258,6 +258,23 @@ class RLRolloutConfig:
     # restarted worker rejoins after a full push (until then nothing it samples is trained).
     min_engines: int = 0
     reconnect_s: float = 10.0
+    # Hint bootstrapping for zero-pass groups: when a training group achieves 0 successes and `row[hint_field]` is
+    # non-empty, run `hint_rollouts` guided episodes with `hint_template` appended to the user turn (token-in =
+    # token-out on the hinted context) and replace failed rollouts with any rescued passing ones. Empty = off.
+    hint_field: str = ""
+    hint_template: str = "Hint: {hint}"
+    hint_rollouts: int = 1
+    # Mid-episode forking / Tree-GRPO (multi-turn environments): when a training episode hits a tool error or fails
+    # after >= 1 turn, replay the prefix up to the offending turn and fork `branch_size` sibling continuations sharing
+    # that exact prefix (collapsing prefix prefill automatically with `train.packing: tree`). 0 = off.
+    branch_at_error: bool = False
+    branch_max_forks: int = 1
+    branch_size: int = 4
+    # Annealed grammar/schema-guided rollout warmup: when a row carries `guided_schema_field` (a JSON Schema dict or
+    # regex string) and the policy version is below `guided_steps`, apply guided decoding with linearly decaying
+    # probability `1 - version / guided_steps` so small models skip early syntax thrashing. 0 = off.
+    guided_steps: int = 0
+    guided_schema_field: str = ""
     # How many generation requests a vLLM server (backend vllm_server) or each engine worker (remote) gets at once.
     # "fixed": every request as soon as a rollout asks for it (the engine queues and preempts by itself). "kv": a cap
     # on the requests in flight per engine, started at the engine's KV-cache tokens / max_model_len and moved with
@@ -605,6 +622,10 @@ class RLTrainConfig:
     # a step_* dir; null or "": start fresh even when checkpoints exist
     resume_from: str | None = "auto"
     save_final: bool = True  # export the trained policy at the end (off: benchmarks, dry runs)
+    # Online mismatch LR backoff (DriftSentinel): when `policy/mismatch_k3` exceeds `mismatch_backoff_threshold`
+    # (> 0), multiply LR by `mismatch_backoff_factor` (down to 5% of scheduled LR) to stabilize diverging runs.
+    mismatch_backoff_threshold: float = 0.0
+    mismatch_backoff_factor: float = 0.5
 
 
 @dataclass(slots=True)
@@ -676,6 +697,9 @@ class RLLoggingConfig:
     # behavior/* metrics every step, over every finished group (zero-variance ones too): loops in the text, the
     # reasoning and the tool calls, calls without new information, the thinking share (palingenesis.audit.live)
     behavior_metrics: bool = True
+    # Online DriftSentinel: every N steps (0 = off), measure exact embed_head vs trunk L2^2 drift energy against the
+    # starting weights (CPU float32 snapshot, zero extra GPU VRAM) and warn if embed_head exceeds 40% of drift.
+    drift_sentinel_every: int = 0
     use_wandb: bool = False
     use_trackio: bool = False
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)
@@ -1107,13 +1131,9 @@ class RLConfig:
                 )
         if loss.family_balance:
             if self.scenario.type:
-                errors.append(
-                    "loss.family_balance is for single-agent RL; use roles.<name>.share with a scenario."
-                )
+                errors.append("loss.family_balance is for single-agent RL; use roles.<name>.share with a scenario.")
             elif not d.metrics_key:
-                errors.append(
-                    "loss.family_balance needs data.metrics_key (row fields naming each prompt's family)."
-                )
+                errors.append("loss.family_balance needs data.metrics_key (row fields naming each prompt's family).")
         if not 0.0 <= loss.is_floor < 1.0:
             errors.append(f"loss.is_floor must be in [0, 1) (0 = off), got {loss.is_floor}.")
         elif loss.is_floor > 0 and loss.type != "cispo":
@@ -1283,6 +1303,16 @@ class RLConfig:
             )
         if not 0.0 <= r.think_skip < 1.0:
             errors.append("rollout.think_skip must be in [0, 1).")
+        if r.hint_rollouts < 1:
+            errors.append(f"rollout.hint_rollouts must be >= 1, got {r.hint_rollouts}.")
+        if r.branch_max_forks < 0 or r.branch_size < 2:
+            errors.append("rollout.branch_max_forks must be >= 0 and rollout.branch_size >= 2.")
+        if r.guided_steps < 0:
+            errors.append(f"rollout.guided_steps must be >= 0, got {r.guided_steps}.")
+        if t.mismatch_backoff_threshold < 0 or not 0.0 < t.mismatch_backoff_factor < 1.0:
+            errors.append("train.mismatch_backoff_threshold must be >= 0 and mismatch_backoff_factor in (0, 1).")
+        if self.logging.drift_sentinel_every < 0:
+            errors.append("logging.drift_sentinel_every must be >= 0.")
         if r.think_skip and loss.type == "gspo":
             errors.append("rollout.think_skip needs a token-level loss (its forced token has its own ratio), not gspo.")
         if loss.seq_mask < 0:
@@ -1400,9 +1430,7 @@ class RLConfig:
             if self.lora.rank:
                 errors.append("train.embed_eps sets the epsilon of embeddings / LM head, which lora.rank freezes.")
             if t.optimizer in ("adamw8bit", "paged_adamw8bit") and t.embed_eps < 1e-8:
-                errors.append(
-                    f"train.embed_eps {t.embed_eps:g} with {t.optimizer}: 8-bit moments need eps >= 1e-8."
-                )
+                errors.append(f"train.embed_eps {t.embed_eps:g} with {t.optimizer}: 8-bit moments need eps >= 1e-8.")
         if t.steps < 1 or t.micro_tokens < 1:
             errors.append("train.steps and train.micro_tokens must be >= 1.")
         errors += self.moe.validate()

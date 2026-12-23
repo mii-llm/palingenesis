@@ -34,6 +34,7 @@ Commands:
   distill     On-policy distillation: the student samples, its teachers score, KL update
   distill-cache  Precompute a teacher's top-k targets for off-policy distillation (HF or vLLM)
   distill-score  Annotate an mcqa distillation pool with the teacher's answers (filter before training)
+  distill-self   Build verified self-distillation (OPSD) rows from Think or Best-of-K rollouts/evals
   rl          Reinforcement learning: rollouts scored by rewards (math, code, tools, your own)
   harbor      Harbor tasks (Docker envs with tests): check oracle/nop, inspect, fetch from the Hub, RL rows
   env         Environment catalogue: list, info, test (oracle / degenerate audit), run (pass@k), rows, new
@@ -62,6 +63,7 @@ Commands:
   eval        Evaluate a checkpoint on tasks (gsm8k, math500, mmlu_pro, ifeval, bfcl_simple, your YAML) through the
               training stack: k samples, thinking modes, results in the pgs compare format
   compare     Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k
+  diff-run    Diff two eval/rollout runs: paired tests, flipped episodes, first diverging turn, DPO repair export
   screen      RL pool difficulty: k rollouts per row with the RL config's rewards, keep rows with 0 < pass rate < 1
   pairs       Preference pairs: build contrastive twins, mine length-matched pairs from rollouts, check a pair file
   dpo         DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)
@@ -176,6 +178,11 @@ def main():
 
             distill_score_main()
 
+        case "distill-self":
+            from palingenesis.opd.self_distill import main as distill_self_main
+
+            sys.exit(distill_self_main())
+
         case "autopilot":
             from palingenesis.autopilot.run import main as autopilot_main
 
@@ -238,6 +245,11 @@ def main():
             from palingenesis.agent_tooling.compare import main as compare_main
 
             sys.exit(compare_main())
+
+        case "diff-run":
+            from palingenesis.diff_run import main as diff_run_main
+
+            sys.exit(diff_run_main())
 
         case "screen":
             from palingenesis.rl.screen import main as screen_main

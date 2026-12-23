@@ -57,9 +57,12 @@ import json
 import logging
 import math
 import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import torch
 from safetensors import safe_open
@@ -1009,6 +1012,229 @@ def _ternary_main(a) -> int:
     return 0
 
 
+def _pareto_indices(rows: list[dict[str, Any]], metric_keys: list[str]) -> set[int]:
+    """Return indices of rows not strictly dominated on `metric_keys` (higher is better)."""
+    if not rows or not metric_keys:
+        return set(range(len(rows)))
+    pareto: set[int] = set()
+    for i, a in enumerate(rows):
+        dominated = False
+        for j, b in enumerate(rows):
+            if i == j:
+                continue
+            if all(
+                b["metrics"].get(k, float("-inf")) >= a["metrics"].get(k, float("-inf")) for k in metric_keys
+            ) and any(b["metrics"].get(k, float("-inf")) > a["metrics"].get(k, float("-inf")) for k in metric_keys):
+                dominated = True
+                break
+        if not dominated:
+            pareto.add(i)
+    return pareto
+
+
+def merge_search(
+    models: Sequence[str | Path],
+    evaluator: Callable[[Path], float | dict[str, Any]],
+    *,
+    anchor: str | Path | None = None,
+    lambdas: Sequence[float] = (0.25, 0.5, 0.75),
+    exclude_blocks: Sequence[Sequence[str]] = ((), ("embed_head",)),
+    primary_metric: str = "score",
+    pareto_metrics: Sequence[str] = (),
+    best_out: str | Path | None = None,
+    work_dir: str | Path | None = None,
+    keep_all: bool = False,
+    dtype: str | None = None,
+    rounding: str = "nearest",
+    seed: int = 0,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Sweep soups, scalar interpolations, and block-excluded transplants over `models`, scoring each via `evaluator`.
+
+    Memory/disk-efficient: builds one candidate checkpoint at a time via streaming safetensors merge and deletes
+    temporary candidates immediately after evaluation (unless `keep_all=True`), copying only the winning merge to
+    `best_out`. When `evaluator` returns a dict containing per-item `"scores": list[float]`, computes paired
+    bootstrap 95% CIs (`evalstats.paired_bootstrap`) against the anchor/first model.
+    """
+    from palingenesis.evalstats import paired_bootstrap
+
+    if len(models) < 2:
+        raise MergeError("merge_search needs at least two checkpoints")
+    model_paths = [Path(m) for m in models]
+    anchor_path = Path(anchor) if anchor is not None else model_paths[0]
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="pgs_merge_search_") if work_dir is None else None
+    root = Path(tmp_ctx.name) if tmp_ctx is not None else Path(work_dir)
+    root.mkdir(parents=True, exist_ok=True)
+
+    specs: list[tuple[str, dict[str, Any], Callable[[Path], Any]]] = []
+    specs.append((f"base:{anchor_path.name}", {"op": "baseline", "path": str(anchor_path)}, lambda _p: None))
+    for idx, mp in enumerate(model_paths):
+        if mp != anchor_path:
+            specs.append((f"model_{idx}:{mp.name}", {"op": "endpoint", "path": str(mp)}, lambda _p, _m=mp: None))
+
+    specs.append(
+        (
+            "soup_equal",
+            {"op": "soup", "models": [str(m) for m in model_paths]},
+            lambda out: soup(model_paths, out, dtype=dtype, rounding=rounding, seed=seed, overwrite=True),
+        )
+    )
+    if len(model_paths) == 2:
+        a, b = model_paths
+        for lam in lambdas:
+            if abs(lam - 0.5) < 1e-9:
+                continue
+            specs.append(
+                (
+                    f"interp_{lam:g}",
+                    {"op": "interpolate", "start": str(a), "end": str(b), "lam": float(lam)},
+                    lambda out, _lam=lam: interpolate(
+                        a, b, float(_lam), out, dtype=dtype, rounding=rounding, seed=seed, overwrite=True
+                    ),
+                )
+            )
+    for mp in model_paths:
+        if mp == anchor_path:
+            continue
+        for ex in exclude_blocks:
+            ex_tuple = tuple(ex)
+            if not ex_tuple:
+                continue
+            tag = "+".join(ex_tuple)
+            specs.append(
+                (
+                    f"transplant_{mp.name}_no_{tag}",
+                    {"op": "transplant", "anchor": str(anchor_path), "end": str(mp), "exclude": list(ex_tuple)},
+                    lambda out, _mp=mp, _ex=ex_tuple: transplant(
+                        anchor_path,
+                        [(anchor_path, _mp, 1.0)],
+                        out,
+                        exclude=_ex,
+                        dtype=dtype,
+                        rounding=rounding,
+                        seed=seed,
+                        overwrite=True,
+                    ),
+                )
+            )
+
+    results: list[dict[str, Any]] = []
+    baseline_scores: list[float] | None = None
+    best_idx = -1
+    best_val = float("-inf")
+    best_builder: Callable[[Path], Any] | None = None
+    best_existing_path: Path | None = None
+
+    try:
+        for idx, (name, meta, build_fn) in enumerate(specs):
+            is_existing = meta["op"] in ("baseline", "endpoint")
+            cand_dir = Path(meta["path"]) if is_existing else root / f"cand_{idx:02d}"
+            if not is_existing:
+                if cand_dir.exists():
+                    shutil.rmtree(cand_dir)
+                build_fn(cand_dir)
+            raw = evaluator(cand_dir)
+            item_scores: list[float] | None = None
+            if isinstance(raw, (int, float)):
+                metrics = {primary_metric: float(raw)}
+            elif isinstance(raw, dict):
+                raw_scores = raw.get("scores")
+                if isinstance(raw_scores, list) and raw_scores:
+                    item_scores = [float(x) for x in raw_scores]
+                metrics = {k: float(v) for k, v in raw.items() if k != "scores" and isinstance(v, (int, float))}
+                if primary_metric not in metrics and item_scores:
+                    metrics[primary_metric] = sum(item_scores) / len(item_scores)
+            else:
+                raise MergeError(f"evaluator returned {type(raw).__name__}; expected float or dict")
+
+            if idx == 0 and item_scores is not None:
+                baseline_scores = item_scores
+            paired = None
+            if (
+                baseline_scores is not None
+                and item_scores is not None
+                and len(item_scores) == len(baseline_scores)
+                and idx > 0
+            ):
+                paired = paired_bootstrap(baseline_scores, item_scores, seed=seed)
+
+            score_val = metrics.get(primary_metric, float("-inf"))
+            results.append(
+                {
+                    "name": name,
+                    "spec": meta,
+                    "metrics": metrics,
+                    "primary_score": score_val,
+                    "paired_vs_base": paired,
+                }
+            )
+            if score_val > best_val:
+                best_val = score_val
+                best_idx = idx
+                best_builder = None if is_existing else build_fn
+                best_existing_path = cand_dir if is_existing else None
+
+            if not is_existing and not keep_all and cand_dir.exists():
+                shutil.rmtree(cand_dir)
+
+        winner_out = None
+        if best_out is not None and best_idx >= 0:
+            dest = Path(best_out)
+            if dest.exists():
+                if not overwrite:
+                    raise MergeError(f"{dest} already exists (pass --overwrite)")
+                shutil.rmtree(dest)
+            if best_builder is not None:
+                best_builder(dest)
+            elif best_existing_path is not None:
+                shutil.copytree(best_existing_path, dest)
+            winner_out = str(dest)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    p_keys = list(pareto_metrics) if pareto_metrics else [primary_metric]
+    pareto_set = _pareto_indices(results, p_keys)
+    for i, r in enumerate(results):
+        r["pareto"] = i in pareto_set
+    ranked = sorted(results, key=lambda r: r["primary_score"], reverse=True)
+    return {
+        "primary_metric": primary_metric,
+        "pareto_metrics": p_keys,
+        "winner": ranked[0]["name"] if ranked else None,
+        "winner_score": ranked[0]["primary_score"] if ranked else None,
+        "best_out": winner_out,
+        "candidates": ranked,
+    }
+
+
+def _eval_cmd_runner(cmd_template: str) -> Callable[[Path], float | dict[str, Any]]:
+    def _run(model_path: Path) -> float | dict[str, Any]:
+        cmd = cmd_template.replace("{model}", str(model_path))
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise MergeError(f"eval-cmd failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}")
+        out = proc.stdout.strip()
+        for line in reversed(out.splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, (int, float)):
+                    return float(parsed)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                try:
+                    return float(s)
+                except ValueError:
+                    continue
+        raise MergeError(f"eval-cmd produced no parseable JSON or float on stdout: {out[-200:]!r}")
+
+    return _run
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import sys
@@ -1061,14 +1287,28 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("transplant", help="anchor + sum_i l_i (end_i - start_i) (START:END:WEIGHT ...)")
     p.add_argument("--anchor", required=True)
     p.add_argument("deltas", nargs="+", metavar="START:END:WEIGHT")
-    p.add_argument("--include", action="append", default=None, help="restrict transplant to module bucket or substring (repeatable)")
-    p.add_argument("--exclude", action="append", default=None, help="leave module bucket or substring at anchor (repeatable)")
+    p.add_argument(
+        "--include",
+        action="append",
+        default=None,
+        help="restrict transplant to module bucket or substring (repeatable)",
+    )
+    p.add_argument(
+        "--exclude", action="append", default=None, help="leave module bucket or substring at anchor (repeatable)"
+    )
     common(p)
     p = sub.add_parser("geometry", help="streaming float64 norms, active share and cosine matrix of [LABEL=]START:END")
     p.add_argument("pairs", nargs="+", metavar="[LABEL=]START:END")
     p.add_argument("--eps", type=float, default=1e-5, help="|end - start| above this counts as active")
-    p.add_argument("--by-module", action="store_true", help="break down norms, energy share and cosines by functional block")
-    p.add_argument("--missing", choices=("error", "intersect"), default="error", help="differing tensor sets: error, or intersect common tensors")
+    p.add_argument(
+        "--by-module", action="store_true", help="break down norms, energy share and cosines by functional block"
+    )
+    p.add_argument(
+        "--missing",
+        choices=("error", "intersect"),
+        default="error",
+        help="differing tensor sets: error, or intersect common tensors",
+    )
     p.add_argument("--json", action="store_true", help="emit JSON")
     p = sub.add_parser("model-stock", help="base + t (mean_i W_i - base), t per tensor from task-vector agreement")
     p.add_argument("--base", required=True)
@@ -1102,9 +1342,63 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("checkpoint")
     p.add_argument("--template", required=True)
     common(p, template=False)
+    p = sub.add_parser(
+        "search", help="sweep soups, interpolations, and block-excluded transplants against an eval command"
+    )
+    p.add_argument("models", nargs="+", help="two or more checkpoint directories")
+    p.add_argument(
+        "--eval-cmd", required=True, help="shell command with {model} placeholder printing JSON dict or float"
+    )
+    p.add_argument(
+        "--anchor", default=None, help="anchor checkpoint for block-excluded transplants (default: first model)"
+    )
+    p.add_argument(
+        "--lambdas", default="0.25,0.5,0.75", help="comma-separated interpolation weights for 2-model sweeps"
+    )
+    p.add_argument(
+        "--exclude-blocks", default="embed_head", help="comma-separated module blocks to test excluding (empty = off)"
+    )
+    p.add_argument("--metric", default="score", help="primary metric key to maximize")
+    p.add_argument("--pareto", default="", help="comma-separated metric keys for Pareto frontier tagging")
+    p.add_argument("-o", "--out", default=None, help="optional output directory to write the winning merge")
+    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None)
+    p.add_argument("--rounding", choices=ROUNDINGS, default="nearest")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
     if a.cmd == "ternary":
         return _ternary_main(a)
+    if a.cmd == "search":
+        try:
+            lams = [float(x) for x in a.lambdas.split(",") if x.strip()]
+            ex_blocks = [()] + [(b.strip(),) for b in a.exclude_blocks.split(",") if b.strip()]
+            p_metrics = [x.strip() for x in a.pareto.split(",") if x.strip()]
+            res = merge_search(
+                a.models,
+                _eval_cmd_runner(a.eval_cmd),
+                anchor=a.anchor,
+                lambdas=lams,
+                exclude_blocks=ex_blocks,
+                primary_metric=a.metric,
+                pareto_metrics=p_metrics,
+                best_out=a.out,
+                dtype=a.dtype,
+                rounding=a.rounding,
+                seed=a.seed,
+                overwrite=a.overwrite,
+            )
+        except MergeError as e:
+            print(f"pgs merge: {e}", file=sys.stderr)
+            return 1
+        if a.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"winner: {res['winner']} ({res['primary_metric']}={res['winner_score']:.4f})")
+            for c in res["candidates"]:
+                star = " *" if c.get("pareto") else ""
+                print(f"  {c['name']:<32} {res['primary_metric']}={c['primary_score']:.4f}{star}")
+        return 0
     if a.cmd == "geometry":
         try:
             pairs, labels = _pair_specs(a.pairs)

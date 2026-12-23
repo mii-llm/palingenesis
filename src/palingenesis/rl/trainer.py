@@ -658,6 +658,14 @@ class RLTrainer:
         self.orchestrator = Orchestrator(
             self.pipeline, lambda: self.batch_prompts, training_sampling(config), r.max_staleness
         )
+        from palingenesis.rl.sentinel import DriftSentinel
+
+        self.sentinel = DriftSentinel(
+            self.model if config.logging.drift_sentinel_every > 0 and self.parallel.rank == 0 else None,
+            drift_every=config.logging.drift_sentinel_every if self.parallel.rank == 0 else 0,
+            mismatch_threshold=t.mismatch_backoff_threshold,
+            backoff_factor=t.mismatch_backoff_factor,
+        )
         if self.adapters is not None:
             groups, scales = self.adapters.param_groups(self._trainable(), self._trainable_names())
             self.lr_scales = tuple(scales)
@@ -1565,7 +1573,7 @@ class RLTrainer:
                 batch: RLBatch = self.orchestrator.next(self.weights.version)
                 waited = time.perf_counter() - t0
                 groups = self._fresh(batch.samples)
-                lr = self._lr_at(step)
+                lr = self._lr_at(step) * getattr(getattr(self, "sentinel", None), "lr_scale", 1.0)
                 for i, group in enumerate(self.opt.param_groups):
                     group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                 t1 = time.perf_counter()
@@ -1655,6 +1663,10 @@ class RLTrainer:
                 if self.plugins and step % config.logging.log_every == 0:  # every rank: plugin metrics may gather
                     metrics.update(self.plugins.metrics(self.model, step + 1))
                 metrics = self._combine(metrics)
+                if getattr(self, "sentinel", None) is not None:
+                    metrics.update(
+                        self.sentinel.observe_step(step + 1, metrics, self.model if self.parallel.rank == 0 else None)
+                    )
                 self._async_results(step + 1, metrics)
                 if step == 0:
                     self._parity_check(metrics)

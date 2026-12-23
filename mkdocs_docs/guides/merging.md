@@ -18,6 +18,7 @@ pgs merge transplant --anchor runs/s660 runs/s660:runs/s661:0.8 runs/s655:runs/s
 pgs merge transplant --anchor runs/start runs/start:runs/rl:1.0 --exclude embed_head -o runs/rl_trunk_only
 pgs merge geometry cr3=runs/s655:runs/s660 cr2=runs/s655:runs/s659 harbor=runs/s660:runs/s661 --by-module
 pgs merge soup runs/a/final runs/b/final runs/c/final -o runs/soup
+pgs merge search runs/start/final runs/rl/final --eval-cmd "python eval_one.py {model}" --exclude-blocks embed_head -o runs/best_merge --json
 pgs merge linear runs/a/final:0.7 runs/b/final:0.3 -o runs/mix
 pgs merge materialize runs/sft/step-200/model --template runs/sft/final -o runs/sft_step200
 ```
@@ -46,6 +47,7 @@ the number of models, and $\lambda$, $a_i$, $l_i$ the coefficients you pass (`la
 | `delta_geometry(pairs, eps, by_module)` | streaming float64 $\lVert \Delta_i \rVert_2$, RMS, active share ($\lvert \Delta_i \rvert > \varepsilon$), pairwise cosine, and joint-active sign agreement | inspect task-vector alignment, sparsity, and per-block energy share (`by_module=True` / `--by-module`) before choosing a merge rule ([McClendon, 2026](https://arxiv.org/abs/2607.16062); [RAM](https://arxiv.org/abs/2601.13572)) |
 | `model_stock(base, models)` | $W = W_{\text{base}} + t\,\big(\tfrac{1}{k}\sum_i W_i - W_{\text{base}}\big)$, with $t$ per tensor (below) | several fine-tunes of one base: keeps what they agree on and shrinks toward the base where they disagree ([Model Stock](https://arxiv.org/abs/2403.19522)); `filter_wise=True` gives one $t$ per output row |
 | `ram(base, models, eps)` | per element: a change ($\lvert W_i - W_{\text{base}} \rvert > \varepsilon$, $\varepsilon$ = `eps`) made by one model is kept whole; changes made by several are averaged | combining RL-trained experts, whose task vectors are sparse and nearly orthogonal ([RAM](https://arxiv.org/abs/2601.13572)): averaging would dilute each one's unique changes by $1/k$ |
+| `merge_search(models, evaluator, ...)` | streaming sweep over endpoints, equal `soup`, scalar `interpolate` (`lambdas`), and block-excluded `transplant` (`exclude_blocks`) | automated Pareto & paired-bootstrap search (`pgs merge search`); builds one candidate at a time, deletes temp dirs immediately, and materializes only the winner to `-o` |
 | `materialize(checkpoint, template)` | the checkpoint's tensors + the template's other tensors and files | intermediate training saves that hold only the trained (text) weights and a training config |
 
 Model Stock's ratio, per tensor (per output row with `filter_wise=True`):

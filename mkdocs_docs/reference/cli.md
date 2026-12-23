@@ -19,7 +19,9 @@ Commands that read a training config take overrides of single options as `--sect
 | read what RL / distillation rollouts do | [`pgs rollouts`](#rollouts) |
 | evaluate a checkpoint on tasks (GSM8K, MATH-500, MMLU-Pro, IFEval, function calling, my own) | [`pgs eval`](#eval) |
 | compare two checkpoints' evaluations (intervals, paired tests, pass@k) | [`pgs compare`](#compare) |
-| keep the RL prompts the policy solves sometimes | [`pgs screen`](#screen) |
+| diff two eval/rollout runs, isolate regressions, export DPO repair pairs | [`pgs diff-run`](#diff-run) |
+| keep the RL prompts the policy solves sometimes (or triage zero-pass families) | [`pgs screen`](#screen) |
+| build verified Think→Plain / Best-of-K self-distillation pools | [`pgs distill-self`](#distill-self) |
 | find, audit or run an RL / evaluation environment | [`pgs env`](#env) |
 | build or check contrastive twin preference pairs | [`pgs pairs`](#pairs) |
 | on-policy distillation / RL | [`pgs distill`](#distill), [`pgs rl`](#rl) |
@@ -99,6 +101,17 @@ Annotate a multiple-choice pool with its teacher's own answers (`teacher_answer`
 ```bash
 pgs distill-score --config configs/distill_opd.yaml --out data/prompts_scored.jsonl
 ```
+
+### distill-self
+
+Build an OPSD-ready verified self-distillation JSONL (`messages`, `privileged`, `answer`, `chat_template_kwargs`) from a checkpoint's own passing Think or Best-of-K rollouts/evals, to distill with `teachers.<name>.model: self` (no external teacher required). Accepts one or more JSONL files or directories; breaks ties on the same prompt in favour of the shortest verified reasoning.
+
+```bash
+pgs distill-self eval/v5/items_think.jsonl -o data/self_kd.jsonl --mode think_to_plain --json
+pgs distill-self runs/rl/rollouts -o data/self_kd.jsonl --mode compress_think --max-reasoning-chars 2000
+```
+
+Options: `-o`/`--output` (required), `--mode think_to_plain|compress_think|best_of_k` (default `think_to_plain`), `--reward-field` (`reward`), `--min-reward` (`0.5`), `--max-reasoning-chars` (`0` = unlimited), `--json`.
 
 ### rl
 
@@ -612,16 +625,26 @@ pgs compare base.jsonl candidate.jsonl --require not_worse --margin 0.02    # ex
 
 Per file: the mean score (per item, then over items) and the unbiased pass@k (Chen et al. 2021, `1 - C(n-c, k) / C(n, k)` per item) for every k up to the smallest sample count, each with a percentile bootstrap interval over items or clusters. For two files: B - A of each metric with a paired bootstrap interval and p-value, a sign-flip permutation p-value (exact up to 20 items or clusters), and the exact McNemar test when both have one 0 / 1 sample per item. Items in only one file are counted and left out (`--strict`: an error). `--require better` needs the interval of the mean-score difference above 0; `--require not_worse` its lower end above `-margin`. The statistics are in `palingenesis.evalstats` (standard library only) for use from scripts.
 
-### screen
+### diff-run
 
-Difficulty screening of an RL prompt pool: k rollouts per row with the RL config's rendering, environment and rewards; rows with `--min_rate` < pass rate < `--max_rate` go to `<output>.kept.jsonl`. Resumable. See [Screening the pool](../guides/rl.md#screening-the-pool-before-the-run).
+Compare two checkpoint evaluation or rollout JSONL dumps (`before` vs `after`) on their shared items: runs paired bootstrap CI and exact McNemar test, isolates flipped episodes (`regressions` and `improvements`), pinpoints the earliest diverging assistant turn and tool calls in multi-turn conversations, and optionally exports length-checked regression-repair DPO pairs (`--mine-out`) directly ready for `pgs train` with `dpo.length_norm: true`.
 
 ```bash
-pgs screen --config configs/rl_math.yaml --k 8 --output pool_screened.jsonl
+pgs diff-run eval/v4/items.jsonl eval/v5/items.jsonl --mine-out repairs.jsonl --max-len-ratio 2.5 --json
+```
+
+Options: `--score-field` (`score`), `--threshold` (`0.5`), `--mine-out`, `--max-len-ratio` (`0` = off), `--seed` (`0`), `--json`.
+
+### screen
+
+Difficulty screening of an RL prompt pool: k rollouts per row with the RL config's rendering, environment and rewards; rows with `--min_rate` < pass rate < `--max_rate` go to `<output>.kept.jsonl`. With `--triage`, also writes `<output>.zero_pass.jsonl` and `<output>.solved.jsonl` and reports per-family readiness buckets (`frontier`, `zero_pass`, `too_easy`), warning when any family has $\ge 50\%$ zero-pass prompts. Resumable. See [Screening the pool](../guides/rl.md#screening-the-pool-before-the-run).
+
+```bash
+pgs screen --config configs/rl_math.yaml --k 8 --triage --output pool_screened.jsonl --json
 ```
 
 Options: `--config`, `--output` (required), `--k` (8), `--model` (default: the config's), `--temperature`,
-`--min_rate` (0), `--max_rate` (1), `--split train|eval|all`, `--rows N` (0 = all), `--chunk` (256), `--json`, and
+`--min_rate` (0), `--max_rate` (1), `--split train|eval|all`, `--rows N` (0 = all), `--chunk` (256), `--triage`, `--json`, and
 `--section.option value` overrides of the RL config.
 
 ### pairs

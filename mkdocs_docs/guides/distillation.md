@@ -717,6 +717,37 @@ pgs distill-score --config configs/distill_opd.yaml --out data/prompts_scored.js
 
 Every row comes back annotated with `teacher_answer` and `teacher_correct` (one batched forward per row, the answer read from the option-letter logits).
 
+## Verified self-distillation (`model: self` & `pgs distill-self`)
+
+When a model already solves a task in Think mode or under Best-of-$K$ sampling, you can distill those verified solutions back into its own fast Plain or pass@1 policy with **no external teacher**:
+
+1. Extract verified passing traces into an OPSD privileged pool with `pgs distill-self`:
+
+```bash
+pgs distill-self eval/v5/items_think.jsonl -o data/self_kd.jsonl --mode think_to_plain --json
+```
+
+2. Point a teacher at `model: self` (auto-resolved to `model.student` at config validation) and feed `privileged_field: privileged`:
+
+```yaml
+model:
+  student: pgs-lab/Modulo-0.8B
+teachers:
+  self_priv:
+    model: self
+    backend: hf
+    loss: full_rkl
+sources:
+  gsm8k:
+    path: data/self_kd.jsonl
+    teacher: self_priv
+    privileged_field: privileged
+train:
+  packing: tree
+```
+
+The student samples on-policy in Plain mode (`chat_template_kwargs: {enable_thinking: false}`), while the frozen starting copy of itself scores those exact tokens conditioned on its own verified Think derivation.
+
 ## Custom sources
 
 A source is any object with `sample()` (messages, max_new_tokens, meta), `evaluate(engine)` and `batch_stats(rollouts)`; pass it as `OPDTrainer(config, source=...)`. The engine a source evaluates with offers `greedy_generate(messages_list, max_new_tokens)` and `dev_kl(messages_list, max_new_tokens)`. The built-in sources in `palingenesis.opd.sources` are short templates.
