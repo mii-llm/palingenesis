@@ -382,12 +382,15 @@ class MuonAdamW(torch.optim.Optimizer):
 _ADAMW_NAMES = ("embed", "lm_head", "wte", "wpe", "output.weight")
 
 
-def muon_param_groups(model, weight_decay: float, min_dim: int = 32):
+def muon_param_groups(model, weight_decay: float, min_dim: int = 32, embed_eps: float | None = None):
     """(groups, counts): Muon for 2-D hidden weights with min side >= min_dim; AdamW (with / without weight decay) for
     the rest. `model`: a module, or (name, parameter) pairs (e.g. fp32 master copies named after the module's
-    parameters). Tied embeddings are seen once (named_parameters de-duplicates them) and stay on AdamW."""
+    parameters). Tied embeddings are seen once (named_parameters de-duplicates them) and stay on AdamW; when
+    `embed_eps` is set, vocabulary embedding / LM-head parameters get their own AdamW group with that epsilon."""
+    from palingenesis.merge import is_vocab_param
+
     named = model.named_parameters() if isinstance(model, torch.nn.Module) else model
-    muon, adam_decay, adam_no_decay = [], [], []
+    muon, adam_decay, adam_no_decay, adam_vocab = [], [], [], []
     counts = {"muon": 0, "adamw": 0}
     for name, p in named:
         if not p.requires_grad:
@@ -397,7 +400,10 @@ def muon_param_groups(model, weight_decay: float, min_dim: int = 32):
             muon.append(p)
             counts["muon"] += p.numel()
         else:
-            (adam_no_decay if p.ndim <= 1 or "norm" in lname or "bias" in lname else adam_decay).append(p)
+            if embed_eps and is_vocab_param(name):
+                adam_vocab.append(p)
+            else:
+                (adam_no_decay if p.ndim <= 1 or "norm" in lname or "bias" in lname else adam_decay).append(p)
             counts["adamw"] += p.numel()
     groups = []
     if muon:
@@ -406,6 +412,8 @@ def muon_param_groups(model, weight_decay: float, min_dim: int = 32):
         groups.append({"params": adam_decay, "use_muon": False, "weight_decay": weight_decay})
     if adam_no_decay:
         groups.append({"params": adam_no_decay, "use_muon": False, "weight_decay": 0.0})
+    if adam_vocab:
+        groups.append({"params": adam_vocab, "use_muon": False, "weight_decay": weight_decay, "eps": embed_eps})
     return groups, counts
 
 
@@ -422,8 +430,9 @@ def build_muon(
     backend: str = "auto",
     compile: bool = False,
     distribute: bool = True,
+    embed_eps: float | None = None,
 ) -> MuonAdamW:
-    groups, counts = muon_param_groups(model, weight_decay, min_dim)
+    groups, counts = muon_param_groups(model, weight_decay, min_dim, embed_eps=embed_eps)
     logger.info(
         "Muon: %.1fM params orthogonalized (%s Newton-Schulz, %s scale), %.1fM on AdamW; lr %.2e",
         counts["muon"] / 1e6,

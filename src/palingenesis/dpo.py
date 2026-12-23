@@ -300,6 +300,8 @@ class PreferenceDataset(_Epochs, IterableDataset):
             "dropped_rejected_too_long": 0,
             "dropped_identical": 0,
             "rejected_truncated": 0,
+            "chosen_scored_tokens": 0,
+            "rejected_scored_tokens": 0,
         }
 
     def __iter__(self):
@@ -367,6 +369,8 @@ class PreferenceDataset(_Epochs, IterableDataset):
         else:
             margin = 0.0
         self.stats["pairs"] += 1
+        self.stats["chosen_scored_tokens"] += int((chosen["labels"] != IGNORE_INDEX).sum().item())
+        self.stats["rejected_scored_tokens"] += int((rejected["labels"] != IGNORE_INDEX).sum().item())
         return {"chosen": chosen, "rejected": rejected, "sft_weight": weight, "margin": margin}
 
 
@@ -821,33 +825,41 @@ def preference_loss(
     beta: float = 0.1,
     label_smoothing: float = 0.0,
     margin: torch.Tensor | None = None,
+    length_norm: bool = False,
+    length_penalty: float = 0.0,
 ) -> torch.Tensor:
-    """Per-pair loss [P] from per-sequence scores [2P] (chosen first)."""
+    """Per-pair loss [P] from per-sequence scores [2P] (chosen first).
+
+    `length_norm`: divide each side's (policy - reference) log-ratio by its scored token count for any `loss_type`.
+    `length_penalty`: R-DPO (Park et al., ACL 2024, arXiv:2403.19159) margin regularizer subtracting
+    `length_penalty * (len_chosen - len_rejected)` inside the preference margin (>0 counters verbosity bias)."""
     policy_c, policy_r = policy.chunk(2)
+    len_c, len_r = lengths.clamp(min=1.0).chunk(2)
     m = margin.to(device=policy.device, dtype=policy.dtype) if margin is not None else 0.0
+    if length_penalty != 0.0:
+        m = m + float(length_penalty) * (len_c - len_r)
     if loss_type == "prod":
         # Progress-Aware Distillation (NeurIPS 2026, arXiv:2610.19439): reference-free length-normalised
         # preference loss with a stagnation-scaled adaptive margin f(rejected, chosen).
-        len_c, len_r = lengths.clamp(min=1.0).chunk(2)
         return -F.logsigmoid(beta * (policy_c / len_c - policy_r / len_r) - m)
     ref_c, ref_r = reference.chunk(2)
-    delta = (policy_c - ref_c) - (policy_r - ref_r)
-    if loss_type == "sigmoid":
+    if length_norm or loss_type in ("ipo", "sigmoid_norm"):
+        delta = (policy_c - ref_c) / len_c - (policy_r - ref_r) / len_r
+    else:
+        delta = (policy_c - ref_c) - (policy_r - ref_r)
+    if loss_type in ("sigmoid", "sigmoid_norm"):
         return -F.logsigmoid(beta * delta - m)
     if loss_type == "hinge":
-        return torch.relu(1 - beta * delta)
+        return torch.relu(1 - (beta * delta - m))
     if loss_type == "robust":
         # Unbiased estimator under label flips (arXiv:2403.00409): the flipped term
         # is SUBTRACTED.
-        clean = -(1 - label_smoothing) * F.logsigmoid(beta * delta)
-        flipped = -label_smoothing * F.logsigmoid(-beta * delta)
+        z = beta * delta - m
+        clean = -(1 - label_smoothing) * F.logsigmoid(z)
+        flipped = -label_smoothing * F.logsigmoid(-z)
         return (clean - flipped) / (1 - 2 * label_smoothing)
-    if loss_type in ("ipo", "sigmoid_norm"):
-        len_c, len_r = lengths.clamp(min=1.0).chunk(2)
-        delta_avg = (policy_c - ref_c) / len_c - (policy_r - ref_r) / len_r
-        if loss_type == "ipo":
-            return (delta_avg - 1 / (2 * beta)) ** 2
-        return -F.logsigmoid(beta * delta_avg - m)
+    if loss_type == "ipo":
+        return (delta - 1 / (2 * beta) - m) ** 2
     raise ValueError(f"unknown dpo.loss_type {loss_type!r}; expected one of {LOSS_TYPES}")
 
 
@@ -880,6 +892,8 @@ def preference_step(
     sft_pair_weight: torch.Tensor | None = None,
     pair_margin: torch.Tensor | None = None,
     packed: PackedPairs | None = None,
+    length_norm: bool = False,
+    length_penalty: float = 0.0,
 ) -> PreferenceStep:
     """The DPO loss for one micro-batch, via two chunked passes (see module doc).
 
@@ -915,6 +929,8 @@ def preference_step(
         beta=beta,
         label_smoothing=label_smoothing,
         margin=pair_margin,
+        length_norm=length_norm,
+        length_penalty=length_penalty,
     )
     dpo_loss = per_pair.sum() / pair_denom
     (grad_scores,) = torch.autograd.grad(dpo_loss, scores)
@@ -944,6 +960,7 @@ def preference_step(
             rewards = beta * (scores.detach() - ref_scores)
         r_c, r_r = rewards.chunk(2)
         logps_c, logps_r = scores.detach().chunk(2)
+        len_c, len_r = lengths.detach().chunk(2)
         stats_dtype = dpo_loss.dtype
         stats_tensors = [
             dpo_loss.detach().to(stats_dtype) * (pair_denom / max(num_pairs, 1)),
@@ -953,6 +970,9 @@ def preference_step(
             (r_c > r_r).to(stats_dtype).mean(),
             logps_c.mean().to(stats_dtype),
             logps_r.mean().to(stats_dtype),
+            len_c.mean().to(stats_dtype),
+            len_r.mean().to(stats_dtype),
+            (len_c - len_r).mean().to(stats_dtype),
         ]
         if sft_weight:
             local_chosen = chosen_mask.sum().clamp(min=1.0)
@@ -966,9 +986,13 @@ def preference_step(
             "rewards/accuracies": vals[4],
             "logps/chosen": vals[5],
             "logps/rejected": vals[6],
+            "dpo/len_chosen": vals[7],
+            "dpo/len_rejected": vals[8],
+            "dpo/len_diff": vals[9],
+            "dpo/len_ratio": vals[7] / max(vals[8], 1.0),
         }
         if sft_weight:
-            metrics["dpo/sft_nll"] = vals[7]
+            metrics["dpo/sft_nll"] = vals[10]
         if packed is not None:  # tokens forwarded per token of the pairs' sequences (1 = nothing shared)
             metrics["dpo/forwarded_share"] = packed.row.num_tokens / max(packed.sequence_tokens, 1)
     return PreferenceStep(loss=loss, metrics=metrics)
@@ -1106,12 +1130,16 @@ class PreferenceEvaluator:
         label_smoothing: float,
         ld_alpha: float | None,
         num_chunks_for,
+        length_norm: bool = False,
+        length_penalty: float = 0.0,
     ):
         self.batches = batches
         self.loss_type = loss_type
         self.beta = beta
         self.label_smoothing = label_smoothing
         self.ld_alpha = ld_alpha
+        self.length_norm = length_norm
+        self.length_penalty = length_penalty
         self.num_chunks_for = num_chunks_for  # tokens -> loss chunks
         self._ref_scores: list[torch.Tensor] | None = None
 
@@ -1140,9 +1168,11 @@ class PreferenceEvaluator:
                         self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches
                     ]
                 )
-            losses, chosen, rejected, correct = [], [], [], []
+            losses, chosen, rejected, correct, len_diffs = [], [], [], [], []
             for batch, ref in zip(self.batches, self._ref_scores):
                 policy, lengths = self._scores(model, get_hidden, get_lm_head(model), batch, device)
+                len_c, len_r = lengths.chunk(2)
+                len_diffs.append(len_c - len_r)
                 margin = batch.get("pair_margin")
                 losses.append(
                     preference_loss(
@@ -1153,6 +1183,8 @@ class PreferenceEvaluator:
                         beta=self.beta,
                         label_smoothing=self.label_smoothing,
                         margin=margin,
+                        length_norm=self.length_norm,
+                        length_penalty=self.length_penalty,
                     )
                 )
                 if self.loss_type == "prod":
@@ -1171,4 +1203,5 @@ class PreferenceEvaluator:
             "eval/rewards/rejected": float(r_r.mean()),
             "eval/rewards/margins": float((r_c - r_r).mean()),
             "eval/rewards/accuracies": float(torch.cat(correct).mean()),
+            "eval/dpo/len_diff": float(torch.cat(len_diffs).mean()),
         }

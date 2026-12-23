@@ -22,10 +22,10 @@ from palingenesis.config import MoEConfig
 from palingenesis.eval.config import EvalTasksConfig
 from palingenesis.hooks import PolicyPluginsConfig
 
-LOSSES = ("masked_is", "cispo", "icepop", "gspo", "ipo", "reinforce", "decoupled")
+LOSSES = ("masked_is", "cispo", "aspo", "icepop", "gspo", "ipo", "reinforce", "decoupled")
 BASELINES = ("mean", "leave_one_out")
-ADVANTAGE_STD = ("batch", "group", "none", "role")
-AGGREGATIONS = ("prompt", "token", "constant")
+ADVANTAGE_STD = ("batch", "group", "none", "role", "family")
+AGGREGATIONS = ("prompt", "token", "constant", "sqrt_prompt")
 TRUNCATION = ("score", "mask")
 ROLLOUT_BACKENDS = ("hf", "vllm", "vllm_server", "sglang", "sglang_server", "remote")
 ENV_TYPES = ("single_turn", "tools")  # or "module:Class" / "path/to/file.py:Class"
@@ -369,7 +369,11 @@ class RLLossConfig:
     # masked_is: policy gradient with the sampler's importance weight capped at is_cap and
     #            PPO's directional clip applied as a mask (ε_low/ε_high), anchored to the
     #            rollout policy (no recompute). The default.
-    # cispo:     sg(min(ratio, is_cap)) · A · log π, no mask (MiniMax-M1, ScaleRL).
+    # cispo:     sg(min(ratio, is_cap)) · A · log π, no mask (MiniMax-M1, ScaleRL); optional is_floor > 0 masks
+    #            A < 0 tokens whose ratio already fell below is_floor.
+    # aspo:      Asymmetric IS Policy Optimization (Wang et al., arXiv:2510.06062): flips positive-advantage ratios
+    #            to sg(clip(1/ratio, 1-eps_low, 1+eps_high)) so lagging tokens catch up and over-confident tokens
+    #            are damped without killing gradient flow, while masking A < 0 tokens below 1-eps_low (capped at is_cap).
     # icepop:    ratio · A inside [icepop_low, icepop_high], zero outside (INTELLECT-3).
     # gspo:      sequence-level ratio (geometric mean) with a tight clip (Qwen GSPO).
     # ipo:       min(ratio, is_cap) · A where |π - μ| <= ipo_eps, zero outside: a trust region on the probability
@@ -391,6 +395,9 @@ class RLLossConfig:
     eps_low: float = 0.2
     eps_high: float = 0.28
     is_cap: float = 5.0
+    # Optional lower importance-ratio clip for cispo on negative advantages (A < 0 & ratio < is_floor -> masked).
+    # 0.0 = off (vanilla CISPO); e.g. 0.5 or 0.8 stops pushing down already-suppressed negative tokens.
+    is_floor: float = 0.0
     icepop_low: float = 0.5
     icepop_high: float = 5.0
     gspo_eps: float = 4e-3
@@ -415,14 +422,20 @@ class RLLossConfig:
     # (unbiased). The papers anneal k back to 1 later in training (a second stage, or resume with pass_k 1).
     pass_k: int = 1
     # Advantage = reward - baseline, divided by the std of the batch / of the group / not. "role" (scenarios): the
-    # std of the same role's centred rewards over the batch, never less than advantage_std_floor, so one role's
-    # reward scale does not set another's gradient and a role whose rewards hardly differ is not scaled up to
-    # unit size.
+    # std of the same role's centred rewards over the batch; "family" (single-agent with data.metrics_key): the std of
+    # the same task family's centred rewards over the batch. Never divides by less than advantage_std_floor, so a
+    # family or role whose rewards carry small shaping micro-variance is not blown up to unit gradient.
     advantage_std: str = "batch"
     advantage_std_floor: float = 0.0
     # prompt: mean over tokens within a prompt's group, then over prompts (ScaleRL);
-    # token: mean over all tokens (DAPO); constant: sum / (sequences x max tokens) (Dr. GRPO).
+    # token: mean over all tokens (DAPO); constant: sum / (sequences x max tokens) (Dr. GRPO);
+    # sqrt_prompt: geometric midpoint (prompt weight proportional to sqrt(group_tokens), normalised to sum to 1),
+    # bounding per-token leverage skew when mixing short single-turn and long multi-turn trajectories.
     aggregation: str = "prompt"
+    # Equal loss mass per active task family (grouped by data.metrics_key): aggregates within each family using
+    # `aggregation` and scales each active family by 1 / n_active_families, so rare or short families are not
+    # drowned out by larger ones. Single-agent RL only (scenarios use roles.<name>.share).
+    family_balance: bool = False
     # A trajectory cut by the token budget: scored like any other, or kept out of the loss.
     truncation: str = "score"
     # Soft overlong penalty (DAPO): the last `overlong_buffer` tokens of the budget cost up
@@ -470,6 +483,12 @@ class RLLossConfig:
     # 0.0 = off; 0.2-0.5 amplifies confident successes & suppresses overconfident failure loops while protecting
     # exploratory uncertain turns.
     aem_strength: float = 0.0
+    # Asymmetric advantage scaling (W-REINFORCE / PSR-NSR, Zhu et al. NeurIPS 2025, arXiv:2506.01347): scale positive
+    # (A > 0) and negative (A < 0) advantages independently in the policy loss (default 1.0 = symmetric).
+    # Examples: pos_adv_scale: 0.1, neg_adv_scale: 1.0 (W-REINFORCE, preserves pass@k); neg_adv_scale: 0.5 (damps
+    # negative push on hard low-pass-rate tasks to stabilize CISPO / exploration).
+    pos_adv_scale: float = 1.0
+    neg_adv_scale: float = 1.0
 
 
 @dataclass(slots=True)
@@ -486,6 +505,11 @@ class RLTrainConfig:
     # moments, which quantize small second moments to 0: with a tiny eps their updates explode
     # (measured: 22,000x the learning rate in 3 steps).
     adam_eps: float = 0.0
+    # Separate epsilon for input-embedding and LM-head parameters (0 = inherit adam_eps). With a large vocabulary
+    # and global adam_eps=1e-15, unseen vocabulary rows receive tiny softmax-tail gradients (~1e-10) that AdamW
+    # normalises to +-lr, concentrating most L2 weight drift in unused token rows; embed_eps: 1e-8 damps tail-row
+    # drift while keeping adam_eps=1e-15 on the transformer trunk.
+    embed_eps: float = 0.0
     # "adamw" (fp32 moments: 8 bytes per parameter), "adamw8bit" (bitsandbytes' blockwise 8-bit
     # moments: 2 bytes per parameter) or "paged_adamw8bit" (8-bit, paged to CPU memory under
     # pressure). 8-bit states need one GPU without FSDP. "adamw_bf16" (palingenesis.bf16_adamw): the policy's bf16
@@ -1070,8 +1094,34 @@ class RLConfig:
             errors += validate_scenario(
                 self, sharded=in_world or t.fsdp or t.cpu_offload, python_rewards=python_rewards
             )
-        elif loss.advantage_std == "role" or loss.advantage_std_floor:
-            errors.append("loss.advantage_std role and loss.advantage_std_floor need a scenario (scenario.type).")
+        elif loss.advantage_std == "role":
+            errors.append("loss.advantage_std role: need a scenario (scenario.type).")
+        if loss.advantage_std == "family":
+            if self.scenario.type:
+                errors.append(
+                    "loss.advantage_std family is for single-agent RL; use loss.advantage_std role with a scenario."
+                )
+            elif not d.metrics_key:
+                errors.append(
+                    "loss.advantage_std family needs data.metrics_key (row fields naming each prompt's family)."
+                )
+        if loss.family_balance:
+            if self.scenario.type:
+                errors.append(
+                    "loss.family_balance is for single-agent RL; use roles.<name>.share with a scenario."
+                )
+            elif not d.metrics_key:
+                errors.append(
+                    "loss.family_balance needs data.metrics_key (row fields naming each prompt's family)."
+                )
+        if not 0.0 <= loss.is_floor < 1.0:
+            errors.append(f"loss.is_floor must be in [0, 1) (0 = off), got {loss.is_floor}.")
+        elif loss.is_floor > 0 and loss.type != "cispo":
+            errors.append("loss.is_floor belongs to loss.type cispo (masked_is / aspo already use eps_low).")
+        if loss.advantage_std_floor < 0:
+            errors.append("loss.advantage_std_floor must be >= 0.")
+        elif loss.advantage_std_floor > 0 and loss.advantage_std == "none":
+            errors.append("loss.advantage_std_floor does nothing with loss.advantage_std none.")
         if not self.rewards and not python_rewards and not custom_env and not self.scenario.type:
             errors.append(
                 "at least one reward is required: rewards: {<name>: {fn: math}} (or an environment with get_reward)."
@@ -1084,6 +1134,10 @@ class RLConfig:
         uses_code = any(spec.fn == "code" for spec in self.rewards.values())
         if not 0.0 <= loss.aem_strength < 1.0:
             errors.append(f"loss.aem_strength must be in [0, 1) (got {loss.aem_strength}; 0 = off).")
+        if loss.pos_adv_scale < 0 or loss.neg_adv_scale < 0:
+            errors.append("loss.pos_adv_scale and loss.neg_adv_scale must be >= 0 (1.0 = symmetric).")
+        elif loss.pos_adv_scale == 0 and loss.neg_adv_scale == 0:
+            errors.append("loss.pos_adv_scale and loss.neg_adv_scale cannot both be 0 (no gradient).")
         if r.duet:
             if r.duet_min_group < 2:
                 errors.append(f"rollout.duet_min_group must be >= 2 (got {r.duet_min_group}).")
@@ -1340,6 +1394,15 @@ class RLConfig:
             )
         if t.adam_eps < 0:
             errors.append("train.adam_eps must be >= 0 (0 = auto).")
+        if t.embed_eps < 0:
+            errors.append("train.embed_eps must be >= 0 (0 = use train.adam_eps).")
+        elif t.embed_eps > 0:
+            if self.lora.rank:
+                errors.append("train.embed_eps sets the epsilon of embeddings / LM head, which lora.rank freezes.")
+            if t.optimizer in ("adamw8bit", "paged_adamw8bit") and t.embed_eps < 1e-8:
+                errors.append(
+                    f"train.embed_eps {t.embed_eps:g} with {t.optimizer}: 8-bit moments need eps >= 1e-8."
+                )
         if t.steps < 1 or t.micro_tokens < 1:
             errors.append("train.steps and train.micro_tokens must be >= 1.")
         errors += self.moe.validate()

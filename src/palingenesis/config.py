@@ -559,6 +559,12 @@ class DPOConfig:
     # LD-DPO (arxiv:2409.06411): weight of the longer answer's tail beyond the
     # length both answers share. 1.0 = off (plain DPO); the paper uses ~0.5.
     ld_alpha: float = 1.0
+    # Length-normalised log-ratio (divides each side's policy-ref log-prob sum by its scored token count) for any
+    # loss_type (sigmoid, hinge, robust; sigmoid_norm / ipo / prod always normalise).
+    length_norm: bool = False
+    # Length-regularised DPO margin (R-DPO, Park et al. ACL 2024, arXiv:2403.19159): subtracts
+    # length_penalty * (|y_chosen| - |y_rejected|) inside the preference margin (0.0 = off; >0 penalises verbosity).
+    length_penalty: float = 0.0
     # Adds sft_weight × mean NLL over chosen tokens (RPO, arxiv:2404.19733). Anchors the
     # chosen answer so the margin cannot grow by only pushing rejected down.
     sft_weight: float = 0.0
@@ -1179,6 +1185,8 @@ class Config:
             )
         if not 0.0 <= d.ld_alpha <= 1.0:
             errors.append(f"dpo.ld_alpha must be in [0, 1] (got {d.ld_alpha}; 1.0 = off).")
+        if not math.isfinite(d.length_penalty):
+            errors.append(f"dpo.length_penalty must be finite (got {d.length_penalty!r}).")
         if d.sft_weight < 0:
             errors.append(f"dpo.sft_weight must be >= 0 (got {d.sft_weight}).")
         from palingenesis.dpo import SFT_SCOPES

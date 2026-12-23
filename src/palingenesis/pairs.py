@@ -34,11 +34,14 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
+import random
 import re
 import sys
 from collections import Counter, defaultdict
 from itertools import permutations
+from pathlib import Path
 from typing import Any
 
 _WORD = re.compile(r"\w+|[^\w\s]")
@@ -91,6 +94,20 @@ def edit_stats(a: str, b: str) -> dict[str, float]:
 
     n = min(changed(x, y), changed(y, x))  # the matcher's alignment is greedy, not symmetric
     return {"changed_words": float(n), "edit": n / max(1, len(x), len(y))}
+
+
+def _expand_jsonl_inputs(paths: list[str]) -> list[str]:
+    files: list[str] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            found = sorted(str(f) for f in p.glob("*.jsonl") if f.is_file())
+            if not found:
+                raise ValueError(f"{raw}: no *.jsonl files in directory")
+            files.extend(found)
+        else:
+            files.append(raw)
+    return files
 
 
 def _load(path: str) -> list[dict]:
@@ -260,8 +277,241 @@ def check_pairs(
     }
 
 
+MINE_STRATEGIES = ("length_matched", "max_margin", "shortest_chosen")
+
+
+def _extract_prompt_and_response(
+    row: dict[str, Any],
+    prompt_field: str = "prompt",
+    response_field: str = "",
+) -> tuple[Any, Any] | None:
+    """Extract (prompt, response) from a rollout dump row, eval sample row, or generic scored row."""
+    if response_field and response_field in row:
+        prompt = row.get(prompt_field)
+        if prompt is None and isinstance(row.get("row"), dict):
+            prompt = row["row"].get("messages") or row["row"].get("prompt")
+        return (prompt, row[response_field]) if prompt is not None else None
+
+    # Format 1: explicit prompt + completion / response / assistant_messages
+    for rkey in ("response", "completion", "output", "chosen"):
+        if rkey in row and row[rkey] is not None:
+            prompt = row.get(prompt_field)
+            if prompt is None and isinstance(row.get("row"), dict):
+                prompt = row["row"].get("messages") or row["row"].get("prompt")
+            if prompt is not None:
+                resp = row[rkey]
+                if isinstance(resp, str):
+                    msg: dict[str, Any] = {"role": "assistant", "content": resp}
+                    rc = row.get("reasoning") or row.get("reasoning_content")
+                    if rc:
+                        msg["reasoning"] = rc
+                    resp = [msg]
+                return prompt, resp
+
+    # Format 2: full conversation in `messages` (RL rollout dumps & `pgs eval --samples`)
+    msgs = row.get("messages")
+    if isinstance(msgs, list) and msgs:
+        # Find where generated continuation starts (explicit prompt length, or first assistant message)
+        prompt = row.get(prompt_field)
+        if isinstance(prompt, list) and len(prompt) < len(msgs):
+            return prompt, msgs[len(prompt) :]
+        for idx, m in enumerate(msgs):
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                if idx > 0:
+                    return msgs[:idx], msgs[idx:]
+                return None
+    return None
+
+
+def _response_length(resp: Any) -> int:
+    """Character length (including reasoning & tool calls) used for length-matched pair selection."""
+    return len(text_of(resp, reasoning=True))
+
+
+def _row_reward(row: dict[str, Any], reward_field: str) -> float | None:
+    val = row.get(reward_field)
+    if val is None and reward_field == "reward":
+        val = row.get("score")
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def mine_preference_pairs(
+    rows: list[dict[str, Any]],
+    *,
+    strategy: str = "length_matched",
+    reward_field: str = "reward",
+    prompt_field: str = "prompt",
+    response_field: str = "",
+    group_field: str = "",
+    min_margin: float = 0.5,
+    min_chosen_reward: float | None = None,
+    max_rejected_reward: float | None = None,
+    max_len_ratio: float = 0.0,
+    max_per_prompt: int = 1,
+    balance_by: str = "",
+    drop_truncated: bool = True,
+    seed: int = 0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Mine verified on-policy DPO preference pairs from scored rollout / eval sample rows.
+
+    Groups candidates by prompt (`group_field`, else normalized prompt text), filters out errored /
+    truncated rows, and selects (chosen, rejected) pairs with reward gap >= `min_margin`.
+    `strategy`:
+      - "length_matched" (default): pairs each prompt's best candidate with the passing/failing partner
+        minimizing |len(chosen) - len(rejected)|, avoiding brevity/verbosity bias in DPO.
+      - "max_margin": maximizes reward_chosen - reward_rejected (breaking ties by closest length).
+      - "shortest_chosen": picks the shortest passing winner against a failing loser.
+    """
+    if strategy not in MINE_STRATEGIES:
+        raise ValueError(f"strategy must be one of {MINE_STRATEGIES}, got {strategy!r}")
+    if max_per_prompt < 1:
+        raise ValueError(f"max_per_prompt must be >= 1, got {max_per_prompt}")
+
+    by_prompt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    skipped_unusable = 0
+    skipped_finish = 0
+    for row in rows:
+        finish = row.get("finish") or row.get("finish_reason") or ""
+        if finish == "error" or (drop_truncated and finish in ("length", "turns")):
+            skipped_finish += 1
+            continue
+        rew = _row_reward(row, reward_field)
+        extracted = _extract_prompt_and_response(row, prompt_field=prompt_field, response_field=response_field)
+        if rew is None or extracted is None:
+            skipped_unusable += 1
+            continue
+        prompt, resp = extracted
+        rlen = _response_length(resp)
+        if rlen == 0:
+            skipped_unusable += 1
+            continue
+        gkey = str(row[group_field]) if (group_field and row.get(group_field) is not None) else normalize(text_of(prompt))
+        by_prompt[gkey].append(
+            {
+                "prompt": prompt,
+                "response": resp,
+                "reward": rew,
+                "length": rlen,
+                "norm": normalize(text_of(resp, reasoning=True)),
+                "row": row,
+            }
+        )
+
+    pairs: list[dict[str, Any]] = []
+    skipped_no_gap = 0
+    skipped_len_ratio = 0
+    for gkey, cands in by_prompt.items():
+        if len(cands) < 2:
+            skipped_no_gap += 1
+            continue
+        valid_pairs: list[tuple[tuple, dict, dict]] = []
+        for w in cands:
+            if min_chosen_reward is not None and w["reward"] < min_chosen_reward:
+                continue
+            for lo in cands:
+                if max_rejected_reward is not None and lo["reward"] > max_rejected_reward:
+                    continue
+                gap = w["reward"] - lo["reward"]
+                if gap < min_margin or w["norm"] == lo["norm"]:
+                    continue
+                ratio = max(w["length"], lo["length"]) / max(1, min(w["length"], lo["length"]))
+                if max_len_ratio > 0 and ratio > max_len_ratio:
+                    skipped_len_ratio += 1
+                    continue
+                ldiff = abs(w["length"] - lo["length"])
+                if strategy == "length_matched":
+                    key = (ldiff, -gap, w["length"])
+                elif strategy == "max_margin":
+                    key = (-gap, ldiff, w["length"])
+                else:  # shortest_chosen
+                    key = (w["length"], -gap, ldiff)
+                valid_pairs.append((key, w, lo))
+        if not valid_pairs:
+            skipped_no_gap += 1
+            continue
+        valid_pairs.sort(key=lambda item: item[0])
+        used_w: set[str] = set()
+        used_l: set[str] = set()
+        emitted = 0
+        for _, w, lo in valid_pairs:
+            if emitted >= max_per_prompt:
+                break
+            if w["norm"] in used_w or lo["norm"] in used_l:
+                continue
+            used_w.add(w["norm"])
+            used_l.add(lo["norm"])
+            meta_row = w["row"]
+            out_row: dict[str, Any] = {
+                "prompt": w["prompt"],
+                "chosen": w["response"],
+                "rejected": lo["response"],
+                "chosen_reward": w["reward"],
+                "rejected_reward": lo["reward"],
+                "reward_margin": round(w["reward"] - lo["reward"], 6),
+                "chosen_len": w["length"],
+                "rejected_len": lo["length"],
+                "prompt_key": hashlib.sha1(gkey.encode("utf-8")).hexdigest()[:12],
+            }
+            for carry in ("tools", "chat_template_kwargs", "task", "category", "family"):
+                if carry in meta_row and meta_row[carry] is not None:
+                    out_row[carry] = meta_row[carry]
+                elif isinstance(meta_row.get("row"), dict) and meta_row["row"].get(carry) is not None:
+                    out_row[carry] = meta_row["row"][carry]
+            if balance_by and balance_by not in out_row:
+                val = meta_row.get(balance_by)
+                if val is None and isinstance(meta_row.get("row"), dict):
+                    val = meta_row["row"].get(balance_by)
+                if val is not None:
+                    out_row[balance_by] = val
+            pairs.append(out_row)
+            emitted += 1
+
+    if balance_by and pairs:
+        rng = random.Random(seed)
+        buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in pairs:
+            buckets[str(p.get(balance_by, "other"))].append(p)
+        cap = min(len(v) for v in buckets.values())
+        balanced: list[dict[str, Any]] = []
+        for k in sorted(buckets):
+            items = list(buckets[k])
+            rng.shuffle(items)
+            balanced.extend(items[:cap])
+        rng.shuffle(balanced)
+        pairs = balanced
+
+    mean_c = sum(p["chosen_len"] for p in pairs) / len(pairs) if pairs else 0.0
+    mean_r = sum(p["rejected_len"] for p in pairs) / len(pairs) if pairs else 0.0
+    by_bal = Counter(str(p.get(balance_by, "other")) for p in pairs) if balance_by else {}
+    report: dict[str, Any] = {
+        "rows_in": len(rows),
+        "prompt_groups": len(by_prompt),
+        "pairs": len(pairs),
+        "strategy": strategy,
+        "skipped_finish": skipped_finish,
+        "skipped_unusable": skipped_unusable,
+        "skipped_no_gap": skipped_no_gap,
+        "skipped_len_ratio": skipped_len_ratio,
+        "mean_len_chosen": round(mean_c, 1),
+        "mean_len_rejected": round(mean_r, 1),
+        "mean_len_diff": round(mean_c - mean_r, 1),
+        "len_ratio": round(mean_c / max(mean_r, 1.0), 4) if pairs else None,
+    }
+    if by_bal:
+        report["by_bucket"] = dict(sorted(by_bal.items()))
+    return pairs, report
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="pgs pairs", description="Contrastive twin pairs for preference training.")
+    parser = argparse.ArgumentParser(
+        prog="pgs pairs", description="Preference pair tools: build contrastive twins, mine rollouts, check files."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build", help="twin rows -> DPO pairs (both directions)")
     b.add_argument("input")
@@ -273,6 +523,24 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--only_misread", action="store_true", help="keep the pairs the model misread only")
     b.add_argument("--max_edit", type=float, default=0.5, help="max share of changed prompt words")
     b.add_argument("--max_edit_words", type=int, default=0, help="max changed prompt words (0 = no limit)")
+    m = sub.add_parser("mine", help="mine length-matched verified DPO pairs from RL rollouts or eval samples")
+    m.add_argument("inputs", nargs="+", help="one or more rollout / sample JSONL files or directories")
+    m.add_argument("-o", "--output", required=True, help="output pairs JSONL")
+    m.add_argument("--eval-out", default="", help="optional held-out eval pairs JSONL (requires --eval-frac > 0)")
+    m.add_argument("--eval-frac", type=float, default=0.0, help="prompt-disjoint eval split fraction in [0, 0.5]")
+    m.add_argument("--strategy", choices=MINE_STRATEGIES, default="length_matched")
+    m.add_argument("--reward-field", default="reward")
+    m.add_argument("--prompt-field", default="prompt")
+    m.add_argument("--response-field", default="")
+    m.add_argument("--group-field", default="", help="row field grouping samples of the same prompt (default: prompt text)")
+    m.add_argument("--min-margin", type=float, default=0.5)
+    m.add_argument("--min-chosen-reward", type=float, default=None)
+    m.add_argument("--max-rejected-reward", type=float, default=None)
+    m.add_argument("--max-len-ratio", type=float, default=0.0, help="drop pairs with max/min length above this (0 = off)")
+    m.add_argument("--max-per-prompt", type=int, default=1)
+    m.add_argument("--balance-by", default="", help="downsample buckets of this field to equal count")
+    m.add_argument("--keep-truncated", action="store_true", help="allow length/turns-truncated candidates")
+    m.add_argument("--seed", type=int, default=0)
     c = sub.add_parser("check", help="report twins, direction balance, contradictions in a DPO file")
     c.add_argument("input")
     c.add_argument("--prompt_field", default="prompt")
@@ -280,37 +548,79 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--rejected_field", default="rejected")
     c.add_argument("--max_edit", type=float, default=0.5, help="prompts within this edit share are twins")
     c.add_argument("--require_balanced", action="store_true", help="unbalanced twin pairs are an error")
-    for p in (b, c):
+    for p in (b, m, c):
         p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if not 0 < args.max_edit <= 1:
-            raise ValueError("--max_edit must be in (0, 1]")
-        rows = _load(args.input)
-        if args.command == "build":
-            if args.only_misread and not args.prediction_field:
-                raise ValueError("--only_misread needs --prediction_field")
-            pairs, report = build_twin_pairs(
+        if args.command == "mine":
+            if not 0.0 <= args.eval_frac <= 0.5:
+                raise ValueError("--eval-frac must be in [0, 0.5]")
+            rows = [row for path in _expand_jsonl_inputs(args.inputs) for row in _load(path)]
+            pairs, report = mine_preference_pairs(
                 rows,
-                args.twin_field,
-                args.prompt_field,
-                args.answer_field,
-                args.prediction_field,
-                args.max_edit,
-                args.max_edit_words,
-                args.only_misread,
+                strategy=args.strategy,
+                reward_field=args.reward_field,
+                prompt_field=args.prompt_field,
+                response_field=args.response_field,
+                group_field=args.group_field,
+                min_margin=args.min_margin,
+                min_chosen_reward=args.min_chosen_reward,
+                max_rejected_reward=args.max_rejected_reward,
+                max_len_ratio=args.max_len_ratio,
+                max_per_prompt=args.max_per_prompt,
+                balance_by=args.balance_by,
+                drop_truncated=not args.keep_truncated,
+                seed=args.seed,
             )
+            train_pairs, eval_pairs = pairs, []
+            if args.eval_frac > 0 and pairs:
+                prompt_keys = sorted({p["prompt_key"] for p in pairs})
+                rng = random.Random(args.seed)
+                rng.shuffle(prompt_keys)
+                n_eval = max(1, int(round(len(prompt_keys) * args.eval_frac)))
+                eval_keys = set(prompt_keys[:n_eval])
+                eval_pairs = [p for p in pairs if p["prompt_key"] in eval_keys]
+                train_pairs = [p for p in pairs if p["prompt_key"] not in eval_keys]
             with open(args.output, "w") as f:
-                for pair in pairs:
+                for pair in train_pairs:
                     f.write(json.dumps(pair, ensure_ascii=False) + "\n")
             report["output"] = args.output
+            report["train_pairs"] = len(train_pairs)
+            if eval_pairs and args.eval_out:
+                with open(args.eval_out, "w") as f:
+                    for pair in eval_pairs:
+                        f.write(json.dumps(pair, ensure_ascii=False) + "\n")
+                report["eval_output"] = args.eval_out
+                report["eval_pairs"] = len(eval_pairs)
             code = 0 if pairs else 1
         else:
-            report = check_pairs(rows, args.prompt_field, args.chosen_field, args.rejected_field, args.max_edit)
-            errors = report["identical"] + report["contradictions"]
-            if args.require_balanced:
-                errors += report["unbalanced_twin_pairs"]
-            code = 1 if errors else 0
+            if not 0 < args.max_edit <= 1:
+                raise ValueError("--max_edit must be in (0, 1]")
+            rows = _load(args.input)
+            if args.command == "build":
+                if args.only_misread and not args.prediction_field:
+                    raise ValueError("--only_misread needs --prediction_field")
+                pairs, report = build_twin_pairs(
+                    rows,
+                    args.twin_field,
+                    args.prompt_field,
+                    args.answer_field,
+                    args.prediction_field,
+                    args.max_edit,
+                    args.max_edit_words,
+                    args.only_misread,
+                )
+                with open(args.output, "w") as f:
+                    for pair in pairs:
+                        f.write(json.dumps(pair, ensure_ascii=False) + "\n")
+                report["output"] = args.output
+                code = 0 if pairs else 1
+            else:
+                report = check_pairs(rows, args.prompt_field, args.chosen_field, args.rejected_field, args.max_edit)
+                errors = report["identical"] + report["contradictions"]
+                if args.require_balanced:
+                    errors += report["unbalanced_twin_pairs"]
+                code = 1 if errors else 0
     except (OSError, ValueError) as e:
         print(f"pgs pairs: {e}", file=sys.stderr)
         return 1

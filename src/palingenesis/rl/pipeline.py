@@ -845,13 +845,13 @@ class RLPipeline:
         if self.group_shaping is not None:
             scored = [group[i] for i in live if group[i].scored]
             if scored:
-                before = [(t.reward, dict(t.rewards)) for t in scored]
+                before = [(t.reward, dict(t.rewards), list(t.turn_rewards)) for t in scored]
                 try:
                     await call_sync_or_async(self.group_shaping, scored, scored[0].row)
                 except Exception:  # noqa: BLE001 — a broken shaping function must not stop the run
                     logger.exception("loss.group_shaping failed; the group keeps its rewards")
-                    for t, (reward, rewards) in zip(scored, before):
-                        t.reward, t.rewards = reward, rewards
+                    for t, (reward, rewards, turn_rewards) in zip(scored, before):
+                        t.reward, t.rewards, t.turn_rewards = reward, rewards, turn_rewards
         for i in live:
             t = group[i]
             if not t.scored:

@@ -291,6 +291,97 @@ def test_transplant_multi_parent_and_cli(tmp_path, capsys):
     assert "START:END:WEIGHT" in capsys.readouterr().err
 
 
+def test_classify_module_across_architectures():
+    assert M.classify_module("model.embed_tokens.weight") == "embed_head"
+    assert M.classify_module("lm_head.weight") == "embed_head"
+    assert M.classify_module("transformer.wte.weight") == "embed_head"
+    assert M.classify_module("model.shared.weight") == "embed_head"
+    assert M.classify_module("model.layers.0.linear_attn.in_proj_qkv.weight") == "linear_attn"
+    assert M.classify_module("backbone.layers.3.mixer.mamba.dt_proj.weight") == "linear_attn"
+    assert M.classify_module("model.layers.3.self_attn.q_proj.weight") == "self_attn"
+    assert M.classify_module("transformer.h.0.attn.c_attn.weight") == "self_attn"
+    assert M.classify_module("model.layers.0.mlp.gate_proj.weight") == "mlp"
+    assert M.classify_module("model.layers.0.block_sparse_moe.experts.0.w1.weight") == "mlp"
+    assert M.classify_module("model.layers.0.input_layernorm.weight") == "norm"
+    assert M.classify_module("model.visual.patch_embed.proj.weight") == "vision"
+    assert M.classify_module("custom.misc.tensor") == "other"
+
+
+def test_selective_transplant_and_module_geometry(tmp_path, capsys):
+    # Richer checkpoint mimicking embed_head + linear_attn + self_attn + mlp + norm
+    arch_names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.linear_attn.in_proj.weight",
+        "model.layers.1.self_attn.q_proj.weight",
+        "model.layers.0.mlp.down_proj.weight",
+        "model.layers.0.input_layernorm.weight",
+        "lm_head.weight",
+    ]
+    base_dir = tmp_path / "base"
+    rl_dir = tmp_path / "rl"
+    base_dir.mkdir()
+    rl_dir.mkdir()
+    base_w = {n: torch.zeros((4, 4), dtype=torch.float32) for n in arch_names}
+    rl_w = {n: base_w[n].clone() for n in arch_names}
+    # Put 90%+ L2 energy in embed_head, modest drift in mlp and linear_attn
+    rl_w["model.embed_tokens.weight"] += 3.0
+    rl_w["lm_head.weight"] += 3.0
+    rl_w["model.layers.0.mlp.down_proj.weight"] += 0.5
+    rl_w["model.layers.0.linear_attn.in_proj.weight"] += 0.25
+    save_file(base_w, str(base_dir / "model.safetensors"))
+    save_file(rl_w, str(rl_dir / "model.safetensors"))
+    (base_dir / "config.json").write_text("{}")
+    (rl_dir / "config.json").write_text("{}")
+
+    # Module-wise geometry exposes embed_head dominance
+    geo = M.delta_geometry([(base_dir, rl_dir)], eps=1e-5, labels=["rl"], by_module=True)
+    bm = geo["by_module"]
+    assert set(bm) == {"embed_head", "linear_attn", "self_attn", "mlp", "norm"}
+    assert bm["embed_head"]["deltas"][0]["energy_share"] > 0.95
+    assert bm["mlp"]["deltas"][0]["l2_norm"] == pytest.approx(2.0, rel=1e-4)
+    assert bm["self_attn"]["deltas"][0]["l2_norm"] == 0.0
+    assert M.main(["geometry", f"rl={base_dir}:{rl_dir}", "--by-module", "--json"]) == 0
+    cli_geo = json.loads(capsys.readouterr().out)
+    assert cli_geo["by_module"]["embed_head"]["deltas"][0]["energy_share"] > 0.95
+    assert M.main(["geometry", f"rl={base_dir}:{rl_dir}", "--by-module"]) == 0
+    assert "by_module:" in capsys.readouterr().out
+
+    # Selective transplant excluding embed_head leaves embed_tokens & lm_head at base while grafting trunk
+    M.transplant(base_dir, [(base_dir, rl_dir, 1.0)], tmp_path / "no_embed", exclude=["embed_head"], dtype="fp32")
+    wo = weights(tmp_path / "no_embed")
+    assert torch.equal(wo["model.embed_tokens.weight"], base_w["model.embed_tokens.weight"])
+    assert torch.equal(wo["lm_head.weight"], base_w["lm_head.weight"])
+    assert torch.allclose(wo["model.layers.0.mlp.down_proj.weight"], rl_w["model.layers.0.mlp.down_proj.weight"])
+    assert torch.allclose(
+        wo["model.layers.0.linear_attn.in_proj.weight"], rl_w["model.layers.0.linear_attn.in_proj.weight"]
+    )
+    cfg = json.loads((tmp_path / "no_embed" / "merge_config.json").read_text())
+    assert cfg["exclude"] == ["embed_head"] and cfg["untouched_tensors"] == 2 and cfg["transplanted_tensors"] == 4
+
+    # Selective transplant with --include via CLI (by bucket or substring)
+    assert (
+        M.main(
+            [
+                "transplant",
+                "--anchor",
+                str(base_dir),
+                f"{base_dir}:{rl_dir}:0.5",
+                "--include",
+                "mlp",
+                "-o",
+                str(tmp_path / "only_mlp"),
+                "--dtype",
+                "fp32",
+            ]
+        )
+        == 0
+    )
+    w_mlp = weights(tmp_path / "only_mlp")
+    assert torch.allclose(w_mlp["model.layers.0.mlp.down_proj.weight"], torch.full((4, 4), 0.25))
+    assert torch.equal(w_mlp["model.layers.0.linear_attn.in_proj.weight"], base_w["model.layers.0.linear_attn.in_proj.weight"])
+    assert torch.equal(w_mlp["model.embed_tokens.weight"], base_w["model.embed_tokens.weight"])
+
+
 def test_delta_geometry_norms_cosines_signs_and_cli(tmp_path, capsys):
     base = make(tmp_path / "base", 0, dtype=torch.float32)
     wb = weights(base)

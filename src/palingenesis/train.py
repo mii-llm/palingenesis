@@ -1487,6 +1487,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 label_smoothing=dpo.label_smoothing,
                 ld_alpha=dpo.ld_alpha if dpo.ld_alpha < 1.0 else None,
                 num_chunks_for=lambda n: _dynamic_num_chunks(n, _loss_vocab_size),
+                length_norm=dpo.length_norm,
+                length_penalty=dpo.length_penalty,
             )
             logger.info(f"  Preference eval set: {len(eval_pairs)} pairs ({eval_pairs_ds.stats})")
         else:
@@ -2096,6 +2098,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         sft_pair_weight=sft_pair_weight,
                         pair_margin=pair_margin,
                         packed=packed_pairs,
+                        length_norm=dpo.length_norm,
+                        length_penalty=dpo.length_penalty,
                     )
                     loss = step_out.loss
                     del ref_logps

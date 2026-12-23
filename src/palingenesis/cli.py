@@ -63,7 +63,8 @@ Commands:
               training stack: k samples, thinking modes, results in the pgs compare format
   compare     Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k
   screen      RL pool difficulty: k rollouts per row with the RL config's rewards, keep rows with 0 < pass rate < 1
-  pairs       Preference pairs: build contrastive twin pairs (minimal prompt edits), check a pair file
+  pairs       Preference pairs: build contrastive twins, mine length-matched pairs from rollouts, check a pair file
+  dpo         DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)
   version     Show version info
 
 Usage:
@@ -244,6 +245,11 @@ def main():
             sys.exit(screen_main())
 
         case "pairs":
+            from palingenesis.pairs import main as pairs_main
+
+            sys.exit(pairs_main())
+
+        case "dpo":
             from palingenesis.pairs import main as pairs_main
 
             sys.exit(pairs_main())

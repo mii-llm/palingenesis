@@ -427,11 +427,62 @@ def task_arithmetic(
     )
 
 
+MODULES = ("embed_head", "linear_attn", "self_attn", "mlp", "norm", "vision", "other")
+
+_VOCAB_SUBSTRINGS = (
+    "embed_tokens",
+    "lm_head",
+    "word_embeddings",
+    "tok_embeddings",
+    "embed_in",
+    "embed_out",
+    ".wte.",
+    ".wpe.",
+)
+_VOCAB_EXACT = frozenset({"wte.weight", "wpe.weight", "shared.weight", "model.shared.weight", "output.weight"})
+
+
+def is_vocab_param(name: str) -> bool:
+    """Whether a parameter belongs to the input embedding table or output LM head (architecture-agnostic)."""
+    low = name.lower()
+    if any(tok in low for tok in ("visual.", "vision.", "vision_", "mm_projector", "multi_modal")):
+        return False
+    return any(tok in low for tok in _VOCAB_SUBSTRINGS) or low in _VOCAB_EXACT
+
+
+def classify_module(name: str) -> str:
+    """Map a parameter name to an architecture-agnostic functional block."""
+    low = name.lower()
+    if any(tok in low for tok in ("visual.", "vision.", "vision_", "mm_projector", "multi_modal")):
+        return "vision"
+    if is_vocab_param(name):
+        return "embed_head"
+    if any(tok in low for tok in ("linear_attn", "mamba", ".ssm.", "deltanet", ".gla.", "rwkv")):
+        return "linear_attn"
+    if any(tok in low for tok in ("self_attn", ".attn.", "attention")):
+        return "self_attn"
+    if any(tok in low for tok in (".mlp.", "feed_forward", ".ffn.", ".experts.", ".moe.", "shared_expert")):
+        return "mlp"
+    if "norm" in low or ".ln_" in low or low.startswith("ln_"):
+        return "norm"
+    return "other"
+
+
+def _matches_filter(name: str, patterns: Iterable[str]) -> bool:
+    mod = classify_module(name)
+    for pat in patterns:
+        if pat == mod or pat in name:
+            return True
+    return False
+
+
 def transplant(
     anchor: str | Path,
     deltas: list[tuple[str | Path, str | Path, float]],
     out: str | Path,
     *,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
     template: str | Path | None = None,
     missing: str = "error",
     dtype=None,
@@ -446,7 +497,9 @@ def transplant(
     Generalizes task analogies (Ilharco et al., ICLR 2023, arXiv:2212.04089) in the low-KL tangent regime where task
     vectors remain nearly disentangled (Ortiz-Jiménez et al., NeurIPS 2023, arXiv:2305.12827): a delta from a sibling
     branch (end_i - start_i) can be grafted onto `anchor` without diluting what `anchor` learned from its own parent.
-    Template defaults to `anchor`; edit survival is measured against `anchor`."""
+    Optional `include` / `exclude` lists restrict which tensors receive the deltas (each entry matches a module bucket
+    from `classify_module` — e.g. `embed_head`, `linear_attn`, `self_attn`, `mlp`, `norm`, `vision` — or any substring
+    of the tensor name); excluded tensors remain at `anchor`. Template defaults to `anchor`."""
     if not deltas:
         raise MergeError("transplant needs at least one (start, end, weight) delta")
     anc = anchor if isinstance(anchor, Checkpoint) else Checkpoint(anchor)
@@ -464,8 +517,15 @@ def transplant(
         return idx_of[key]
 
     parsed = [(_intern(s), _intern(e), float(w)) for s, e, w in deltas]
+    inc = list(include or [])
+    exc = list(exclude or [])
+    counts = {"transplanted": 0, "untouched": 0}
 
     def fn(name, w0, ws):
+        if (inc and not _matches_filter(name, inc)) or (exc and _matches_filter(name, exc)):
+            counts["untouched"] += 1
+            return w0.clone()
+        counts["transplanted"] += 1
         acc = w0.clone()
         for si, ei, lam in parsed:
             acc += lam * (ws[ei] - ws[si])
@@ -488,7 +548,13 @@ def transplant(
     meta = {
         "anchor": anc.source,
         "deltas": [{"start": pool[si].source, "end": pool[ei].source, "weight": lam} for si, ei, lam in parsed],
+        "transplanted_tensors": counts["transplanted"],
+        "untouched_tensors": counts["untouched"],
     }
+    if inc:
+        meta["include"] = inc
+    if exc:
+        meta["exclude"] = exc
     return _relabel(report, "transplant", meta)
 
 
@@ -497,6 +563,8 @@ def delta_geometry(
     *,
     eps: float = 1e-5,
     labels: list[str] | None = None,
+    by_module: bool = False,
+    missing: str = "error",
 ) -> dict:
     """Streaming float64 geometry of task vectors (end - start) across arbitrary checkpoint pairs.
 
@@ -504,11 +572,17 @@ def delta_geometry(
     matrix, and sign-agreement share on jointly-active elements — the diagnostics that decide between interpolation /
     Model Stock (collinear), task arithmetic / transplant (near-orthogonal), and RAM (sparse-disjoint)
     (Ortiz-Jiménez et al. 2023, arXiv:2305.12827; McClendon 2026, arXiv:2607.16062; Yuan et al. 2026, arXiv:2601.13572).
+    With `by_module=True`, breaks every metric down by architecture-agnostic functional block (`classify_module`),
+    exposing e.g. embedding/LM-head drift vs. transformer-trunk drift in a single streaming pass.
+    `missing`: "error" (default, require identical tensor key sets) or "intersect" (compare tensors present in every
+    checkpoint, e.g. when one checkpoint materializes a tied `lm_head.weight` or drops vision weights).
     """
     if not pairs:
         raise MergeError("delta_geometry needs at least one (start, end) pair")
     if labels is not None and len(labels) != len(pairs):
         raise MergeError("labels must match pairs in length")
+    if missing not in ("error", "intersect"):
+        raise MergeError(f"missing must be 'error' or 'intersect', not {missing!r}")
     k = len(pairs)
     ck_pairs = [
         (s if isinstance(s, Checkpoint) else Checkpoint(s), e if isinstance(e, Checkpoint) else Checkpoint(e))
@@ -517,10 +591,16 @@ def delta_geometry(
     names = labels or [f"d{i}" for i in range(k)]
     ref = ck_pairs[0][0]
     keys = ref.keys()
+    common = set(keys)
     for s, e in ck_pairs:
         for ck in (s, e):
-            if set(ck.keys()) != set(keys):
-                raise MergeError(f"{ck.source}: tensor key set differs from {ref.source}")
+            ck_keys = set(ck.keys())
+            if ck_keys != set(keys):
+                if missing == "error":
+                    raise MergeError(f"{ck.source}: tensor key set differs from {ref.source}")
+                common &= ck_keys
+    if missing == "intersect":
+        keys = [k_name for k_name in keys if k_name in common]
 
     dots = [[0.0] * k for _ in range(k)]
     active = [0] * k
@@ -529,12 +609,20 @@ def delta_geometry(
     n_float = 0
     n_changed = 0
     total_elems = 0
+    mod_dots: dict[str, list[list[float]]] = {}
+    mod_active: dict[str, list[int]] = {}
+    mod_elems: dict[str, int] = {}
 
     for name in keys:
         t0 = ref.tensor(name)
         if not t0.is_floating_point():
             continue
         shape = list(t0.shape)
+        mtype = classify_module(name) if by_module else ""
+        if by_module and mtype not in mod_dots:
+            mod_dots[mtype] = [[0.0] * k for _ in range(k)]
+            mod_active[mtype] = [0] * k
+            mod_elems[mtype] = 0
         deltas = []
         acts = []
         any_changed = False
@@ -545,16 +633,25 @@ def delta_geometry(
             a = d.abs() > eps
             if a.any():
                 any_changed = True
-            active[i] += int(a.sum().item())
+            na = int(a.sum().item())
+            active[i] += na
+            if by_module:
+                mod_active[mtype][i] += na
             deltas.append(d)
             acts.append(a)
         n_float += 1
-        total_elems += t0.numel()
+        nel = t0.numel()
+        total_elems += nel
+        if by_module:
+            mod_elems[mtype] += nel
         if any_changed:
             n_changed += 1
         for i in range(k):
             di, ai = deltas[i], acts[i]
-            dots[i][i] += float((di * di).sum().item())
+            dii = float((di * di).sum().item())
+            dots[i][i] += dii
+            if by_module:
+                mod_dots[mtype][i][i] += dii
             joint_active[i][i] += int(ai.sum().item())
             joint_same[i][i] += int(ai.sum().item())
             for j in range(i + 1, k):
@@ -562,6 +659,9 @@ def delta_geometry(
                 v = float((di * dj).sum().item())
                 dots[i][j] += v
                 dots[j][i] += v
+                if by_module:
+                    mod_dots[mtype][i][j] += v
+                    mod_dots[mtype][j][i] += v
                 both = ai & aj
                 nb = int(both.sum().item())
                 if nb:
@@ -582,7 +682,7 @@ def delta_geometry(
             if joint_active[i][j] > 0:
                 sign_agree[i][j] = round(joint_same[i][j] / joint_active[i][j], 4)
 
-    return {
+    result = {
         "tensors": n_float,
         "changed_tensors": n_changed,
         "elements": total_elems,
@@ -601,6 +701,33 @@ def delta_geometry(
         "cosine": cosine,
         "sign_agreement": sign_agree,
     }
+    if by_module:
+        modules_out = {}
+        for mtype in [m for m in MODULES if m in mod_dots]:
+            md = mod_dots[mtype]
+            mn = [math.sqrt(max(md[i][i], 0.0)) for i in range(k)]
+            me = max(mod_elems[mtype], 1)
+            mc = [[0.0] * k for _ in range(k)]
+            for i in range(k):
+                for j in range(k):
+                    if mn[i] > 0 and mn[j] > 0:
+                        mc[i][j] = round(md[i][j] / (mn[i] * mn[j]), 4)
+            modules_out[mtype] = {
+                "elements": mod_elems[mtype],
+                "deltas": [
+                    {
+                        "label": names[i],
+                        "l2_norm": round(mn[i], 6),
+                        "energy_share": round(md[i][i] / dots[i][i], 4) if dots[i][i] > 0 else 0.0,
+                        "rms": round(mn[i] / math.sqrt(me), 8),
+                        "active_share": round(mod_active[mtype][i] / me, 6),
+                    }
+                    for i in range(k)
+                ],
+                "cosine": mc,
+            }
+        result["by_module"] = modules_out
+    return result
 
 
 def stock_ratio(base: torch.Tensor, models: list[torch.Tensor], filter_wise: bool = False) -> torch.Tensor:
@@ -830,6 +957,15 @@ def _format_geometry(res: dict) -> str:
     lines.append("  " + " " * 12 + "".join(f"{lb:>10}" for lb in labels))
     for i, lb in enumerate(labels):
         lines.append("  " + f"{lb:<12}" + "".join(f"{res['cosine'][i][j]:>10.4f}" for j in range(len(labels))))
+    if "by_module" in res:
+        lines.append("by_module:")
+        for mtype, info in res["by_module"].items():
+            lines.append(f"  [{mtype}] ({info['elements']:,} params)")
+            for d in info["deltas"]:
+                lines.append(
+                    f"    {d['label']:<12} l2={d['l2_norm']:.4f} ({100 * d['energy_share']:5.1f}%)"
+                    f"  rms={d['rms']:.6f}  active={100 * d['active_share']:5.2f}%"
+                )
     return "\n".join(lines)
 
 
@@ -925,10 +1061,14 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("transplant", help="anchor + sum_i l_i (end_i - start_i) (START:END:WEIGHT ...)")
     p.add_argument("--anchor", required=True)
     p.add_argument("deltas", nargs="+", metavar="START:END:WEIGHT")
+    p.add_argument("--include", action="append", default=None, help="restrict transplant to module bucket or substring (repeatable)")
+    p.add_argument("--exclude", action="append", default=None, help="leave module bucket or substring at anchor (repeatable)")
     common(p)
     p = sub.add_parser("geometry", help="streaming float64 norms, active share and cosine matrix of [LABEL=]START:END")
     p.add_argument("pairs", nargs="+", metavar="[LABEL=]START:END")
     p.add_argument("--eps", type=float, default=1e-5, help="|end - start| above this counts as active")
+    p.add_argument("--by-module", action="store_true", help="break down norms, energy share and cosines by functional block")
+    p.add_argument("--missing", choices=("error", "intersect"), default="error", help="differing tensor sets: error, or intersect common tensors")
     p.add_argument("--json", action="store_true", help="emit JSON")
     p = sub.add_parser("model-stock", help="base + t (mean_i W_i - base), t per tensor from task-vector agreement")
     p.add_argument("--base", required=True)
@@ -968,7 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "geometry":
         try:
             pairs, labels = _pair_specs(a.pairs)
-            res = delta_geometry(pairs, eps=a.eps, labels=labels)
+            res = delta_geometry(pairs, eps=a.eps, labels=labels, by_module=a.by_module, missing=a.missing)
         except MergeError as e:
             print(f"pgs merge: {e}", file=sys.stderr)
             return 1
@@ -991,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
             models, weights = _model_weights(a.models)
             report = task_arithmetic(a.base, models, weights, a.out, **kw)
         elif a.cmd == "transplant":
-            report = transplant(a.anchor, _delta_specs(a.deltas), a.out, **kw)
+            report = transplant(a.anchor, _delta_specs(a.deltas), a.out, include=a.include, exclude=a.exclude, **kw)
         elif a.cmd == "ram":
             report = ram(a.base, a.models, a.out, eps=a.eps, **kw)
         elif a.cmd == "model-stock":

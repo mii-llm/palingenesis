@@ -434,13 +434,15 @@ _ROOT_LS_R = re.compile(r"(?:^|[;&|]\s*)ls\b[^\n;&|]*-[a-zA-Z]*R[^\n;&|]*\s+/(?:
 _CAT_DIR = re.compile(r"(?:^|[;&|]\s*)cat\s+[^\s;&|]+/(?:\s|$|[;&|])")
 
 
-def _extract_shell_commands(messages: list[dict[str, Any]] | None, prompt: Any) -> list[str]:
+def _shell_commands_by_turn(messages: list[dict[str, Any]] | None, prompt: Any) -> list[list[str]]:
+    """Return one list of shell commands per generated assistant turn."""
     messages = messages or []
     gen = messages[len(prompt) :] if isinstance(prompt, list) and len(prompt) <= len(messages) else messages
-    cmds: list[str] = []
+    turns: list[list[str]] = []
     for m in gen:
         if m.get("role") != "assistant":
             continue
+        cmds: list[str] = []
         for c in m.get("tool_calls") or []:
             fn = c.get("function") or c
             args = fn.get("arguments")
@@ -453,7 +455,67 @@ def _extract_shell_commands(messages: list[dict[str, Any]] | None, prompt: Any) 
                 cmd = args.get("command") or args.get("cmd") or args.get("script")
                 if isinstance(cmd, str) and cmd.strip():
                     cmds.append(cmd)
-    return cmds
+        turns.append(cmds)
+    return turns
+
+
+def _extract_shell_commands(messages: list[dict[str, Any]] | None, prompt: Any) -> list[str]:
+    return [cmd for cmds in _shell_commands_by_turn(messages, prompt) for cmd in cmds]
+
+
+def _command_hygiene_penalty(cmds: list[str], root_scan_penalty: float = -1.0, cat_dir_penalty: float = -0.5) -> float:
+    pen = 0.0
+    for cmd in cmds:
+        if _ROOT_FIND.search(cmd) or _ROOT_GREP.search(cmd) or _ROOT_LS_R.search(cmd):
+            return float(root_scan_penalty)
+        if _CAT_DIR.search(cmd):
+            pen = min(pen, float(cat_dir_penalty))
+    return pen
+
+
+def shell_hygiene_turn_penalties(
+    messages: list[dict[str, Any]] | None,
+    prompt: Any = None,
+    *,
+    root_scan_penalty: float = -1.0,
+    cat_dir_penalty: float = -0.5,
+) -> list[float]:
+    """Per-assistant-turn shell hygiene penalties (0.0 on clean turns, negative only on offending turns)."""
+    return [
+        _command_hygiene_penalty(cmds, root_scan_penalty=root_scan_penalty, cat_dir_penalty=cat_dir_penalty)
+        for cmds in _shell_commands_by_turn(messages, prompt)
+    ]
+
+
+def group_shell_hygiene_turns(
+    trajectories: list[Any],
+    row: dict[str, Any],
+    *,
+    weight: float = 0.1,
+    root_scan_penalty: float = -1.0,
+    cat_dir_penalty: float = -0.5,
+    tasks: tuple[str, ...] | list[str] | None = None,
+) -> None:
+    """Group-shaping hook (`loss.group_shaping`) that attributes shell-hygiene penalties to the exact offending
+    assistant turns via `Trajectory.turn_rewards` instead of smearing an episode-level penalty across clean turns."""
+    if not trajectories:
+        return
+    if tasks is not None and row.get("task") not in tasks:
+        return
+    prompt = row.get("messages") or row.get("prompt")
+    for t in trajectories:
+        if not getattr(t, "scored", True):
+            continue
+        pens = shell_hygiene_turn_penalties(
+            t.messages, prompt, root_scan_penalty=root_scan_penalty, cat_dir_penalty=cat_dir_penalty
+        )
+        scaled = [weight * p for p in pens]
+        if any(x != 0.0 for x in scaled):
+            if t.turn_rewards and len(t.turn_rewards) == len(scaled):
+                t.turn_rewards = [a + b for a, b in zip(t.turn_rewards, scaled)]
+            else:
+                t.turn_rewards = scaled
+        t.rewards["shell_hygiene_turns"] = min(pens) if pens else 0.0
 
 
 def shell_hygiene_reward(
@@ -480,14 +542,7 @@ def shell_hygiene_reward(
     cmds = _extract_shell_commands(messages, prompt)
     if not cmds:
         return 0.0
-    pen = 0.0
-    for cmd in cmds:
-        if _ROOT_FIND.search(cmd) or _ROOT_GREP.search(cmd) or _ROOT_LS_R.search(cmd):
-            pen = min(pen, float(root_scan_penalty))
-            break
-        if _CAT_DIR.search(cmd):
-            pen = min(pen, float(cat_dir_penalty))
-    return pen
+    return _command_hygiene_penalty(cmds, root_scan_penalty=root_scan_penalty, cat_dir_penalty=cat_dir_penalty)
 
 
 def _trajectory_env_passed(traj: Any, pass_threshold: float) -> bool:

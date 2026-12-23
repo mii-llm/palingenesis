@@ -74,6 +74,9 @@ class Trajectory:
     advantage: float = 0.0
     # Optional per-assistant-turn modulated advantages (AEM, arXiv:2605.00425); empty = uniform t.advantage.
     turn_advantages: list[float] = field(default_factory=list)
+    # Optional per-assistant-turn additive reward/penalty offsets (e.g. deterministic tool/hygiene penalties on the
+    # exact offending turn); scaled by the same advantage denominator and added into turn_advantages by assign_advantages.
+    turn_rewards: list[float] = field(default_factory=list)
     scored: bool = True  # False: no reward (infrastructure failure); out of baseline and loss
     trained: bool = True  # False: out of the loss (unscored, or a masked truncation)
     forced: list[int] = field(default_factory=list)  # token indices trained with a forcing probability (think-skip)
@@ -358,4 +361,10 @@ def group_is_informative(group: list[Trajectory], tol: float = 1e-6, pass_k: int
         from palingenesis.evalstats import pass_at_k_rewards
 
         rewards = pass_at_k_rewards(rewards, min(pass_k, len(rewards)))
-    return (len(rewards) >= 2 and max(rewards) - min(rewards) > tol) and any(t.trained for t in group)
+    return (
+        (
+            (len(rewards) >= 2 and max(rewards) - min(rewards) > tol)
+            or any(abs(r) > tol for t in group if t.scored for r in (getattr(t, "turn_rewards", None) or ()))
+        )
+        and any(t.trained for t in group)
+    )

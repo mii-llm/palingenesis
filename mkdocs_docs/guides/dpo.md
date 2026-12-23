@@ -359,8 +359,10 @@ CPU, float64 tiny Qwen3 and Qwen3.5 models match the padded path to 1e-10 on log
 | `train/rewards/margins` | Chosen reward minus rejected reward |
 | `train/rewards/accuracies` | Share of pairs where chosen outscores rejected |
 | `train/logps/chosen`, `train/logps/rejected` | Summed policy log-probs per sequence |
+| `train/dpo/len_chosen`, `train/dpo/len_rejected` | Mean scored tokens per chosen / rejected response |
+| `train/dpo/len_diff`, `train/dpo/len_ratio` | Mean length skew (`chosen - rejected`, `chosen / rejected`): a large negative skew induces brevity bias under unnormalised `sigmoid` DPO; match pair lengths or switch to `sigmoid_norm` / `ld_alpha` |
 | `train/dpo/forwarded_share` | With `dpo.packing`: tokens forwarded per token of the pairs' sequences |
-| `eval/loss`, `eval/rewards/*` | The same on `data.eval_dataset`. `eval/loss` selects the best checkpoint. |
+| `eval/loss`, `eval/rewards/*`, `eval/dpo/len_diff` | The same on `data.eval_dataset`. `eval/loss` selects the best checkpoint. |
 
 Training metrics are averaged over the accumulation window and across ranks. The reference scores of the fixed eval pairs are computed once and cached.
 

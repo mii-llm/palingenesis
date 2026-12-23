@@ -160,6 +160,7 @@ class PromptSampler:
         revisit_share: float = 0.5,
         revisit_max_partial: int = 3,
         revisit_partial_max_share: float = 0.875,
+        family_keys: list[str] | tuple[str, ...] = (),
     ):
         if not rows:
             raise ValueError("no training rows")
@@ -204,6 +205,16 @@ class PromptSampler:
         self.first_solved: dict[int, int] = {}  # row index -> draw version of its first group with a success
         self.failed: set[int] = set()  # rows with at least one group where nothing succeeded
         self.solved_after_fail: set[int] = set()
+        self.family_keys = list(family_keys)
+        self._row_family: list[str] = []
+        self._family_totals: dict[str, int] = {}
+        self._warned_retire_gap = 0.0
+        if self.family_keys:
+            from palingenesis.rl.pipeline import row_family
+
+            self._row_family = [row_family(r, self.family_keys) for r in rows]
+            for fam in self._row_family:
+                self._family_totals[fam] = self._family_totals.get(fam, 0) + 1
 
     @property
     def queue_on(self) -> bool:
@@ -362,6 +373,40 @@ class PromptSampler:
                     }
                 )
             return out
+
+    def retirement_metrics(self, warn_gap: float = 0.25, warn_min_share: float = 0.20) -> dict[str, float]:
+        """Per-family retired prompt shares (`family/<name>/retired_share`) when `retire_above` and `family_keys`
+        are set; logs a warning if one family retires substantially faster than another (which silently shifts the
+        effective training mix toward unretired families)."""
+        with self.lock:
+            if not self.retire_above or len(self._family_totals) < 2 or not self.retired:
+                return {}
+            retired_counts: dict[str, int] = {fam: 0 for fam in self._family_totals}
+            for idx in self.retired:
+                if 0 <= idx < len(self._row_family):
+                    retired_counts[self._row_family[idx]] += 1
+            shares = {fam: retired_counts[fam] / max(1, total) for fam, total in self._family_totals.items()}
+            hi_fam = max(shares, key=shares.__getitem__)
+            lo_fam = min(shares, key=shares.__getitem__)
+            gap = shares[hi_fam] - shares[lo_fam]
+            if gap >= warn_gap and shares[hi_fam] >= warn_min_share and gap >= self._warned_retire_gap + 0.15:
+                self._warned_retire_gap = gap
+                logger.warning(
+                    "asymmetric prompt retirement (data.retire_above=%.3g): family %r is %.0f%% retired (%d/%d) "
+                    "while %r is %.0f%% retired (%d/%d); the remaining batch mix is shifting toward %r — consider "
+                    "raising retire_above, disabling it (0.0), or setting loss.family_balance: true",
+                    self.retire_above,
+                    hi_fam,
+                    100 * shares[hi_fam],
+                    retired_counts[hi_fam],
+                    self._family_totals[hi_fam],
+                    lo_fam,
+                    100 * shares[lo_fam],
+                    retired_counts[lo_fam],
+                    self._family_totals[lo_fam],
+                    lo_fam,
+                )
+            return {f"family/{fam}/retired_share": share for fam, share in shares.items()}
 
     def state(self) -> dict:
         with self.lock:  # a consistent snapshot while the event loop may observe a finishing group

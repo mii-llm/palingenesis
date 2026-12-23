@@ -169,6 +169,7 @@ class ActGRA(torch.optim.Optimizer):
         sketch_tokens: int = 4096,
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-15,
+        embed_eps: float | None = None,
         weight_decay: float = 0.0,
         seed: int = 0,
         rounding: str = "kahan",
@@ -205,9 +206,21 @@ class ActGRA(torch.optim.Optimizer):
         )
         for layer in self.layers.values():
             layer.module.weight.requires_grad_(False)
-        self.dense = (
-            BF16AdamW(
-                [p for _, p in dense],
+        if dense:
+            if embed_eps:
+                from palingenesis.merge import is_vocab_param
+
+                dense_other = [p for n, p in dense if not is_vocab_param(n)]
+                dense_vocab = [p for n, p in dense if is_vocab_param(n)]
+                dense_groups: list = []
+                if dense_other:
+                    dense_groups.append({"params": dense_other, "eps": eps})
+                if dense_vocab:
+                    dense_groups.append({"params": dense_vocab, "eps": embed_eps})
+            else:
+                dense_groups = [p for _, p in dense]
+            self.dense = BF16AdamW(
+                dense_groups,
                 lr=lr,
                 betas=betas,
                 eps=eps,
@@ -216,9 +229,8 @@ class ActGRA(torch.optim.Optimizer):
                 seed=seed,
                 rounding="kahan",
             )
-            if dense
-            else None
-        )
+        else:
+            self.dense = None
         self.seed = seed
         self.updates = 0  # optimizer steps taken
         self.refitted_at = -1

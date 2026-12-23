@@ -167,6 +167,7 @@ class RLTrainer:
     # lora.rank > 0: the policy's low-rank adapters (palingenesis.rl.adapters); None: every weight trains
     adapters: PolicyAdapters | None = None
     lr_scales: tuple[float, ...] = ()  # per optimizer group, with adapters (LoRA+); empty: one rate for all
+    _families: tuple[str, ...] = ()  # sorted task family names for multi-rank advantage_std: family
     # scenario.type: multi-role episodes (palingenesis.rl.scenarios); None: single-agent RL
     scenario = None
     role_specs: dict = {}
@@ -255,6 +256,9 @@ class RLTrainer:
         # every rank owns a disjoint shard of the prompts (a group never spans ranks)
         self.eval_rows = eval_rows[rank::world]
         d = config.data
+        from palingenesis.rl.pipeline import row_family
+
+        self._families = tuple(sorted({row_family(row, d.metrics_key) for row in train_rows})) if d.metrics_key else ()
         self.sampler = PromptSampler(
             train_rows[rank::world],
             d.seed + rank,
@@ -265,6 +269,7 @@ class RLTrainer:
             revisit_share=d.revisit_share,
             revisit_max_partial=d.revisit_max_partial,
             revisit_partial_max_share=d.revisit_partial_max_share,
+            family_keys=d.metrics_key,
         )
         self.batch_prompts = r.batch_prompts // world
         self.sandbox = make_sandbox(config.sandbox) if self._needs_sandbox() else None
@@ -668,6 +673,7 @@ class RLTrainer:
                 sketch_tokens=t.actgra_sketch_tokens,
                 betas=(t.adam_beta1, t.adam_beta2),
                 eps=t.adam_eps or 1e-15,
+                embed_eps=t.embed_eps or None,
                 weight_decay=t.weight_decay,
                 seed=t.seed,
                 rounding=t.actgra_rounding,
@@ -1080,6 +1086,9 @@ class RLTrainer:
                 baseline=loss_config.baseline,
                 pass_k=loss_config.pass_k,
                 aem_strength=loss_config.aem_strength,
+                floor=loss_config.advantage_std_floor,
+                family_keys=self.config.data.metrics_key,
+                families=getattr(self, "_families", ()),
             )
             weights = token_weights(
                 groups,
@@ -1087,6 +1096,9 @@ class RLTrainer:
                 self.config.completion_budget,
                 sequence_level=loss_config.type == "gspo",
                 reduce=reduce,
+                family_balance=loss_config.family_balance,
+                family_keys=self.config.data.metrics_key,
+                families=getattr(self, "_families", ()),
             )
         trajectories = [t for g in groups for t in g if id(t) in weights]
         observed = observation_weights(trajectories, loss_config.observation_weight, reduce)
@@ -1624,6 +1636,7 @@ class RLTrainer:
                         "time/wait_batch": waited,
                         "time/step": time.perf_counter() - t0,
                         "prompts_retired": len(self.sampler.retired),
+                        **self.sampler.retirement_metrics(),
                         "epoch": self.sampler.epoch,
                         "elapsed": time.time() - start_time,
                         **self._memory(),
@@ -2126,19 +2139,44 @@ class _LazySandbox:
         return getattr(self._trainer.sandbox, name)
 
 
+def _split_vocab_groups(
+    params: list[torch.nn.Parameter], names: list[str] | None, eps: float, embed_eps: float
+) -> list[dict] | list[torch.nn.Parameter]:
+    """Split parameters into trunk (eps) and vocab/LM-head (embed_eps) groups when embed_eps > 0."""
+    if not embed_eps or not names or len(names) != len(params) or (params and isinstance(params[0], dict)):
+        return params
+    from palingenesis.merge import is_vocab_param
+
+    trunk, vocab = [], []
+    for name, p in zip(names, params):
+        (vocab if is_vocab_param(name) else trunk).append(p)
+    if not vocab or not trunk:
+        return params
+    logger.info(
+        "optimizer split eps: %.1fM vocab/LM-head params at eps=%.1e, %.1fM trunk params at eps=%.1e",
+        sum(p.numel() for p in vocab) / 1e6,
+        embed_eps,
+        sum(p.numel() for p in trunk) / 1e6,
+        eps,
+    )
+    return [{"params": trunk, "eps": eps}, {"params": vocab, "eps": embed_eps}]
+
+
 def _optimizer(
     params: list[torch.nn.Parameter], t: Any, device: str, names: list[str] | None = None
 ) -> torch.optim.Optimizer:
     """AdamW over the trained parameters (the fp32 masters on one GPU), with fp32 or 8-bit moments; or Muon on the
     hidden matrices with AdamW on the rest (`names` route the parameters, palingenesis.muon)."""
     eps = t.adam_eps or (1e-15 if t.optimizer in ("adamw", "adamw_bf16", "muon") else 1e-8)
+    embed_eps = float(getattr(t, "embed_eps", 0.0) or 0.0)
     kwargs = dict(lr=t.learning_rate, betas=(t.adam_beta1, t.adam_beta2), eps=eps, weight_decay=t.weight_decay)
     if t.optimizer == "adamw_bf16":  # bf16 parameters and moments (palingenesis.bf16_adamw)
         from palingenesis.bf16_adamw import BF16AdamW
 
         params = list(params)
         named = list(zip(names, params)) if names and len(names) == len(params) else None
-        return BF16AdamW(params, **kwargs, named=named, seed=t.seed, rounding=t.bf16_rounding)
+        grouped = _split_vocab_groups(params, names, eps, embed_eps)
+        return BF16AdamW(grouped, **kwargs, named=named, seed=t.seed, rounding=t.bf16_rounding)
     if t.optimizer == "muon":
         from palingenesis.muon import build_muon
 
@@ -2148,13 +2186,22 @@ def _optimizer(
             if names and len(names) == len(params)
             else [(str(i), p) for i, p in enumerate(params)]
         )
-        return build_muon(named, t.learning_rate, t.weight_decay, betas=kwargs["betas"], eps=eps, **t.muon_options())
+        return build_muon(
+            named,
+            t.learning_rate,
+            t.weight_decay,
+            betas=kwargs["betas"],
+            eps=eps,
+            embed_eps=embed_eps or None,
+            **t.muon_options(),
+        )
+    grouped = _split_vocab_groups(list(params), names, eps, embed_eps)
     if t.optimizer == "adamw":
-        return torch.optim.AdamW(params, fused=device.startswith("cuda") and not t.cpu_offload, **kwargs)
+        return torch.optim.AdamW(grouped, fused=device.startswith("cuda") and not t.cpu_offload, **kwargs)
     import bitsandbytes as bnb
 
     cls = bnb.optim.PagedAdamW8bit if t.optimizer == "paged_adamw8bit" else bnb.optim.AdamW8bit
-    return cls(params, **kwargs)
+    return cls(grouped, **kwargs)
 
 
 def _parameters(fn: Callable) -> set[str]:

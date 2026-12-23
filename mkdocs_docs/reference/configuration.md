@@ -598,20 +598,22 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `type` | str | `masked_is` | `masked_is` (importance weight capped at `is_cap`, PPO's clip applied as a mask), `cispo` (stop-gradient capped ratio × advantage × log π; MiniMax-M1), `icepop` (ratio × advantage inside [`icepop_low`, `icepop_high`], zero outside), `gspo` (sequence-level ratio with a tight clip), `ipo` (a trust region on the probability difference \|π − μ\| ≤ `ipo_eps`), `reinforce` (no ratio; needs `rollout.max_staleness: 0`), `decoupled` (decoupled PPO for stale rollouts, AReaL). See [RL: the objective](../guides/rl.md#the-objective). |
+| `type` | str | `masked_is` | `masked_is` (importance weight capped at `is_cap`, PPO's clip applied as a mask), `cispo` (stop-gradient capped ratio × advantage × log π; MiniMax-M1), `aspo` (Asymmetric IS Policy Optimization, arXiv:2510.06062: flipped soft dual-clipped $1/\rho$ on $A>0$, lower-clipped $\rho$ on $A<0$), `icepop` (ratio × advantage inside [`icepop_low`, `icepop_high`], zero outside), `gspo` (sequence-level ratio with a tight clip), `ipo` (a trust region on the probability difference \|π − μ\| ≤ `ipo_eps`), `reinforce` (no ratio; needs `rollout.max_staleness: 0`), `decoupled` (decoupled PPO for stale rollouts, AReaL). See [RL: the objective](../guides/rl.md#the-objective). |
 | `proximal` | str | `step` | `decoupled`: the proximal policy the trust region is around: `step` (the policy at the start of the optimizer step; with one optimizer step per batch the clip never applies, and with `behaviour_weight: clamp` the gradient equals `cispo`'s) or `reference` (the `kl_ref` policy; set `kl_ref_reset`). |
 | `behaviour_weight` | str | `clamp` | `decoupled`: a behaviour weight above `is_cap` is clamped (`clamp`) or its token dropped (`mask`). |
 | `eps_low`, `eps_high` | float | `0.2`, `0.28` | Clip range of the ratio (`masked_is`, `decoupled`). |
 | `is_cap` | float | `5.0` | Cap of the importance weight. |
+| `is_floor` | float | `0.0` | Optional lower importance-ratio bound for `cispo` on negative advantages ($A < 0 \land \rho < \text{is\_floor}$ masked). `0.0` = off. |
 | `icepop_low`, `icepop_high` | float | `0.5`, `5.0` | `icepop`: the kept ratio range. |
 | `gspo_eps` | float | `0.004` | `gspo`: clip range of the sequence-level ratio. |
 | `ipo_eps` | float | `0.3` | `ipo`: bound of \|π − μ\|. |
 | `seq_mask` | float | `0.1` | Drop a trajectory whose mean \|ratio − 1\| exceeds this (0 = off): a guard against sampler / trainer mismatch. |
 | `baseline` | str | `mean` | Group baseline: `mean` (of the group, the rollout included) or `leave_one_out` (RLOO). |
 | `pass_k` | int | `1` | Train for pass@k instead of pass@1 (PKPO): 1 = off, otherwise 2 ≤ k < `rollout.group_size`. See [RL: training for pass@k](../guides/rl.md#training-for-passk). |
-| `advantage_std` | str | `batch` | Divide the advantage by the std of the `batch`, of the `group`, not at all (`none`), or (scenarios) of the same `role`'s centred rewards over the batch. |
-| `advantage_std_floor` | float | `0.0` | The least value `role` divides by. |
-| `aggregation` | str | `prompt` | `prompt` (mean over a group's tokens, then over prompts), `token` (mean over all tokens), `constant` (sum / (sequences × max tokens)). |
+| `advantage_std` | str | `batch` | Divide the advantage by the std of the `batch`, of each task `family` (`data.metrics_key`), of the `group`, not at all (`none`), or (scenarios) of the same `role`'s centred rewards over the batch. |
+| `advantage_std_floor` | float | `0.0` | Minimum std denominator for `role`, `family`, `batch`, or `group` normalization (prevents micro-variance shaped rewards from blowing up to unit gradient). |
+| `aggregation` | str | `prompt` | `prompt` (mean over a group's tokens, then over prompts), `token` (mean over all tokens), `sqrt_prompt` (geometric midpoint: prompt mass $\propto \sqrt{L_g}$, normalised to 1), `constant` (sum / (sequences × max tokens)). |
+| `family_balance` | bool | `false` | Equal loss mass ($1 / |F_{\text{active}}|$) per active task family (`data.metrics_key`), composing with any `aggregation`. |
 | `truncation` | str | `score` | A trajectory cut by the token budget is scored like any other (`score`) or left out of the loss (`mask`). |
 | `overlong_buffer`, `overlong_penalty` | int, float | `0`, `1.0` | Soft overlong penalty: the last `overlong_buffer` tokens of the budget cost up to `overlong_penalty` reward, linearly (0 = off). |
 | `log_entropy` | bool | `true` | Log the policy's entropy. |
@@ -624,6 +626,8 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 | `score_centering` | str | `off` | `topk`: subtract each token's expected policy gradient under the sampler, estimated over its top `score_centering_k` tokens (arXiv:2609.20807). `masked_is`, `cispo`, `icepop`, `ipo` (and `decoupled` with `proximal: step`). Not yet validated: compare against `off` before use ([status](status.md)). See [RL: score centering](../guides/rl.md#score-centering). |
 | `score_centering_k` | int | `8` | The sampler's most likely tokens per position the centering is estimated over. |
 | `aem_strength` | float | `0.0` | Adaptive Entropy Modulation (AEM, arXiv:2605.00425): scale each assistant turn's advantage by $1 - \gamma\tanh(z_{i,t})$ from its standardised turn surprisal within the group. `0.0` = off; range `[0, 1)`. See [RL: AEM](../guides/rl.md#adaptive-entropy-modulation-aem). |
+| `pos_adv_scale` | float | `1.0` | Multiplier on positive advantages ($A > 0$) in the policy loss (W-REINFORCE / PSR-NSR, arXiv:2506.01347). `1.0` = symmetric; `0.1` with `neg_adv_scale: 1.0` preserves pass@k diversity; `0.0` = pure negative reinforcement. |
+| `neg_adv_scale` | float | `1.0` | Multiplier on negative advantages ($A < 0$) in the policy loss. `1.0` = symmetric; `< 1.0` damps negative push on hard low-pass-rate tasks to protect exploration. |
 
 ### train
 
@@ -637,6 +641,7 @@ An environment of the [catalogue](../guides/environments.md) is used like any ot
 | `max_grad_norm` | float | `1.0` | Gradient clipping. |
 | `adam_beta1`, `adam_beta2` | float | `0.9`, `0.95` | Adam betas. |
 | `adam_eps` | float | `0.0` | 0 = automatic: 1e-15 for fp32 AdamW, 1e-8 for 8-bit moments (a smaller eps with 8-bit moments is refused). |
+| `embed_eps` | float | `0.0` | Separate AdamW epsilon for input-embedding and LM-head parameters (`0` = inherit `adam_eps`). On large-vocabulary models with `adam_eps: 1e-15`, setting `embed_eps: 1e-8` damps softmax-tail drift on unseen token rows while keeping `1e-15` on the transformer trunk. |
 | `weight_decay` | float | `0.0` | Decoupled weight decay. |
 | `optimizer` | str | `adamw` | `adamw` (fp32 masters and moments), `adamw_bf16` (bf16 weights and moments, no fp32 copy; one GPU, no FSDP, no adapters), `actgra` (decoder linears trained through a low-rank activation basis; one GPU, no FSDP, no adapters; see [Optimizers](optimizers.md)), `muon`, `adamw8bit`, `paged_adamw8bit` (bitsandbytes; one GPU without FSDP). |
 | `bf16_rounding` | str | `kahan` | `adamw_bf16`: `kahan` (a bf16 compensation buffer) or `stochastic`. |

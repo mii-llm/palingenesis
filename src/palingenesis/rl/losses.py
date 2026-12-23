@@ -600,6 +600,10 @@ def policy_loss(
             **candidate_stats,
         }
 
+    pos_scale = float(getattr(config, "pos_adv_scale", 1.0))
+    neg_scale = float(getattr(config, "neg_adv_scale", 1.0))
+    if pos_scale != 1.0 or neg_scale != 1.0:
+        advantage = torch.where(advantage > 0, advantage * pos_scale, torch.where(advantage < 0, advantage * neg_scale, advantage))
     if config.type == "gspo":
         with torch.no_grad():
             seq_log_ratio = (
@@ -622,8 +626,25 @@ def policy_loss(
             )
             coef = (~clipped).float() * capped * advantage
         elif config.type == "cispo":
-            clipped = ratio > config.is_cap
-            coef = capped * advantage
+            is_floor = float(getattr(config, "is_floor", 0.0) or 0.0)
+            if is_floor > 0.0:
+                neg_low = (advantage < 0) & (ratio < is_floor)
+                clipped = (ratio > config.is_cap) | neg_low
+                coef = (~neg_low).float() * capped * advantage
+            else:
+                clipped = ratio > config.is_cap
+                coef = capped * advantage
+        elif config.type == "aspo":
+            # ASPO (Wang et al., arXiv:2510.06062): invert importance weight for positive advantages
+            # (soft dual-clipped reciprocal ratio 1/rho in [1-eps_low, 1+eps_high] boosts lagging tokens
+            # and damps over-confident ones) while lower-bounding negative advantages at 1-eps_low.
+            inv_ratio = 1.0 / ratio.clamp(min=1e-6)
+            pos_lo, pos_hi = 1.0 - config.eps_low, 1.0 + config.eps_high
+            pos_w = inv_ratio.clamp(min=pos_lo, max=pos_hi)
+            neg_low = (advantage < 0) & (ratio < 1.0 - config.eps_low)
+            pos_clipped = (advantage > 0) & ((inv_ratio < pos_lo) | (inv_ratio > pos_hi))
+            clipped = pos_clipped | neg_low | ((advantage < 0) & (ratio > config.is_cap))
+            coef = torch.where(advantage > 0, pos_w * advantage, (~neg_low).float() * capped * advantage)
         elif config.type == "icepop":
             clipped = (ratio < config.icepop_low) | (ratio > config.icepop_high)
             coef = (~clipped).float() * ratio * advantage
@@ -791,16 +812,35 @@ def assign_advantages(
     baseline: str = "mean",
     pass_k: int = 1,
     aem_strength: float = 0.0,
+    floor: float = 0.0,
+    family_keys: list[str] | tuple[str, ...] = (),
+    families: tuple[str, ...] = (),
 ) -> dict[str, float]:
     """Group-relative advantages in place: reward minus the group's baseline, divided by the batch's std of those
-    values ("batch"), the group's ("group"), or not. The baseline is the mean reward of the group's scored rollouts
-    ("mean") or of the other scored rollouts ("leave_one_out": n / (n - 1) x the former; a rollout alone in its
-    group has no baseline and gets 0). `reduce` sums a list of floats over data-parallel ranks (the batch spans them).
+    values ("batch"), each task family's std ("family", grouped by `family_keys`), the group's ("group"), or not
+    ("none"). Never divides by less than `floor` (+ eps), preventing micro-variance shaped rewards from exploding to
+    unit gradient. The baseline is the mean reward of the group's scored rollouts ("mean") or of the other scored
+    rollouts ("leave_one_out": n / (n - 1) x the former; a rollout alone in its group has no baseline and gets 0).
+    `reduce` sums a list of floats over data-parallel ranks (the batch spans them); `families` fixes the family key
+    order across ranks when `std == "family"`.
     pass_k > 1 (loss.pass_k): the rewards are first replaced by their pass@k rewards (group_rewards).
     aem_strength > 0 (loss.aem_strength): applies AEM per-turn confidence modulation (arXiv:2605.00425).
     """
+    from palingenesis.rl.pipeline import row_family
+
+    use_family = std == "family"
+    fam_of: list[str] = []
+    if use_family:
+        for group in groups:
+            fam_of.append(row_family(group[0].row, list(family_keys)) if group else "other")
+        names = list(families) or sorted(set(fam_of))
+        by_fam: dict[str, list[float]] = {name: [] for name in names}
+    else:
+        by_fam = {}
+
+    denom_of: dict[int, float] = {}
     centered = []
-    for group in groups:
+    for idx, group in enumerate(groups):
         scored = [t for t in group if t.scored]
         if not scored:
             continue
@@ -812,39 +852,133 @@ def assign_advantages(
             t.turn_advantages = []
         if std == "group":
             sd = math.sqrt(sum(t.advantage**2 for t in scored) / len(scored))
+            denom = max(sd, floor) + eps
             for t in scored:
-                t.advantage /= sd + eps
-        centered += [t.advantage for t in scored]
-    squares, count, absolute = sum(a * a for a in centered), len(centered), sum(abs(a) for a in centered)
-    if reduce is not None:
-        squares, count, absolute = reduce([squares, count, absolute])
-    if std == "batch" and count:
-        sd = math.sqrt(squares / count)
-        for group in groups:
+                t.advantage /= denom
+                denom_of[id(t)] = denom
+        vals = [t.advantage for t in scored]
+        centered += vals
+        if use_family:
+            by_fam.setdefault(fam_of[idx], []).extend(vals)
+
+    stats: dict[str, float] = {}
+    if use_family:
+        names = list(by_fam)
+        sums = [
+            x
+            for name in names
+            for x in (sum(a * a for a in by_fam[name]), float(len(by_fam[name])), sum(map(abs, by_fam[name])))
+        ]
+        if reduce is not None:
+            sums = reduce(sums)
+        per_fam = {name: sums[3 * i : 3 * i + 3] for i, name in enumerate(names)}
+        total_count = sum(v[1] for v in per_fam.values())
+        total_abs = sum(v[2] for v in per_fam.values())
+        denom_by_fam = {}
+        for name, (sq, n, ab) in per_fam.items():
+            sd = math.sqrt(sq / n) if n else 0.0
+            denom_by_fam[name] = max(sd, floor) + eps
+            if n:
+                stats[f"family/{name}/advantage_abs"] = ab / n
+                stats[f"family/{name}/advantage_std"] = sd
+        for fam, group in zip(fam_of, groups):
+            denom = denom_by_fam[fam]
             for t in group:
-                t.advantage /= sd + eps
-    stats = {"advantage_abs": absolute / max(1, count)}
+                t.advantage /= denom
+                denom_of[id(t)] = denom
+        stats["advantage_abs"] = total_abs / max(1.0, total_count)
+    else:
+        squares, count, absolute = sum(a * a for a in centered), len(centered), sum(abs(a) for a in centered)
+        if reduce is not None:
+            squares, count, absolute = reduce([squares, count, absolute])
+        if std == "batch" and count:
+            sd = math.sqrt(squares / count)
+            denom = max(sd, floor) + eps
+            for group in groups:
+                for t in group:
+                    t.advantage /= denom
+                    denom_of[id(t)] = denom
+        stats["advantage_abs"] = absolute / max(1, count)
     if aem_strength > 0.0:
         stats.update(apply_aem_modulation(groups, aem_strength, eps))
+    # Per-turn additive reward offsets (e.g. deterministic tool/hygiene penalties on the exact offending turn):
+    # scaled by the same advantage denominator so turn credit is in identical units to episode advantages.
+    turn_credit_abs: list[float] = []
+    for group in groups:
+        for t in group:
+            tr_list = getattr(t, "turn_rewards", None)
+            if not t.scored or not tr_list:
+                continue
+            denom = denom_of.get(id(t), 1.0)
+            n_turns = len(tr_list)
+            base = list(t.turn_advantages) if t.turn_advantages else [t.advantage] * n_turns
+            if len(base) < n_turns:
+                base.extend([t.advantage] * (n_turns - len(base)))
+            for i, tr in enumerate(tr_list):
+                offset = float(tr) / denom
+                base[i] += offset
+                if tr != 0.0:
+                    turn_credit_abs.append(abs(offset))
+            t.turn_advantages = base
+    if turn_credit_abs:
+        stats["turn_credit_abs"] = sum(turn_credit_abs) / len(turn_credit_abs)
     return stats
 
 
-def token_weights(groups, aggregation: str, budget: int, sequence_level: bool = False, reduce=None) -> dict[int, float]:
+def token_weights(
+    groups,
+    aggregation: str,
+    budget: int,
+    sequence_level: bool = False,
+    reduce=None,
+    family_balance: bool = False,
+    family_keys: list[str] | tuple[str, ...] = (),
+    families: tuple[str, ...] = (),
+) -> dict[int, float]:
     """Per-trajectory weight of each of its trained tokens, keyed by id(trajectory), so that
     micro-batches (and data-parallel ranks, through `reduce`) accumulate exactly the full
     batch's loss:
-      prompt    1 / (prompts x the group's trained tokens)     token-mean per prompt, mean over prompts
-      token     1 / (all trained tokens)                        DAPO
-      constant  1 / (trained sequences x completion budget)     Dr. GRPO
+      prompt       1 / (prompts x the group's trained tokens)       token-mean per prompt, mean over prompts
+      token        1 / (all trained tokens)                          DAPO
+      constant     1 / (trained sequences x completion budget)       Dr. GRPO
+      sqrt_prompt  1 / (sum_g sqrt(L_g) x sqrt(L_group))             geometric midpoint between prompt and token
+    With `family_balance=True` (loss.family_balance), each active task family (grouped by `family_keys`)
+    is aggregated on its own and scaled by 1 / n_active_families so every active family receives equal loss mass.
     `sequence_level` (GSPO): 1 / (prompts x the group's trained sequences) per sequence.
     """
+    if family_balance:
+        from palingenesis.rl.pipeline import row_family
+
+        by_fam: dict[str, list] = {name: [] for name in families}
+        for g in groups:
+            if not g:
+                continue
+            by_fam.setdefault(row_family(g[0].row, list(family_keys)), []).append(g)
+        names = list(by_fam)
+        present = [float(any(t.trained and t.sampled_tokens for g in by_fam[name] for t in g)) for name in names]
+        if reduce is not None:
+            present = reduce(present)
+        active = [name for name, has in zip(names, present) if has > 0]
+        if not active:
+            return {}
+        factor = 1.0 / len(active)
+        weights: dict[int, float] = {}
+        for name in active:
+            fam_w = token_weights(by_fam[name], aggregation, budget, sequence_level, reduce)
+            weights.update({k: v * factor for k, v in fam_w.items()})
+        return weights
     trained = [[t for t in g if t.trained and t.sampled_tokens] for g in groups]
     trained = [g for g in trained if g]
-    totals = [len(trained), sum(t.sampled_tokens for g in trained for t in g), sum(len(g) for g in trained)]
-    prompts, total_tokens, sequences = reduce(totals) if reduce is not None else totals
+    group_lens = [sum(t.sampled_tokens for t in g) for g in trained]
+    totals = [
+        float(len(trained)),
+        float(sum(group_lens)),
+        float(sum(len(g) for g in trained)),
+        sum(math.sqrt(n) for n in group_lens),
+    ]
+    prompts, total_tokens, sequences, sqrt_total = reduce(totals) if reduce is not None else totals
     weights: dict[int, float] = {}
-    for g in trained:
-        group_tokens = sum(t.sampled_tokens for t in g)
+    for g, group_tokens in zip(trained, group_lens):
         for t in g:
             if sequence_level:
                 weights[id(t)] = 1.0 / (prompts * len(g))
@@ -852,6 +986,8 @@ def token_weights(groups, aggregation: str, budget: int, sequence_level: bool = 
                 weights[id(t)] = 1.0 / (prompts * group_tokens)
             elif aggregation == "token":
                 weights[id(t)] = 1.0 / total_tokens
+            elif aggregation == "sqrt_prompt":
+                weights[id(t)] = 1.0 / (sqrt_total * math.sqrt(group_tokens))
             else:
                 weights[id(t)] = 1.0 / (sequences * budget)
     return weights
