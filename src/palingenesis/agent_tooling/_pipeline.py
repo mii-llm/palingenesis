@@ -78,6 +78,7 @@ def training_samples(config: Config, tokenizer) -> Iterator[dict]:
             train_on_reasoning=config.data.train_on_reasoning,
             truncate_rejected=d.truncate_rejected,
             tools_field=config.data.tools_field,
+            chat_template_kwargs=config.data.chat_template_kwargs,
         )
         for pair in pairs:
             yield {**pair["chosen"], "side": "chosen"}

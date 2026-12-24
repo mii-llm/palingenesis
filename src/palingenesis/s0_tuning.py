@@ -68,9 +68,9 @@ class RecurrentLayerInfo:
 def discover_recurrent_layers(model: nn.Module) -> list[RecurrentLayerInfo]:
     """Discover all recurrent layers with matrix-valued states in a hybrid model.
 
-    Looks for GatedDeltaNet, DeltaNet, Mamba2, and similar layers by checking:
-      1. Module class names containing 'delta', 'mamba', 'rwkv', 'recurrent'
-      2. Presence of state-related attributes (initial_state, state_size, etc.)
+    Looks for GatedDeltaNet, DeltaNet, Mamba2, and similar layers by checking
+    module class names (never descending into children of an already-matched
+    recurrent block, and skipping basic primitive submodules like Linear/Conv1d/Norm).
 
     Returns list of RecurrentLayerInfo with state shapes inferred from model config.
     """
@@ -86,16 +86,35 @@ def discover_recurrent_layers(model: nn.Module) -> list[RecurrentLayerInfo]:
         "recurrent",
         "linear_attn",
     )
+    primitive_types = (
+        nn.Linear,
+        nn.Conv1d,
+        nn.Conv2d,
+        nn.Embedding,
+        nn.LayerNorm,
+        nn.Dropout,
+        nn.SiLU,
+        nn.GELU,
+        nn.ReLU,
+        nn.Identity,
+    )
     layers: list[RecurrentLayerInfo] = []
+    matched_prefixes: list[str] = []
 
     for name, module in model.named_modules():
-        module_type = type(module).__name__.lower()
+        if not name:
+            continue
+        # Never match child submodules (projections, conv1d, norms, activations) inside a recurrent layer
+        if any(name.startswith(prefix + ".") for prefix in matched_prefixes):
+            continue
+        if isinstance(module, primitive_types):
+            continue
 
-        # Check if this is a recurrent layer
+        module_type = type(module).__name__.lower()
+        leaf_name = name.rsplit(".", 1)[-1].lower()
         is_recurrent = any(kw in module_type for kw in recurrent_keywords)
         if not is_recurrent:
-            # Also check parent module name
-            is_recurrent = any(kw in name.lower() for kw in recurrent_keywords)
+            is_recurrent = any(kw in leaf_name for kw in recurrent_keywords) and "norm" not in module_type
 
         if not is_recurrent:
             continue
@@ -108,6 +127,7 @@ def discover_recurrent_layers(model: nn.Module) -> list[RecurrentLayerInfo]:
         # Determine injection attribute
         inject_attr = _find_inject_attribute(module)
 
+        matched_prefixes.append(name)
         layers.append(
             RecurrentLayerInfo(
                 name=name,
@@ -130,10 +150,14 @@ def _infer_state_shape(module: nn.Module, model: nn.Module) -> tuple[int, ...] |
         return (ss,)
 
     # Method 2: Look for key/value dimensions in the module
-    # GatedDeltaNet: state is (num_heads, key_dim, value_dim)
-    num_heads = getattr(module, "num_heads", None) or getattr(module, "n_heads", None)
-    key_dim = getattr(module, "key_dim", None) or getattr(module, "head_k_dim", None)
-    value_dim = getattr(module, "value_dim", None) or getattr(module, "head_v_dim", None)
+    # GatedDeltaNet (Qwen3.5): state is (num_v_heads, head_k_dim, head_v_dim)
+    num_heads = (
+        getattr(module, "num_v_heads", None)
+        or getattr(module, "num_heads", None)
+        or getattr(module, "n_heads", None)
+    )
+    key_dim = getattr(module, "head_k_dim", None) or getattr(module, "key_dim", None)
+    value_dim = getattr(module, "head_v_dim", None) or getattr(module, "value_dim", None)
 
     if num_heads and key_dim and value_dim:
         return (num_heads, key_dim, value_dim)
@@ -211,12 +235,57 @@ class S0States(nn.Module):
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+class _S0CacheLayer:
+    def __init__(self, conv_states: torch.Tensor, recurrent_states: torch.Tensor):
+        self.conv_states = conv_states
+        self.recurrent_states = recurrent_states
+
+
+class _S0CacheProxy:
+    """Lightweight cache proxy injecting S0 as a layer's initial recurrent state (Qwen3.5 GatedDeltaNet)."""
+
+    def __init__(self, layer_idx: int, conv_state: torch.Tensor, recurrent_state: torch.Tensor, base=None):
+        self._layer_idx = layer_idx
+        self._base = base
+        slot = _S0CacheLayer(conv_state, recurrent_state)
+        self.layers = {layer_idx: slot}
+        self.conv_states = {layer_idx: conv_state}
+        self.recurrent_states = {layer_idx: recurrent_state}
+
+    def has_previous_state(self, layer_idx: int) -> bool:
+        if layer_idx == self._layer_idx:
+            return True
+        return bool(self._base.has_previous_state(layer_idx)) if self._base is not None else False
+
+    def update_conv_state(self, new_state: torch.Tensor, layer_idx: int, *args, **kwargs):
+        if self._base is not None and hasattr(self._base, "update_conv_state"):
+            return self._base.update_conv_state(new_state, layer_idx, *args, **kwargs)
+        self.conv_states[layer_idx] = new_state
+        if layer_idx in self.layers:
+            self.layers[layer_idx].conv_states = new_state
+        return new_state
+
+    def update_recurrent_state(self, new_state: torch.Tensor, layer_idx: int, *args, **kwargs):
+        if self._base is not None and hasattr(self._base, "update_recurrent_state"):
+            return self._base.update_recurrent_state(new_state, layer_idx, *args, **kwargs)
+        self.recurrent_states[layer_idx] = new_state
+        if layer_idx in self.layers:
+            self.layers[layer_idx].recurrent_states = new_state
+        return new_state
+
+    def __getattr__(self, name: str):
+        if self._base is not None:
+            return getattr(self._base, name)
+        raise AttributeError(name)
+
+
 class S0InjectionHooks:
     """Manages forward hooks that inject S0 states into recurrent layers.
 
-    The hook modifies the layer's initial_state (or equivalent) attribute
-    before each forward pass. After the first token, the state evolves
-    naturally with zero additional cost.
+    The hook injects the alpha-scaled initial state before each forward pass
+    (via `cache_params` for Qwen3.5 GatedDeltaNet, `initial_state` kwarg if
+    accepted, or the module's state attribute). After the first token, the state
+    evolves naturally with zero additional cost.
     """
 
     def __init__(
@@ -232,16 +301,38 @@ class S0InjectionHooks:
 
     def register(self):
         """Register forward pre-hooks on all recurrent layers."""
+        import inspect
+
         self.remove()  # clear any existing hooks
 
         for i, info in enumerate(self.layer_infos):
+            sig_params = inspect.signature(info.module.forward).parameters
+            accepts_cache = "cache_params" in sig_params
+            accepts_initial = "initial_state" in sig_params
 
-            def make_hook(idx: int, layer_info: RecurrentLayerInfo):
+            def make_hook(idx: int, layer_info: RecurrentLayerInfo, use_cache: bool, use_init: bool):
                 def hook(module, args, kwargs=None):
-                    # Inject the scaled state
                     scaled = self.alpha * self.s0_states.states[idx]
-                    # Try to set as kwarg 'initial_state' or module attribute
-                    if kwargs is not None and isinstance(kwargs, dict):
+                    kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+                    if use_cache:
+                        hidden = args[0] if args else kwargs.get("hidden_states")
+                        if hidden is not None:
+                            bsz = hidden.shape[0]
+                            dtype, device = hidden.dtype, hidden.device
+                        else:
+                            bsz, dtype, device = 1, scaled.dtype, scaled.device
+                        rec = scaled.to(dtype=dtype, device=device).unsqueeze(0).expand(bsz, *scaled.shape)
+                        conv_dim = getattr(module, "conv_dim", None)
+                        if conv_dim is None:
+                            conv_dim = 2 * getattr(module, "key_dim", 0) + getattr(module, "value_dim", 0)
+                        conv_k = getattr(module, "conv_kernel_size", 4)
+                        conv_state = torch.zeros(bsz, conv_dim, conv_k, dtype=dtype, device=device)
+                        layer_idx = getattr(module, "layer_idx", idx)
+                        base_cache = kwargs.get("cache_params")
+                        if base_cache is None or not base_cache.has_previous_state(layer_idx):
+                            kwargs["cache_params"] = _S0CacheProxy(layer_idx, conv_state, rec, base=base_cache)
+                        return args, kwargs
+                    if use_init:
                         kwargs["initial_state"] = scaled.unsqueeze(0)  # add batch dim
                         return args, kwargs
                     # Fallback: set as module attribute
@@ -251,7 +342,9 @@ class S0InjectionHooks:
                 return hook
 
             # Use forward_pre_hook with kwargs support (PyTorch 2.0+)
-            handle = info.module.register_forward_pre_hook(make_hook(i, info), with_kwargs=True)
+            handle = info.module.register_forward_pre_hook(
+                make_hook(i, info, accepts_cache, accepts_initial), with_kwargs=True
+            )
             self._handles.append(handle)
 
         logger.info(f"Registered {len(self._handles)} S0 injection hooks (α={self.alpha})")
@@ -331,6 +424,7 @@ class S0Trainer:
             lr=lr,
             weight_decay=0.0,  # we handle WD manually
         )
+        self._verified_grad = False
 
     @torch.enable_grad()
     def step(self, batch: dict[str, torch.Tensor]) -> float:
@@ -378,6 +472,17 @@ class S0Trainer:
         # Backward + step
         self.optimizer.zero_grad()
         total_loss.backward()
+        if not self._verified_grad:
+            has_nonzero = any(
+                p.grad is not None and float(p.grad.detach().abs().max().item()) > 0.0
+                for p in self.s0_states.parameters()
+            )
+            if not has_nonzero:
+                raise RuntimeError(
+                    "S0 states received zero gradient on the first training step: the model's recurrent "
+                    "layers did not consume the injected initial state."
+                )
+            self._verified_grad = True
         self.optimizer.step()
 
         return loss.item()

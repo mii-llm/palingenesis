@@ -586,17 +586,35 @@ class Evaluator:
         engine_spec = engine_sampling(resolved)
         cache = self._generation_cache() if executor != "pipeline" else None
         requests: dict[str, Any] = {}
+        resume_keys: dict[str, str] = {}
+        fingerprint = self.fingerprint()
         if executor == "direct":
             t0 = time.perf_counter()
             chat = self._chat(kwargs)
             rendered = direct.render_prompts(self.tokenizer, chat, task, items, config, template)
-            fingerprint = self.fingerprint() if cache is not None else ""
             for request in rendered:
                 request.key = direct.request_key(
-                    fingerprint, request.prompt, request.room, repr(engine_spec), k, self.seed, template
+                    fingerprint, request.prompt, request.room, repr(engine_spec), k, self.seed, template, task.version
                 )
                 requests[request.item.id] = request
+                resume_keys[request.item.id] = request.key
             logger.debug("eval %s [%s]: %d prompts rendered in %.2fs", task.name, mode, len(rendered), time.perf_counter() - t0)
+        else:
+            for item in items:
+                resume_keys[item.id] = direct.request_key(
+                    fingerprint,
+                    [],
+                    item.id,
+                    executor,
+                    task.name,
+                    task.version,
+                    mode,
+                    repr(kwargs),
+                    repr(engine_spec),
+                    k,
+                    self.seed,
+                    template,
+                )
         paths = result_paths(out_dir, task.name, mode) if out_dir is not None else None
         rows: list[dict] = []
         if paths is not None:
@@ -606,8 +624,8 @@ class Evaluator:
                 rows = [
                     r
                     for r in read_rows(paths["results"])
-                    # the same item under the same request (prompt tokens, sampling, k): a changed prompt is redone
-                    if r["id"] in wanted and (r["id"] not in requests or r.get("key") in (None, requests[r["id"]].key))
+                    # Reuse a row ONLY when its recorded key matches this exact model, sampling, k, mode, and task version.
+                    if r["id"] in wanted and r.get("key") is not None and r.get("key") == resume_keys.get(r["id"])
                 ]
             else:
                 for name in ("results", "samples"):
@@ -629,7 +647,10 @@ class Evaluator:
         category = task.category_field
 
         def row_of(item: EvalItem, samples: list[dict]) -> dict:
-            return item_row(item, samples, task.name, mode, category)
+            row = item_row(item, samples, task.name, mode, category)
+            if item.id in resume_keys:
+                row["key"] = resume_keys[item.id]
+            return row
 
         monitor = GpuMonitor()
         try:
@@ -650,9 +671,10 @@ class Evaluator:
                             top=self.logprob_top,
                             writer=writer,
                             mode=mode,
-                            fingerprint=self.fingerprint() if cache is not None else "",
+                            fingerprint=fingerprint,
                             cache=cache,
                             category_field=category,
+                            row_keys=resume_keys,
                         )
                     )
                 elif executor == "direct":

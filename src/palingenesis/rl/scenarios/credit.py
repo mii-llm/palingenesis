@@ -106,7 +106,7 @@ def assign_advantages(
         if std == "group":
             sd = math.sqrt(sum(t.advantage**2 for t in scored) / len(scored))
             for t in scored:
-                t.advantage /= sd + eps
+                t.advantage /= max(sd, floor) + eps
         centred.setdefault(_role(group), []).extend(t.advantage for t in scored)
     names = list(centred)
     sums = [
@@ -122,7 +122,9 @@ def assign_advantages(
     scale = {}
     for name, (sq, n, _) in per_role.items():
         sd = math.sqrt(sq / n) if n else 0.0
-        scale[name] = max(sd, floor) + eps if std == "role" else pooled + eps if std == "batch" else 1.0
+        scale[name] = (
+            max(sd, floor) + eps if std == "role" else max(pooled, floor) + eps if std == "batch" else 1.0
+        )
     if std in ("role", "batch"):
         for group in groups:
             for t in group:

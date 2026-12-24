@@ -429,6 +429,11 @@ class MemoryConfig:
     activation_offload_prefetch: int = 1
     # only each checkpointed layer's inputs; what selective checkpointing keeps stays on the GPU
     activation_offload_boundaries_only: bool = False
+    # Cache FlashAttention (out, logsumexp) from the no-grad forward under full gradient checkpointing so the
+    # recompute pass skips the O(L^2) attention forward (exact, bit-identical forward; +16-30% tok/s at 16k-262k).
+    # "auto": enabled when full GC runs with activation_offload at max_seq_length >= 16384 (streams attention outputs
+    # to HostArena, ~0 extra GPU VRAM, falling back gracefully if host RAM is tight). true: also cache without offload.
+    cache_attention_outputs: bool | str = "auto"
 
 
 @dataclass(slots=True)
@@ -856,7 +861,18 @@ class Config:
                 errors.append(
                     "gradient_release=true is incompatible with Muon optimizer. "
                     "Muon needs the full gradient for its orthogonalization step. "
-                    "Use adamw, lion8bit, or adamw8bit with gradient_release."
+                    "Use adamw or adamw_bf16 with gradient_release."
+                )
+            if self.train.optimizer in ("adamw8bit", "paged_adamw8bit", "lion8bit"):
+                errors.append(
+                    f"gradient_release=true is incompatible with 8-bit optimizer {self.train.optimizer!r}: "
+                    "GradientRelease's per-parameter backward hook does not use bitsandbytes 8-bit state. "
+                    "Use adamw or adamw_bf16 with gradient_release, or disable memory.gradient_release."
+                )
+            if self.plugins.schedule_free:
+                errors.append(
+                    "gradient_release=true is incompatible with plugins.schedule_free: "
+                    "Schedule-Free requires its own update and weight averaging. Disable one of them."
                 )
             if self.train.max_grad_norm > 0 and not self.train.adagc:
                 warnings.append(
@@ -886,6 +902,11 @@ class Config:
             errors.append(f"train.bf16_rounding must be stochastic or kahan, got {self.train.bf16_rounding!r}.")
         errors += self._fused_optimizer_errors()
         errors += self._activation_offload_errors(warnings)
+        if not isinstance(self.memory.cache_attention_outputs, bool) and self.memory.cache_attention_outputs != "auto":
+            errors.append(
+                "memory.cache_attention_outputs must be true, false, or 'auto', "
+                f"got {self.memory.cache_attention_outputs!r}."
+            )
         if self.memory.float8_recipe not in ("auto", "rowwise", "tensorwise", "mxfp8"):
             errors.append(
                 f"memory.float8_recipe must be one of auto, rowwise, tensorwise, mxfp8, got {self.memory.float8_recipe!r}."
@@ -1559,9 +1580,7 @@ class Config:
         m = self.memory
         errors: list[str] = []
         if not isinstance(m.activation_offload, bool) and m.activation_offload != "auto":
-            errors.append(
-                f"memory.activation_offload must be true, false, or 'auto', got {m.activation_offload!r}."
-            )
+            errors.append(f"memory.activation_offload must be true, false, or 'auto', got {m.activation_offload!r}.")
             return errors
         if m.activation_offload_min_bytes < 0:
             errors.append(f"memory.activation_offload_min_bytes must be >= 0, got {m.activation_offload_min_bytes}.")
@@ -1582,7 +1601,11 @@ class Config:
             if tuned:
                 warnings.append("memory.activation_offload_* options are set but memory.activation_offload is false.")
             return errors
-        if m.activation_offload is True and m.activation_offload_boundaries_only and self.train.gradient_checkpointing == "none":
+        if (
+            m.activation_offload is True
+            and m.activation_offload_boundaries_only
+            and self.train.gradient_checkpointing == "none"
+        ):
             errors.append(
                 "memory.activation_offload_boundaries_only offloads the inputs of checkpointed layers; "
                 "train.gradient_checkpointing is none. Set it to selective or full, or offload every activation "

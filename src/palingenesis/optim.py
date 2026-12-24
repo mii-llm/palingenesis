@@ -567,13 +567,27 @@ class Hyperball:
             "eta": [self._eta.get(id(p)) for p in self._constrained],
         }
 
-    def load_state_dict(self, state):
-        self.optimizer.load_state_dict(state["base"])
+    def wrapper_state_dict(self):
+        """Hyperball-only state (without duplicating the base optimizer's state dict)."""
+        return {
+            "radius": [
+                r.detach().cpu() if torch.is_tensor(r) else r
+                for r in (self._radius.get(id(p)) for p in self._constrained)
+            ],
+            "eta": [self._eta.get(id(p)) for p in self._constrained],
+        }
+
+    def load_wrapper_state_dict(self, state):
+        """Restore Hyperball's radius and calibrated angular step size."""
         for p, r, e in zip(self._constrained, state.get("radius", []), state.get("eta", [])):
             if r is not None:
                 self._radius[id(p)] = r.to(p.device) if torch.is_tensor(r) else r
             if e is not None:
                 self._eta[id(p)] = e
+
+    def load_state_dict(self, state):
+        self.optimizer.load_state_dict(state["base"])
+        self.load_wrapper_state_dict(state)
 
     def _schedule(self, p) -> float:
         group = self._group_of[id(p)]
@@ -742,6 +756,30 @@ class MONAAcceleration:
             if self._step_count > 1:
                 # G̃_k = G_k + α · A_k (augment gradient in-place)
                 grad.add_(accel_buf.to(grad.dtype), alpha=self.alpha)
+
+    def state_dict(self) -> dict:
+        """Serialize MONA step count and per-parameter buffers keyed by parameter name."""
+        prev, accel = {}, {}
+        for name, p in self.model.named_parameters():
+            pid = id(p)
+            if pid in self._prev_gradients:
+                prev[name] = self._prev_gradients[pid].detach().cpu()
+                accel[name] = self._acceleration_buffers[pid].detach().cpu()
+        return {"step_count": self._step_count, "prev_gradients": prev, "acceleration_buffers": accel}
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore MONA step count and per-parameter buffers."""
+        self._step_count = int(state.get("step_count", 0))
+        prev = state.get("prev_gradients", {})
+        accel = state.get("acceleration_buffers", {})
+        for name, p in self.model.named_parameters():
+            pid = id(p)
+            if pid in self._prev_gradients and name in prev:
+                buf = self._prev_gradients[pid]
+                buf.copy_(prev[name].to(dtype=buf.dtype, device=buf.device))
+            if pid in self._acceleration_buffers and name in accel:
+                buf = self._acceleration_buffers[pid]
+                buf.copy_(accel[name].to(dtype=buf.dtype, device=buf.device))
 
 
 # ==============================================================================

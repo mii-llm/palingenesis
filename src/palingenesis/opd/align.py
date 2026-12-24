@@ -239,7 +239,19 @@ class ByteChunkAligner:
                 teacher_chunk[j] = c
             start = student_ends[s_range.start - 1] if s_range.start else 0
             chunk_text = text[start : student_ends[s_range[-1]]] if len(s_range) else b""
-            keep.append(bool(len(s_range) and len(t_range)) and not (self.mask_whitespace and chunk_text.isspace()))
+            t_pieces = [self.teacher_bytes[teacher_ids[j]] for j in t_range]
+            if all(p is not None for p in t_pieces):
+                t_bytes = b"".join(t_pieces)
+                bytes_match = t_bytes == chunk_text or (
+                    c == 0 and not chunk_text.startswith(b" ") and t_bytes == b" " + chunk_text
+                )
+            else:
+                bytes_match = False
+            keep.append(
+                bool(len(s_range) and len(t_range))
+                and bytes_match
+                and not (self.mask_whitespace and chunk_text.isspace())
+            )
             if keep[-1] and len(s_range) == 1 and len(t_range) == 1:
                 one_to_one.append((student_pos[s_range[0]], t_range[0]))
 

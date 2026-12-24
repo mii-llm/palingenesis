@@ -48,6 +48,9 @@ ROLE_MAP: dict[str, str] = {
 # Common field name aliases for the message structure
 CONTENT_FIELD_ALIASES = ("content", "value", "text", "message", "response")
 ROLE_FIELD_ALIASES = ("role", "from", "sender", "author", "type")
+_NON_CONTENT_KEYS = frozenset(
+    {"tool_calls", "function_call", "reasoning", "reasoning_content", "think", "loss", "weight", "tool_call_id", "name"}
+)
 
 
 def normalize_messages(
@@ -121,11 +124,13 @@ def normalize_messages(
         content = turn[content_key] if content_key is not None else None
 
         if content is None:
-            # Maybe the content is the only other key besides role
-            non_role_keys = [k for k in turn if k not in ROLE_FIELD_ALIASES]
+            # Maybe the content is the only other unknown string/parts key besides role
+            non_role_keys = [k for k in turn if k not in ROLE_FIELD_ALIASES and k not in _NON_CONTENT_KEYS]
             if len(non_role_keys) == 1:
-                content_key = non_role_keys[0]
-                content = turn[content_key]
+                cand = turn[non_role_keys[0]]
+                if isinstance(cand, str) or _is_content_parts(cand):
+                    content_key = non_role_keys[0]
+                    content = cand
 
         if role == "tool" and isinstance(content, (dict, list)) and not _is_content_parts(content):
             content = json.dumps(content, ensure_ascii=False)
@@ -320,7 +325,7 @@ def validate_tool_calls(
     """
     # `or`: a field that is present but None (Arrow fills missing struct fields) counts as absent, here and below
     messages = sample.get(messages_field) or []
-    tools = sample.get(tools_field) or []
+    tools = normalize_tools(sample.get(tools_field)) or []
 
     if not tools:
         return []  # No tools declared — nothing to validate

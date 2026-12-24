@@ -153,6 +153,7 @@ SETTINGS = {  # every objective, with the modifiers spread over them
     "ipo": {"ld_alpha": 0.5},
     "robust": {"label_smoothing": 0.1, "sft_weight": 0.2, "sft_scope": "edits", "sft_edit_window": 1},
     "sigmoid_norm": {"sft_weight": 0.5, "ld_alpha": 0.3},
+    "prod": {"beta": 0.2, "sft_weight": 0.3},
 }
 
 

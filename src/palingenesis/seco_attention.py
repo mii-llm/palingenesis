@@ -20,9 +20,11 @@ Kernels: flash (bf16/fp16 on CUDA; grouped K/V heads natively) or an exact math
 path (any dtype/device) with the same interface, used for fp32/fp64 and on CPU.
 """
 
+import contextlib
 import logging
 import math
 import os
+import threading
 
 import torch
 
@@ -339,3 +341,84 @@ def _broadcast(t: torch.Tensor, rows: int) -> torch.Tensor:
 def chunk_attention(q, k, v, store: KVStore, prefix: int, scale: float | None, block: int) -> torch.Tensor:
     scale = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
     return ChunkAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), store, prefix, scale, block)
+
+
+# ── cached attention outputs across full activation checkpointing ──────────────
+# Under full activation checkpointing, the no-grad forward already computes the
+# attention output `out` and log-sum-exp `lse` that FlashAttention's backward
+# requires. Caching (out, lse, aux) — on the GPU or streamed through HostArena —
+# lets the recompute pass skip the O(L^2) attention forward completely while
+# invoking the exact same backward kernel (bit-identical forward, exact grads).
+
+
+class _CachedFlashAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, out, lse, scale: float, aux):
+        ctx.save_for_backward(q, k, v, out, lse)
+        ctx.scale = scale
+        ctx.aux = aux
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k, v, out, lse = ctx.saved_tensors
+        dq, dk, dv = _block_backward(dout.to(q.dtype).contiguous(), q, k, v, out, lse, True, ctx.scale, ctx.aux)
+        return dq, dk, dv, None, None, None, None
+
+
+_ATTN_CACHE = threading.local()
+
+
+def attention_cache_active() -> bool:
+    """True while running inside an `attention_output_cache` save/replay block on this thread."""
+    return getattr(_ATTN_CACHE, "mode", None) is not None
+
+
+@contextlib.contextmanager
+def attention_output_cache(mode: str, store: list, *, offload_fn=None, fetch_fn=None):
+    """Enable attention output caching (`mode='save'` or `'replay'`) for the current thread."""
+    prev = (
+        getattr(_ATTN_CACHE, "mode", None),
+        getattr(_ATTN_CACHE, "store", None),
+        getattr(_ATTN_CACHE, "offload_fn", None),
+        getattr(_ATTN_CACHE, "fetch_fn", None),
+    )
+    _ATTN_CACHE.mode = mode
+    _ATTN_CACHE.store = store
+    _ATTN_CACHE.offload_fn = offload_fn
+    _ATTN_CACHE.fetch_fn = fetch_fn
+    try:
+        yield
+    finally:
+        _ATTN_CACHE.mode, _ATTN_CACHE.store, _ATTN_CACHE.offload_fn, _ATTN_CACHE.fetch_fn = prev
+
+
+@torch.compiler.disable
+def cached_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+    """Causal self-attention that caches (out, lse, aux) during no-grad forward and replays it during recompute."""
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    mode = getattr(_ATTN_CACHE, "mode", None)
+    store = getattr(_ATTN_CACHE, "store", None)
+    if mode == "save" and store is not None:
+        out, lse, aux = _block_forward(q, k, v, True, scale)
+        offload_fn = getattr(_ATTN_CACHE, "offload_fn", None)
+        if offload_fn is not None:
+            saved_out = offload_fn(out)
+            store.append(None if saved_out is None else (saved_out, lse, aux))
+        else:
+            store.append((out, lse, aux))
+        return out
+    if mode == "replay" and store:
+        entry = store.pop(0)
+        if entry is None:
+            return ChunkAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, 0, scale, 8192)
+        saved_out, lse, aux = entry
+        fetch_fn = getattr(_ATTN_CACHE, "fetch_fn", None)
+        out = fetch_fn(saved_out) if (fetch_fn is not None and not isinstance(saved_out, torch.Tensor)) else saved_out
+        return _CachedFlashAttention.apply(q, k, v, out, lse, scale, aux)
+    return ChunkAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, 0, scale, 8192)

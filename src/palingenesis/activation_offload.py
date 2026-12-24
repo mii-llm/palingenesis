@@ -171,6 +171,21 @@ class HostArena:
             buf = torch.empty(size + _ARENA_ALIGN, dtype=torch.uint8, pin_memory=self.pin)
         return buf
 
+    def can_take(self, nbytes: int) -> bool:
+        """Whether `nbytes` can be carved from existing chunks or a new chunk within host limits."""
+        need = -(-nbytes // _ARENA_ALIGN) * _ARENA_ALIGN
+        with self._lock:
+            if any(c.free >= need for c in self._chunks):
+                return True
+            size = self.chunk_bytes if need <= self.chunk_bytes else 1 << (need - 1).bit_length()
+            if self.limit_bytes is not None and self.reserved_bytes + size > self.limit_bytes:
+                return False
+            if self.headroom_bytes is not None:
+                available = self._available()
+                if available is not None and available - size < self.headroom_bytes:
+                    return False
+            return True
+
     def take(self, nbytes: int) -> tuple[torch.Tensor, _Chunk]:
         need = -(-nbytes // _ARENA_ALIGN) * _ARENA_ALIGN
         with self._lock:
@@ -237,15 +252,16 @@ class StreamCopies:
             dst.copy_(src, non_blocking=True)
         return self.stream.record_event()
 
-    def to_device(self, pairs: list[tuple[torch.Tensor, torch.Tensor]]):
+    def to_device(self, pairs: list[tuple[torch.Tensor, torch.Tensor]], *, record_stream: bool = True):
         self.stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(self.stream):
             for host, dev in pairs:
                 dev.copy_(host, non_blocking=True)
-        for _, dev in pairs:
-            # dev belongs to the compute stream's pool: if it is freed before anything waited for the copy (a
-            # prefetched tensor whose graph is dropped), the allocator must not reuse it while the copy runs
-            dev.record_stream(self.stream)
+        if record_stream:
+            for _, dev in pairs:
+                # dev belongs to the compute stream's pool: if it is freed before anything waited for the copy (a
+                # prefetched tensor whose graph is dropped), the allocator must not reuse it while the copy runs
+                dev.record_stream(self.stream)
         return self.stream.record_event()
 
     def wait(self, event) -> None:
@@ -260,7 +276,7 @@ class SyncCopies:
         dst.copy_(src)
         return None
 
-    def to_device(self, pairs: list[tuple[torch.Tensor, torch.Tensor]]):
+    def to_device(self, pairs: list[tuple[torch.Tensor, torch.Tensor]], *, record_stream: bool = True):
         for host, dev in pairs:
             dev.copy_(host)
         return None
@@ -579,6 +595,7 @@ class _BoundaryHandle:
         "device",
         "dev",
         "event",
+        "_stream",
         "__weakref__",
     )
 
@@ -593,8 +610,17 @@ class _BoundaryHandle:
         self.device = device
         self.dev: torch.Tensor | None = None
         self.event = None
+        self._stream = None
 
     def __del__(self):
+        dev = getattr(self, "dev", None)
+        stream = getattr(self, "_stream", None)
+        if dev is not None and stream is not None:
+            try:
+                # Abandoned prefetch (graph dropped before fetch() waited on event): guard reuse.
+                dev.record_stream(stream)
+            except Exception:  # noqa: BLE001 - interpreter shutdown
+                pass
         arena = getattr(self, "arena", None)
         if arena is not None:
             try:
@@ -618,8 +644,14 @@ class BoundaryOffloadManager:
         *,
         copies=None,
         arena: HostArena | None = None,
+        offload_boundaries: bool = True,
+        cache_attention: bool = False,
+        offload_attention: bool = False,
     ):
         self.options = options or OffloadOptions()
+        self.offload_boundaries = offload_boundaries
+        self.cache_attention = cache_attention
+        self.offload_attention = offload_attention
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -676,12 +708,29 @@ class BoundaryOffloadManager:
             self.copies.wait(event)
 
     def should_offload(self, layer_idx: int, t: torch.Tensor) -> bool:
+        if not self.offload_boundaries:
+            return False
+        return self._eligible_for_offload(layer_idx, t)
+
+    def _eligible_for_offload(self, layer_idx: int, t: torch.Tensor) -> bool:
         if layer_idx >= self._first_kept:
             return False
         if type(t) is not torch.Tensor or t.layout != torch.strided or t.device != self.device:
             return False
         nbytes = t.numel() * t.element_size()
         return max(self.options.min_bytes, 1) <= nbytes <= t.untyped_storage().nbytes()
+
+    def try_offload_aux(self, layer_idx: int, t: torch.Tensor) -> _BoundaryHandle | torch.Tensor | None:
+        """Offload an auxiliary cached tensor (e.g. attention output) when host budget permits.
+
+        Returns a `_BoundaryHandle` if offloaded, `t` itself if kept on GPU (last layer or small tensor),
+        or `None` when the host arena would exceed its budget (caller falls back to recomputation)."""
+        if not self.offload_attention or not self._eligible_for_offload(layer_idx, t):
+            return t
+        nbytes = t.numel() * t.element_size()
+        if not self.arena.can_take(nbytes):
+            return None
+        return self.offload(layer_idx, t)
 
     def offload(self, layer_idx: int, t: torch.Tensor) -> _BoundaryHandle:
         if self._phase == "backward":
@@ -701,20 +750,29 @@ class BoundaryOffloadManager:
 
     def _fetch(self, handles: list[_BoundaryHandle]) -> None:
         pairs = [(h.host, torch.empty_strided(h.shape, h.stride, dtype=h.dtype, device=h.device)) for h in handles]
-        event = self.copies.to_device(pairs)
+        # Skip unconditional record_stream(self.stream): fetch() orders compute_stream via wait_event(event)
+        # before releasing dev, avoiding cross-stream allocator pinning across pipelined layers; abandoned
+        # handles guard dev in _BoundaryHandle.__del__.
+        event = self.copies.to_device(pairs, record_stream=False)
+        stream = getattr(self.copies, "stream", None)
         for h, (_, dev) in zip(handles, pairs):
-            h.dev, h.event = dev, event
+            h.dev, h.event, h._stream = dev, event, stream
 
     def _prefetch_layer(self, layer_idx: int) -> None:
         stack = self._pass_handles.get(layer_idx)
-        while stack:
-            h = stack[-1]()
-            if h is None:
-                stack.pop()
-                continue
-            if h.dev is None:
-                self._fetch([h])
+        if not stack:
             return
+        live: list[weakref.ref] = []
+        to_fetch: list[_BoundaryHandle] = []
+        for ref in stack:
+            h = ref()
+            if h is not None:
+                live.append(ref)
+                if h.dev is None:
+                    to_fetch.append(h)
+        stack[:] = live
+        if to_fetch:
+            self._fetch(to_fetch)
 
     def enter_backward(self, layer_idx: int, handle: _BoundaryHandle | None) -> None:
         if self._phase != "backward":
@@ -723,8 +781,8 @@ class BoundaryOffloadManager:
             self.last_pass_tensors, self.last_pass_bytes = self.tensors, self.bytes
         if handle is not None:
             stack = self._pass_handles.get(layer_idx)
-            if stack and stack[-1]() is handle:
-                stack.pop()
+            if stack:
+                stack[:] = [ref for ref in stack if ref() is not None and ref() is not handle]
         for k in range(1, self.options.prefetch + 1):
             target = layer_idx - k
             if target >= 0:
@@ -736,7 +794,10 @@ class BoundaryOffloadManager:
         self.copies.wait(handle.event)
         dev = handle.dev
         # Clear device refs immediately so the GPU buffer frees as soon as this layer's backward finishes.
-        handle.dev, handle.event = None, None
+        handle.dev, handle.event, handle._stream = None, None, None
+        stack = self._pass_handles.get(handle.layer_idx)
+        if stack:
+            stack[:] = [ref for ref in stack if ref() is not None and ref() is not handle]
         return dev
 
 
@@ -831,10 +892,22 @@ class OffloadedCheckpointFunction(torch.autograd.Function):
             leaves[pos] = t
         args, kwargs = tree_unflatten(leaves, in_spec)
 
-        fwd_ctx, bwd_ctx = context_fn() if context_fn is not None else (contextlib.nullcontext(), contextlib.nullcontext())
+        fwd_ctx, bwd_ctx = (
+            context_fn() if context_fn is not None else (contextlib.nullcontext(), contextlib.nullcontext())
+        )
         ctx.bwd_ctx = bwd_ctx
-        with torch.no_grad(), fwd_ctx:
-            out = module(*args, **kwargs)
+        if manager.cache_attention:
+            from palingenesis.seco_attention import attention_output_cache
+
+            attn_store: list = []
+            offload_fn = (lambda t: manager.try_offload_aux(layer_idx, t)) if manager.offload_attention else None
+            with torch.no_grad(), fwd_ctx, attention_output_cache("save", attn_store, offload_fn=offload_fn):
+                out = module(*args, **kwargs)
+            ctx.attn_store = attn_store
+        else:
+            ctx.attn_store = None
+            with torch.no_grad(), fwd_ctx:
+                out = module(*args, **kwargs)
 
         if isinstance(out, torch.Tensor):
             out_meta["single"] = True
@@ -878,8 +951,15 @@ class OffloadedCheckpointFunction(torch.autograd.Function):
         args, kwargs = tree_unflatten(leaves, ctx.in_spec)
 
         rng_ctx = _restore_rng(ctx.device, ctx.rng_state) if ctx.preserve_rng_state else contextlib.nullcontext()
-        with torch.enable_grad(), rng_ctx, _restore_autocast(ctx.device, ctx.autocast_state), ctx.bwd_ctx:
+        if ctx.attn_store:
+            from palingenesis.seco_attention import attention_output_cache
+
+            attn_ctx = attention_output_cache("replay", ctx.attn_store, fetch_fn=ctx.manager.fetch)
+        else:
+            attn_ctx = contextlib.nullcontext()
+        with torch.enable_grad(), rng_ctx, _restore_autocast(ctx.device, ctx.autocast_state), ctx.bwd_ctx, attn_ctx:
             out = ctx.module(*args, **kwargs)
+        ctx.attn_store = None
 
         if ctx.out_is_single:
             out_tensors = (out,)
@@ -887,19 +967,23 @@ class OffloadedCheckpointFunction(torch.autograd.Function):
             out_leaves, _ = tree_flatten(out)
             out_tensors = tuple(out_leaves[i] for i in ctx.out_tensor_positions)
 
+        from torch.autograd.graph import get_gradient_edge
+
         grad_targets = []
         grad_values = []
         for o, g in zip(out_tensors, grad_outputs):
             if isinstance(o, torch.Tensor) and o.requires_grad and g is not None:
-                grad_targets.append(o)
+                grad_targets.append(get_gradient_edge(o))
                 grad_values.append(g)
+        # Release the recomputed layer output buffer before backward differentiates through the layer.
+        del out, out_tensors
         if grad_targets:
             torch.autograd.backward(grad_targets, grad_values)
 
         in_grads = tuple(
             t.grad if (t is not None and req) else None for t, req in zip(recompute_tensors, ctx.tensor_requires_grad)
         )
-        del recompute_tensors, out, out_tensors, grad_targets, grad_values
+        del recompute_tensors, grad_targets, grad_values
         if ctx.has_dummy:
             in_grads = (*in_grads, None)
         return (None,) * 11 + in_grads

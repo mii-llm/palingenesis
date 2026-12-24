@@ -23,6 +23,21 @@ TURN_FLOOR = 256  # generated tokens a turn should be able to get within its epi
 logger = logging.getLogger(__name__)
 
 
+def _plain(value: Any) -> Any:
+    """Recursively convert numpy arrays/scalars from pandas/pyarrow parquet reads into plain Python objects."""
+    if hasattr(value, "tolist") and type(value).__module__.startswith("numpy"):
+        value = value.tolist()
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    if isinstance(value, tuple):
+        return [_plain(v) for v in value]
+    if hasattr(value, "item") and type(value).__module__.startswith("numpy"):
+        return value.item()
+    return value
+
+
 def load_rows(source: str, split: str = "train") -> list[dict[str, Any]]:
     """A JSONL / JSON / parquet file, or a Hugging Face dataset (id, split)."""
     path = Path(source)
@@ -35,12 +50,12 @@ def load_rows(source: str, split: str = "train") -> list[dict[str, Any]]:
     if path.suffix == ".parquet":
         import pandas as pd
 
-        return pd.read_parquet(path).to_dict("records")
+        return [_plain(r) for r in pd.read_parquet(path).to_dict("records")]
     if path.exists():
         raise ValueError(f"{source}: unsupported file type (use .jsonl, .json or .parquet)")
     from datasets import load_dataset
 
-    return [dict(r) for r in load_dataset(source, split=split)]
+    return [_plain(dict(r)) for r in load_dataset(source, split=split)]
 
 
 def prompt_messages(row: dict[str, Any], field: str = "", system_prompt: str = "") -> list[dict[str, Any]]:

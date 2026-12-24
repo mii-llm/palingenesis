@@ -38,7 +38,7 @@ train:
   weight_decay: 0.1
   warmup_ratio: 0.05
   lr_scheduler: power_decay      # better than cosine, zero cost
-  optimizer: lion8bit
+  optimizer: adamw_bf16             # bf16 moments with stochastic rounding + true per-param gradient_release
   gradient_checkpointing: selective
   adagc: true
   adamc: true

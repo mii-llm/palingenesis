@@ -66,6 +66,7 @@ The gradient equals the sum of the documents' own full backpropagations.
 import contextlib
 import contextvars
 import logging
+import math
 import random
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -78,7 +79,14 @@ from transformers import cache_utils as cu
 from palingenesis.logits import output_head, verify_output_head
 from palingenesis.loss import chunked_cross_entropy_loss, shift_labels, shift_weights
 from palingenesis.moe import routing_active, sync_routing, token_window
-from palingenesis.seco_attention import KVStore, check_host_budget, chunk_attention, reset_host_budget
+from palingenesis.seco_attention import (
+    KVStore,
+    attention_cache_active,
+    cached_causal_attention,
+    check_host_budget,
+    chunk_attention,
+    reset_host_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +256,10 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     flash_capable = (
         query.is_cuda and query.dtype in (torch.float16, torch.bfloat16) and key.shape[-1] == value.shape[-1] <= 256
     )
+    if attention_cache_active() and flash_capable and q_len == kv_len and not dropout and query.shape[-1] % 8 == 0:
+        scale = scaling if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
+        out = cached_causal_attention(query, key, value, scale)
+        return out.transpose(1, 2).contiguous(), None
     if flash_capable and q_len == kv_len and not dropout and query.shape[-1] > 128 and query.shape[-1] % 8 == 0:
         # Plain causal self-attention: the flash kernel itself, grouped K/V heads natively.
         # SDPA's dispatcher rules flash out for some shapes it supports (Qwen3.5: head_dim 256

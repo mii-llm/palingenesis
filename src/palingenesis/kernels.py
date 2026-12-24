@@ -418,11 +418,50 @@ def _is_silu_act(act_fn) -> bool:
     return type(act_fn).__name__ in ("SiLU", "SiLUActivation")
 
 
+_KNOWN_STANDARD_SWIGLU = frozenset(
+    {
+        "LlamaMLP",
+        "Qwen2MLP",
+        "Qwen3MLP",
+        "Qwen3_5MLP",
+        "Qwen3MoeMLP",
+        "Qwen3_5MoeMLP",
+        "MistralMLP",
+        "MixtralBlockSparseTop2MLP",
+        "DeepseekV3MLP",
+        "Olmo2MLP",
+        "SmolLM3MLP",
+        "GemmaMLP",
+    }
+)
+
+
+def _swiglu_matches_original(mod: nn.Module, orig_forward) -> bool:
+    """Verify `orig_forward(x)` equals `down_proj(silu(gate_proj(x)) * up_proj(x))` and has no active dropout."""
+    for child in mod.modules():
+        if isinstance(child, nn.Dropout) and getattr(child, "p", 0.0) > 0:
+            return False
+    w = getattr(mod.gate_proj, "weight", None)
+    if w is None or not isinstance(w, torch.Tensor) or w.device.type == "meta":
+        return type(mod).__name__ in _KNOWN_STANDARD_SWIGLU
+    try:
+        with torch.no_grad():
+            x = torch.randn(1, 2, mod.gate_proj.in_features, device=w.device, dtype=w.dtype)
+            ref = orig_forward(x)
+            if not isinstance(ref, torch.Tensor):
+                return False
+            cand = mod.down_proj(nn.functional.silu(mod.gate_proj(x)) * mod.up_proj(x))
+            return ref.shape == cand.shape and torch.allclose(ref.float(), cand.float(), rtol=1e-3, atol=1e-4)
+    except Exception:
+        return False
+
+
 def apply_lean_swiglu(model: nn.Module) -> int:
     """Replace standard SwiGLU `down_proj(silu(gate_proj(x)) * up_proj(x))` forwards with
     `_SwiGLUMulFunction` when running eager without Liger or gradient checkpointing.
 
-    Skips Liger-patched MLPs, tiled MLPs, and non-SiLU MLPs. Returns number of MLPs wrapped.
+    Skips Liger-patched MLPs, tiled MLPs, non-SiLU MLPs, dropout MLPs, and custom-scaled MLPs
+    (e.g. Falcon-H1 multipliers) by verifying output equivalence before patching. Returns number of MLPs wrapped.
     """
     import functools
 
@@ -444,6 +483,8 @@ def apply_lean_swiglu(model: nn.Module) -> int:
         ):
             continue
         orig_forward = mod.forward
+        if not _swiglu_matches_original(mod, orig_forward):
+            continue
 
         @functools.wraps(orig_forward)
         def lean_forward(x: torch.Tensor, _mod=mod) -> torch.Tensor:

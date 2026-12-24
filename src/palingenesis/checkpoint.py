@@ -169,11 +169,20 @@ def _save_in_source_layout(model, state: dict, path: Path, config, name: str) ->
 
     seen: set[int] = set()
     unique = {}
+    tied_raw: dict[str, torch.Tensor] = {}
     for key, tensor in state.items():  # tied weights once, as save_pretrained (before renaming,
         if tensor.data_ptr() not in seen:  # which may build new tensors)
             seen.add(tensor.data_ptr())
             unique[key] = tensor
+        else:
+            tied_raw[key] = tensor
     weights = revert_weight_conversion(model, unique)  # the source checkpoint's names
+    # Source checkpoints for tied models may still materialize lm_head.weight; never copy the old
+    # untrained weight from the source over a parameter that is tied to a trained tensor.
+    tied_source_keys: set[str] = set()
+    if tied_raw:
+        tied_source_keys.update(revert_weight_conversion(model, tied_raw).keys())
+        tied_source_keys.update(tied_raw.keys())
     source_dir = _source_dir(name)
     files = sorted(source_dir.glob("*.safetensors"))
     source_keys = {}
@@ -192,7 +201,7 @@ def _save_in_source_layout(model, state: dict, path: Path, config, name: str) ->
     for file in files:
         with safe_open(str(file), framework="pt") as f:
             for key in f.keys():
-                if key not in weights:  # a module the causal LM does not have (vision)
+                if key not in weights and key not in tied_source_keys:  # a module the causal LM does not have (vision)
                     weights[key] = f.get_tensor(key)
                     copied += 1
     weights = {k: v.detach().cpu().contiguous() for k, v in weights.items()}  # to the CPU first: no GPU copy
@@ -264,7 +273,7 @@ def save_checkpoint(
         logger.info(f"Checkpoint saved: step {step} -> {path}")
         # Auto-purge old checkpoints (only rank 0 manages filesystem)
         if keep_latest_k > 0:
-            _purge_old_checkpoints(output_dir, keep_latest_k)
+            _purge_old_checkpoints(output_dir, keep_latest_k, protect=path)
 
 
 def _save_single(model, tokenizer, optimizer, scheduler, step, epoch, micro_step, path, data_ranks=1):
@@ -764,8 +773,17 @@ def _after_save(export, path: Path) -> None:
         after(path)
 
 
+def _checkpoint_mtime_ns(d: Path) -> int:
+    """Modification time (ns) of a checkpoint, preferring its completion marker."""
+    meta = d / TRAINING_META_FILE
+    try:
+        return (meta if meta.exists() else d).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def find_latest_checkpoint(output_dir: str) -> str | None:
-    """Find the latest COMPLETE checkpoint directory by step number.
+    """Find the latest COMPLETE checkpoint directory (most recently written; step breaks ties).
 
     training_meta.json is written after the model and optimizer state (and, under
     FSDP, after every rank's DCP shard), so it marks a checkpoint whose save
@@ -785,25 +803,25 @@ def find_latest_checkpoint(output_dir: str) -> str | None:
             continue
 
         if (d / TRAINING_META_FILE).exists():
-            valid_checkpoints.append((step_num, str(d)))
+            valid_checkpoints.append((_checkpoint_mtime_ns(d), step_num, str(d)))
         else:
             logger.warning(f"Skipping incomplete checkpoint {d} (no {TRAINING_META_FILE})")
 
     if not valid_checkpoints:
         return None
 
-    valid_checkpoints.sort(key=lambda x: x[0], reverse=True)
-    return valid_checkpoints[0][1]
+    valid_checkpoints.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return valid_checkpoints[0][2]
 
 
-def _purge_old_checkpoints(output_dir: str, keep_latest_k: int):
-    """Remove old checkpoint directories, keeping only the latest K.
+def _purge_old_checkpoints(output_dir: str, keep_latest_k: int, protect: Path | None = None):
+    """Remove old checkpoint directories, keeping only the latest K by write time (step breaks ties).
 
     Runs on rank 0 only. Deletes directories synchronously (simple, reliable).
     For production with very frequent checkpoints, consider moving to a
     background thread (like torchtitan's purge_thread).
 
-    NOTE: Never purges 'best/' or 'final/' directories — only step-N checkpoints.
+    NOTE: Never purges 'best/' or 'final/' directories, nor `protect` — only older step-N checkpoints.
     """
     base = Path(output_dir)
     if not base.exists():
@@ -814,16 +832,21 @@ def _purge_old_checkpoints(output_dir: str, keep_latest_k: int):
         if d.is_dir() and d.name.startswith("step-"):
             match = re.search(r"step-(\d+)", d.name)
             if match:
-                checkpoints.append((int(match.group(1)), d))
+                checkpoints.append((_checkpoint_mtime_ns(d), int(match.group(1)), d))
 
     if len(checkpoints) <= keep_latest_k:
         return
 
-    # Sort by step number, delete oldest (not one an asynchronous evaluator still has to read, or its best step)
+    # Sort oldest first by (mtime_ns, step), delete oldest (never the just-written checkpoint or one held by async eval)
     from palingenesis.eval.handoff import held
 
-    checkpoints.sort(key=lambda x: x[0])
-    to_delete = [(n, d) for n, d in checkpoints[:-keep_latest_k] if not held(d, output_dir)]
+    protected = protect.resolve() if protect is not None else None
+    checkpoints.sort(key=lambda x: (x[0], x[1]))
+    to_delete = [
+        (n, d)
+        for _, n, d in checkpoints[:-keep_latest_k]
+        if (protected is None or d.resolve() != protected) and not held(d, output_dir)
+    ]
 
     for step_num, path in to_delete:
         try:

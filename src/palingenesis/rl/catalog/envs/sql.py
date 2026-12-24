@@ -109,8 +109,11 @@ def run_query(connection: sqlite3.Connection, query: str, max_rows: int = MAX_RO
 
 
 def _cell(value: Any) -> Any:
-    if isinstance(value, float):
-        return round(value, 6) + 0.0
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        v = round(float(value), 6) + 0.0
+        return int(v) if v.is_integer() else v
     if isinstance(value, bytes):
         return value.hex()
     return value
@@ -121,15 +124,57 @@ def results_equal(got: list[tuple], want: list[tuple], ordered: bool) -> bool:
     b = [tuple(_cell(v) for v in row) for row in want]
     if len(a) != len(b):
         return False
-    return a == b or (not ordered and Counter(map(repr, a)) == Counter(map(repr, b)))
+    return a == b or (not ordered and Counter(a) == Counter(b))
 
 
-_ORDER_BY = re.compile(r"\border\s+by\b(?![^()]*\))", re.I)
+def _top_level_sql(query: str) -> str:
+    """Return only the depth-0 SQL text outside string literals, comments, and parenthesized subqueries/windows."""
+    out: list[str] = []
+    depth = 0
+    i, n = 0, len(query)
+    while i < n:
+        ch = query[i]
+        # Single-line comment --
+        if ch == "-" and i + 1 < n and query[i + 1] == "-":
+            nl = query.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            out.append(" ")
+            continue
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and query[i + 1] == "*":
+            end = query.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            out.append(" ")
+            continue
+        # Quoted string or identifier ('...', "...")
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            while i < n:
+                if query[i] == q:
+                    if i + 1 < n and query[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def is_ordered(query: str) -> bool:
     """Whether the query orders its result at the top level (an ORDER BY outside parentheses)."""
-    return bool(_ORDER_BY.search(query))
+    return bool(re.search(r"\border\s+by\b", _top_level_sql(query), re.I))
 
 
 def extract_sql(reply: str) -> str | None:

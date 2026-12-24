@@ -319,7 +319,14 @@ async def judge_reward(
         api_key,
         timeout,
     )
-    scores = re.findall(r"[Ss]core\s*[:=]\s*(-?\d+(?:\.\d+)?)", text) or re.findall(r"-?\d+(?:\.\d+)?", text)
+    clean = re.sub(r"[*_`]+", "", text)
+    fracs = re.findall(r"(-?\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", clean, re.I)
+    if fracs:
+        num_s, den_s = fracs[-1]
+        den = float(den_s)
+        if den > 0:
+            return max(0.0, min(1.0, float(num_s) / den))
+    scores = re.findall(r"[Ss]core\s*(?:is|[:=])\s*(-?\d+(?:\.\d+)?)", clean) or re.findall(r"-?\d+(?:\.\d+)?", clean)
     if not scores:
         raise SkipSample("the judge gave no score")
     return max(0.0, min(1.0, float(scores[-1]) / max_score))
@@ -366,7 +373,12 @@ def _boxed_letter(text: str, first: bool) -> str | None:
     found = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", text)
     if not found:
         return None
-    inner = re.sub(r"\\text\{([^}]*)\}", r"\1", found[0 if first else -1])
+    inner = found[0 if first else -1]
+    for _ in range(3):
+        updated = re.sub(r"\\(?:text|textbf|mathrm|mathbf|mathit|mathsf|operatorname)\{([^{}]*)\}", r"\1", inner)
+        if updated == inner:
+            break
+        inner = updated
     letter = re.sub(r"[\s().:*$]", "", inner).upper()
     return letter[:1] if letter[:1].isalpha() else None
 
@@ -428,10 +440,136 @@ def whitespace_reward(raw_contents: list[str] | None = None, **row) -> float:
     return -1.0 if whitespace_defects(raw_contents or []) else 0.0
 
 
-_ROOT_FIND = re.compile(r"(?:^|[;&|]\s*)find\s+/(?:\s|$|[;&|])")
-_ROOT_GREP = re.compile(r"(?:^|[;&|]\s*)(?:grep|egrep|fgrep|rg)\b[^\n;&|]*\s+/(?:\s|$|[;&|])")
-_ROOT_LS_R = re.compile(r"(?:^|[;&|]\s*)ls\b[^\n;&|]*-[a-zA-Z]*R[^\n;&|]*\s+/(?:\s|$|[;&|])")
-_CAT_DIR = re.compile(r"(?:^|[;&|]\s*)cat\s+[^\s;&|]+/(?:\s|$|[;&|])")
+_SHELL_SEPS = frozenset({";", "&&", "||", "|", "&", "\n"})
+_SHELL_WRAPPERS = frozenset({"sudo", "env", "command", "nohup", "nice", "ionice", "time"})
+_GREP_ARG_OPTS = frozenset({"-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file", "--max-count", "--include", "--exclude", "--exclude-dir", "-g", "--glob", "-t", "--type", "-T", "--type-not"})
+
+
+def _split_shell_segments(cmd: str) -> list[list[str]]:
+    """Split a shell command string into individual simple-command argv lists using shlex."""
+    import shlex
+
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        tokens = cmd.replace("\n", " ; ").split()
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPS or all(c in ";&|\n" for c in tok):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _strip_shell_wrappers(argv: list[str]) -> list[str]:
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            i += 1
+            continue
+        base = tok.rsplit("/", 1)[-1]
+        if base in _SHELL_WRAPPERS:
+            i += 1
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 1
+            continue
+        if base == "timeout":
+            i += 1
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 1
+            if i < len(argv):
+                i += 1  # duration
+            continue
+        break
+    return argv[i:]
+
+
+def _segment_hygiene_penalty(argv: list[str], root_scan_penalty: float, cat_dir_penalty: float) -> float:
+    argv = _strip_shell_wrappers(argv)
+    if not argv:
+        return 0.0
+    prog = argv[0].rsplit("/", 1)[-1]
+    args = argv[1:]
+    # Unwrap `sh -c "..."` / `bash -c "..."`
+    if prog in ("sh", "bash", "zsh") and "-c" in args:
+        idx = args.index("-c")
+        if idx + 1 < len(args):
+            return _command_hygiene_penalty([args[idx + 1]], root_scan_penalty, cat_dir_penalty)
+    if prog == "find":
+        # Paths appear before the first predicate/option (`-name`, `(`, `!`, etc.)
+        for a in args:
+            if a in ("-H", "-L", "-P"):
+                continue
+            if a.startswith("-") or a in ("(", "!", ","):
+                break
+            if a == "/":
+                return float(root_scan_penalty)
+        return 0.0
+    if prog in ("grep", "egrep", "fgrep", "rg"):
+        has_explicit_pattern = False
+        positionals: list[str] = []
+        i = 0
+        end_opts = False
+        while i < len(args):
+            a = args[i]
+            if not end_opts and a == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and a.startswith("-") and a != "-":
+                if a in ("-e", "-f", "--regexp", "--file"):
+                    has_explicit_pattern = True
+                    i += 2
+                    continue
+                if a.startswith(("-e", "-f", "--regexp=", "--file=")):
+                    has_explicit_pattern = True
+                    i += 1
+                    continue
+                if a in _GREP_ARG_OPTS:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            positionals.append(a)
+            i += 1
+        paths = positionals if has_explicit_pattern else positionals[1:]
+        if any(p == "/" for p in paths):
+            return float(root_scan_penalty)
+        return 0.0
+    if prog == "ls":
+        recursive = False
+        paths: list[str] = []
+        end_opts = False
+        for a in args:
+            if not end_opts and a == "--":
+                end_opts = True
+                continue
+            if not end_opts and a.startswith("-") and a != "-":
+                if a == "--recursive" or (not a.startswith("--") and "R" in a[1:]):
+                    recursive = True
+                continue
+            paths.append(a)
+        if recursive and any(p == "/" for p in paths):
+            return float(root_scan_penalty)
+        return 0.0
+    if prog == "cat":
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if a.endswith("/"):
+                return float(cat_dir_penalty)
+        return 0.0
+    return 0.0
 
 
 def _shell_commands_by_turn(messages: list[dict[str, Any]] | None, prompt: Any) -> list[list[str]]:
@@ -466,10 +604,11 @@ def _extract_shell_commands(messages: list[dict[str, Any]] | None, prompt: Any) 
 def _command_hygiene_penalty(cmds: list[str], root_scan_penalty: float = -1.0, cat_dir_penalty: float = -0.5) -> float:
     pen = 0.0
     for cmd in cmds:
-        if _ROOT_FIND.search(cmd) or _ROOT_GREP.search(cmd) or _ROOT_LS_R.search(cmd):
-            return float(root_scan_penalty)
-        if _CAT_DIR.search(cmd):
-            pen = min(pen, float(cat_dir_penalty))
+        for seg in _split_shell_segments(cmd):
+            p = _segment_hygiene_penalty(seg, root_scan_penalty, cat_dir_penalty)
+            if p <= root_scan_penalty:
+                return float(root_scan_penalty)
+            pen = min(pen, p)
     return pen
 
 
@@ -506,8 +645,9 @@ def group_shell_hygiene_turns(
     for t in trajectories:
         if not getattr(t, "scored", True):
             continue
+        t_prompt = (getattr(t, "info", None) or {}).get("prompt") or prompt
         pens = shell_hygiene_turn_penalties(
-            t.messages, prompt, root_scan_penalty=root_scan_penalty, cat_dir_penalty=cat_dir_penalty
+            t.messages, t_prompt, root_scan_penalty=root_scan_penalty, cat_dir_penalty=cat_dir_penalty
         )
         scaled = [weight * p for p in pens]
         if any(x != 0.0 for x in scaled):
@@ -548,12 +688,17 @@ def shell_hygiene_reward(
 def _trajectory_env_passed(traj: Any, pass_threshold: float) -> bool:
     if getattr(traj, "finish", "") in ("length", "turns", "error"):
         return False
+    info = getattr(traj, "info", None) or {}
+    raw = info.get("raw_reward")
+    if isinstance(raw, (int, float)):
+        return float(raw) >= pass_threshold
     rewards = getattr(traj, "rewards", None) or {}
-    for k in ("env/reward", "env"):
+    for k in ("env/reward", "env", "env/passed", "env/correct", "correct"):
         v = rewards.get(k)
         if isinstance(v, (int, float)):
             return float(v) >= pass_threshold
-    return False
+    val = getattr(traj, "reward", None)
+    return isinstance(val, (int, float)) and float(val) >= pass_threshold
 
 
 def group_turn_efficiency(

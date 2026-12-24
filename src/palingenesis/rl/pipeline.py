@@ -399,14 +399,16 @@ class RLPipeline:
         finally:
             if self.env_pool is not None:
                 await asyncio.gather(*(self.env_pool.release(env) for env in envs if env is not None))
+        # Snapshot the original unaided rollouts BEFORE hint bootstrapping so the retry queue and
+        # outcome/pass@k reflect true unaided performance (never counting hint-rescued episodes as unaided passes).
+        orig_scored = [t for t in group if t.scored]
         # Hint bootstrapping for zero-pass groups (rollout.hint_field): when a training group achieves 0 successes
         # and the row supplies a hint, run `hint_rollouts` guided episodes on the hinted context (exact token-in =
         # token-out logprobs) and replace failed trajectories with any rescued passing ones.
         r = self.config.rollout
         if training and r.hint_field and row.get(r.hint_field):
             threshold = self.config.data.success_threshold
-            scored_now = [t for t in group if t.scored]
-            if scored_now and all(t.info.get("raw_reward", t.reward) < threshold for t in scored_now):
+            if orig_scored and all(t.info.get("raw_reward", t.reward) < threshold for t in orig_scored):
                 hinted_row = _with_hint(row, r.hint_field, r.hint_template, self.config.data.prompt_field)
                 n_hints = max(1, min(r.hint_rollouts, size))
                 hint_results = await asyncio.gather(
@@ -428,19 +430,18 @@ class RLPipeline:
                     for slot, rt in zip(order, rescued):
                         group[slot] = rt
         if training:
-            scored = [t for t in group if t.scored]
-            if scored:
+            if orig_scored:
                 # The queue and the sampler's counters judge the raw task outcome (the weighted reward before group
                 # shaping and the overlong penalty: a correct episode in the overlong buffer is still a success), over
-                # the rollouts whose verifier worked: a broken task (env metric verifier_failed) is not a failure to
-                # retry, and a group where the verifier failed on more than half of the scored rollouts is not judged
+                # the unaided rollouts whose verifier worked: a broken task (env metric verifier_failed) is not a failure
+                # to retry, and a group where the verifier failed on more than half of the scored rollouts is not judged
                 # at all (solved None: it still counts for retire_above, on the rewards it trains on).
-                judged = [t for t in scored if not t.rewards.get("env/metric/verifier_failed")]
+                judged = [t for t in orig_scored if not t.rewards.get("env/metric/verifier_failed")]
                 solved = None
-                if judged and 2 * len(judged) >= len(scored):
+                if judged and 2 * len(judged) >= len(orig_scored):
                     threshold = self.config.data.success_threshold
                     solved = sum(t.info.get("raw_reward", t.reward) >= threshold for t in judged) / len(judged)
-                mean = sum(t.reward for t in scored) / len(scored)
+                mean = sum(t.reward for t in orig_scored) / len(orig_scored)
                 self.sampler.observe(index, mean, solved, self.weights.version)
             elif hasattr(self.sampler, "release"):
                 self.sampler.release(index)  # every rollout errored: the row is no longer in flight
@@ -550,7 +551,8 @@ class RLPipeline:
                 await self._replay(env, row["replay_messages"], set(by_name), messages, trajectory)
             trajectory.info["prompt"] = [dict(m) for m in messages]
             # Annealed grammar/schema-guided warmup (rollout.guided_steps + rollout.guided_schema_field):
-            turn_sampling = _annealed_guided_sampling(temperature, row, r, self.weights.version, training)
+            step_ver = getattr(getattr(self, "weights", None), "version", 0)
+            turn_sampling = _annealed_guided_sampling(temperature, row, r, step_ver, training)
             if turn_sampling is not temperature:
                 trajectory.info["guided_warmup"] = True
             # a row may carry its own template kwargs (thinking or not) and generation budgets
@@ -1043,7 +1045,12 @@ class RLPipeline:
         pass@1 is the sharpening signature) and surprisal (mean -log p of sampled tokens, an entropy proxy). With
         data.metrics_key, the same per family as family/<name>/<metric>. With the retry queue, also pass@1_fresh and
         pass@1_revisit (rows drawn from the epoch order / from the queue)."""
-        groups = [[t for t in g if t.scored] for g in groups]
+        # Exclude mid-episode forked groups from outcome/pass@k (they start partway through an episode).
+        groups = [
+            [t for t in g if t.scored]
+            for g in groups
+            if not any(t.info.get("forked_prefix_messages") for t in g)
+        ]
         groups = [g for g in groups if g]
         if not groups:
             return {}
@@ -1051,6 +1058,9 @@ class RLPipeline:
         threshold = d.success_threshold
 
         k = self.config.loss.pass_k
+
+        def _unaided_pass(t: Trajectory) -> bool:
+            return not t.info.get("hint_rescued") and t.reward >= threshold
 
         def summarize(gs: list[list[Trajectory]]) -> dict[str, float]:
             ts = [t for g in gs for t in g]
@@ -1060,14 +1070,13 @@ class RLPipeline:
                 full = [g for g in gs if len(g) >= k]
                 if full:
                     extra[f"pass@{k}"] = sum(
-                        pass_at_k(len(g), sum(t.reward >= threshold for t in g), k) for g in full
+                        pass_at_k(len(g), sum(_unaided_pass(t) for t in g), k) for g in full
                     ) / len(full)
             return {
                 **extra,
                 "reward_all": sum(t.reward for t in ts) / len(ts),
-                "pass@1": sum(t.reward >= threshold for t in ts) / len(ts),
-                f"pass@{self.config.rollout.group_size}": sum(any(t.reward >= threshold for t in g) for g in gs)
-                / len(gs),
+                "pass@1": sum(_unaided_pass(t) for t in ts) / len(ts),
+                f"pass@{self.config.rollout.group_size}": sum(any(_unaided_pass(t) for t in g) for g in gs) / len(gs),
                 "surprisal": -sum(sampled) / max(1, len(sampled)),
                 "completion_len": sum(t.sampled_tokens for t in ts) / len(ts),
                 "groups": float(len(gs)),
@@ -1080,7 +1089,7 @@ class RLPipeline:
             for name, revisit in (("fresh", False), ("revisit", True)):
                 ts = [t for g in groups if bool(g[0].info.get("revisit")) == revisit for t in g]
                 if ts:
-                    out[f"outcome/pass@1_{name}"] = sum(t.reward >= threshold for t in ts) / len(ts)
+                    out[f"outcome/pass@1_{name}"] = sum(_unaided_pass(t) for t in ts) / len(ts)
         if d.metrics_key:
             by: dict[str, list[list[Trajectory]]] = defaultdict(list)
             for g in groups:

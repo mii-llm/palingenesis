@@ -265,6 +265,7 @@ class PreferenceDataset(_Epochs, IterableDataset):
         train_on_reasoning: bool = True,
         truncate_rejected: bool = True,
         tools_field: str = "tools",
+        chat_template_kwargs: dict[str, Any] | None = None,
         prod_c0: float = 0.0,
         prod_alpha: float = 0.5,
         rank: int = 0,
@@ -290,7 +291,13 @@ class PreferenceDataset(_Epochs, IterableDataset):
         # One renderer per side. The rejected one is allowed a very long render so
         # it can be measured and truncated here, instead of being cut by the
         # tokenizer's truncation, which would silently truncate chosen too.
-        common = dict(messages_field="messages", last_turn_only=last_turn_only, train_on_reasoning=train_on_reasoning)
+        common = dict(
+            messages_field="messages",
+            last_turn_only=last_turn_only,
+            train_on_reasoning=train_on_reasoning,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self._chosen = ChatDataset([], tokenizer, max_seq_length=10**7, **common)
         self._rejected = ChatDataset([], tokenizer, max_seq_length=10**7, **common)
         self.stats = {
@@ -415,6 +422,7 @@ def build_preference_dataloader(
         train_on_reasoning=data_config.train_on_reasoning,
         truncate_rejected=dpo_config.truncate_rejected,
         tools_field=getattr(data_config, "tools_field", "tools"),
+        chat_template_kwargs=getattr(data_config, "chat_template_kwargs", None),
         prod_c0=getattr(dpo_config, "prod_c0", 1.0) if dpo_config.loss_type == "prod" else 0.0,
         prod_alpha=getattr(dpo_config, "prod_alpha", 0.5),
         rank=rank,
@@ -512,6 +520,7 @@ def estimate_preferences(dataset_id, dataset, tokenizer, data_config, dpo_config
         train_on_reasoning=data_config.train_on_reasoning,
         truncate_rejected=dpo_config.truncate_rejected,
         tools_field=getattr(data_config, "tools_field", "tools"),
+        chat_template_kwargs=getattr(data_config, "chat_template_kwargs", None),
     )
     kept: list[float] = []
 
@@ -872,6 +881,42 @@ class PreferenceStep:
     metrics: dict[str, float]
 
 
+def _frozen_linear_head(lm_head: nn.Module):
+    """Return the unwrapped `Head` when `lm_head` is a local, frozen, bias-free linear head (LoRA)."""
+    from torch.distributed._composable.fsdp import FSDPModule
+
+    if isinstance(getattr(lm_head, "head", lm_head), FSDPModule):
+        return None
+    from palingenesis.opd.fused_rkl import unwrap
+
+    linear = unwrap(lm_head)
+    if linear is None or linear.weight.requires_grad or hasattr(linear.weight, "to_local"):
+        return None
+    return linear
+
+
+def _frozen_head_logps_and_unit_grad(
+    flat_h: torch.Tensor,
+    targets: torch.Tensor,
+    head,
+    num_chunks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass (log π(targets), d(log π)/dh) for a frozen linear head (2 head GEMMs instead of 3)."""
+    from palingenesis.opd.losses import SLICE_ELEMENTS
+    from palingenesis.rl.losses import _linear_logps_and_unit_grad
+
+    compute_dtype = flat_h.dtype
+    if flat_h.device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+        compute_dtype = torch.get_autocast_dtype("cuda")
+    w_eff = head.weight.detach().to(compute_dtype)
+    h_eff = flat_h.detach().to(compute_dtype)
+    rows = max(
+        1, min(math.ceil(max(flat_h.shape[0], 1) / max(num_chunks, 1)), max(1, SLICE_ELEMENTS // w_eff.shape[0]))
+    )
+    lp, _, dh_unit = _linear_logps_and_unit_grad(h_eff, targets, head, w_eff, rows, entropy=False)
+    return lp, dh_unit
+
+
 def preference_step(
     hidden: torch.Tensor,
     labels: torch.Tensor,
@@ -913,7 +958,42 @@ def preference_step(
     shifted = shift_labels(labels)
     a = score_weights(shifted, num_pairs, ld_alpha)
     lengths = a.sum(dim=1)
-    if packed is None:
+
+    frozen_head = _frozen_linear_head(lm_head) if hidden.requires_grad else None
+    frozen_cache = None  # holds (dh_unit, rows_or_term_hidden, ...) when the head is frozen (2 GEMMs total)
+    if frozen_head is not None:
+        dtype = _loss_dtype(hidden)
+        if packed is None:
+            flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
+            flat_labels = shifted.reshape(-1)
+            rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+            policy_logps = torch.zeros(shifted.shape, dtype=dtype, device=hidden.device)
+            if rows.numel() > 0:
+                all_valid = rows.numel() == flat_h.shape[0]
+                h_val = flat_h if all_valid else flat_h.index_select(0, rows)
+                t_val = flat_labels if all_valid else flat_labels.index_select(0, rows)
+                lp_val, dh_unit = _frozen_head_logps_and_unit_grad(h_val, t_val, frozen_head, num_chunks)
+                if all_valid:
+                    policy_logps = lp_val.to(dtype).view_as(policy_logps)
+                else:
+                    policy_logps.reshape(-1).index_copy_(0, rows, lp_val.to(dtype))
+                frozen_cache = ("padded", dh_unit, None if all_valid else rows)
+            else:
+                frozen_cache = ("empty", None, None)
+        else:
+            policy_logps = torch.zeros(packed.valid.shape, dtype=dtype, device=hidden.device)
+            if packed.num_terms:
+                term_hidden = packed._term_hidden(hidden)
+                lp_u, dh_unit = _frozen_head_logps_and_unit_grad(
+                    term_hidden.detach().reshape(-1, hidden.shape[-1]), packed.targets, frozen_head, num_chunks
+                )
+                policy_logps.reshape(-1).index_copy_(
+                    0, packed.valid_flat.to(hidden.device), lp_u.to(dtype)[packed.inverse.to(hidden.device)]
+                )
+                frozen_cache = ("packed", dh_unit, term_hidden)
+            else:
+                frozen_cache = ("empty", None, None)
+    elif packed is None:
         policy_logps = token_logps(hidden.detach(), shifted, lm_head, num_chunks)
     else:
         policy_logps = packed.token_logps(hidden.detach(), lm_head, num_chunks)
@@ -948,7 +1028,33 @@ def preference_step(
         weights = weights - (sft_weight / denom) * chosen_mask  # d(-mean logp)/dlog pi
 
     total = dpo_loss.detach() + sft_weight * sft_value
-    if packed is None:
+    if frozen_cache is not None:
+        kind, dh_unit, extra = frozen_cache
+        if kind == "empty":
+            loss = _BackwardBridge.apply(hidden, torch.zeros_like(hidden), total)
+        elif kind == "padded":
+            calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
+            flat_w = weights.reshape(-1)
+            row_w = flat_w if extra is None else flat_w.index_select(0, extra)
+            grad_val = (dh_unit.to(calc_dtype) * row_w[:, None].to(calc_dtype)).to(hidden.dtype)
+            if extra is None:
+                grad_buf = grad_val.view_as(hidden)
+            else:
+                grad_buf = torch.zeros(
+                    hidden.shape[0] * hidden.shape[1], hidden.shape[2], dtype=hidden.dtype, device=hidden.device
+                )
+                grad_buf.index_copy_(0, extra, grad_val)
+                grad_buf = grad_buf.view_as(hidden)
+            loss = _BackwardBridge.apply(hidden, grad_buf, total)
+        else:  # packed
+            term_hidden = extra
+            term_weights = torch.zeros(packed.num_terms, dtype=weights.dtype, device=weights.device)
+            w_valid = weights.reshape(-1).index_select(0, packed.valid_flat.to(weights.device))
+            term_weights.index_add_(0, packed.inverse.to(weights.device), w_valid)
+            calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
+            grad_term = (dh_unit.to(calc_dtype) * term_weights[:, None].to(calc_dtype)).to(hidden.dtype)
+            loss = _BackwardBridge.apply(term_hidden, grad_term.view_as(term_hidden), total)
+    elif packed is None:
         loss = _weighted_logp_backward(hidden, shifted, lm_head, weights, total, num_chunks)
     else:
         loss = packed.weighted_backward(hidden, lm_head, weights, total, num_chunks)
@@ -1155,19 +1261,24 @@ class PreferenceEvaluator:
         return (logps * a).sum(dim=1), a.sum(dim=1)
 
     @torch.no_grad()
-    def evaluate(self, model, ref_model, get_hidden, get_lm_head, device, dtype, autocast: bool) -> dict[str, float]:
+    def evaluate(
+        self, model, ref_model, get_hidden, get_lm_head, device, dtype, autocast: bool, ref_ctx=None
+    ) -> dict[str, float]:
+        import contextlib
+
         was_training = model.training
         model.eval()
         with torch.amp.autocast("cuda", dtype=dtype, enabled=autocast):
             ref_free = self.loss_type in REFERENCE_FREE_LOSS_TYPES or ref_model is None
             if self._ref_scores is None:
-                self._ref_scores = (
-                    [None] * len(self.batches)
-                    if ref_free
-                    else [
-                        self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0] for b in self.batches
-                    ]
-                )
+                if ref_free:
+                    self._ref_scores = [None] * len(self.batches)
+                else:
+                    with ref_ctx() if ref_ctx is not None else contextlib.nullcontext():
+                        self._ref_scores = [
+                            self._scores(ref_model, get_hidden, get_lm_head(ref_model), b, device)[0]
+                            for b in self.batches
+                        ]
             losses, chosen, rejected, correct, len_diffs = [], [], [], [], []
             for batch, ref in zip(self.batches, self._ref_scores):
                 policy, lengths = self._scores(model, get_hidden, get_lm_head(model), batch, device)

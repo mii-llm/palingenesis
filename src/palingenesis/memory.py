@@ -154,15 +154,29 @@ class GradientRelease:
     def _detect_optimizer_type(self) -> str:
         """Detect which optimizer algorithm to use in per-param step.
 
-        Returns: "adamw", "lion", or "sgd"
+        Returns: "adamw", "lion", or "sgd". Refuses 8-bit and Schedule-Free optimizers whose
+        own state/update rules cannot be replicated by the fp32/bf16 per-parameter hooks.
         """
+        if hasattr(self.optimizer, "step_parameter"):
+            return "custom"
         opt_cls = type(self.optimizer).__name__.lower()
+        if "8bit" in opt_cls:
+            raise ValueError(
+                f"GradientRelease does not support 8-bit optimizer {type(self.optimizer).__name__} "
+                "(its fused hook keeps uncompressed fp32/bf16 state instead of 8-bit quantized state). "
+                "Use adamw, adamw_bf16, or disable memory.gradient_release."
+            )
+        if "schedulefree" in opt_cls or "schedule_free" in opt_cls:
+            raise ValueError(
+                f"GradientRelease does not support Schedule-Free optimizer {type(self.optimizer).__name__}. "
+                "Disable memory.gradient_release or plugins.schedule_free."
+            )
         if "lion" in opt_cls:
             return "lion"
         elif "sgd" in opt_cls:
             return "sgd"
         else:
-            return "adamw"  # default for AdamW, AdamW8bit, PagedAdamW8bit
+            return "adamw"
 
     def disable(self):
         """Remove hooks, restore normal optimizer step pattern."""
@@ -190,17 +204,27 @@ class GradientRelease:
                 self._grad_norm_sq_t.add_(grad_norm_t.square())
             self._has_grad_accum = True
 
-            # Per-tensor on-device AdaGC clipping (if enabled; zero host syncs)
+            # Per-tensor on-device AdaGC clipping (if enabled; zero host syncs).
+            # Leave ema_t at 0 (uninitialized sentinel) while grad_norm_t < 1e-12 so parameters
+            # whose first gradient is zero (e.g. LoRA A before B moves) are not frozen permanently.
             if self.adagc is not None:
                 ema_t = self._adagc_ema_t.get(name)
                 if ema_t is None or ema_t.device != grad_norm_t.device:
-                    ema_t = grad_norm_t.detach().clone()
+                    ema_t = torch.zeros_like(grad_norm_t)
                     self._adagc_ema_t[name] = ema_t
-                threshold = ema_t * self.adagc.lambda_rel
-                scale = torch.clamp(threshold / grad_norm_t.clamp_min(1e-12), max=1.0)
+                has_grad = grad_norm_t >= 1e-12
+                initialized = ema_t >= 1e-12
+                eff_ema = torch.where(initialized, ema_t, grad_norm_t)
+                threshold = eff_ema * self.adagc.lambda_rel
+                scale = torch.where(
+                    has_grad,
+                    torch.clamp(threshold / grad_norm_t.clamp_min(1e-12), max=1.0),
+                    torch.ones_like(grad_norm_t),
+                )
                 p.grad.data.mul_(scale.to(p.grad.dtype))
                 clipped_norm = torch.minimum(grad_norm_t, threshold)
-                ema_t.mul_(self.adagc.beta).add_(clipped_norm, alpha=1.0 - self.adagc.beta)
+                updated_ema = eff_ema * self.adagc.beta + clipped_norm * (1.0 - self.adagc.beta)
+                ema_t.copy_(torch.where(has_grad, updated_ema, ema_t))
 
             # Perform single-param optimizer step
             if group is not None:

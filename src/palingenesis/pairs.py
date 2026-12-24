@@ -101,9 +101,11 @@ def _expand_jsonl_inputs(paths: list[str]) -> list[str]:
     for raw in paths:
         p = Path(raw)
         if p.is_dir():
-            found = sorted(str(f) for f in p.glob("*.jsonl") if f.is_file())
+            found = sorted(
+                str(f) for f in p.iterdir() if f.is_file() and (f.name.endswith(".jsonl") or f.name.endswith(".jsonl.gz"))
+            )
             if not found:
-                raise ValueError(f"{raw}: no *.jsonl files in directory")
+                raise ValueError(f"{raw}: no *.jsonl or *.jsonl.gz files in directory")
             files.extend(found)
         else:
             files.append(raw)
@@ -111,8 +113,11 @@ def _expand_jsonl_inputs(paths: list[str]) -> list[str]:
 
 
 def _load(path: str) -> list[dict]:
+    import gzip
+
     rows = []
-    with open(path) as f:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             if line.strip():
                 try:
@@ -555,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mine":
             if not 0.0 <= args.eval_frac <= 0.5:
                 raise ValueError("--eval-frac must be in [0, 0.5]")
+            if args.eval_frac > 0 and not args.eval_out:
+                raise ValueError("--eval-frac requires --eval-out so the held-out eval pairs are not discarded")
             rows = [row for path in _expand_jsonl_inputs(args.inputs) for row in _load(path)]
             pairs, report = mine_preference_pairs(
                 rows,

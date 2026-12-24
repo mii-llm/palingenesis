@@ -625,7 +625,12 @@ class TraceTrainer(OPDTrainer):
     def _scores(self, batch: TraceBatch, train: bool) -> dict[str, float]:
         loss_cfg = self.config.loss
         # token counts weighted by FailedTurns / TeacherCutoff (all 1 by default): the loss is a weighted mean
-        branch_tokens = sum(len(c) * b.weight for s in batch.samples for b, c in zip(s.plan.branches, s.completions))
+        if loss_cfg.length_norm:
+            branch_denom = sum(
+                b.weight for s in batch.samples for b, c in zip(s.plan.branches, s.completions) if len(c) > 0
+            )
+        else:
+            branch_denom = sum(len(c) * b.weight for s in batch.samples for b, c in zip(s.plan.branches, s.completions))
         kd_on = loss_cfg.trace_kd_weight > 0
         kd_tokens = sum(sum(s.plan.kd_weights()) for s in batch.samples) if kd_on else 0
         stats: dict[str, float] = defaultdict(float)
@@ -634,15 +639,17 @@ class TraceTrainer(OPDTrainer):
             return self._scores_packed(
                 batch.samples,
                 train,
-                branch_weight / branch_tokens if branch_tokens > 0 else 0.0,
+                branch_weight / branch_denom if branch_denom > 0 else 0.0,
                 loss_cfg.trace_kd_weight / kd_tokens if kd_tokens > 0 else 0.0,
             )
+        num_samples = max(1, len(batch.samples))
         for sample in batch.samples:
             for k, v in self._score_trace(
                 sample,
                 train,
-                branch_weight / branch_tokens if branch_tokens > 0 else 0.0,
+                branch_weight / branch_denom if branch_denom > 0 else 0.0,
                 loss_cfg.trace_kd_weight / kd_tokens if kd_tokens > 0 else 0.0,
+                num_samples=num_samples,
             ).items():
                 stats[k] += v
         return stats
@@ -695,7 +702,17 @@ class TraceTrainer(OPDTrainer):
         stats: dict[str, float] = defaultdict(float)
 
         def turn_loss(i: int, h):
-            weights = torch.full((h.shape[0],), branch_weight * plan.branches[i].weight, device=device)
+            per_tok = branch_weight * plan.branches[i].weight
+            if self.config.loss.length_norm and h.shape[0] > 0:
+                per_tok = per_tok / h.shape[0]
+            weights = torch.full((h.shape[0],), per_tok, device=device)
+            if self.config.loss.token_weighting != "none":
+                beh = (
+                    torch.tensor(sample.behaviour_lp[i], device=device, dtype=torch.float32)
+                    if sample.behaviour_lp and i < len(sample.behaviour_lp) and len(sample.behaviour_lp[i]) == h.shape[0]
+                    else None
+                )
+                weights = self._token_weights(weights, h, beh)
             value, s = self._kl(name, h, teacher_hidden[i], targets[i], weights)
             stats[f"kl/{name}"] += s["kl"]
             stats[f"k1/{name}"] += s["k1"]
@@ -717,6 +734,8 @@ class TraceTrainer(OPDTrainer):
                 weights = torch.full((len(positions),), kd_weight, device=device)
             else:
                 weights = torch.tensor([kd_weight * kd_scale[p] for p in positions], device=device)
+            if self.config.loss.token_weighting == "entropy":
+                weights = self._token_weights(weights, h, None)
             value, s = self._kl(
                 name, h, _rows(kd_hidden, [kd_index[p] for p in positions]), trunk_targets[index + 1], weights
             )
@@ -772,7 +791,9 @@ class TraceTrainer(OPDTrainer):
                 stats[k] += v
         return stats
 
-    def _score_trace(self, sample: TraceSample, train: bool, branch_weight: float, kd_weight: float):
+    def _score_trace(
+        self, sample: TraceSample, train: bool, branch_weight: float, kd_weight: float, *, num_samples: int = 1
+    ):
         device, plan = self.device, sample.plan
         stats, turn_loss, recorded_loss, kd_positions = self._trace_terms(sample, branch_weight, kd_weight)
         trunk = torch.tensor([plan.trunk], device=device)
@@ -792,18 +813,27 @@ class TraceTrainer(OPDTrainer):
             return recorded_loss(here, hidden[0, torch.tensor(here, device=device) - lo])
 
         chunk = self.config.train.tree_chunk_size
+        balancer = getattr(self, "router_balancer", None) if train else None
         with torch.autocast(device.split(":")[0], dtype=torch.bfloat16, enabled=device.startswith("cuda")):
             if train:
-                tree_forward_backward(
-                    self.student,
-                    trunk,
-                    branches,
-                    branch_loss,
-                    trunk_loss_fn=trunk_loss if kd_positions else None,
-                    chunk_size=chunk,
-                    branch_tokens=self.config.train.tree_branch_tokens,
-                    min_gap=self.config.train.tree_min_gap,
-                )
+                if balancer is not None:
+                    # Collect router logits over trunk + branches so MoE balancing runs in padded mode too.
+                    total_toks = trunk.shape[1] + sum(b.input_ids.shape[1] for b in branches)
+                    balancer.begin(None, num_samples, tokens=total_toks)
+                try:
+                    tree_forward_backward(
+                        self.student,
+                        trunk,
+                        branches,
+                        branch_loss,
+                        trunk_loss_fn=trunk_loss if kd_positions else None,
+                        chunk_size=chunk,
+                        branch_tokens=self.config.train.tree_branch_tokens,
+                        min_gap=self.config.train.tree_min_gap,
+                    )
+                finally:
+                    if balancer is not None:
+                        balancer.end()
             else:
                 with torch.no_grad():
                     hidden, kd = tree_hidden_states(

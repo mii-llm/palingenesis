@@ -114,14 +114,78 @@ def _logits(h: Tensor, w: Tensor, head: Head) -> tuple[Tensor, Tensor]:
     return z, y
 
 
+def _linear_logps_and_unit_grad(
+    h: Tensor, targets: Tensor, head: Head, w_low: Tensor, rows: int, entropy: bool = False
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute (log π(targets), entropies, d(log π)/dh) in one forward pass over a frozen linear head.
+
+    Because the head weight is frozen, no dW GEMM is needed; computing the unscaled row gradient
+    (onehot(target) - softmax(y)) · dy/dz · W while the slice's logits are already live eliminates
+    the backward logit-recomputation GEMM (2 head GEMMs instead of 3) with no extra saved memory."""
+    n = h.shape[0]
+    out_dtype = torch.promote_types(h.dtype, torch.float32)
+    lp = torch.empty(n, dtype=out_dtype, device=h.device)
+    ent = torch.empty(n if entropy else 0, dtype=out_dtype, device=h.device)
+    dh_unit = torch.empty(h.shape, dtype=h.dtype, device=h.device)
+    if n == 0:
+        return lp, ent, dh_unit
+    fused = head_kernels.available(h) and h.dtype == torch.bfloat16 and w_low.dtype == torch.bfloat16
+    slice_n = min(rows, n)
+    ones = torch.ones(slice_n, dtype=torch.float32, device=h.device) if fused else None
+    buffer = torch.empty(slice_n, w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
+    index = None if fused else torch.arange(slice_n, device=h.device)
+    for a in range(0, n, rows):
+        b = min(a + rows, n)
+        r = b - a
+        if fused:
+            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
+            lp[a:b], lse_s, e = head_kernels.forward(z, targets[a:b], head.multiplier, head.softcap, entropy)
+            if entropy:
+                ent[a:b] = e
+            grad_z = head_kernels.backward(z, targets[a:b], lse_s, ones[:r], head.multiplier, head.softcap, buffer[:r])
+            del z
+            dh_unit[a:b] = torch.mm(grad_z, w_low)
+            continue
+        if h.is_cuda and h.dtype == torch.bfloat16 and w_low.dtype == torch.bfloat16:
+            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
+        else:
+            z = torch.mm(h[a:b].to(out_dtype), w_low.to(out_dtype).T)
+        y = z * head.multiplier if head.multiplier != 1.0 else z
+        if head.softcap:
+            y = head.softcap * torch.tanh(y / head.softcap)
+        lse_s = y.logsumexp(-1)
+        lp[a:b] = y.gather(1, targets[a:b, None]).squeeze(1) - lse_s
+        p = (y - lse_s[:, None]).exp()
+        if entropy:
+            ent[a:b] = lse_s - (p * y).sum(-1)
+        grad_y = p.neg_()
+        grad_y[index[:r], targets[a:b]] += 1.0
+        if head.softcap:
+            grad_y.mul_(1 - (y / head.softcap) ** 2)
+        if head.multiplier != 1.0:
+            grad_y.mul_(head.multiplier)
+        grad_z = grad_y.to(h.dtype)
+        del y, grad_y
+        dh_unit[a:b] = torch.mm(grad_z, w_low)
+    return lp, ent, dh_unit
+
+
 class _LinearTargetLogProbs(torch.autograd.Function):
     """log π(target) for a bias-free linear head (with its multiplier / softcap): two GEMM
     passes per slice and an analytic gradient; the forward keeps each row's log-sum-exp so
-    the backward only recomputes the logits."""
+    the backward only recomputes the logits. When the head weight is frozen (LoRA), the
+    forward computes the unscaled hidden gradient in the same pass (2 head GEMMs total)."""
 
     @staticmethod
     def forward(ctx, hidden, weight, targets, head, w_low, rows, entropy):
         h = hidden.detach().to(w_low.dtype)
+        if (not weight.requires_grad) and hidden.requires_grad:
+            lp, ent, dh_unit = _linear_logps_and_unit_grad(h, targets, head, w_low, rows, entropy)
+            ctx.save_for_backward(dh_unit)
+            ctx.frozen_head = True
+            ctx.hidden_dtype = hidden.dtype
+            ctx.mark_non_differentiable(ent)
+            return lp, ent
         n = h.shape[0]
         lp = torch.empty(n, dtype=torch.float32, device=h.device)
         lse = torch.empty(n, dtype=torch.float32, device=h.device)
@@ -143,12 +207,20 @@ class _LinearTargetLogProbs(torch.autograd.Function):
                 p = (y - lse[a : a + rows, None]).exp_()
                 ent[a : a + rows] = lse[a : a + rows] - (p * y).sum(-1)
         ctx.save_for_backward(h, targets, lse)
+        ctx.frozen_head = False
         ctx.head, ctx.w_low, ctx.rows, ctx.hidden_dtype = head, w_low, rows, hidden.dtype
         ctx.mark_non_differentiable(ent)
         return lp, ent
 
     @staticmethod
     def backward(ctx, grad_lp, grad_ent):
+        if ctx.frozen_head:
+            (dh_unit,) = ctx.saved_tensors
+            if not ctx.needs_input_grad[0]:
+                return None, None, None, None, None, None, None
+            calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
+            grad_hidden = (dh_unit.to(calc_dtype) * grad_lp[:, None].to(calc_dtype)).to(ctx.hidden_dtype)
+            return grad_hidden, None, None, None, None, None, None
         h, targets, lse = ctx.saved_tensors
         head, w_low, rows = ctx.head, ctx.w_low, ctx.rows
         want_hidden, want_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
@@ -464,6 +536,9 @@ def _keep_factor(config, ratio: Tensor, advantage: Tensor, p: Tensor | None = No
         clipped = ((advantage > 0) & (ratio > 1 + config.eps_high)) | ((advantage < 0) & (ratio < 1 - config.eps_low))
         return (~clipped).float() * capped
     if config.type == "cispo":
+        is_floor = float(getattr(config, "is_floor", 0.0) or 0.0)
+        if is_floor > 0.0:
+            return (~((advantage < 0) & (ratio < is_floor))).float() * capped
         return capped
     if config.type == "icepop":
         return ((ratio >= config.icepop_low) & (ratio <= config.icepop_high)).float()
@@ -558,11 +633,13 @@ def policy_loss(
         if sampled.sampler.support:
             with torch.no_grad():
                 counted = sampled.sampler.present
-                candidate_stats = {
-                    "support_tokens": counted.sum().float(),
-                    "support_incomplete": (counted & ~sampled.valid).sum().float(),
-                    "support_size": (~torch.isneginf(sampled.sampler.logprobs) & counted[:, None]).sum().float(),
-                }
+                candidate_stats.update(
+                    {
+                        "support_tokens": counted.sum().float(),
+                        "support_incomplete": (counted & ~sampled.valid).sum().float(),
+                        "support_size": (~torch.isneginf(sampled.sampler.logprobs) & counted[:, None]).sum().float(),
+                    }
+                )
     with torch.no_grad():
         log_ratio = lp.detach() - behaviour
         if sampled is not None:
@@ -603,7 +680,9 @@ def policy_loss(
     pos_scale = float(getattr(config, "pos_adv_scale", 1.0))
     neg_scale = float(getattr(config, "neg_adv_scale", 1.0))
     if pos_scale != 1.0 or neg_scale != 1.0:
-        advantage = torch.where(advantage > 0, advantage * pos_scale, torch.where(advantage < 0, advantage * neg_scale, advantage))
+        advantage = torch.where(
+            advantage > 0, advantage * pos_scale, torch.where(advantage < 0, advantage * neg_scale, advantage)
+        )
     if config.type == "gspo":
         with torch.no_grad():
             seq_log_ratio = (

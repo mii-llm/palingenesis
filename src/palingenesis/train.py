@@ -29,6 +29,7 @@ import math
 import os
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -192,6 +193,158 @@ def _lockstep(batches, group):
         if not has:
             return
         yield batch
+
+
+@dataclass(slots=True)
+class _WindowMeta:
+    """Exact token and pair normalizers for one micro-batch within its gradient-accumulation window."""
+
+    micro_step: int
+    ga: int
+    is_last: bool
+    local_valid: int
+    window_valid: float
+    local_pairs: int = 0
+    local_chosen: int = 0
+    window_pairs: int = 0
+    window_chosen: int = 0
+
+
+def _cpu_valid_tokens(batch: dict[str, torch.Tensor]) -> int:
+    """Exact shifted valid-token count on CPU without cloning `labels`."""
+    labels = batch.get("labels")
+    if labels is None or labels.shape[1] <= 1:
+        return 0
+    valid = labels[:, 1:] != IGNORE_INDEX
+    pos = batch.get("position_ids")
+    if pos is not None:
+        valid = valid & (pos[:, 1:] != 0)
+    obs = batch.get(OBSERVATION_FIELD)
+    if obs is not None:
+        valid = valid & (obs[:, 1:] == 0)
+    return int(valid.sum().item())
+
+
+def _cpu_dpo_counts(batch: dict[str, torch.Tensor], dpo) -> tuple[int, int]:
+    """Exact (pairs, chosen_sft_tokens) on CPU for one DPO micro-batch."""
+    raw_labels = batch["labels"]
+    num_pairs = raw_labels.shape[0] // 2
+    sft_pair_weight = batch.get("sft_pair_weight")
+    if dpo.sft_scope == "all" and sft_pair_weight is None:
+        chosen = int((raw_labels[:num_pairs, 1:] != IGNORE_INDEX).sum().item()) if raw_labels.shape[1] > 1 else 0
+    else:
+        chosen = int(
+            sft_token_mask(shift_labels(raw_labels), num_pairs, dpo.sft_scope, dpo.sft_edit_window, sft_pair_weight)
+            .sum()
+            .round()
+            .item()
+        )
+    return num_pairs, chosen
+
+
+class _AccumWindowIter:
+    """Prefetch each gradient-accumulation window on CPU so every micro-batch normalizes by the
+    window's exact global valid-token (or DPO pair/chosen-token) sum.
+
+    Sits upstream of CUDAPrefetcher: zero extra GPU memory, overlapped H2D transfers preserved,
+    and one CPU gloo all_reduce per optimizer step instead of GA GPU syncs.
+    """
+
+    def __init__(
+        self,
+        batches,
+        *,
+        ga_for_step,
+        start_step: int,
+        max_steps: int,
+        skip_count: int,
+        lockstep_group,
+        cpu_replicas: int,
+        dpo=None,
+    ):
+        self._batches = batches
+        self._ga_for_step = ga_for_step
+        self._start_step = start_step
+        self._max_steps = max_steps
+        self._skip_count = skip_count
+        self._group = lockstep_group
+        self._cpu_replicas = max(1, cpu_replicas)
+        self._dpo = dpo
+        self.meta_queue: deque[_WindowMeta] = deque()
+        self.saw_batch = False
+        self.last_micro_step = -1
+
+    def __iter__(self):
+        it = iter(self._batches)
+        micro_idx = 0
+        while micro_idx < self._skip_count:
+            try:
+                next(it)
+            except StopIteration:
+                return
+            self.saw_batch = True
+            self.last_micro_step = micro_idx
+            micro_idx += 1
+
+        win_step = self._start_step
+        while True:
+            if self._max_steps > 0 and win_step >= self._max_steps:
+                return
+            ga = max(1, int(self._ga_for_step(win_step)))
+            win: list[tuple[int, dict[str, torch.Tensor]]] = []
+            for _ in range(ga):
+                try:
+                    raw = next(it)
+                except StopIteration:
+                    break
+                self.saw_batch = True
+                self.last_micro_step = micro_idx
+                win.append((micro_idx, raw))
+                micro_idx += 1
+            if len(win) < ga:
+                return
+
+            local_valids = [_cpu_valid_tokens(b) for _, b in win]
+            win_valid_local = sum(local_valids)
+            if self._dpo is not None:
+                dpo_counts = [_cpu_dpo_counts(b, self._dpo) for _, b in win]
+                local_pairs = [p for p, _ in dpo_counts]
+                local_chosens = [c for _, c in dpo_counts]
+                win_pairs_local = sum(local_pairs)
+                win_chosen_local = sum(local_chosens)
+            else:
+                local_pairs = [0] * ga
+                local_chosens = [0] * ga
+                win_pairs_local = 0
+                win_chosen_local = 0
+
+            if self._group is not None:
+                vec = torch.tensor([win_valid_local, win_pairs_local, win_chosen_local], dtype=torch.int64)
+                dist.all_reduce(vec, op=dist.ReduceOp.SUM, group=self._group)
+                win_valid = max(vec[0].item() / self._cpu_replicas, 1.0)
+                win_pairs = max(int(round(vec[1].item() / self._cpu_replicas)), 1) if self._dpo is not None else 0
+                win_chosen = max(int(round(vec[2].item() / self._cpu_replicas)), 1) if self._dpo is not None else 0
+            else:
+                win_valid = float(max(win_valid_local, 1))
+                win_pairs = max(win_pairs_local, 1) if self._dpo is not None else 0
+                win_chosen = max(win_chosen_local, 1) if self._dpo is not None else 0
+
+            for k, (m_idx, raw) in enumerate(win):
+                self.meta_queue.append(
+                    _WindowMeta(
+                        micro_step=m_idx,
+                        ga=ga,
+                        is_last=(k == ga - 1),
+                        local_valid=local_valids[k],
+                        window_valid=win_valid,
+                        local_pairs=local_pairs[k],
+                        local_chosen=local_chosens[k],
+                        window_pairs=win_pairs,
+                        window_chosen=win_chosen,
+                    )
+                )
+                yield raw
+            win_step += 1
 
 
 def _resolve_total_steps(config: Config, world_size: int, make_dataloader, device=None, estimate=None) -> int:
@@ -608,28 +761,57 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     dpo = config.dpo if config.dpo.enabled else None
     ref_model = None
+    _dpo_ref_lora = None
     if dpo is not None:
         if dpo.loss_type not in REFERENCE_FREE_LOSS_TYPES:
-            ref_path = dpo.reference_model or config.model.name_or_path
-            logger.info(f"DPO: loading frozen reference model: {ref_path}")
-            ref_model = load_model(
-                ref_path,
-                torch_dtype=model_dtype,
-                attn_implementation=config.model.attn_implementation,
-                trust_remote_code=config.model.trust_remote_code,
-                low_cpu_mem_usage=True,
-            )
-            multimodal.disable_cache(ref_model)
-            ref_model.requires_grad_(False)
-            ref_model.eval()
-            if vision is not None:
-                multimodal.check_model(ref_model, vision, "the DPO reference model")
+            # Adapter-free DPO reference: when LoRA keeps every base weight frozen and no separate
+            # reference_model / EMA / base_merge mutates the base, score reference log-probs with
+            # adapters switched off instead of loading a second full copy of the model.
+            if not dpo.reference_model and not config.train.ema and not config.train.base_merge and plugin_mgr:
+                from palingenesis.lora import LoRA
+
+                lora_plugins = [p for p in plugin_mgr if isinstance(p, LoRA) and getattr(p, "modules", None)]
+                if len(lora_plugins) == 1 and not any(
+                    p.requires_grad for n, p in model.named_parameters() if "lora_" not in n
+                ):
+                    _dpo_ref_lora = lora_plugins[0]
+            if _dpo_ref_lora is not None:
+                logger.info("DPO: using adapter-free LoRA reference (frozen base weights, 0 extra model memory)")
+            else:
+                ref_path = dpo.reference_model or config.model.name_or_path
+                logger.info(f"DPO: loading frozen reference model: {ref_path}")
+                ref_model = load_model(
+                    ref_path,
+                    torch_dtype=model_dtype,
+                    attn_implementation=config.model.attn_implementation,
+                    trust_remote_code=config.model.trust_remote_code,
+                    low_cpu_mem_usage=True,
+                )
+                multimodal.disable_cache(ref_model)
+                ref_model.requires_grad_(False)
+                ref_model.eval()
+                if vision is not None:
+                    multimodal.check_model(ref_model, vision, "the DPO reference model")
         else:
             logger.info(f"DPO ({dpo.loss_type}): reference-free objective (no frozen reference model)")
         if dpo.disable_dropout:
             n = disable_dropout(model)
             if n:
                 logger.info(f"DPO: disabled {n} dropout module(s) in the policy")
+
+    @contextlib.contextmanager
+    def _dpo_ref_mode():
+        if _dpo_ref_lora is None:
+            yield
+            return
+        was_training = model.training
+        model.eval()
+        try:
+            with _dpo_ref_lora.disabled():
+                yield
+        finally:
+            if was_training:
+                model.train()
 
     # ── Tensor parallel: split every layer over the "tp" group (before AC, compile and FSDP, as torchtitan) ──
     tp = None
@@ -677,9 +859,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     _unified_mem = accelerator.is_unified_memory()
     _auto_offload_compat = (
-        config.parallel.tp_degree == 1
-        and config.parallel.pp_degree == 1
-        and (dpo is None or dpo.packing == "padded")
+        config.parallel.tp_degree == 1 and config.parallel.pp_degree == 1 and (dpo is None or dpo.packing == "padded")
     )
     offload_active = resolve_activation_offload(
         config.memory.activation_offload,
@@ -696,34 +876,6 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         )
         if offload_active
         else None
-    )
-
-    # For full GC + activation offload on discrete GPUs (not unified memory), wrap each layer with
-    # OffloadedCheckpointWrapper so boundary hidden_states stream to HostArena with zero saved-tensor
-    # hooks and zero internal compile graph breaks.
-    use_boundary_offload = (
-        offload_active
-        and config.train.gradient_checkpointing == "full"
-        and not _unified_mem
-    )
-    boundary_offloader = None
-    if use_boundary_offload:
-        n_ckpt_layers = len(_find_transformer_layers(model))
-        if not n_ckpt_layers:
-            raise ConfigError("memory.activation_offload: no transformer layers found in the model to offload from.")
-        boundary_offloader = BoundaryOffloadManager(n_ckpt_layers, device, offload_options)
-        run["offloader"] = boundary_offloader
-
-    # ── Activation Checkpointing (before FSDP, before compile) ────────────
-    # Activation offload with selective checkpointing: what the policy keeps goes through the offload hooks too
-    # (on torch versions that support it), unless only the layers' inputs are to move.
-    offload_sac = offload_active and config.train.gradient_checkpointing == "selective"
-    apply_activation_checkpointing(
-        model,
-        mode=config.train.gradient_checkpointing,
-        respect_saved_tensors_hooks=(not config.memory.activation_offload_boundaries_only) if offload_sac else None,
-        keep_layers=config.train.gradient_checkpointing_keep_layers,
-        offload_manager=boundary_offloader,
     )
 
     # ── Packing: documents must stay apart in every layer type (palingenesis.packing) ──
@@ -750,10 +902,64 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if pipe is not None:
         pipe.flatten_packed = flatten_packed
 
+    # For full GC + activation offload on discrete GPUs (not unified memory), wrap each layer with
+    # OffloadedCheckpointWrapper so boundary hidden_states stream to HostArena with zero saved-tensor
+    # hooks and zero internal compile graph breaks. Also hosts FlashAttention output caching under full GC.
+    use_boundary_offload = offload_active and config.train.gradient_checkpointing == "full" and not _unified_mem
+    _cache_attn_compat = (
+        config.train.gradient_checkpointing == "full"
+        and device.type == "cuda"
+        and config.model.attn_implementation == "sdpa"
+        and not config.memory.seco
+        and not config.parallel.context_parallel
+        and config.parallel.tp_degree == 1
+        and config.parallel.pp_degree == 1
+        and not flatten_packed
+        and (dpo is None or dpo.packing == "padded")
+        and not getattr(model.config, "sliding_window", None)
+        and not getattr(model.config, "attn_logit_softcapping", None)
+    )
+    _cache_attn_cfg = config.memory.cache_attention_outputs
+    cache_attn_active = _cache_attn_compat and (
+        (_cache_attn_cfg is True)
+        or (_cache_attn_cfg == "auto" and use_boundary_offload and config.data.max_seq_length >= 16384)
+    )
+    boundary_offloader = None
+    if use_boundary_offload or cache_attn_active:
+        n_ckpt_layers = len(_find_transformer_layers(model))
+        if not n_ckpt_layers:
+            if use_boundary_offload:
+                raise ConfigError(
+                    "memory.activation_offload: no transformer layers found in the model to offload from."
+                )
+            cache_attn_active = False
+        else:
+            boundary_offloader = BoundaryOffloadManager(
+                n_ckpt_layers,
+                device,
+                offload_options,
+                offload_boundaries=use_boundary_offload,
+                cache_attention=cache_attn_active,
+                offload_attention=use_boundary_offload,
+            )
+            run["offloader"] = boundary_offloader
+
+    # ── Activation Checkpointing (before FSDP, before compile) ────────────
+    # Activation offload with selective checkpointing: what the policy keeps goes through the offload hooks too
+    # (on torch versions that support it), unless only the layers' inputs are to move.
+    offload_sac = offload_active and config.train.gradient_checkpointing == "selective"
+    apply_activation_checkpointing(
+        model,
+        mode=config.train.gradient_checkpointing,
+        respect_saved_tensors_hooks=(not config.memory.activation_offload_boundaries_only) if offload_sac else None,
+        keep_layers=config.train.gradient_checkpointing_keep_layers,
+        offload_manager=boundary_offloader,
+    )
+
     # ── sdpa: fused attention kernels under autocast (see seco.use_chunk_attention) ──
     # Only route through seco._attention when actually needed (SeCO, packed varlen/tree,
-    # head_dim > 128 GQA, fp32, or explicit FA3/FA4 override); standard bf16 dense SDPA
-    # uses native HF SDPA directly so torch.compile traces a single clean graph per layer.
+    # head_dim > 128 GQA, fp32, explicit FA3/FA4 override, or full-GC attention output caching);
+    # standard bf16 dense SDPA uses native HF SDPA directly so torch.compile traces a single clean graph per layer.
     if config.model.attn_implementation == "sdpa":
         heads, kv_heads, head_dim = accelerator.attention_heads(model.config)
         _need_chunk_attn = (
@@ -763,6 +969,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             or head_dim > 128
             or not config.train.bf16
             or config.model.flash_kernel != "builtin"
+            or cache_attn_active
         )
         rerouted = use_chunk_attention(model) if _need_chunk_attn else False
         split = tp.size if tp is not None else 1  # this rank's heads under tensor parallelism
@@ -878,12 +1085,15 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 "offloaded copy draws from the same physical RAM pool and only adds copy traffic. Turn it off."
             )
     offloader = boundary_offloader
-    if boundary_offloader is not None:
+    if boundary_offloader is not None and use_boundary_offload:
         from palingenesis.activation_offload import describe
 
-        logger.info(
-            describe(offload_options, config.train.gradient_checkpointing, False, boundary_wrapper=True)
-        )
+        msg = describe(offload_options, config.train.gradient_checkpointing, False, boundary_wrapper=True)
+        if cache_attn_active:
+            msg += "; caching FlashAttention outputs via HostArena across full-GC recompute"
+        logger.info(msg)
+    elif cache_attn_active:
+        logger.info("attention output cache: caching FlashAttention (out, logsumexp) on GPU across full-GC recompute")
     elif offload_active:
         from palingenesis.activation_offload import ActivationOffloader, describe
         from palingenesis.kernels import sac_routes_saved_tensors_hooks
@@ -1465,6 +1675,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             train_on_reasoning=config.data.train_on_reasoning,
             truncate_rejected=dpo.truncate_rejected,
             tools_field=config.data.tools_field,
+            chat_template_kwargs=config.data.chat_template_kwargs,
             prod_c0=dpo.prod_c0 if dpo.loss_type == "prod" else 0.0,
             prod_alpha=dpo.prod_alpha,
         )
@@ -1533,6 +1744,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # Pre-RL: the KL reference is the model as training starts (taken before a resume loads a checkpoint)
     _pre_rl_reference = ReferenceWeights(model) if config.plugins.pre_rl else None
 
+    # Base Model Merge: snapshot the pretrained weights BEFORE a resume overwrites the model
+    _base_merge = (
+        BaseModelMerge(model, merge_ratio=config.train.base_merge_ratio, method=config.train.base_merge_method)
+        if config.train.base_merge
+        else None
+    )
+
     # ── Resume from Checkpoint ────────────────────────────────────────────
     start_step = 0
     start_epoch = 0
@@ -1594,12 +1812,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # Updated every ema_every steps: the per-update decay keeps ema_decay's per-step window.
     _ema = ModelEMA(model, decay=config.train.ema_decay**config.train.ema_every) if config.train.ema else None
 
-    # ── Base Model Merge: Periodic pull-back toward pretrained (SFA) ──────
-    _base_merge = (
-        BaseModelMerge(model, merge_ratio=config.train.base_merge_ratio, method=config.train.base_merge_method)
-        if config.train.base_merge
-        else None
-    )
+    if resume_path:
+        _load_trainer_extras(resume_path, _ema, _hyperball, _mona, is_fsdp=is_fsdp)
 
     # ── Evaluation (fixed eval sets; every rank runs it: FSDP needs all ranks) ──
     has_eval = _pref_evaluator is not None or bool(eval_batches) or _multi_evaluator is not None
@@ -1614,12 +1828,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         if _pref_evaluator is not None:
             return _pref_evaluator.evaluate(
                 model,
-                ref_model,
+                model if _dpo_ref_lora is not None else ref_model,
                 _get_hidden_states,
                 _get_lm_head,
                 device,
                 compute_dtype,
                 config.train.bf16,
+                ref_ctx=_dpo_ref_mode if _dpo_ref_lora is not None else None,
             )
         if eval_batches and pipe is not None:
             pipe.train(False)
@@ -1679,8 +1894,6 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         logger.info(f"Resuming from step {start_step} — {max(total_steps - start_step, 0)} steps remaining")
     if pipe is not None:
         pipe.train(True)
-    # ranks holding the same rows (pipeline stages; tensor-parallel ranks under pipelining) count their tokens once
-    token_replicas = pipe.size * (tp.size if tp is not None else 1) if pipe is not None else 1
     input_replicas = (tp.size if tp is not None else 1) * (pipe.size if pipe is not None else 1)
     # gradients are summed over every rank FSDP shards over (data- and context-parallel)
     plugin_loss_scale = 1.0 / (
@@ -1692,10 +1905,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     accum_loss = 0.0
     accum_tokens = 0
     accum_trained = 0
-    accum_micro = 0
-    accum_ce = 0.0  # unweighted CE (chunked-DEFT side metric; free)
-    accum_gate = 0.0  # mean token gate (DEFT, DFT, InfoSFT, CADFT)
-    accum_ce_micro = 0
+    accum_steps = 0
+    accum_ce = 0.0  # unweighted CE sum (chunked-DEFT side metric; free)
+    accum_gate = 0.0  # weighted token-gate sum (DEFT, DFT, InfoSFT, CADFT)
+    accum_ce_tokens = 0
     # unlikelihood terms (repeat, stop): summed p(target) at their targets, and their count
     accum_unlikely = [[0.0, 0], [0.0, 0]]
     tokens_total = 0  # cumulative input tokens, padding excluded (this process)
@@ -1711,12 +1924,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         or dpo is not None
         or distiller is not None  # train/loss is the distillation objective (train/gold_ce is the CE)
     )
-    accum_dpo: dict[str, float] = {}  # DPO metrics summed over the accumulation window
-    accum_dpo_micro = 0
+    accum_dpo: dict[str, float] = {}  # DPO metrics weighted-summed over the accumulation window
+    accum_dpo_pairs = 0
+    accum_dpo_chosen = 0
     grad_accum = config.train.gradient_accumulation_steps
     # GA ramp: start small, increase to target over training (arxiv:2602.14208)
     ga_ramp_start = config.train.ga_ramp_start
     ga_ramp_enabled = ga_ramp_start > 0 and ga_ramp_start < grad_accum
+    _cpu_replicas = max(1, world_size // data_world)
+
+    def _ga_for_step(step: int) -> int:
+        if not ga_ramp_enabled:
+            return grad_accum
+        progress = step / max(total_steps, 1)
+        return max(ga_ramp_start, min(grad_accum, ga_ramp_start + int((grad_accum - ga_ramp_start) * progress)))
+
     t_start = time.perf_counter()
     t_step = time.perf_counter()
 
@@ -1736,31 +1958,39 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         if skip_count > 0:
             logger.info(f"  Skipping {skip_count} micro-steps for resume...")
 
-        # Wrap dataloader with CUDA prefetcher for overlapped H2D transfer
-        loader = (
-            CUDAPrefetcher(dataloader, device, keep_cpu=("labels", "attention_mask", "position_ids"))
-            if device.type == "cuda"
-            else _on_device(dataloader, device)
+        # Group micro-batches into exact accumulation windows on CPU (before H2D prefetch) so every
+        # micro-batch normalizes by the window's exact global valid-token (or DPO pair/chosen) sum.
+        windowed = _AccumWindowIter(
+            _lockstep(dataloader, _lockstep_group),
+            ga_for_step=_ga_for_step,
+            start_step=global_step,
+            max_steps=config.train.max_steps,
+            skip_count=skip_count,
+            lockstep_group=_lockstep_group,
+            cpu_replicas=_cpu_replicas,
+            dpo=dpo,
         )
-        batch_iter = _lockstep(loader, _lockstep_group)
-        _accum_counter = 0  # tracks micro-steps within current accumulation window
-        # The previous epoch's trailing micro-batches (fewer than one accumulation
-        # window) are dropped, as the step count assumes: their gradients and loss
-        # sums must not leak into this epoch's first step.
+        # Wrap windowed CPU stream with CUDA prefetcher for overlapped H2D transfer
+        loader = (
+            CUDAPrefetcher(windowed, device, keep_cpu=("labels", "attention_mask", "position_ids"))
+            if device.type == "cuda"
+            else _on_device(windowed, device)
+        )
         if _grad_release is None:
             optimizer.zero_grad(set_to_none=True)
-        accum_loss, accum_tokens, accum_trained, accum_micro = 0.0, 0, 0, 0
+        accum_loss, accum_tokens, accum_trained, accum_steps = 0.0, 0, 0, 0
         accum_loss_tensors: list[torch.Tensor] = []
-        accum_ce, accum_gate, accum_ce_micro = 0.0, 0.0, 0
-        accum_dpo, accum_dpo_micro = {}, 0
+        accum_loss_scales: list[float] = []
+        accum_ce, accum_gate, accum_ce_tokens = 0.0, 0.0, 0
+        accum_dpo, accum_dpo_pairs, accum_dpo_chosen = {}, 0, 0
         accum_unlikely = [[0.0, 0], [0.0, 0]]
 
         epoch_saw_batch = False
-        for micro_step, batch in enumerate(batch_iter):
+        micro_step = -1
+        for batch in loader:
+            meta = windowed.meta_queue.popleft()
+            micro_step = meta.micro_step
             epoch_saw_batch = True
-            # Fast-skip: count steps without processing (O(1) per skip on streaming)
-            if micro_step < skip_count:
-                continue
             # batch is ALREADY on GPU (prefetched via CUDA stream)
             cpu_batch = getattr(loader, "last_cpu", None) or {}
             input_ids = batch["input_ids"]
@@ -1813,9 +2043,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 # attention; with one, transformers builds an explicit [L, L] mask and SDPA falls
                 # back to a slower kernel (3x at 32k tokens) that may materialize it (31 GiB).
                 mask_for_pad = cpu_batch.get("attention_mask", attention_mask)
-                right_padded = mask_for_pad is not None and not bool(
-                    (mask_for_pad[:, 1:] > mask_for_pad[:, :-1]).any()
-                )
+                right_padded = mask_for_pad is not None and not bool((mask_for_pad[:, 1:] > mask_for_pad[:, :-1]).any())
                 fwd_kwargs = {"input_ids": input_ids, "attention_mask": None if right_padded else attention_mask}
                 # ── Context parallel: this rank's slice of every row (never packed: see Config.validate).
                 # Labels were shifted on the whole rows above, so tokens predicting across a slice
@@ -1858,55 +2086,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             fwd_kwargs = multimodal.forward_kwargs(batch, fwd_kwargs, position_ids is not None and flatten_packed)
 
             # ── Gradient sync control for accumulation ────────────────
-            # Dynamic GA: ramp from ga_ramp_start to grad_accum over training
-            if ga_ramp_enabled:
-                progress = global_step / max(total_steps, 1)
-                current_ga = ga_ramp_start + int((grad_accum - ga_ramp_start) * progress)
-                current_ga = max(ga_ramp_start, min(grad_accum, current_ga))
-            else:
-                current_ga = grad_accum
-            _accum_counter += 1
-            is_last_micro = _accum_counter >= current_ga
+            current_ga = meta.ga
+            is_last_micro = meta.is_last
             if is_fsdp and pipe is None:  # a pipeline stage reduces at the end of every schedule step
                 model.set_requires_gradient_sync(is_last_micro)
             elif is_ddp:
                 model.require_backward_grad_sync = is_last_micro
 
             # ── Forward ───────────────────────────────────────────────
-            # Count valid tokens for this micro-batch (local); observation targets are not counted.
-            # When the unshifted CPU labels are available and untouched by packing/CP/TP/pipe,
-            # count on CPU to avoid a per-microbatch GPU-CPU synchronisation before the forward.
-            _cpu_labels_ok = (
-                "labels" in cpu_batch
-                and pipe is None
-                and position_ids is None
-                and cp is None
-                and tp is None
-                and observed is None
-            )
-            if _cpu_labels_ok and not is_distributed:
-                _local_valid_int = int((cpu_batch["labels"][:, 1:] != IGNORE_INDEX).sum().item())
-                local_valid = None
-                global_valid_tokens = max(_local_valid_int, 1)
-            else:
-                _local_valid_int = None
-                local_valid = counted_tokens(labels, observed)
-                if is_distributed:
-                    global_valid = local_valid.clone()
-                    dist.all_reduce(global_valid, op=dist.ReduceOp.SUM)
-                    global_valid_tokens = max(
-                        global_valid.item() / token_replicas if token_replicas > 1 else global_valid.item(), 1
-                    )
-                else:
-                    global_valid_tokens = max(local_valid.item(), 1)
-
-            # Gradient accumulation scaling is baked into the loss denominator:
-            # each micro-loss becomes (sum CE) / (valid_tokens * GA), so summing
-            # gradients over the window averages the micro-batches. Without the
-            # GA factor the accumulated gradient (and effective LR) is GA× too
-            # large. It must be in the denominator (not applied after the fact)
-            # because the chunked paths run their backward per chunk internally.
-            loss_denom = global_valid_tokens * current_ga
+            # Exact window-level valid-token denominator (summed across all DP ranks and all
+            # micro-batches in this accumulation window on CPU before H2D prefetch): every
+            # supervised token in the optimizer step carries identical weight, matching GA=1
+            # with a `current_ga`-times-larger batch — with zero per-microbatch GPU-CPU syncs.
+            _local_valid_int = meta.local_valid if (cp is None and tp is None) else None
+            local_valid = None
+            loss_denom = meta.window_valid
 
             loss_val = None
             loss_tensor = None
@@ -1952,7 +2146,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         kd_targets = plugin_mgr.transform_targets(kd_targets, batch)
                 if pipe is not None:
                     # every pipeline micro-batch's forward and backward; the last stage's loss share
-                    loss_val = pipe.step(input_ids, labels, position_ids, loss_weights, loss_denom) * current_ga
+                    loss_val = pipe.step(input_ids, labels, position_ids, loss_weights, loss_denom)
                     backward_done = True
                 elif seco and distiller is not None:
                     result = chunkwise_forward_backward(
@@ -1967,9 +2161,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         defer_sync=device.type == "cuda",
                     )
                     if result.loss_tensor is not None:
-                        loss_tensor = result.loss_tensor * current_ga
+                        loss_tensor = result.loss_tensor
                     else:
-                        loss_val = result.loss * current_ga
+                        loss_val = result.loss
                     backward_done = True
                 elif distiller is not None:
                     with distiller.capturing():
@@ -2002,9 +2196,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         defer_sync=device.type == "cuda",
                     )
                     if result.loss_tensor is not None:
-                        loss_tensor = result.loss_tensor * current_ga
+                        loss_tensor = result.loss_tensor
                     else:
-                        loss_val = result.loss * current_ga
+                        loss_val = result.loss
                     for term, (p_sum, n) in enumerate(zip(result.unlikely_p, result.unlikely_n)):
                         accum_unlikely[term][0] += p_sum
                         accum_unlikely[term][1] += n
@@ -2025,47 +2219,42 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             packed_pairs.num_terms, _loss_vocab_size, bytes_per_logit=_dpo_bpl
                         )
                     else:
-                        num_chunks = _dynamic_num_chunks(
-                            input_ids.numel(), _loss_vocab_size, bytes_per_logit=_dpo_bpl
-                        )
-                    # Averages match SFT's global-token denominator: pairs (and chosen
-                    # tokens, for the SFT term) summed over ranks and GA micro-steps.
+                        num_chunks = _dynamic_num_chunks(input_ids.numel(), _loss_vocab_size, bytes_per_logit=_dpo_bpl)
+                    # Exact window-level denominators (pairs and chosen SFT tokens summed over all DP
+                    # ranks and all micro-batches in this accumulation window on CPU).
                     sft_pair_weight = batch.get("sft_pair_weight")
-                    if dpo.sft_scope == "all" and sft_pair_weight is None:
-                        local_chosen = (shift_labels(raw_labels[:num_pairs]) != IGNORE_INDEX).sum()
-                    else:  # the SFT term averages over the (weighted) tokens it covers
-                        local_chosen = (
-                            sft_token_mask(
-                                shift_labels(raw_labels), num_pairs, dpo.sft_scope, dpo.sft_edit_window, sft_pair_weight
-                            )
-                            .sum()
-                            .round()
-                            .long()
-                        )
-                    # (the ranks' pairs too: under dpo.micro_tokens a micro-batch's pairs follow their lengths)
-                    global_pairs = num_pairs * world_size
-                    if is_distributed:
-                        counts = torch.stack([local_chosen, local_chosen.new_tensor(num_pairs)])
-                        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-                        global_chosen, global_pairs = counts[0], int(counts[1].item())
-                    else:
-                        global_chosen = local_chosen
                     pair_margin = batch.get("pair_margin")
                     if pair_margin is not None:
                         pair_margin = pair_margin.to(device, non_blocking=True)
                     if packed_pairs is not None:
-                        ref_logps = (
-                            packed_reference_logps(
+                        if _dpo_ref_lora is not None:
+                            with _dpo_ref_mode():
+                                ref_logps = packed_reference_logps(
+                                    model, dpo_packing[0], packed_pairs, lm_head, num_chunks
+                                )
+                        elif ref_model is not None:
+                            ref_logps = packed_reference_logps(
                                 ref_model, dpo_packing[1], packed_pairs, _get_lm_head(ref_model), num_chunks
                             )
-                            if ref_model is not None
-                            else None
-                        )
+                        else:
+                            ref_logps = None
                         hidden = forward_packed(model, dpo_packing[0], packed_pairs.row, input_ids.device)
                     else:
                         image_kwargs = multimodal.forward_kwargs(batch, {})
-                        ref_logps = (
-                            reference_logps(
+                        if _dpo_ref_lora is not None:
+                            with _dpo_ref_mode():
+                                ref_logps = reference_logps(
+                                    model,
+                                    _get_hidden_states,
+                                    _get_lm_head,
+                                    input_ids,
+                                    attention_mask,
+                                    raw_labels,
+                                    num_chunks,
+                                    forward_kwargs=image_kwargs,
+                                )
+                        elif ref_model is not None:
+                            ref_logps = reference_logps(
                                 ref_model,
                                 _get_hidden_states,
                                 _get_lm_head,
@@ -2075,9 +2264,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                                 num_chunks,
                                 forward_kwargs=image_kwargs,
                             )
-                            if ref_model is not None
-                            else None
-                        )
+                        else:
+                            ref_logps = None
                         hidden = _get_hidden_states(model, input_ids, attention_mask, **image_kwargs)
                     step_out = preference_step(
                         hidden,
@@ -2090,8 +2278,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         label_smoothing=dpo.label_smoothing,
                         ld_alpha=dpo.ld_alpha if dpo.ld_alpha < 1.0 else None,
                         sft_weight=dpo.sft_weight,
-                        pair_denom=global_pairs * current_ga,
-                        chosen_token_denom=max(global_chosen.item(), 1) * current_ga,
+                        pair_denom=meta.window_pairs,
+                        chosen_token_denom=meta.window_chosen,
                         num_chunks=num_chunks,
                         sft_scope=dpo.sft_scope,
                         sft_edit_window=dpo.sft_edit_window,
@@ -2103,11 +2291,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     )
                     loss = step_out.loss
                     del ref_logps
-                    # Logged loss = this micro-batch's own mean objective.
-                    loss_val = step_out.metrics["dpo/loss"] + dpo.sft_weight * step_out.metrics.get("dpo/sft_nll", 0.0)
                     for k, v in step_out.metrics.items():
-                        accum_dpo[k] = accum_dpo.get(k, 0.0) + v
-                    accum_dpo_micro += 1
+                        w = meta.local_chosen if k == "dpo/sft_nll" else meta.local_pairs
+                        accum_dpo[k] = accum_dpo.get(k, 0.0) + v * w
+                    accum_dpo_pairs += meta.local_pairs
+                    accum_dpo_chosen += meta.local_chosen
                 elif use_cce:
                     hidden = _get_hidden_states(model, **fwd_kwargs)
                     loss = cut_cross_entropy_loss(
@@ -2133,9 +2321,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         cadft_beta=config.plugins.cadft_beta,
                     )
                     if _gate_stats.get("valid"):
-                        accum_ce += _gate_stats["ce_sum"] / _gate_stats["valid"]
-                        accum_gate += _gate_stats["gate_sum"] / _gate_stats["valid"]
-                        accum_ce_micro += 1
+                        accum_ce += _gate_stats["ce_sum"]
+                        accum_gate += _gate_stats["gate_sum"]
+                        accum_ce_tokens += _gate_stats["valid"]
                 elif use_chunked_loss:
                     hidden = _get_hidden_states(model, **fwd_kwargs)
                     _ce_bpl = 2 if (_compiled_loss and compute_dtype in (torch.bfloat16, torch.float16)) else 4
@@ -2217,8 +2405,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         entropy_coeff=config.plugins.pre_rl_entropy_coeff,
                         kl_coeff=config.plugins.pre_rl_kl_coeff,
                     )
-                    # pre_rl_loss normalizes internally; only GA scaling needed
-                    loss = loss / current_ga
+                    # pre_rl_loss returns a per-microbatch mean; weight by its token share of the window
+                    loss = loss * (meta.local_valid / loss_denom)
                 else:
                     outputs = model(**fwd_kwargs)
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
@@ -2267,13 +2455,24 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 else:
                     health.record_logit_entropy(logits.detach(), labels)
 
+            # Release large activation/logit references before backward allocates gradients (saves ~0.5 GiB at 262k).
+            hidden = None
+            _ce_hidden = None
+            logits = None
+            outputs = None
+
             # ── Backward ──────────────────────────────────────────────
-            # Undo the GA factor for logging: loss_val is the true per-token
-            # micro-loss, while `loss` carries the 1/GA gradient scaling.
-            # Keep it as a detached GPU scalar during gradient accumulation so
-            # we never stall the CPU before backward() or between micro-batches.
+            # Each micro-loss is already normalized by the accumulation window's exact
+            # global denominator, so summing micro-losses over the window equals the exact
+            # token-weighted (or pair-weighted for DPO) step loss. Keep it as a detached GPU
+            # scalar so we never stall the CPU between micro-batches.
             if loss_val is None and loss_tensor is None:
-                loss_tensor = loss.detach().float() * current_ga
+                loss_tensor = loss.detach().float()
+            _health_scale = (
+                (meta.window_pairs / max(meta.local_pairs, 1))
+                if dpo is not None
+                else (loss_denom / max(meta.local_valid, 1))
+            )
             if router_balancer is not None:
                 router_balancer.sync()  # the ranks' expert counts, before the routers' backward (SeCO: done inside)
             if not backward_done:
@@ -2290,15 +2489,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
             if loss_tensor is not None:
                 accum_loss_tensors.append(loss_tensor)
+                accum_loss_scales.append(_health_scale)
             else:
                 accum_loss += loss_val
-            accum_micro += 1
             # this process's tokens (under context parallel, its slice of the rows)
             if _local_valid_int is not None and cp is None and "attention_mask" in cpu_batch:
                 _n_valid = _local_valid_int
                 _n_input = int(cpu_batch["attention_mask"].sum().item())
             else:
-                _input_mask = attention_mask if cp is not None and attention_mask is not None else batch["attention_mask"]
+                _input_mask = (
+                    attention_mask if cp is not None and attention_mask is not None else batch["attention_mask"]
+                )
                 _lv = local_valid if local_valid is not None else counted_tokens(labels, observed)
                 _n_valid, _n_input = torch.stack([_lv, _input_mask.sum()]).tolist()
             # ranks sharing the rows (tensor / pipeline parallel): this rank's share of their tokens
@@ -2310,14 +2511,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
             # Tier 1: record per-microstep (zero GPU sync overhead)
             health.record_microstep(
-                loss_val,
+                (loss_val * _health_scale) if loss_val is not None else None,
                 valid_tokens=int(_n_valid),
                 total_tokens=labels.numel(),
             )
 
             # ── Optimizer Step ────────────────────────────────────────
             if is_last_micro:
-                _accum_counter = 0  # reset for next accumulation window
+                accum_steps += 1
                 gn_val: float | None = None
 
                 # With gradient_release: optimizer already stepped during backward.
@@ -2410,18 +2611,24 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 if is_log_step or len(accum_loss_tensors) >= 64:
                     _sync_gn = is_log_step and gn_val is None and torch.is_tensor(grad_norm)
                     if accum_loss_tensors and _sync_gn:
-                        _vals = torch.stack([*accum_loss_tensors, grad_norm.detach().to(accum_loss_tensors[0].dtype)]).tolist()
+                        _gn_t = grad_norm.detach()
+                        if hasattr(_gn_t, "to_local"):
+                            _gn_t = _gn_t.to_local()
+                        _gn_t = _gn_t.to(device=accum_loss_tensors[0].device, dtype=accum_loss_tensors[0].dtype)
+                        _vals = torch.stack([*accum_loss_tensors, _gn_t]).tolist()
                         _flushed, gn_val = _vals[:-1], float(_vals[-1])
                         accum_loss += sum(_flushed)
-                        for _lv_f in _flushed:
-                            health.record_microstep(_lv_f)
+                        for _lv_f, _sc in zip(_flushed, accum_loss_scales):
+                            health.record_microstep(_lv_f * _sc)
                         accum_loss_tensors.clear()
+                        accum_loss_scales.clear()
                     elif accum_loss_tensors:
                         _flushed = torch.stack(accum_loss_tensors).tolist()
                         accum_loss += sum(_flushed)
-                        for _lv_f in _flushed:
-                            health.record_microstep(_lv_f)
+                        for _lv_f, _sc in zip(_flushed, accum_loss_scales):
+                            health.record_microstep(_lv_f * _sc)
                         accum_loss_tensors.clear()
+                        accum_loss_scales.clear()
                     elif _sync_gn:
                         gn_val = float(grad_norm.item())
 
@@ -2446,21 +2653,26 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         gn = gn_val
                     else:
                         gn = grad_norm.item() if torch.is_tensor(grad_norm) else float(grad_norm)
-                    # Average per-token loss over the accumulation window.
-                    # NOTE: with DEFT/DFT-family objectives this is the gated
-                    # loss, numerically much smaller than a CE. train/ce_loss
-                    # (when available) is the comparable cross-entropy.
-                    step_loss = accum_loss / max(accum_micro, 1)
-                    ce_loss = accum_ce / accum_ce_micro if accum_ce_micro else None
+                    # Exact token-weighted (or pair-weighted for DPO) loss averaged over the
+                    # optimizer steps in this logging interval.
+                    # NOTE: with DEFT/DFT-family objectives this is the gated loss, numerically
+                    # much smaller than a CE. train/ce_loss carries the comparable cross-entropy.
+                    step_loss = accum_loss / max(accum_steps, 1)
+                    ce_loss = accum_ce / accum_ce_tokens if accum_ce_tokens else None
+                    token_gate = accum_gate / accum_ce_tokens if accum_ce_tokens else None
                     if is_distributed:
-                        # A token loss is this rank's share of the global per-token loss (its
-                        # sum over the global valid-token count; under context parallel, over its
-                        # slice of the rows): the ranks' values add up. DPO's loss and the CE side
-                        # metric are rank means: averaged.
-                        both = torch.tensor([step_loss, ce_loss or 0.0], device=device, dtype=torch.float64)
-                        dist.all_reduce(both, op=dist.ReduceOp.SUM)
-                        step_loss = both[0].item() / (world_size if accum_dpo_micro else 1)
-                        ce_loss = both[1].item() / world_size if ce_loss is not None else None
+                        # Every rank's loss is already its share of the global window-normalized
+                        # objective (sum over this rank's tokens/pairs divided by the global window
+                        # count): the ranks' shares add up directly.
+                        stats = torch.tensor(
+                            [step_loss, accum_ce, accum_gate, float(accum_ce_tokens)],
+                            device=device,
+                            dtype=torch.float64,
+                        )
+                        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+                        step_loss = stats[0].item()
+                        ce_loss = (stats[1].item() / stats[3].item()) if stats[3].item() > 0 else None
+                        token_gate = (stats[2].item() / stats[3].item()) if stats[3].item() > 0 else None
 
                     metrics = {
                         "train/loss": step_loss,
@@ -2483,7 +2695,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     if ce_loss is not None:
                         metrics["train/ce_loss"] = ce_loss
                         metrics["train/ppl"] = math.exp(min(ce_loss, 20.0))
-                        metrics["train/token_gate"] = accum_gate / accum_ce_micro
+                        metrics["train/token_gate"] = token_gate
                     elif _objective_is_ce:
                         metrics["train/ppl"] = math.exp(min(step_loss, 20.0))
                     # the student's pull to keep repeating (repeat) / to call again (stop) where the gold stopped
@@ -2492,13 +2704,19 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             metrics[f"train/{name}_p"] = p_sum / n
                             metrics[f"train/{name}_targets"] = n
 
-                    if accum_dpo_micro:
+                    if accum_dpo_pairs:
                         keys = sorted(accum_dpo)
-                        vals = torch.tensor([accum_dpo[k] / accum_dpo_micro for k in keys], device=device)
+                        num = torch.tensor([accum_dpo[k] for k in keys], device=device, dtype=torch.float64)
+                        den = torch.tensor(
+                            [float(accum_dpo_chosen) if k == "dpo/sft_nll" else float(accum_dpo_pairs) for k in keys],
+                            device=device,
+                            dtype=torch.float64,
+                        )
                         if is_distributed:
-                            dist.all_reduce(vals, op=dist.ReduceOp.SUM)
-                            vals /= world_size
-                        metrics.update({f"train/{k}": float(v) for k, v in zip(keys, vals.tolist())})
+                            dist.all_reduce(num, op=dist.ReduceOp.SUM)
+                            dist.all_reduce(den, op=dist.ReduceOp.SUM)
+                        vals = (num / den.clamp_min(1.0)).tolist()
+                        metrics.update({f"train/{k}": float(v) for k, v in zip(keys, vals)})
 
                     if distiller is not None:
                         metrics.update(distiller.pop_metrics())
@@ -2589,17 +2807,26 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             + " ".join(f"{k}={v:.4g}" for k, v in sorted(task_metrics.items()))
                         )
 
-                accum_loss, accum_tokens, accum_trained, accum_micro = 0.0, 0, 0, 0
+                accum_loss, accum_tokens, accum_trained, accum_steps = 0.0, 0, 0, 0
                 accum_loss_tensors.clear()
-                accum_ce, accum_gate, accum_ce_micro = 0.0, 0.0, 0
+                accum_loss_scales.clear()
+                accum_ce, accum_gate, accum_ce_tokens = 0.0, 0.0, 0
                 accum_unlikely = [[0.0, 0], [0.0, 0]]
-                accum_dpo, accum_dpo_micro = {}, 0
+                accum_dpo, accum_dpo_pairs, accum_dpo_chosen = {}, 0, 0
                 t_step = time.perf_counter()
+
+                # ── Base Model Merge (SFA: anti-forgetting) ───────────
+                # Applied BEFORE checkpointing at the same step so a resumed run matches an uninterrupted one.
+                if _base_merge is not None and global_step % config.train.base_merge_every == 0:
+                    _base_merge.merge_step()
+                    if is_main():
+                        logger.info(f"step={global_step} base_merge applied (ratio={config.train.base_merge_ratio})")
 
                 # ── Checkpoint ────────────────────────────────────────
                 if config.train.save_steps > 0 and global_step % config.train.save_steps == 0:
                     if plugin_mgr:
                         _save_plugin_state(plugin_mgr, config.train.output_dir, global_step)
+                    _save_trainer_extras(config.train.output_dir, global_step, _ema, _hyperball, _mona, is_fsdp=is_fsdp)
                     with _averaged_weights():  # the model a checkpoint holds is the one to evaluate and serve
                         save_checkpoint(
                             model,
@@ -2618,12 +2845,6 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     if _async_eval is not None:  # transport checkpoint: leased until the evaluator loaded it
                         _async_eval.saved(global_step, Path(config.train.output_dir) / f"step-{global_step}")
 
-                # ── Base Model Merge (SFA: anti-forgetting) ───────────
-                if _base_merge is not None and global_step % config.train.base_merge_every == 0:
-                    _base_merge.merge_step()
-                    if is_main():
-                        logger.info(f"step={global_step} base_merge applied (ratio={config.train.base_merge_ratio})")
-
                 if _profiler is not None:
                     _profiler.step()
                 if config.train.max_steps > 0 and global_step >= config.train.max_steps:
@@ -2634,10 +2855,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         # source yielded 0 usable examples (wrong messages/text field, format, or
         # split), or — with packing — the whole stream was shorter than one packed
         # block. Check the per-source "yielded 0 usable examples" warnings above.
+        epoch_saw_batch = epoch_saw_batch or windowed.saw_batch
+        last_micro = max(micro_step, windowed.last_micro_step)
         if epoch_saw_batch:
             expected = total_steps // max(1, config.train.epochs) * grad_accum
             logger.info(
-                f"Epoch {epoch + 1} ended after {micro_step + 1} micro-batch(es) per rank "
+                f"Epoch {epoch + 1} ended after {last_micro + 1} micro-batch(es) per rank "
                 f"(the LR schedule planned ~{expected})"
             )
         if not epoch_saw_batch and global_step == 0:
@@ -2891,6 +3114,50 @@ def _load_plugin_state(plugin_mgr: PluginManager, checkpoint_dir: str) -> None:
         logger.info(f"Plugin state restored from {path}")
     elif any(p.overrides("state_dict") for p in plugin_mgr):
         logger.warning(f"No plugin state in {checkpoint_dir}: plugins resume from their initial state")
+
+
+TRAINER_EXTRAS_FILE = "trainer_extras.pt"
+
+
+def _trainer_extras_path(checkpoint_dir: Path, is_fsdp: bool) -> Path:
+    if is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
+        return checkpoint_dir / f"trainer_extras_rank{dist.get_rank()}.pt"
+    return checkpoint_dir / TRAINER_EXTRAS_FILE
+
+
+def _save_trainer_extras(output_dir: str, step: int, ema, hyperball, mona, *, is_fsdp: bool = False) -> None:
+    if ema is None and hyperball is None and mona is None:
+        return
+    if not (is_fsdp and dist.is_initialized() and dist.get_world_size() > 1) and not is_main():
+        return
+    state: dict = {}
+    if ema is not None:
+        state["ema"] = ema.state_dict()
+    if hyperball is not None:
+        state["hyperball"] = hyperball.wrapper_state_dict()
+    if mona is not None:
+        state["mona"] = mona.state_dict()
+    if not state:
+        return
+    ckpt_dir = Path(output_dir) / f"step-{step}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(state, _trainer_extras_path(ckpt_dir, is_fsdp))
+
+
+def _load_trainer_extras(checkpoint_dir: str, ema, hyperball, mona, *, is_fsdp: bool = False) -> None:
+    if ema is None and hyperball is None and mona is None:
+        return
+    path = _trainer_extras_path(Path(checkpoint_dir), is_fsdp)
+    if not path.exists():
+        return
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    if ema is not None and "ema" in state:
+        ema.load_state_dict(state["ema"])
+    if hyperball is not None and "hyperball" in state:
+        hyperball.load_wrapper_state_dict(state["hyperball"])
+    if mona is not None and "mona" in state:
+        mona.load_state_dict(state["mona"])
+    logger.info(f"Trainer wrapper state restored from {path} ({', '.join(sorted(state))})")
 
 
 def _prepare_dpo_packing(config: Config, model, ref_model, device, router_balancer, plugin_mgr):

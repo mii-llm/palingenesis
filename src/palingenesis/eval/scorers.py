@@ -32,10 +32,16 @@ from palingenesis.eval.config import EvalConfigError, TaskConfig
 
 # ----------------------------------------------------------------- extraction
 
-_ANSWER_LINE = re.compile(r"(?:final answer|answer)\s*(?:is|:)\s*(.+)", re.I)
+_ANSWER_LINE = re.compile(r"(?:final answer|answer)\s*\**\s*(?:is\s*:?|:)\s*\**\s*(.+)", re.I)
 _NUMBER = re.compile(r"-?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?(?:\s*/\s*-?\d+(?:\.\d+)?)?")
-# "answer is (C)", "Answer: C", "the correct option is **C**"; the letter itself is upper case
-_LETTER_STATED = re.compile(r"(?i:answer|option|choice)\s*(?i:is|:)?\s*[:\-]?\s*\**\s*\(?([A-Z])\)?(?![A-Za-z])")
+_INT_STR = re.compile(r"[+-]?\d+")
+# Require "is" or ":" after option/choice so narrative mentions ("Option A is wrong, option D is too big")
+# never override a boxed or explicitly stated answer.
+_LETTER_STATED = re.compile(
+    r"(?:(?i:final\s+answer|the\s+correct\s+(?:answer|option|choice)|correct\s+(?:answer|option|choice)|answer)"
+    r"\s*\**\s*(?:(?i:is)\s*:?|:)\s*\**\s*\(?([A-Z])\)?(?![A-Za-z]))"
+    r"|(?:(?i:option|choice)\s*\**\s*(?:(?i:is)\s*:?|:)\s*\**\s*\(?([A-Z])\)?(?![A-Za-z]))"
+)
 _FENCED_JSON = re.compile(r"```(?:json|JSON)?[ \t]*\n(.*?)```", re.S)
 
 
@@ -84,14 +90,58 @@ def extract_text(completion: str, extract: str = "full", pattern: str = "") -> s
     raise ValueError(f"extract must be full, last_line, boxed, answer or regex, got {extract!r}")
 
 
-def parse_number(text: str | None) -> float | None:
-    """The last number in `text` (thousands separators, currency and percent signs aside; a/b fractions)."""
+def _eval_numeric_tex(text: str) -> str:
+    """Normalize common LaTeX numeric forms (\\frac, mixed fractions, numeric powers, trailing unit exponents)."""
+    from fractions import Fraction
+
+    s = str(text).replace("\\!", "").replace("{,}", "").replace("\\,", "").replace("\\;", "")
+    # Strip trailing unit blocks with exponents such as `\text{ m}^2`, `\mathrm{cm}^3`, `^\circ`
+    s = re.sub(r"\\(?:text|mathrm|textbf|mathbf)\{[^{}]*\}(?:\s*\^\s*(?:\{[^{}]*\}|-?\d+))?", " ", s)
+    s = re.sub(r"\^\s*\{?\\circ\}?", "", s)
+
+    def _mixed(m: re.Match) -> str:
+        sign, whole, num, den = m.group(1), m.group(2), m.group(3), m.group(4)
+        try:
+            v = Fraction(int(whole)) + Fraction(int(num), int(den))
+            if sign == "-":
+                v = -v
+            return f"{v.numerator}/{v.denominator}"
+        except (ValueError, ZeroDivisionError):
+            return m.group(0)
+
+    s = re.sub(r"(-?)(\d+)\s*\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", _mixed, s)
+    s = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"\1/\2", s)
+
+    def _pow(m: re.Match) -> str:
+        try:
+            base, exp = float(m.group(1)), int(m.group(2))
+            if abs(exp) <= 300:
+                val = base**exp
+                if float(val).is_integer() and abs(val) < 1e18 and "." not in m.group(1) and exp >= 0:
+                    return str(int(m.group(1)) ** exp)
+                return repr(val)
+        except (ValueError, OverflowError):
+            pass
+        return m.group(0)
+
+    s = re.sub(r"(-?\d+(?:\.\d+)?)\s*\^\s*\{?(-?\d+)\}?", _pow, s)
+    return s
+
+
+def _extract_number_token(text: str | None) -> str | None:
     if text is None:
         return None
-    matches = _NUMBER.findall(str(text).replace("\\!", "").replace("{,}", ""))
+    matches = _NUMBER.findall(_eval_numeric_tex(text))
     if not matches:
         return None
-    token = matches[-1].replace(",", "").replace(" ", "")
+    return matches[-1].replace(",", "").replace(" ", "")
+
+
+def parse_number(text: str | None) -> float | None:
+    """The last number in `text` (thousands separators, currency, percent signs, \\frac, powers, units aside)."""
+    token = _extract_number_token(text)
+    if token is None:
+        return None
     try:
         if "/" in token:
             numerator, denominator = token.split("/")
@@ -101,40 +151,59 @@ def parse_number(text: str | None) -> float | None:
         return None
 
 
-def extract_number(completion: str, extract: str = "auto") -> float | None:
-    """The completion's final number: "boxed" (the last \\boxed{} only), "last_number", or "auto" (\\boxed{}, else
-    after "answer is" / "Answer:", else the last number)."""
+def _extract_number_token_from_completion(completion: str, extract: str = "auto") -> str | None:
     from palingenesis.rl.grading import last_boxed
 
     if extract == "last_number":
-        return parse_number(completion)
+        return _extract_number_token(completion)
     boxed = last_boxed(completion)
     if extract == "boxed":
-        return parse_number(boxed)
+        return _extract_number_token(boxed)
     if extract != "auto":
         raise ValueError(f"extract must be auto, boxed or last_number, got {extract!r}")
-    if boxed is not None and parse_number(boxed) is not None:
-        return parse_number(boxed)
+    if boxed is not None:
+        tok = _extract_number_token(boxed)
+        if tok is not None:
+            return tok
     stated = _ANSWER_LINE.findall(completion)
-    if stated and parse_number(stated[-1]) is not None:
-        return parse_number(stated[-1])
-    return parse_number(completion)
+    if stated:
+        tok = _extract_number_token(stated[-1])
+        if tok is not None:
+            return tok
+    return _extract_number_token(completion)
+
+
+def extract_number(completion: str, extract: str = "auto") -> float | None:
+    """The completion's final number: "boxed" (the last \\boxed{} only), "last_number", or "auto" (\\boxed{}, else
+    after "answer is" / "Answer:", else the last number)."""
+    tok = _extract_number_token_from_completion(completion, extract)
+    return parse_number(tok) if tok is not None else None
 
 
 def extract_choice(completion: str, letters: str = "ABCDEFGHIJ") -> str | None:
-    """The option letter a completion concludes with: the last "answer is (X)" / "Answer: X", else a boxed letter,
-    else a completion that is only a letter, else the last standalone letter."""
+    """The option letter a completion concludes with: a boxed letter first, else the last "answer is (X)" /
+    "Answer: X" / "option is X", else a completion that is only a letter, else the last standalone letter."""
     from palingenesis.opd.formatting import extract_letter
     from palingenesis.rl.grading import last_boxed
 
-    stated = [m.upper() for m in _LETTER_STATED.findall(completion) if m.upper() in letters]
-    if stated:
-        return stated[-1]
     boxed = last_boxed(completion)
     if boxed is not None:
-        inner = re.sub(r"\\text\{([^}]*)\}", r"\1", boxed).strip().strip("().").strip()
+        inner = boxed
+        for _ in range(3):
+            updated = re.sub(r"\\(?:text|textbf|mathrm|mathbf|mathit|mathsf|operatorname)\{([^{}]*)\}", r"\1", inner)
+            if updated == inner:
+                break
+            inner = updated
+        inner = inner.strip().strip("().").strip()
         if len(inner) == 1 and inner.upper() in letters:
             return inner.upper()
+    stated = [
+        (m.group(1) or m.group(2)).upper()
+        for m in _LETTER_STATED.finditer(completion)
+        if (m.group(1) or m.group(2)).upper() in letters
+    ]
+    if stated:
+        return stated[-1]
     bare = completion.strip().strip("*().").strip()
     if len(bare) == 1 and bare.upper() in letters:
         return bare.upper()
@@ -191,13 +260,19 @@ def numeric(
 ) -> float:
     """1.0 when the completion's final number (`extract`: auto, boxed, last_number) equals the number in the row's
     `field` within the tolerances."""
-    prediction = extract_number(completion, extract)
-    if prediction is None:
+    pred_tok = _extract_number_token_from_completion(completion, extract)
+    prediction = parse_number(pred_tok) if pred_tok is not None else None
+    if prediction is None or pred_tok is None:
         return 0.0
     for gold in _golds(_field(row, field, "numeric")):
-        value = parse_number(gold)
-        if value is None:
+        gold_tok = _extract_number_token(gold)
+        value = parse_number(gold_tok) if gold_tok is not None else None
+        if value is None or gold_tok is None:
             raise ValueError(f"numeric: the gold answer {gold!r} holds no number")
+        if _INT_STR.fullmatch(pred_tok) and _INT_STR.fullmatch(gold_tok):
+            if int(pred_tok) == int(gold_tok):
+                return 1.0
+            continue
         if math.isclose(prediction, value, rel_tol=rel_tol, abs_tol=abs_tol):
             return 1.0
     return 0.0
@@ -352,14 +427,27 @@ def _standard(value: Any) -> Any:
     return value
 
 
+def _is_bfcl_schema_dict(obj: Any) -> bool:
+    return isinstance(obj, dict) and bool(obj) and all(isinstance(v, list) for v in obj.values())
+
+
+def _option_matches(value: Any, option: Any) -> bool:
+    if isinstance(value, dict) and _is_bfcl_schema_dict(option):
+        return _arguments_match(value, option)
+    if isinstance(value, list) and isinstance(option, list):
+        if len(value) != len(option):
+            return False
+        return all(_option_matches(v, opt) for v, opt in zip(value, option))
+    return _standard(value) == _standard(option)
+
+
 def _value_allowed(value: Any, allowed: list) -> bool:
-    if isinstance(value, dict):  # a nested object: each of its keys against that key's own allowed values
-        for option in allowed:
-            if isinstance(option, dict) and all(isinstance(v, list) for v in option.values()):
-                if _arguments_match(value, option):
-                    return True
-    norm = _standard(value)
-    return any(norm == _standard(option) for option in allowed if option != "")
+    for option in allowed:
+        if option == "":
+            continue
+        if _option_matches(value, option):
+            return True
+    return False
 
 
 def _arguments_match(arguments: dict, expected: dict) -> bool:

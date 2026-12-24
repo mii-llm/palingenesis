@@ -330,7 +330,9 @@ class CritiqueRevise(Pattern):
         init_right = init_score is not None and init_score >= self.threshold
         final_right = final_score is not None and final_score >= self.threshold
         if verdict_word is None:
-            review = -1.0
+            review: float | None = -1.0
+        elif init_score is None or final_score is None:
+            review = None  # verifier outage: do not punish the critic
         elif init_right:
             if verdict_word == "keep" and final_right:
                 review = 1.0 - (0.15 if len(critique_raw) > 400 else 0.0)

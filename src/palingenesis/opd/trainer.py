@@ -161,6 +161,13 @@ class OPDTrainer:
                 aligners[name] = SharedVocabAligner(bridge, self.stop_ids)
             self.kinds[name] = kind
             logger.info("teacher %s: %s (%s backend), loss %s", name, teacher.model, teacher.backend, kind)
+        if any(s.format == "agent_traces" for s in config.sources.values()):
+            bad_tok = sorted(name for name, a in aligners.items() if isinstance(a, ByteChunkAligner))
+            if bad_tok:
+                raise OPDConfigError(
+                    f"agent_traces requires teachers sharing the student's vocabulary; teacher(s) {bad_tok} "
+                    "use a different tokenizer (xtok is only supported for plain prompt OPD, not agent_traces)."
+                )
         self.sampling_mix = {
             name: _sampling_mix(src, config.rollout.temperature)
             for name, src in config.sources.items()
@@ -527,18 +534,32 @@ class OPDTrainer:
         A prompt that leaves fewer than MIN_COMPLETION tokens of rollout.max_model_len is skipped and
         another drawn (one over-long chat in a dataset must not end the run); one that fits but not with
         its whole budget gets the room that is left."""
+        from dataclasses import replace as _replace
+
+        from palingenesis.opd.traces import topic_teacher
+
         requests = []
         while len(requests) < self.config.rollout.batch_prompts * self.config.rollout.group_size:
             messages, max_new_tokens, meta = self.source.sample()
             source = meta.get("_src")
-            teacher = self.config.teacher_of(source) if source in self.config.sources else next(iter(self.routes))
+            src_cfg = self.config.sources.get(source) if source in self.config.sources else None
+            default_teacher = self.config.teacher_of(source) if src_cfg is not None else next(iter(self.routes))
+            if src_cfg is not None and src_cfg.topic_field and src_cfg.topic_teachers:
+                teacher = topic_teacher(meta, src_cfg.topic_field, src_cfg.topic_teachers, default_teacher)
+            else:
+                teacher = default_teacher
             request = self.pipeline.request(messages, max_new_tokens, meta, source, teacher)
-            if source in self.sampling_mix:
-                mix = self.sampling_mix[source]
-                request.sampling = self.rng.choices([sp for _, sp in mix], weights=[w for w, _ in mix])[0]
             if not self._fit(request):
                 continue
-            requests += [request] * self.config.rollout.group_size
+            if source in self.sampling_mix:
+                mix = self.sampling_mix[source]
+                sps = [sp for _, sp in mix]
+                ws = [w for w, _ in mix]
+                for _ in range(self.config.rollout.group_size):
+                    sp = self.rng.choices(sps, weights=ws, k=1)[0]
+                    requests.append(_replace(request, sampling=sp))
+            else:
+                requests += [request] * self.config.rollout.group_size
         return requests
 
     def _fit(self, request: Request) -> bool:

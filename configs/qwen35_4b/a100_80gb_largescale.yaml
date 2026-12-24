@@ -45,7 +45,7 @@ train:
   weight_decay: 0.1
   warmup_ratio: 0.02            # shorter warmup ratio (more total steps)
   lr_scheduler: wsd              # WSD: stable phase allows anytime checkpointing
-  optimizer: lion8bit
+  optimizer: adamw_bf16             # bf16 moments with stochastic rounding + true per-param gradient_release
   gradient_checkpointing: selective
   adagc: true
   adagc_lambda: 1.5

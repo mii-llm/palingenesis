@@ -128,8 +128,20 @@ class DriftSentinel:
                 out.update(self.measure_drift(model))
 
         # 2. Sharpening detection: pass@1 rising while pass@G falls over rolling window
-        p1 = metrics.get("pass@1")
-        pg = next((v for k, v in metrics.items() if k.startswith("pass@") and k != "pass@1"), None)
+        # Pipeline writes outcome/pass@1 and outcome/pass@<G>; fall back to bare pass@* for direct callers.
+        p1 = metrics.get("outcome/pass@1")
+        if not isinstance(p1, (int, float)):
+            p1 = metrics.get("pass@1")
+        pg_candidates: list[tuple[int, float]] = []
+        for prefix in ("outcome/pass@", "pass@"):
+            for k, v in metrics.items():
+                if k.startswith(prefix) and isinstance(v, (int, float)):
+                    suffix = k[len(prefix) :]
+                    if suffix.isdigit() and int(suffix) > 1:
+                        pg_candidates.append((int(suffix), float(v)))
+            if pg_candidates:
+                break
+        pg = max(pg_candidates, key=lambda x: x[0])[1] if pg_candidates else None
         if isinstance(p1, (int, float)) and isinstance(pg, (int, float)):
             self._p1_hist.append(float(p1))
             self._pg_hist.append(float(pg))
@@ -173,3 +185,25 @@ class DriftSentinel:
             out["sentinel/lr_backoffs"] = float(self.lr_backoffs)
 
         return out
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize sentinel counters and rolling history for checkpoint resume."""
+        return {
+            "lr_scale": self.lr_scale,
+            "lr_backoffs": self.lr_backoffs,
+            "p1_hist": list(self._p1_hist),
+            "pg_hist": list(self._pg_hist),
+            "warned_embed": self._warned_embed,
+            "warned_sharpening": self._warned_sharpening,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore sentinel counters and rolling history from a checkpoint."""
+        self.lr_scale = float(state.get("lr_scale", 1.0))
+        self.lr_backoffs = int(state.get("lr_backoffs", 0))
+        self._p1_hist.clear()
+        self._p1_hist.extend(float(x) for x in state.get("p1_hist", ()))
+        self._pg_hist.clear()
+        self._pg_hist.extend(float(x) for x in state.get("pg_hist", ()))
+        self._warned_embed = bool(state.get("warned_embed", False))
+        self._warned_sharpening = bool(state.get("warned_sharpening", False))

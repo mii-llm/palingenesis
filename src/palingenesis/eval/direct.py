@@ -531,6 +531,7 @@ async def run_choices(
     fingerprint: str = "",
     cache: GenerationCache | None = None,
     category_field: str = "",
+    row_keys: dict[str, str] | None = None,
 ) -> list[dict]:
     """Loglikelihood multiple choice: every item's choices scored after its context (see eval.loglikelihood)."""
     from palingenesis.eval import loglikelihood as ll
@@ -569,6 +570,8 @@ async def run_choices(
             "gold": gold,
             "prob_gold": metrics["prob_gold"],
         }
+        if row_keys and item.id in row_keys:
+            row["key"] = row_keys[item.id]
         if item.cluster is not None:
             row["cluster"] = item.cluster
         if category_field:

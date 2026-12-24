@@ -628,6 +628,53 @@ def split_eval_holdout(
     return split_holdout(samples, n_holdout, seed, messages_field, key)
 
 
+def _prepare_rows_for_parquet(samples: list[dict]) -> list[dict]:
+    """Normalize rows so Arrow parquet preserves every column and never pollutes nested dicts with None.
+
+    Dataset.from_list infers columns from row 0 (silently dropping keys like `tools` or
+    `chat_template_kwargs` that appear only in later rows) and merges heterogeneous nested structs
+    (like tool-call `arguments` or tool `parameters.properties`) by filling absent keys with None.
+    Storing `tools`, `chat_template_kwargs`, and tool-call `arguments` as JSON strings preserves
+    heterogeneous schemas exactly — all downstream readers (`normalize_messages`, `normalize_tools`,
+    `ChatDataset`, `PreferenceDataset`) decode them transparently.
+    """
+    all_keys = list(dict.fromkeys(k for s in samples for k in s))
+    prepared: list[dict] = []
+    for sample in samples:
+        row: dict = {}
+        for k in all_keys:
+            val = sample.get(k)
+            if val is None:
+                row[k] = None
+            elif k in ("tools", "chat_template_kwargs") and not isinstance(val, str):
+                row[k] = json.dumps(val, ensure_ascii=False)
+            elif k in ("messages", "conversations", "conversation", "chat", "dialogue", "turns") and isinstance(
+                val, list
+            ):
+                clean_msgs = []
+                for msg in val:
+                    if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                        clean_calls = []
+                        for call in msg["tool_calls"]:
+                            if isinstance(call, dict):
+                                call = dict(call)
+                                func = call.get("function")
+                                if isinstance(func, dict) and isinstance(func.get("arguments"), dict):
+                                    func = dict(func)
+                                    func["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
+                                    call["function"] = func
+                                elif not isinstance(func, dict) and isinstance(call.get("arguments"), dict):
+                                    call["arguments"] = json.dumps(call["arguments"], ensure_ascii=False)
+                            clean_calls.append(call)
+                        msg = {**msg, "tool_calls": clean_calls}
+                    clean_msgs.append(msg)
+                row[k] = clean_msgs
+            else:
+                row[k] = val
+        prepared.append(row)
+    return prepared
+
+
 def save_prepared(
     samples: list[dict],
     output_path: str | Path,
@@ -651,7 +698,7 @@ def save_prepared(
             from datasets import Dataset
 
             out_file = output_path / f"{basename}.parquet"
-            Dataset.from_list(samples).to_parquet(str(out_file))
+            Dataset.from_list(_prepare_rows_for_parquet(samples)).to_parquet(str(out_file))
             # Remove a stale jsonl from a previous run so training can't pick it up
             stale = output_path / f"{basename}.jsonl"
             if stale.exists():

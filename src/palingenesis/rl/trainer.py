@@ -1753,6 +1753,12 @@ class RLTrainer:
         """Groups within rollout.max_staleness of the current policy (carried groups can be older)."""
         limit = self.config.rollout.max_staleness
         current = self.weights.version  # (a version below 0 or above the trainer's is another run's: never trained)
+
+        def _versions(g: list[Trajectory]) -> list[int]:
+            # Only consider trajectories that actually ran at least one turn (have recorded versions);
+            # a rollout that failed before turn 1 has versions=[] / version=0 and must not mark its group stale.
+            return [v for t in g for v in t.versions]
+
         if getattr(self, "mask_stale", False):
             # a group stays while one of its rollouts ended on a version young enough: its older tokens are masked
             # in the loss (an episode that spans more than max_staleness updates is not dropped whole, which
@@ -1760,12 +1766,18 @@ class RLTrainer:
             def young(t: Trajectory) -> bool:
                 return bool(t.versions) and 0 <= current - max(t.versions) <= limit
 
-            fresh = [g for g in groups if any(young(t) for t in g) and min(t.version for t in g) >= 0]
-            fresh = [g for g in fresh if max(max(t.versions, default=0) for t in g) <= current]
+            fresh = []
+            for g in groups:
+                vs = _versions(g)
+                if vs and any(young(t) for t in g) and min(vs) >= 0 and max(vs) <= current:
+                    fresh.append(g)
             self.stale_groups += len(groups) - len(fresh)
             return fresh
-        fresh = [g for g in groups if 0 <= min(t.version for t in g) and current - min(t.version for t in g) <= limit]
-        fresh = [g for g in fresh if max(t.version for t in g) <= current]
+        fresh = []
+        for g in groups:
+            vs = _versions(g)
+            if vs and 0 <= min(vs) and current - min(vs) <= limit and max(vs) <= current:
+                fresh.append(g)
         self.stale_groups += len(groups) - len(fresh)
         return fresh
 
@@ -1956,10 +1968,10 @@ class RLTrainer:
                         _save_gathered_or_local(self.model, self.tok, path, self.parallel.fsdp, export)
                     else:
                         _save_gathered_or_local(self.model, self.tok, path, self.parallel.fsdp)
-                elif self.parallel.replicated and not self.parallel.main:
-                    path.mkdir(parents=True, exist_ok=True)  # every rank holds the same policy: rank 0 writes it
                 else:  # the folded model in float32 (a plain checkpoint) and <path>/adapter
-                    export = self.adapters.export(path)
+                    # All ranks enter _save_gathered_or_local so its distributed barriers stay matched;
+                    # only rank 0 exports and writes the model weights.
+                    export = self.adapters.export(path) if self.parallel.main else None
                     _save_gathered_or_local(self.model, self.tok, path, self.parallel.fsdp, export)
                     if self.parallel.main:
                         _set_config_dtype(path / "config.json", torch.float32)  # the live base may be bf16
@@ -1999,6 +2011,7 @@ class RLTrainer:
                     "world": self.parallel.world,
                     "stale_groups": self.stale_groups,
                     "wandb_id": self.tracker.run_id,  # the tracker's run id (key kept for older checkpoints)
+                    "sentinel": self.sentinel.state_dict() if getattr(self, "sentinel", None) is not None else None,
                 }
                 torch.save(state, path / (TRAINER_STATE_FILE + ".tmp"))
                 os.replace(path / (TRAINER_STATE_FILE + ".tmp"), path / TRAINER_STATE_FILE)
@@ -2034,6 +2047,8 @@ class RLTrainer:
         self.pipeline.batches = state["step"]  # trajectory dumps continue the first leg's step numbers
         self.weights.version = state["step"]  # the engine holds older weights: the first rollout (or push) syncs
         self.stale_groups = state["stale_groups"]
+        if getattr(self, "sentinel", None) is not None and state.get("sentinel"):
+            self.sentinel.load_state_dict(state["sentinel"])
         logger.info("Resumed from %s at step %d", path, self.start_step)
         return state["wandb_id"]
 

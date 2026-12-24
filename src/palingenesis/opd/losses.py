@@ -60,9 +60,20 @@ class SharedVocab:
         out = logp[:, : self.size]
         if not self.swap:
             return out
-        source = torch.tensor(list(self.swap), device=logp.device)
-        target = torch.tensor(list(self.swap.values()), device=logp.device)
-        return out.index_copy(1, target, torch.logaddexp(out[:, target], logp[:, source]))
+        by_target: dict[int, list[int]] = {}
+        for src, tgt in self.swap.items():
+            by_target.setdefault(tgt, []).append(src)
+        if all(len(srcs) == 1 for srcs in by_target.values()):
+            source = torch.tensor(list(self.swap), device=logp.device)
+            target = torch.tensor(list(self.swap.values()), device=logp.device)
+            return out.index_copy(1, target, torch.logaddexp(out[:, target], logp[:, source]))
+        targets = list(by_target)
+        merged = [
+            torch.logsumexp(torch.stack([out[:, tgt], *(logp[:, s] for s in by_target[tgt])], dim=-1), dim=-1)
+            for tgt in targets
+        ]
+        target = torch.tensor(targets, device=logp.device)
+        return out.index_copy(1, target, torch.stack(merged, dim=1))
 
 
 class _ChunkedHead(torch.autograd.Function):

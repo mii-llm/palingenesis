@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -34,18 +35,21 @@ def _extract_prompt_and_response(row: dict[str, Any]) -> tuple[list[dict[str, An
     """Return (prompt_messages, reasoning, visible_answer) from any rollout/eval row."""
     if isinstance(row.get("messages"), list) and row["messages"]:
         msgs = row["messages"]
-        cut = next((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), len(msgs))
-        prompt = [dict(m) for m in msgs[:cut]]
-        if cut < len(msgs):
-            asst = next((m for m in reversed(msgs[cut:]) if m.get("role") == "assistant"), {})
+        # Cut at the LAST assistant turn so multi-turn chats keep the full prior conversation as the prompt
+        # instead of pairing the first user turn with the final assistant turn.
+        last_asst = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), None)
+        if last_asst is not None:
+            prompt = [dict(m) for m in msgs[:last_asst]]
+            asst = msgs[last_asst]
             reasoning = str(asst.get("reasoning_content") or asst.get("reasoning") or "").strip()
             content = str(asst.get("content") or "")
             if not reasoning and "</think>" in content:
                 reasoning, content = _split_think(content)
             return prompt, reasoning, content.strip()
-        # Prompt-only `messages` paired with a separate `response` / `completion` / `output` field
+        # Prompt-only `messages` paired with a separate `response` / `completion` / `output` / `content` field
+        prompt = [dict(m) for m in msgs]
         reasoning = str(row.get("reasoning") or row.get("reasoning_content") or "").strip()
-        raw_resp = row.get("response") or row.get("completion") or row.get("output") or ""
+        raw_resp = row.get("response") or row.get("completion") or row.get("output") or row.get("content") or ""
         content = str(raw_resp)
         if not reasoning and "</think>" in content:
             reasoning, content = _split_think(content)
@@ -60,7 +64,9 @@ def _extract_prompt_and_response(row: dict[str, Any]) -> tuple[list[dict[str, An
         prompt = []
 
     reasoning = str(row.get("reasoning") or row.get("reasoning_content") or "").strip()
-    raw_resp = row.get("response") or row.get("completion") or row.get("output") or ""
+    raw_resp = (
+        row.get("response") or row.get("completion") or row.get("output") or row.get("content") or row.get("turns") or ""
+    )
     if isinstance(raw_resp, list) and raw_resp:
         asst = next(
             (m for m in reversed(raw_resp) if isinstance(m, dict) and m.get("role") == "assistant"), raw_resp[-1]
@@ -86,7 +92,8 @@ def _row_score(row: dict[str, Any], reward_field: str) -> float | None:
     if isinstance(val, bool):
         return 1.0 if val else 0.0
     try:
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -115,7 +122,16 @@ def build_self_distill_rows(
     skipped_no_reasoning = 0
     skipped_too_long = 0
 
+    # pgs eval sample files omit `prompt` on samples 1..k-1 for the same `id`; carry it forward by `id`.
+    prompt_by_id: dict[Any, Any] = {}
     for row in rows:
+        rid = row.get("id")
+        if rid is not None and row.get("prompt") is not None and rid not in prompt_by_id:
+            prompt_by_id[rid] = row["prompt"]
+
+    for row in rows:
+        if row.get("prompt") is None and row.get("messages") is None and row.get("id") in prompt_by_id:
+            row = {**row, "prompt": prompt_by_id[row["id"]]}
         score = _row_score(row, reward_field)
         if score is None:
             skipped_unscored += 1

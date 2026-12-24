@@ -300,6 +300,10 @@ def _combine(
     if (template.dir / INDEX).exists() or len(template.shards()) > 1:
         (out / INDEX).write_text(json.dumps({"metadata": {"total_size": total_size}, "weight_map": index}, indent=2))
     _copy_files(template, out)
+    if out_dtype is not None:
+        from palingenesis.checkpoint import _set_config_dtype
+
+        _set_config_dtype(out / "config.json", out_dtype)
     survival = meter.result() if meter.n else None
     if survival is not None and narrow_nearest and survival["projection"] < 0.5:
         logger.warning(
@@ -460,14 +464,14 @@ def classify_module(name: str) -> str:
         return "vision"
     if is_vocab_param(name):
         return "embed_head"
+    if "norm" in low or ".ln_" in low or low.startswith("ln_"):
+        return "norm"
     if any(tok in low for tok in ("linear_attn", "mamba", ".ssm.", "deltanet", ".gla.", "rwkv")):
         return "linear_attn"
     if any(tok in low for tok in ("self_attn", ".attn.", "attention")):
         return "self_attn"
     if any(tok in low for tok in (".mlp.", "feed_forward", ".ffn.", ".experts.", ".moe.", "shared_expert")):
         return "mlp"
-    if "norm" in low or ".ln_" in low or low.startswith("ln_"):
-        return "norm"
     return "other"
 
 
@@ -865,6 +869,22 @@ def ram(
     return _relabel(report, "ram", {"eps": eps, **{f"{k}_share": round(v / total, 4) for k, v in counts.items()}})
 
 
+def _template_has_tied_embeddings(template_dir: Path) -> bool:
+    cfg_path = template_dir / "config.json"
+    if not cfg_path.exists():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except Exception:
+        return False
+    if "tie_word_embeddings" in cfg:
+        return bool(cfg["tie_word_embeddings"])
+    text_cfg = cfg.get("text_config")
+    if isinstance(text_cfg, dict) and "tie_word_embeddings" in text_cfg:
+        return bool(text_cfg["tie_word_embeddings"])
+    return False
+
+
 def materialize(
     checkpoint: str | Path,
     template: str | Path,
@@ -877,6 +897,20 @@ def materialize(
 ) -> MergeReport:
     """A partial checkpoint (e.g. a text-only training save of a multimodal model) completed into a loadable model: its
     tensors, cast to the template's dtype, plus the template's other tensors and files."""
+    ckpt = Checkpoint(checkpoint)
+    tpl = Checkpoint(template)
+    # When the model ties embeddings, `checkpoint` typically omits `lm_head.weight` (HF save_pretrained).
+    # If `template` materialized `lm_head.weight`, copying it from `template` would export the old,
+    # untrained head instead of the trained embedding. Write the checkpoint's embedding in its place.
+    tied_head_fill: dict[str, str] = {}
+    if _template_has_tied_embeddings(tpl.dir):
+        ckpt_keys = set(ckpt.keys())
+        embed_key = next((k for k in ckpt_keys if k.endswith("embed_tokens.weight")), None)
+        if embed_key is not None:
+            for head_key in tpl.keys():
+                if head_key.endswith("lm_head.weight") and head_key not in ckpt_keys:
+                    tied_head_fill[head_key] = embed_key
+
     report = linear(
         [checkpoint],
         [1.0],
@@ -888,6 +922,25 @@ def materialize(
         rounding=rounding,
         seed=seed,
     )
+    if tied_head_fill:
+        out_path = Path(report.out)
+        out_dtype = _parse_dtype(dtype)
+        for shard, shard_names in tpl.shards().items():
+            hits = [k for k in shard_names if k in tied_head_fill]
+            if not hits:
+                continue
+            shard_file = out_path / shard
+            tensors = {}
+            with safe_open(str(shard_file), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    tensors[k] = f.get_tensor(k)
+            for head_key in hits:
+                src_t = ckpt.tensor(tied_head_fill[head_key])
+                target_dtype = out_dtype or tensors[head_key].dtype
+                if src_t.dtype != target_dtype and src_t.is_floating_point():
+                    src_t = cast_tensor(src_t, target_dtype, rounding, seed, head_key)
+                tensors[head_key] = src_t.contiguous()
+            save_file(tensors, str(shard_file), metadata={"format": "pt"})
     return _relabel(report, "materialize")
 
 
@@ -1016,15 +1069,18 @@ def _pareto_indices(rows: list[dict[str, Any]], metric_keys: list[str]) -> set[i
     """Return indices of rows not strictly dominated on `metric_keys` (higher is better)."""
     if not rows or not metric_keys:
         return set(range(len(rows)))
+
+    def _val(row: dict[str, Any], key: str) -> float:
+        v = row["metrics"].get(key, float("-inf"))
+        return float(v) if isinstance(v, (int, float)) and not math.isnan(float(v)) else float("-inf")
+
     pareto: set[int] = set()
     for i, a in enumerate(rows):
         dominated = False
         for j, b in enumerate(rows):
             if i == j:
                 continue
-            if all(
-                b["metrics"].get(k, float("-inf")) >= a["metrics"].get(k, float("-inf")) for k in metric_keys
-            ) and any(b["metrics"].get(k, float("-inf")) > a["metrics"].get(k, float("-inf")) for k in metric_keys):
+            if all(_val(b, k) >= _val(a, k) for k in metric_keys) and any(_val(b, k) > _val(a, k) for k in metric_keys):
                 dominated = True
                 break
         if not dominated:
@@ -1062,6 +1118,17 @@ def merge_search(
         raise MergeError("merge_search needs at least two checkpoints")
     model_paths = [Path(m) for m in models]
     anchor_path = Path(anchor) if anchor is not None else model_paths[0]
+    if best_out is not None:
+        dest_check = Path(best_out)
+        dest_resolved = dest_check.resolve()
+        for src in [*model_paths, anchor_path]:
+            src_resolved = src.resolve()
+            if src_resolved == dest_resolved or dest_resolved in src_resolved.parents:
+                raise MergeError(
+                    f"best_out {dest_check} is (or contains) input checkpoint {src}: write the result to another directory"
+                )
+        if dest_check.exists() and not overwrite:
+            raise MergeError(f"{dest_check} already exists (pass --overwrite)")
     tmp_ctx = tempfile.TemporaryDirectory(prefix="pgs_merge_search_") if work_dir is None else None
     root = Path(tmp_ctx.name) if tmp_ctx is not None else Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -1158,7 +1225,13 @@ def merge_search(
             ):
                 paired = paired_bootstrap(baseline_scores, item_scores, seed=seed)
 
-            score_val = metrics.get(primary_metric, float("-inf"))
+            if primary_metric not in metrics:
+                raise MergeError(
+                    f"evaluator output for {name!r} is missing primary_metric {primary_metric!r} "
+                    f"(got keys: {sorted(metrics)})"
+                )
+            score_val = float(metrics[primary_metric])
+            rank_score = float("-inf") if math.isnan(score_val) else score_val
             results.append(
                 {
                     "name": name,
@@ -1168,8 +1241,8 @@ def merge_search(
                     "paired_vs_base": paired,
                 }
             )
-            if score_val > best_val:
-                best_val = score_val
+            if rank_score > best_val:
+                best_val = rank_score
                 best_idx = idx
                 best_builder = None if is_existing else build_fn
                 best_existing_path = cand_dir if is_existing else None
@@ -1180,14 +1253,23 @@ def merge_search(
         winner_out = None
         if best_out is not None and best_idx >= 0:
             dest = Path(best_out)
-            if dest.exists():
-                if not overwrite:
-                    raise MergeError(f"{dest} already exists (pass --overwrite)")
-                shutil.rmtree(dest)
-            if best_builder is not None:
-                best_builder(dest)
-            elif best_existing_path is not None:
-                shutil.copytree(best_existing_path, dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".merge_search_stage_", dir=str(dest.parent)))
+            try:
+                if best_builder is not None:
+                    best_builder(staging)
+                elif best_existing_path is not None:
+                    shutil.rmtree(staging)
+                    shutil.copytree(best_existing_path, staging)
+                if dest.exists():
+                    if not overwrite:
+                        raise MergeError(f"{dest} already exists (pass --overwrite)")
+                    shutil.rmtree(dest)
+                staging.rename(dest)
+            except Exception:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                raise
             winner_out = str(dest)
     finally:
         if tmp_ctx is not None:
@@ -1197,7 +1279,11 @@ def merge_search(
     pareto_set = _pareto_indices(results, p_keys)
     for i, r in enumerate(results):
         r["pareto"] = i in pareto_set
-    ranked = sorted(results, key=lambda r: r["primary_score"], reverse=True)
+    ranked = sorted(
+        results,
+        key=lambda r: float("-inf") if math.isnan(r["primary_score"]) else r["primary_score"],
+        reverse=True,
+    )
     return {
         "primary_metric": primary_metric,
         "pareto_metrics": p_keys,

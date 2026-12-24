@@ -10,6 +10,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
@@ -407,6 +408,21 @@ class ModelEMA:
     def num_params(self) -> int:
         return len(self._shadow)
 
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize EMA step counter and CPU shadow weights for checkpoint resume."""
+        return {
+            "step": self._step,
+            "shadow": {name: tensor.detach().cpu() for name, tensor in self._shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore EMA step counter and shadow weights from a checkpoint."""
+        self._step = int(state.get("step", 0))
+        saved = state.get("shadow", {})
+        for name, tensor in saved.items():
+            if name in self._shadow:
+                self._shadow[name].copy_(tensor.to(dtype=self._shadow[name].dtype, device=self._shadow[name].device))
+
 
 def _slerp(a: torch.Tensor, b: torch.Tensor, t: float) -> torch.Tensor:
     """Spherical linear interpolation between two tensors (flattened).
@@ -593,7 +609,8 @@ class AdaGC:
                     self._ema[name] = max(self._ema[name], grad_norm)
 
             # Now apply global clip (after EMA init from raw norms)
-            torch.nn.utils.clip_grad_norm_([p for _, p in params], self.global_max_norm)
+            if self.global_max_norm > 0:
+                torch.nn.utils.clip_grad_norm_([p for _, p in params], self.global_max_norm)
         else:
             # Main phase: per-tensor adaptive clipping (no global clip)
             for (name, p), grad_norm in zip(params, norms):

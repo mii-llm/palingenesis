@@ -45,7 +45,7 @@ train:
   weight_decay: 0.1
   warmup_ratio: 0.05
   lr_scheduler: power_decay      # NEW: optimal power-decay γ=4 (arxiv:2602.06797)
-  optimizer: lion8bit             # 4 bytes/param, element-wise → gradient release compatible
+  optimizer: adamw_bf16             # bf16 moments with stochastic rounding + true per-param gradient_release
   gradient_checkpointing: selective
   adagc: true                    # per-tensor adaptive gradient clipping
   adagc_lambda: 1.5

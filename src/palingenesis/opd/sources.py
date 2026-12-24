@@ -271,6 +271,8 @@ class ChatMessagesSource:
         `rng` (training rollouts), else fixed per row by its content (held-out rows: the same view at every
         evaluation)."""
         meta = {"tools": row["tools"]} if row.get("tools") else {}
+        if self.config.topic_field and self.config.topic_field in row:
+            meta[self.config.topic_field] = row[self.config.topic_field]
         kwargs = {**self.config.chat_template_kwargs, **(row.get("chat_template_kwargs") or {})}
         if kwargs:
             meta["chat_template_kwargs"] = kwargs

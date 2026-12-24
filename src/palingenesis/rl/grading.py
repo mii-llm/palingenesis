@@ -49,8 +49,12 @@ def last_boxed(text: str) -> str | None:
     return None
 
 
-_ANSWER_IS = re.compile(r"(?:final answer|answer)\s*(?:is|:)\s*\$?([^\n$]+?)\$?\s*(?:\.|$)", re.I | re.M)
+_ANSWER_IS = re.compile(
+    r"(?:final answer|answer)\s*\**\s*(?:is\s*:?|:)\s*\**\s*\$?([^\n$]+?)\$?\s*(?:\.(?!\d)|$)",
+    re.I | re.M,
+)
 _NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?(?:/\d+)?|-?\.\d+")
+_INT_STR = re.compile(r"[+-]?\d+")
 
 
 def extract_answer(text: str) -> str | None:
@@ -59,18 +63,30 @@ def extract_answer(text: str) -> str | None:
         return boxed
     stated = _ANSWER_IS.findall(text)
     if stated:
-        return stated[-1].strip()
+        return stated[-1].strip().strip("*").strip(":").strip()
     numbers = _NUMBER.findall(text)
     return numbers[-1] if numbers else None
+
+
+def _mixed_frac_repl(m: re.Match) -> str:
+    sign, whole, num, den = m.group(1), m.group(2), m.group(3), m.group(4)
+    try:
+        val = Fraction(int(whole)) + Fraction(int(num), int(den))
+        if sign == "-":
+            val = -val
+        return f"({val.numerator})/({val.denominator})"
+    except (ValueError, ZeroDivisionError):
+        return f"{sign}({whole}+({num})/({den}))"
 
 
 def _normalize(s: str) -> str:
     s = s.strip().strip("$").strip()
     s = re.sub(
-        r"\\text\{([^}]*)\}|\\mathrm\{([^}]*)\}|\\textbf\{([^}]*)\}",
+        r"\\text\{([^}]*)\}|\\mathrm\{([^}]*)\}|\\textbf\{([^}]*)\}|\\mathbf\{([^}]*)\}",
         lambda m: next(g for g in m.groups() if g is not None),
         s,
     )
+    s = re.sub(r"(-?)(\d+)\s*\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", _mixed_frac_repl, s)
     s = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", s)
     for old, new in (
         ("\\left", ""),
@@ -124,6 +140,8 @@ def math_equal(prediction: str | None, gold: str) -> bool:
     a, b = _normalize(prediction), _normalize(str(gold))
     if a == b:
         return True
+    if _INT_STR.fullmatch(a) and _INT_STR.fullmatch(b):
+        return int(a) == int(b)
     x, y = _number(a), _number(b)
     return x is not None and y is not None and math.isclose(x, y, rel_tol=1e-6, abs_tol=1e-9)
 
@@ -134,9 +152,16 @@ _FENCE = re.compile(r"```([\w+-]*)[ \t]*\n(.*?)```", re.S)
 
 
 def extract_code(text: str, languages: tuple[str, ...] = ("python", "py", "python3", "")) -> str | None:
-    """The last fenced code block in one of `languages` (untagged blocks count)."""
-    blocks = [code for lang, code in _FENCE.findall(text) if lang.lower() in languages]
-    return blocks[-1] if blocks else None
+    """The last fenced code block in one of `languages` (prefers explicitly tagged blocks over untagged ones)."""
+    named_langs = {lang for lang in languages if lang}
+    named = [code for lang, code in _FENCE.findall(text) if lang.lower() in named_langs]
+    if named:
+        return named[-1]
+    if "" in languages:
+        untagged = [code for lang, code in _FENCE.findall(text) if lang == ""]
+        if untagged:
+            return untagged[-1]
+    return None
 
 
 @dataclass
@@ -220,6 +245,10 @@ def outputs_match(got: str, expected: str) -> bool:
         return False
     for x, y in zip(a, b):
         if x == y:
+            continue
+        if _INT_STR.fullmatch(x) and _INT_STR.fullmatch(y):
+            if int(x) != int(y):
+                return False
             continue
         try:
             if not math.isclose(float(x), float(y), rel_tol=1e-6, abs_tol=1e-6):
@@ -316,16 +345,51 @@ _pgs_main()
 """
 
 # Imports competitive-programming judges make available (LiveCodeBench / INTELLECT-3 parity).
+# Restore `builtins` at the end so `from math import *` does not shadow 3-arg `pow(a, b, mod)`.
 PRELUDE = (
     "import sys, os, math, re, heapq, bisect, itertools, functools, collections, string, random\n"
     "from collections import *\nfrom itertools import *\nfrom functools import *\nfrom heapq import *\n"
-    "from bisect import *\nfrom math import *\nfrom typing import *\nsys.setrecursionlimit(1 << 16)\n"
+    "from bisect import *\nfrom math import *\nfrom typing import *\nfrom builtins import *\n"
+    "sys.setrecursionlimit(1 << 16)\n"
 )
+
+_FUTURE_LINE = re.compile(r"^[ \t]*from\s+__future__\s+import\b.*$")
+
+
+def _with_prelude(prelude: str, code: str) -> str:
+    """Prepend `prelude` while hoisting any `from __future__ import ...` lines to the top of the file."""
+    if not prelude or "__future__" not in code:
+        return prelude + code
+    future_lines: list[str] = []
+    rest_lines: list[str] = []
+    for line in code.splitlines(keepends=True):
+        if _FUTURE_LINE.match(line):
+            future_lines.append(line if line.endswith("\n") else line + "\n")
+        else:
+            rest_lines.append(line)
+    if not future_lines:
+        return prelude + code
+    return "".join(future_lines) + prelude + "".join(rest_lines)
+
+
+def _output_limit(test: CodeTest) -> int:
+    """Size ExecJob.max_output from the expected output so valid large outputs (>64 KB) are not truncated."""
+    base = 1 << 16
+    if test.kind == "stdio" and test.expected is not None:
+        return max(base, 2 * len(str(test.expected).encode("utf-8")) + 4096)
+    if test.kind == "call" and test.expected is not None:
+        try:
+            expected_bytes = len(json.dumps(test.expected).encode("utf-8"))
+        except TypeError:
+            expected_bytes = len(str(test.expected).encode("utf-8"))
+        return max(base, 2 * expected_bytes + 4096)
+    return base
 
 
 def _job(code: str, test: CodeTest, timeout: float, memory_mb: int, prelude: str) -> tuple[ExecJob, str]:
     nonce = secrets.token_hex(16)
-    source = prelude + code
+    source = _with_prelude(prelude, code)
+    max_output = _output_limit(test)
     if test.kind == "stdio":
         return (
             ExecJob(
@@ -333,6 +397,7 @@ def _job(code: str, test: CodeTest, timeout: float, memory_mb: int, prelude: str
                 stdin=test.input,
                 timeout=timeout,
                 memory_mb=memory_mb,
+                max_output=max_output,
             ),
             nonce,
         )
@@ -344,7 +409,7 @@ def _job(code: str, test: CodeTest, timeout: float, memory_mb: int, prelude: str
         files["main.py"] = _ASSERT_HARNESS
         files["tests.py"] = test.input
     return (
-        ExecJob(files, timeout=timeout, memory_mb=memory_mb, env={"PGS_NONCE": nonce}),
+        ExecJob(files, timeout=timeout, memory_mb=memory_mb, max_output=max_output, env={"PGS_NONCE": nonce}),
         nonce,
     )
 

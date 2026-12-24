@@ -453,7 +453,13 @@ class HFRollout:
                         ids[row, width - len(prompts[i]) :] = torch.tensor(prompts[i])
                         mask[row, width - len(prompts[i]) :] = 1
                     # Temperature and truncation are applied by the recorder, so the recorded log-probs are the sampled ones.
-                    sample_kwargs = dict(do_sample=True, temperature=1.0, top_k=0, top_p=1.0) if temperature > 0 else {}
+                    # Always pass explicit do_sample and neutral repetition_penalty so checkpoint generation_config values
+                    # never leak into greedy decoding or warp sampled log-probs.
+                    sample_kwargs = (
+                        dict(do_sample=True, temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0)
+                        if temperature > 0
+                        else dict(do_sample=False, temperature=None, top_k=None, top_p=None, repetition_penalty=1.0)
+                    )
                     config = GenerationConfig(
                         max_new_tokens=budget,
                         eos_token_id=list(self.stop_ids),
@@ -1110,6 +1116,17 @@ class VLLMServerRollout:
         per_prompt = samplings(temperature, len(prompts))
         for budget, sampling in sorted(set(zip(max_new_tokens, per_prompt)), key=lambda x: (x[0], repr(x[1]))):
             idx = [i for i, (m, sp) in enumerate(zip(max_new_tokens, per_prompt)) if m == budget and sp == sampling]
+            structured: dict = {}
+            if sampling.guided_json or sampling.guided_regex:
+                spec: dict = {}
+                if sampling.guided_json:
+                    try:
+                        spec["json"] = json.loads(sampling.guided_json)
+                    except json.JSONDecodeError:
+                        spec["json"] = sampling.guided_json
+                if sampling.guided_regex:
+                    spec["regex"] = sampling.guided_regex
+                structured["structured_outputs"] = spec
             choices = self.server.complete(
                 [prompts[i] for i in idx],
                 max_tokens=budget,
@@ -1125,6 +1142,7 @@ class VLLMServerRollout:
                 **({"return_tokens_as_token_ids": True} if sampling.candidates else {}),
                 **({"stop": list(sampling.stop)} if sampling.stop else {}),
                 **({"allowed_token_ids": list(sampling.allowed)} if sampling.allowed else {}),
+                **structured,
             )
             want = sampling.candidates if sampling.temperature > 0 else 0
             for i, choice in zip(idx, choices):

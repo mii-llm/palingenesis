@@ -13,6 +13,7 @@ Compares two checkpoint evaluation / rollout dumps (`before` vs `after`), isolat
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -33,7 +34,10 @@ def _item_id(row: dict[str, Any], idx: int) -> str:
         cut = next((i for i, m in enumerate(row["messages"]) if m.get("role") == "assistant"), len(row["messages"]))
         p = row["messages"][:cut]
     txt = text_of(p).strip()
-    base = txt[:200] if txt else f"row_{idx}"
+    if txt:
+        base = hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16]
+    else:
+        base = f"row_{idx}"
     return f"{scope}:{base}" if scope else base
 
 
@@ -107,9 +111,13 @@ def diff_runs(
     seed: int = 0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Compare two sets of per-item eval/rollout rows and build regression-repair DPO pairs."""
-    map_a = {_item_id(r, i): r for i, r in enumerate(rows_a)}
-    map_b = {_item_id(r, i): r for i, r in enumerate(rows_b)}
-    common_ids = [k for k in map_a if k in map_b]
+    grouped_a: dict[str, list[dict[str, Any]]] = {}
+    for i, r in enumerate(rows_a):
+        grouped_a.setdefault(_item_id(r, i), []).append(r)
+    grouped_b: dict[str, list[dict[str, Any]]] = {}
+    for i, r in enumerate(rows_b):
+        grouped_b.setdefault(_item_id(r, i), []).append(r)
+    common_ids = [k for k in grouped_a if k in grouped_b]
 
     scores_a: list[float] = []
     scores_b: list[float] = []
@@ -121,11 +129,14 @@ def diff_runs(
     skipped_len = 0
 
     for iid in common_ids:
-        ra, rb = map_a[iid], map_b[iid]
-        sa = _item_score(ra, score_field)
-        sb = _item_score(rb, score_field)
-        if sa is None or sb is None:
+        scored_a = [(r, s) for r in grouped_a[iid] if (s := _item_score(r, score_field)) is not None]
+        scored_b = [(r, s) for r in grouped_b[iid] if (s := _item_score(r, score_field)) is not None]
+        if not scored_a or not scored_b:
             continue
+        sa = sum(s for _, s in scored_a) / len(scored_a)
+        sb = sum(s for _, s in scored_b) / len(scored_b)
+        ra = max(scored_a, key=lambda x: x[1])[0]
+        rb = min(scored_b, key=lambda x: x[1])[0]
         scores_a.append(sa)
         scores_b.append(sb)
         pa = sa >= threshold

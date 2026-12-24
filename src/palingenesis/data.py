@@ -187,7 +187,10 @@ def _shard_then_shuffle(
         dataset = dataset.shuffle(seed=shuffle_seed + epoch)
     dataset = _shard_streaming_dataset(dataset, rank, world_size)
     if shuffle_buffer > 0:
-        dataset = dataset.shuffle(seed=shuffle_seed + epoch, buffer_size=shuffle_buffer)
+        try:
+            dataset = dataset.shuffle(seed=shuffle_seed + epoch, buffer_size=shuffle_buffer, max_buffer_input_shards=1)
+        except TypeError:
+            dataset = dataset.shuffle(seed=shuffle_seed + epoch, buffer_size=shuffle_buffer)
         if hasattr(dataset, "set_epoch"):
             dataset.set_epoch(epoch)
     return dataset
@@ -1660,61 +1663,64 @@ class ChatDataset(_Epochs, IterableDataset):
                 span = self._observation_tokens(messages, i, prefix_ids)
                 if span is not None:
                     observed[min(span[0], seq_len) : min(span[1], seq_len)] = True
-            elif msg.get("role") in train_roles and is_trained_message(msg):
-                # This turn gets loss. But we want to exclude the header/role tokens
-                # (e.g., "<|start_header_id|>assistant<|end_header_id|>\n\n")
-                # Strategy: tokenize messages[:i] + a stub that produces the header
-                # then everything after that header is the actual content.
-
-                # Find where the content starts by tokenizing the prefix WITHOUT
-                # this turn's content (just the header/role marker).
-                # The header is: everything between prev_len and the start of content.
-                content = msg.get("content", "") or ""
-                has_reasoning = bool(msg.get("reasoning_content"))
-                if (content or has_reasoning) and msg.get("role") == "assistant":
-                    # Tokenize a stub version of this turn to find where trained
-                    # content starts. What the stub strips decides what gets loss:
-                    #   train_on_reasoning=True  → strip content AND reasoning, so
-                    #     the boundary lands BEFORE the <think> block and reasoning
-                    #     tokens are trained (required for reasoning distillation).
-                    #   train_on_reasoning=False → keep reasoning in the stub, so
-                    #     the boundary lands AFTER </think> and only the final
-                    #     response is trained.
-                    stub_msg = {**msg, "content": ""}
-                    if self.train_on_reasoning:
-                        stub_msg.pop("reasoning_content", None)
-                    stub_messages = messages[:i] + [stub_msg]
-                    try:
-                        stub_text = self._render_chat(stub_messages, tokenize=False, add_generation_prompt=False)
-                        stub_ids = self.tokenizer(
-                            stub_text, truncation=True, max_length=self.max_seq_length, add_special_tokens=False
-                        )["input_ids"]
-                        # The stub renders the turn-CLOSING tokens (e.g. <|im_end|>)
-                        # right after the header, so len(stub_ids) overshoots the
-                        # content start by the closing-tag length. The exact
-                        # boundary is where the stub and the real render diverge:
-                        # their longest common token prefix.
-                        limit = min(len(stub_ids), len(prefix_ids))
-                        content_start = 0
-                        while content_start < limit and stub_ids[content_start] == prefix_ids[content_start]:
-                            content_start += 1
-                    except Exception:
-                        # If stub fails (some templates need non-empty content), use prev_len
-                        content_start = prev_len
-                else:
-                    # An assistant turn without content or reasoning (tool calls only): the whole turn
-                    content_start = prev_len
-
-                # Clamp to sequence length
-                s = min(content_start, seq_len)
-                e = min(curr_len, seq_len)
-
-                if s < e:
-                    labels[s:e] = input_ids[s:e]
-
+            elif msg.get("role") in train_roles:
+                curr_asst_idx = assistant_turn_idx if msg.get("role") == "assistant" else -1
                 if msg.get("role") == "assistant":
-                    turn_boundaries.append((s, e, assistant_turn_idx))
                     assistant_turn_idx += 1
+                if is_trained_message(msg):
+                    # This turn gets loss. But we want to exclude the header/role tokens
+                    # (e.g., "<|start_header_id|>assistant<|end_header_id|>\n\n")
+                    # Strategy: tokenize messages[:i] + a stub that produces the header
+                    # then everything after that header is the actual content.
+
+                    # Find where the content starts by tokenizing the prefix WITHOUT
+                    # this turn's content (just the header/role marker).
+                    # The header is: everything between prev_len and the start of content.
+                    content = msg.get("content", "") or ""
+                    has_reasoning = bool(msg.get("reasoning_content"))
+                    if (content or has_reasoning) and msg.get("role") == "assistant":
+                        # Tokenize a stub version of this turn to find where trained
+                        # content starts. What the stub strips decides what gets loss:
+                        #   train_on_reasoning=True  → strip content AND reasoning, so
+                        #     the boundary lands BEFORE the <think> block and reasoning
+                        #     tokens are trained (required for reasoning distillation).
+                        #   train_on_reasoning=False → keep reasoning in the stub, so
+                        #     the boundary lands AFTER </think> and only the final
+                        #     response is trained.
+                        stub_msg = {**msg, "content": ""}
+                        if self.train_on_reasoning:
+                            stub_msg.pop("reasoning_content", None)
+                        stub_messages = messages[:i] + [stub_msg]
+                        try:
+                            stub_text = self._render_chat(stub_messages, tokenize=False, add_generation_prompt=False)
+                            stub_ids = self.tokenizer(
+                                stub_text, truncation=True, max_length=self.max_seq_length, add_special_tokens=False
+                            )["input_ids"]
+                            # The stub renders the turn-CLOSING tokens (e.g. <|im_end|>)
+                            # right after the header, so len(stub_ids) overshoots the
+                            # content start by the closing-tag length. The exact
+                            # boundary is where the stub and the real render diverge:
+                            # their longest common token prefix.
+                            limit = min(len(stub_ids), len(prefix_ids))
+                            content_start = 0
+                            while content_start < limit and stub_ids[content_start] == prefix_ids[content_start]:
+                                content_start += 1
+                        except Exception:
+                            # If stub fails (some templates need non-empty content), use prev_len
+                            content_start = prev_len
+                    else:
+                        # An assistant turn without content or reasoning (tool calls only): the whole turn
+                        content_start = prev_len
+
+                    # Clamp to sequence length
+                    s = min(content_start, seq_len)
+                    e = min(curr_len, seq_len)
+
+                    if s < e:
+                        labels[s:e] = input_ids[s:e]
+
+                    if msg.get("role") == "assistant":
+                        turn_boundaries.append((s, e, curr_asst_idx))
 
             prev_len = curr_len
 
@@ -2135,6 +2141,35 @@ class PretrainDataset(_Epochs, IterableDataset):
 WEIGHT_UNITS = ("sequences", "tokens", "rows")
 
 
+def _source_active_workers(stage, workers: int) -> int:
+    """How many DataLoader workers will actually receive rows from `stage`.
+
+    HF streaming IterableDatasets assign shards to workers 0..min(workers, rank_shards)-1
+    and stop surplus workers with 0 rows. Dividing MixedDataset's epoch_draws across all
+    `workers` when a source has fewer shards than workers silently drops the idle workers'
+    share of the epoch.
+    """
+    if workers <= 1:
+        return 1
+    cur = stage
+    while cur is not None:
+        if hasattr(cur, "dataset"):
+            ds = cur.dataset
+            if _is_streaming(ds):
+                n_shards = getattr(ds, "num_shards", None) or getattr(ds, "n_shards", None)
+                if n_shards is not None and n_shards > 0:
+                    ws = getattr(cur, "world_size", 1) or 1
+                    rank = getattr(cur, "rank", 0) or 0
+                    if ws > 1:
+                        rank_shards = max(1, n_shards // ws + (1 if rank < (n_shards % ws) else 0))
+                    else:
+                        rank_shards = n_shards
+                    return max(1, min(workers, rank_shards))
+            return workers
+        cur = getattr(cur, "base", None)
+    return workers
+
+
 class MixedDataset(_Epochs, IterableDataset):
     """Weighted interleaving of multiple datasets: each training sequence comes from source i
     with a probability set by its weight.
@@ -2226,7 +2261,14 @@ class MixedDataset(_Epochs, IterableDataset):
         if self.epoch_draws is None:
             draws = None
         else:
-            draws = self.epoch_draws // workers + (wid < self.epoch_draws % workers)
+            counted_sources = [s for s, c in zip(self.sources, self.counted) if c] or self.sources
+            # Use min across sources so every active worker receives rows from every source
+            # (preserving both the total epoch row count and the configured mix weights).
+            active_workers = min(_source_active_workers(s, workers) for s in counted_sources)
+            if wid >= active_workers:
+                draws = 0
+            else:
+                draws = self.epoch_draws // active_workers + (wid < self.epoch_draws % active_workers)
 
         def factor(i: int) -> float | None:
             if self.weight_unit == "tokens":
@@ -3075,15 +3117,21 @@ def _fingerprint_payload(config, tokenizer) -> dict:
         p = Path(src.get("dataset", ""))
         stat = None
         try:
-            if p.exists():
+            if p.is_dir():
+                stat = [
+                    [str(f.relative_to(p)), f.stat().st_size, f.stat().st_mtime_ns]
+                    for f in sorted(p.rglob("*"))
+                    if f.is_file()
+                ]
+            elif p.exists():
                 st = p.stat()
-                stat = [st.st_size, int(st.st_mtime)]
+                stat = [st.st_size, st.st_mtime_ns]
         except OSError:
             stat = None
         sig = {
             "dataset": src.get("dataset", ""),
             "split": src.get("split", "train"),
-            "weight": src.get("weight", 1.0),
+            "weight": src.get("weight"),
             "mode": src.get("mode", "sft"),
             "messages_field": src.get("messages_field", "messages"),
             "text_field": src.get("text_field", "text"),

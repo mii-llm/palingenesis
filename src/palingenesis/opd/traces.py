@@ -456,15 +456,21 @@ class TracePlanner:
         """`row`: the trace's record, for FailedTurns.success_field."""
         if not self.renders_reasoning:
             messages = restore_baked_think(messages)
-        turns = [k for k, m in enumerate(messages) if is_trainable_turn(m)]
+        is_prompt_row = any(m.get("_placeholder") for m in messages)
+        if is_prompt_row:
+            # Plain prompt rows loaded via load_prompt_rows_as_traces: only the trailing placeholder turn
+            # is regenerated; historic assistant turns in the prompt context are never regenerated or distilled.
+            turns = [k for k, m in enumerate(messages) if m.get("_placeholder")]
+        else:
+            turns = [k for k, m in enumerate(messages) if is_trainable_turn(m)]
         if not turns:
             return None
         errors, weights = [], {}
-        if self.failures:
+        if self.failures and not is_prompt_row:
             trainable = set(turns)
             errors = [k for k in failed_turns(messages, tools, self.failures) if k in trainable]
             weights = failed_turn_weights(errors, self.failures, self.failures.episode_failed(row))
-        need_turns = self.recorded_kd or self.onsets or self.failures or self.cutoff
+        need_turns = (not is_prompt_row) and (self.recorded_kd or self.onsets or self.failures or self.cutoff)
         texts: dict[int, str] = {}
 
         def text(k: int) -> str:
@@ -555,7 +561,7 @@ class TracePlanner:
                 for b in branches
             ]
         plan = TracePlan(trunk, branches)
-        if self.recorded_kd:
+        if self.recorded_kd and not is_prompt_row:
             plan.kd_spans = [(a, b) for _, a, b in recorded]
             if self.onsets and self.onsets.kd_tokens >= 0:
                 plan.kd_spans = cut_runs(plan.kd_spans, runs, self.onsets.kd_tokens)
@@ -675,7 +681,7 @@ def load_prompt_rows_as_traces(
                         for k, v in record.items()
                         if k not in (messages_field, tools_field, "chat_template_kwargs")
                     },
-                    "messages": messages + [{"role": "assistant", "content": "(regenerated)"}],
+                    "messages": messages + [{"role": "assistant", "content": "(regenerated)", "_placeholder": True}],
                     "tools": normalize_tools(tools) if tools else None,
                 }
             )
