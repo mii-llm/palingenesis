@@ -172,6 +172,11 @@ class RLRolloutConfig:
     # prompts until batch_prompts informative groups are collected, at most this many
     # extra prompts per batch, as a multiple of batch_prompts (0 = never refill).
     max_refill: float = 2.0
+    # Partial-rollout straggler carry-over (max_staleness > 0): once the batch's launch budget is spent and at least
+    # one informative group is already kept, stop waiting when at most this many groups remain in flight, letting those
+    # slowest stragglers continue across the training step into the next batch instead of draining the engine tail.
+    # 0 = off (drain all in-flight groups when the batch is still below batch_prompts).
+    straggler_carry: int = 0
     # Think-skip exploration (AdaptThink, 2505.13417): on rows in thinking mode whose generation prompt opens the think
     # block, this fraction of each training group starts with think_skip_prefix forced (an immediately closed think), so
     # the decision to skip thinking is sampled and the reward can reinforce it where skipping is as good. The forced
@@ -264,6 +269,12 @@ class RLRolloutConfig:
     hint_field: str = ""
     hint_template: str = "Hint: {hint}"
     hint_rollouts: int = 1
+    # Automatic reasoning-effort escalation for zero-pass groups: when every unaided rollout fails on a row whose
+    # chat_template_kwargs sets reasoning_effort to a lower tier (none/low/medium) or enable_thinking=False, retry
+    # `effort_escalation_rollouts` episodes at the next higher tier (none->medium, low->high, medium->max) inside
+    # the same harness profile, replacing failed slots with any rescued passing trajectories.
+    effort_escalation: bool = False
+    effort_escalation_rollouts: int = 3
     # Mid-episode forking / Tree-GRPO (multi-turn environments): when a training episode hits a tool error or fails
     # after >= 1 turn, replay the prefix up to the offending turn and fork `branch_size` sibling continuations sharing
     # that exact prefix (collapsing prefix prefill automatically with `train.packing: tree`). 0 = off.
@@ -1026,6 +1037,13 @@ class RLConfig:
             )
         if r.max_refill < 0:
             errors.append("rollout.max_refill must be >= 0.")
+        if isinstance(r.straggler_carry, bool) or not isinstance(r.straggler_carry, int) or r.straggler_carry < 0:
+            errors.append(f"rollout.straggler_carry must be an integer >= 0 (0 = off), got {r.straggler_carry!r}.")
+        elif r.straggler_carry > 0 and r.max_staleness == 0:
+            errors.append(
+                "rollout.straggler_carry > 0 requires rollout.max_staleness > 0 "
+                "(straggler groups carry into the next batch as partial rollouts)."
+            )
         if r.ssm_state_dtype not in SSM_STATE_DTYPES:
             errors.append(f"rollout.ssm_state_dtype must be one of {SSM_STATE_DTYPES}, got {r.ssm_state_dtype!r}.")
         if r.backend == "hf" and (r.fp32_head or r.ssm_state_dtype != "float32"):

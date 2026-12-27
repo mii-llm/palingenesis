@@ -101,6 +101,27 @@ class DuetAllocator:
         return max(self.min_group, min(self.max_group, round(self.base_group * ratio)))
 
 
+_EFFORT_ESCALATION: dict[str, str] = {
+    "none": "medium",
+    "off": "medium",
+    "minimal": "high",
+    "low": "high",
+    "medium": "max",
+    "med": "max",
+}
+
+
+def _next_reasoning_effort(row: dict) -> str | None:
+    """Next higher reasoning_effort tier for zero-pass escalation, or None if already at high/max/auto."""
+    ctk = row.get("chat_template_kwargs") or {}
+    effort = str(ctk.get("reasoning_effort") or "").strip().lower()
+    if effort in _EFFORT_ESCALATION:
+        return _EFFORT_ESCALATION[effort]
+    if not effort and ctk.get("enable_thinking") is False:
+        return "medium"
+    return None
+
+
 class RLPipeline:
     vision = None  # a multimodal policy's image processor (palingenesis.multimodal), from the tokenizer
     allowance: TokenAllowance | None = None  # rollout.token_allowance (None: off)
@@ -319,6 +340,14 @@ class RLPipeline:
                 launched += 1
             if not in_flight:
                 break  # refill budget spent
+            if (
+                keep_surplus
+                and r.straggler_carry > 0
+                and launched >= budget
+                and len(kept) > 0
+                and len(in_flight) <= r.straggler_carry
+            ):
+                break  # carry the final slowest stragglers into the next batch as partial rollouts
             done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 group = task.result()
@@ -399,36 +428,89 @@ class RLPipeline:
         finally:
             if self.env_pool is not None:
                 await asyncio.gather(*(self.env_pool.release(env) for env in envs if env is not None))
-        # Snapshot the original unaided rollouts BEFORE hint bootstrapping so the retry queue and
-        # outcome/pass@k reflect true unaided performance (never counting hint-rescued episodes as unaided passes).
+        # Snapshot the original unaided rollouts BEFORE effort escalation / hint bootstrapping so the retry queue
+        # and outcome/pass@k reflect true unaided performance (never counting rescued episodes as unaided passes).
         orig_scored = [t for t in group if t.scored]
-        # Hint bootstrapping for zero-pass groups (rollout.hint_field): when a training group achieves 0 successes
-        # and the row supplies a hint, run `hint_rollouts` guided episodes on the hinted context (exact token-in =
-        # token-out logprobs) and replace failed trajectories with any rescued passing ones.
         r = self.config.rollout
-        if training and r.hint_field and row.get(r.hint_field):
-            threshold = self.config.data.success_threshold
-            if orig_scored and all(t.info.get("raw_reward", t.reward) < threshold for t in orig_scored):
-                hinted_row = _with_hint(row, r.hint_field, r.hint_template, self.config.data.prompt_field)
+        threshold = self.config.data.success_threshold
+        parent_profile = next(
+            (t.info.get("harness_profile") for t in orig_scored if t.info.get("harness_profile")), None
+        )
+        # Zero-pass rescue: automatic reasoning-effort escalation (rollout.effort_escalation) and/or hint
+        # bootstrapping (rollout.hint_field). When both apply, launch escalated and hinted episodes concurrently
+        # in one gather so the rescue tail is a single wave instead of two sequential waves; if any escalated
+        # episode passes, prefer escalated rescues exclusively (zero hint bias), falling back to passing hinted
+        # episodes only when zero escalated episodes succeed.
+        if training and orig_scored and all(t.info.get("raw_reward", t.reward) < threshold for t in orig_scored):
+            next_effort = _next_reasoning_effort(row) if r.effort_escalation else None
+            escalated_row = None
+            n_esc = 0
+            if next_effort is not None:
+                escalated_row = dict(row)
+                ctk = dict(row.get("chat_template_kwargs") or {})
+                ctk["enable_thinking"] = True
+                ctk["reasoning_effort"] = next_effort
+                escalated_row["chat_template_kwargs"] = ctk
+                if parent_profile and "harness_profile" not in escalated_row:
+                    escalated_row["harness_profile"] = parent_profile
+                n_esc = max(1, min(r.effort_escalation_rollouts, size))
+            hinted_row = None
+            n_hints = 0
+            if r.hint_field and row.get(r.hint_field):
+                base_row = escalated_row if escalated_row is not None else row
+                hinted_row = _with_hint(base_row, r.hint_field, r.hint_template, self.config.data.prompt_field)
+                # Preserve the parent group's drawn harness profile so hinted rescues compare in the same dialect.
+                if parent_profile and "harness_profile" not in hinted_row:
+                    hinted_row["harness_profile"] = parent_profile
                 n_hints = max(1, min(r.hint_rollouts, size))
-                hint_results = await asyncio.gather(
-                    *(self._episode(hinted_row, gid, temperature, training, False) for _ in range(n_hints))
-                )
+            if n_esc or n_hints:
+                rescue_coros = []
+                if escalated_row is not None:
+                    rescue_coros.extend(
+                        self._episode(escalated_row, gid, temperature, training, False) for _ in range(n_esc)
+                    )
+                if hinted_row is not None:
+                    rescue_coros.extend(
+                        self._episode(hinted_row, gid, temperature, training, False) for _ in range(n_hints)
+                    )
+                rescue_results = await asyncio.gather(*rescue_coros)
+                esc_results = rescue_results[:n_esc]
+                hint_results = rescue_results[n_esc:]
+                esc_group = [t for t, _ in esc_results]
+                esc_envs = [env for _, env in esc_results]
                 hint_group = [t for t, _ in hint_results]
                 hint_envs = [env for _, env in hint_results]
                 try:
-                    await self._score(hint_group, hint_envs)
+                    score_coros = []
+                    if esc_group:
+                        score_coros.append(self._score(esc_group, esc_envs))
+                    if hint_group:
+                        score_coros.append(self._score(hint_group, hint_envs))
+                    if score_coros:
+                        await asyncio.gather(*score_coros)
                 finally:
                     if self.env_pool is not None:
-                        await asyncio.gather(*(self.env_pool.release(env) for env in hint_envs if env is not None))
-                rescued = [t for t in hint_group if t.scored and t.info.get("raw_reward", t.reward) >= threshold]
-                if rescued:
-                    for t in rescued:
-                        t.info["hint_rescued"] = True
-                    # Replace the lowest-reward failed trajectories in the group so group size stays fixed
+                        release_envs = [env for env in (*esc_envs, *hint_envs) if env is not None]
+                        if release_envs:
+                            await asyncio.gather(*(self.env_pool.release(env) for env in release_envs))
+                rescued_esc = [t for t in esc_group if t.scored and t.info.get("raw_reward", t.reward) >= threshold]
+                if rescued_esc:
+                    for t in rescued_esc:
+                        t.info["effort_escalated"] = next_effort
                     order = sorted(range(len(group)), key=lambda i: group[i].reward)
-                    for slot, rt in zip(order, rescued):
+                    for slot, rt in zip(order, rescued_esc):
                         group[slot] = rt
+                elif hint_group:
+                    rescued_hint = [
+                        t for t in hint_group if t.scored and t.info.get("raw_reward", t.reward) >= threshold
+                    ]
+                    if rescued_hint:
+                        for t in rescued_hint:
+                            t.info["hint_rescued"] = True
+                        # Replace the lowest-reward failed trajectories in the group so group size stays fixed
+                        order = sorted(range(len(group)), key=lambda i: group[i].reward)
+                        for slot, rt in zip(order, rescued_hint):
+                            group[slot] = rt
         if training:
             if orig_scored:
                 # The queue and the sampler's counters judge the raw task outcome (the weighted reward before group
@@ -471,7 +553,13 @@ class RLPipeline:
                 continue
             prefix = error_fork_prefix(t)
             if prefix:
-                prefixes.append((t.row, prefix))
+                fork_row = dict(t.row)
+                # Pin the parent trajectory's drawn harness profile: a fork allocates a fresh group id, so without
+                # pinning HarnessMix would draw a different harness and _replay would fail with missing tool names.
+                profile = t.info.get("harness_profile")
+                if profile:
+                    fork_row["harness_profile"] = profile
+                prefixes.append((fork_row, prefix))
         fork_groups: list[list[Trajectory]] = []
         for row, prefix in prefixes:
             fork_gid = next(self.group_ids)
@@ -542,6 +630,8 @@ class RLPipeline:
             # the environment's tools (its methods, or tool_schemas() for this episode), else the row's own
             schemas = await self.env_pool.episode_schemas(env) if env is not None else None
             schemas = schemas or row_tools(row, config.data.tools_field)
+            if schemas:
+                trajectory.info["tools"] = schemas
             by_name = {s["function"]["name"]: s for s in schemas or []}
             if replay_prefix:
                 await self._replay(env, replay_prefix, set(by_name), messages, trajectory)
@@ -1006,6 +1096,9 @@ class RLPipeline:
         hint_n = sum(bool(t.info.get("hint_rescued")) for t in trajectories)
         if hint_n:
             stats["rollout/hint_rescued"] = hint_n / n
+        esc_n = sum(bool(t.info.get("effort_escalated")) for t in trajectories)
+        if esc_n:
+            stats["rollout/effort_escalated"] = esc_n / n
         fork_n = sum(bool(t.info.get("forked_prefix_messages")) for t in trajectories)
         if fork_n:
             stats["rollout/forked_share"] = fork_n / n
@@ -1047,9 +1140,7 @@ class RLPipeline:
         pass@1_revisit (rows drawn from the epoch order / from the queue)."""
         # Exclude mid-episode forked groups from outcome/pass@k (they start partway through an episode).
         groups = [
-            [t for t in g if t.scored]
-            for g in groups
-            if not any(t.info.get("forked_prefix_messages") for t in g)
+            [t for t in g if t.scored] for g in groups if not any(t.info.get("forked_prefix_messages") for t in g)
         ]
         groups = [g for g in groups if g]
         if not groups:
@@ -1060,7 +1151,11 @@ class RLPipeline:
         k = self.config.loss.pass_k
 
         def _unaided_pass(t: Trajectory) -> bool:
-            return not t.info.get("hint_rescued") and t.reward >= threshold
+            return (
+                not t.info.get("hint_rescued")
+                and not t.info.get("effort_escalated")
+                and t.info.get("raw_reward", t.reward) >= threshold
+            )
 
         def summarize(gs: list[list[Trajectory]]) -> dict[str, float]:
             ts = [t for g in gs for t in g]
