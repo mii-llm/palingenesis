@@ -275,6 +275,8 @@ class TrainConfig:
     adamc: bool = False  # STATUS: validated — AdamC: corrected WD for normalized layers (arxiv:2506.02285)
     llrd_decay: float = 1.0  # STATUS: proven — Layer-wise LR decay (1.0=off, 0.9=standard, 0.85=aggressive)
     freeze_non_attention: bool = False  # STATUS: validated — Hybrid models: freeze DeltaNet/SSM (arxiv:2604.22127)
+    # Freeze input embeddings and output LM head (prevents large-vocab embed_head churn in dense SFT / KD / DPO).
+    freeze_embeddings: bool = False
     # Advanced optimizer wrappers
     hyperball: bool = False  # STATUS: experimental — Norm-constrained optimization (arxiv:2606.16899)
     # Hyperball's angular step: each update moves an attention/MLP matrix by this
@@ -1350,6 +1352,7 @@ class Config:
             "train.base_merge (it pulls the weights back to the random initialisation)": self.train.base_merge,
             "plugins.pre_rl (its KL term keeps the model near the random initialisation)": self.plugins.pre_rl,
             "train.freeze_non_attention (the frozen layers would stay random)": self.train.freeze_non_attention,
+            "train.freeze_embeddings (the frozen embeddings would stay random)": self.train.freeze_embeddings,
             "preprocess.score / a perplexity bound or strategy (scores from an untrained model)": (
                 self.preprocess.enabled
                 and (

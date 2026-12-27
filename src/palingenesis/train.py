@@ -991,6 +991,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if config.train.freeze_non_attention:
         _freeze_non_attention_layers(model)
 
+    # ── Embedding / LM-head freeze (keeps large-vocab embed_head anchored during SFT / KD / DPO) ──
+    if config.train.freeze_embeddings:
+        _freeze_embeddings(model)
+
     # ── Selective Differentiation (arxiv:2404.12406): eliminate activation memory for frozen layers ──
     if config.memory.selective_diff and config.train.freeze_non_attention:
         from palingenesis.memory import apply_selective_diff_v2
@@ -3414,6 +3418,50 @@ def _freeze_non_attention_layers(model: torch.nn.Module):
     logger.info(
         f"Hybrid freeze: {trainable_count:,} trainable ({100 * trainable_count / total:.1f}%), "
         f"{frozen_count:,} frozen ({100 * frozen_count / total:.1f}%)"
+    )
+
+
+def _freeze_embeddings(model: torch.nn.Module):
+    """Freeze input token embeddings and output LM head (both tied and untied).
+
+    Uses ``is_vocab_param`` plus ``get_input_embeddings`` / ``get_output_embeddings`` when available so
+    architecture-specific names are covered. Only freezes parameters; parameters frozen earlier stay frozen.
+    """
+    from palingenesis.merge import is_vocab_param
+
+    vocab_param_ids: set[int] = set()
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        fn = getattr(model, getter, None)
+        mod = fn() if callable(fn) else None
+        if mod is not None:
+            for p in mod.parameters():
+                vocab_param_ids.add(id(p))
+
+    frozen_count = trainable_count = matched = 0
+    seen: set[int] = set()
+    for name, param in model.named_parameters():
+        freeze = id(param) in vocab_param_ids or is_vocab_param(name)
+        if freeze:
+            param.requires_grad = False
+        pid = id(param)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if freeze:
+            frozen_count += param.numel()
+            matched += 1
+        elif param.requires_grad:
+            trainable_count += param.numel()
+        else:
+            frozen_count += param.numel()
+
+    total = frozen_count + trainable_count
+    if matched == 0:
+        logger.warning("train.freeze_embeddings: no embedding or LM-head parameters found; nothing was frozen.")
+        return
+    logger.info(
+        f"Embedding freeze: {trainable_count:,} trainable ({100 * trainable_count / total:.1f}%), "
+        f"{frozen_count:,} frozen ({100 * frozen_count / total:.1f}%, {matched} vocab tensor(s))"
     )
 
 
