@@ -1654,71 +1654,92 @@ class RLTrainer:
                         if self.device.startswith("cuda"):
                             torch.cuda.synchronize()
                 train_time = time.perf_counter() - t1
-                push = self._push_weights(self.weights.version + 1) if self.parallel.fsdp else 0.0
+                stopping = self._should_stop()
+                if stopping:
+                    # Stop the producer before publishing so an on-policy (max_staleness == 0)
+                    # producer waiting on weights.version exits instead of starting an unconsumed
+                    # rollout batch that holds pipeline.lock across save() and mutates sampler state.
+                    self.orchestrator.stop_event.set()
+                    self.weights.notify()
+                will_eval = bool(t.eval_every and (step + 1) % t.eval_every == 0 and step + 1 < t.steps)
+                will_save = bool(t.save_steps and (step + 1) % t.save_steps == 0)
+                push = self._push_weights(self.weights.version + 1) if (self.parallel.fsdp and not stopping) else 0.0
                 staleness = self.weights.version - batch.version
-                self.weights.publish()
-                if config.rollout.sync == "publish" and not self.parallel.fsdp:
-                    # the engine gets the weights now, not when the producer starts its next batch
-                    metrics["time/sync_publish"] = self.pipeline.sync_now()
-                metrics.update(batch.stats)
-                metrics.update(
-                    {
-                        "lr": lr,
-                        "grad_norm": float(grad_norm),
-                        "staleness": staleness,
-                        "stale_groups_dropped": self.stale_groups,
-                        "time/train": train_time,
-                        "time/push": push,
-                        "time/wait_batch": waited,
-                        "time/step": time.perf_counter() - t0,
-                        "prompts_retired": len(self.sampler.retired),
-                        **self.sampler.retirement_metrics(),
-                        "epoch": self.sampler.epoch,
-                        "elapsed": time.time() - start_time,
-                        **self._memory(),
-                        **trim_host_memory(),  # after the step: frees what the batch held, then reads the RSS
-                    }
-                )
-                if self.dumps is not None:
-                    metrics[DROPPED_METRIC] = self.dumps.dropped
-                if self.adapters is not None:
-                    metrics.update(self.adapters.metrics(self.model, step + 1))
-                if hasattr(self.engine, "metrics"):  # remote engines: push time and size, versions behind
-                    metrics.update(self.engine.metrics())
-                if self.parallel.replicated and (step + 1) % REPLICA_CHECK_EVERY == 0:
-                    with self.weights.lock:  # the replicas must stay one policy: checked, and repaired from rank 0
-                        metrics["replica/drift"] = self.parallel.replica_drift(self._trainable())
-                if self.plugins and step % config.logging.log_every == 0:  # every rank: plugin metrics may gather
-                    metrics.update(self.plugins.metrics(self.model, step + 1))
-                metrics = self._combine(metrics)
-                if getattr(self, "sentinel", None) is not None:
+                # When max_staleness == 0 and this step evaluates or checkpoints, hold pipeline.lock
+                # across publish -> evaluate -> save so the producer waits for evaluate()/save()
+                # instead of grabbing pipeline.lock first (delaying save behind a full rollout batch
+                # and mutating sampler state before save() snapshots it).
+                hold_pipeline = not stopping and config.rollout.max_staleness == 0 and (will_eval or will_save)
+                with self.pipeline.lock if hold_pipeline else contextlib.nullcontext():
+                    if not stopping:
+                        self.weights.publish()
+                        if config.rollout.sync == "publish" and not self.parallel.fsdp:
+                            # the engine gets the weights now, not when the producer starts its next batch
+                            metrics["time/sync_publish"] = self.pipeline.sync_now()
+                    metrics.update(batch.stats)
                     metrics.update(
-                        self.sentinel.observe_step(step + 1, metrics, self.model if self.parallel.rank == 0 else None)
+                        {
+                            "lr": lr,
+                            "grad_norm": float(grad_norm),
+                            "staleness": staleness,
+                            "stale_groups_dropped": self.stale_groups,
+                            "time/train": train_time,
+                            "time/push": push,
+                            "time/wait_batch": waited,
+                            "time/step": time.perf_counter() - t0,
+                            "prompts_retired": len(self.sampler.retired),
+                            **self.sampler.retirement_metrics(),
+                            "epoch": self.sampler.epoch,
+                            "elapsed": time.time() - start_time,
+                            **self._memory(),
+                            **trim_host_memory(),  # after the step: frees what the batch held, then reads the RSS
+                        }
                     )
-                self._async_results(step + 1, metrics)
-                if step == 0:
-                    self._parity_check(metrics)
-                if not trained:
-                    logger.warning(
-                        "step %d: no informative group (every rollout of every prompt got the same "
-                        "reward); raise rollout.max_refill or check the rewards",
-                        step,
-                    )
-                if step % config.logging.log_every == 0:
-                    self._log("step", metrics, step + 1)
-                if self._should_stop():
-                    logger.warning("stop requested: saving a resumable checkpoint at step %d and exiting", step + 1)
-                    self.save(f"step_{step + 1}", step + 1)
-                    failed = False
-                    return
-                if t.eval_every and (step + 1) % t.eval_every == 0 and step + 1 < t.steps:
-                    self._log("eval", self.evaluate(), step + 1)
-                if step + 1 < t.steps:
-                    self._eval_tasks(step + 1)
-                if t.save_steps and (step + 1) % t.save_steps == 0:
-                    self.save(f"step_{step + 1}", step + 1)
-                    if self.async_eval is not None:
-                        self.async_eval.saved(step + 1, Path(t.output_dir) / f"step_{step + 1}")
+                    if self.dumps is not None:
+                        metrics[DROPPED_METRIC] = self.dumps.dropped
+                    if self.adapters is not None:
+                        metrics.update(self.adapters.metrics(self.model, step + 1))
+                    if hasattr(self.engine, "metrics"):  # remote engines: push time and size, versions behind
+                        metrics.update(self.engine.metrics())
+                    if self.parallel.replicated and (step + 1) % REPLICA_CHECK_EVERY == 0:
+                        with self.weights.lock:  # the replicas must stay one policy: checked, and repaired from rank 0
+                            metrics["replica/drift"] = self.parallel.replica_drift(self._trainable())
+                    if self.plugins and step % config.logging.log_every == 0:  # every rank: plugin metrics may gather
+                        metrics.update(self.plugins.metrics(self.model, step + 1))
+                    metrics = self._combine(metrics)
+                    if getattr(self, "sentinel", None) is not None:
+                        metrics.update(
+                            self.sentinel.observe_step(
+                                step + 1, metrics, self.model if self.parallel.rank == 0 else None
+                            )
+                        )
+                    self._async_results(step + 1, metrics)
+                    if step == 0:
+                        self._parity_check(metrics)
+                    if not trained:
+                        logger.warning(
+                            "step %d: no informative group (every rollout of every prompt got the same "
+                            "reward); raise rollout.max_refill or check the rewards",
+                            step,
+                        )
+                    if step % config.logging.log_every == 0:
+                        self._log("step", metrics, step + 1)
+                    if stopping or self._should_stop():
+                        if not stopping:
+                            self.orchestrator.stop_event.set()
+                            self.weights.notify()
+                        logger.warning("stop requested: saving a resumable checkpoint at step %d and exiting", step + 1)
+                        self.save(f"step_{step + 1}", step + 1)
+                        failed = False
+                        return
+                    if will_eval:
+                        self._log("eval", self.evaluate(), step + 1)
+                    if step + 1 < t.steps:
+                        self._eval_tasks(step + 1)
+                    if will_save:
+                        self.save(f"step_{step + 1}", step + 1)
+                        if self.async_eval is not None:
+                            self.async_eval.saved(step + 1, Path(t.output_dir) / f"step_{step + 1}")
             self._log("eval", self.evaluate(), t.steps)
             self._eval_tasks(t.steps)
             self.plugins.on_train_end(self.model)
