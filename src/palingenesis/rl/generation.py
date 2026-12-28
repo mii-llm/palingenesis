@@ -292,6 +292,10 @@ class GenerationClient:
 
             loop.call_soon_threadsafe(settle)
 
+    def hold(self):
+        """Hold the engine thread between steps without triggering inflight resume."""
+        return self.engine_lock
+
     def paused(self):
         """A context in which the engine does not step: load weights while requests are in
         flight (they continue with the new weights; their tokens keep the log-probs they were

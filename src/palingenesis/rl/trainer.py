@@ -1515,6 +1515,31 @@ class RLTrainer:
         weights = getattr(self, "weights", None)
         return weights.version if weights is not None else 0
 
+    @contextlib.contextmanager
+    def _pause_colocated_engine(self):
+        """Hold any in-process colocated rollout engine thread while the trainer runs forward/backward/optimizer.
+
+        PyTorch's torch._dynamo / FX tracing (used by BF16AdamW, Muon, fast Gated DeltaNet, model.compile,
+        and vLLM's sampler) holds process-global tracing state that is not thread-safe across concurrent
+        threads in the same Python process. Remote and *_server backends run in separate processes and
+        are unaffected. Lock order: engine_lock -> weights.lock (matching pipeline/sync callers).
+        """
+        r = self.config.rollout
+        if r.max_staleness <= 0 or r.backend not in ("vllm", "sglang", "hf"):
+            yield
+            return
+        clients = []
+        client = getattr(self.pipeline, "client", None)
+        if client is not None and hasattr(client, "hold"):
+            clients.append(client)
+        for extra in (getattr(self.pipeline, "clients", None) or {}).values():
+            if extra is not client and hasattr(extra, "hold"):
+                clients.append(extra)
+        with contextlib.ExitStack() as stack:
+            for c in clients:
+                stack.enter_context(c.hold())
+            yield
+
     def _push_weights(self, version: int) -> float:
         """FSDP: gather the new weights (one parameter at a time, on every rank) and load them into
         this rank's engine, on the trainer thread. Seconds spent."""
@@ -1577,54 +1602,57 @@ class RLTrainer:
                 for i, group in enumerate(self.opt.param_groups):
                     group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                 t1 = time.perf_counter()
-                if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
-                    self.cmr.pre_step()
-                self.plugins.on_step_start(self.model, step)
-                if getattr(self.opt, "needs_refit", False):  # actgra: bases fitted to this batch's activations
-                    metrics_refit = self._refit_projection(groups)
-                else:
-                    metrics_refit = {}
-                metrics = self._train_step(groups)
-                metrics.update(metrics_refit)
-                if self.dumps is not None and batch.dump is not None:  # advantages assigned: written off-thread
-                    self.dumps.submit(step + 1, batch.dump, batch.timeline)
-                trained = self.parallel.sum([metrics.get("trained_sequences", 0.0)])[0]
-                if self.parallel.replicated:  # the batch's gradient: the ranks' summed, the same on every replica
-                    self.parallel.sum_gradients(self._trainable())
-                with self.weights.lock:
-                    if self.adapters is not None and self.adapters.names:
-                        # each adapter clipped by itself: one role's large gradient does not shrink another's
-                        norms = [
-                            torch.nn.utils.clip_grad_norm_(group["params"], t.max_grad_norm)
-                            for group in self.opt.param_groups
-                        ]
-                        grad_norm = torch.stack([n.float() for n in norms]).norm()
-                        metrics.update(
-                            {f"grad_norm/{name}": float(n) for name, n in zip(self.adapters.group_names, norms)}
-                        )
-                    elif t.optimizer == "actgra":  # the projected gradients and the dense ones, together
-                        grad_norm = self.opt.clip_grad_norm_(t.max_grad_norm)
-                        projected_norm, dense_norm = self.opt.last_norms
-                        metrics["actgra/projected_grad_norm"] = float(projected_norm)
-                        metrics["actgra/dense_grad_norm"] = float(dense_norm)
+                with self._pause_colocated_engine():
+                    if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
+                        self.cmr.pre_step()
+                    self.plugins.on_step_start(self.model, step)
+                    if getattr(self.opt, "needs_refit", False):  # actgra: bases fitted to this batch's activations
+                        metrics_refit = self._refit_projection(groups)
                     else:
-                        grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
-                    grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
-                    if trained:  # every rank steps (or none does): the parameters are sharded
-                        self.opt.step()
-                        if self.cmr is not None:  # correct the masters before they are published
-                            metrics.update(self.cmr.post_step())
-                        if self.master is not None:
-                            self.master.publish()
-                    self.opt.zero_grad(set_to_none=True)
-                    if self.router_balancer is not None:
-                        metrics.update(self.router_balancer.metrics())
-                        self.router_balancer.step()
-                    if self.reference is not None and t_loss.kl_ref_reset and (step + 1) % t_loss.kl_ref_reset == 0:
-                        self.reference.reset_to(self.model, self._folded_state() if self.adapters is not None else None)
-                        logger.info("KL reference reset to the policy at step %d", step + 1)
-                    if self.device.startswith("cuda"):
-                        torch.cuda.synchronize()
+                        metrics_refit = {}
+                    metrics = self._train_step(groups)
+                    metrics.update(metrics_refit)
+                    if self.dumps is not None and batch.dump is not None:  # advantages assigned: written off-thread
+                        self.dumps.submit(step + 1, batch.dump, batch.timeline)
+                    trained = self.parallel.sum([metrics.get("trained_sequences", 0.0)])[0]
+                    if self.parallel.replicated:  # the batch's gradient: the ranks' summed, the same on every replica
+                        self.parallel.sum_gradients(self._trainable())
+                    with self.weights.lock:
+                        if self.adapters is not None and self.adapters.names:
+                            # each adapter clipped by itself: one role's large gradient does not shrink another's
+                            norms = [
+                                torch.nn.utils.clip_grad_norm_(group["params"], t.max_grad_norm)
+                                for group in self.opt.param_groups
+                            ]
+                            grad_norm = torch.stack([n.float() for n in norms]).norm()
+                            metrics.update(
+                                {f"grad_norm/{name}": float(n) for name, n in zip(self.adapters.group_names, norms)}
+                            )
+                        elif t.optimizer == "actgra":  # the projected gradients and the dense ones, together
+                            grad_norm = self.opt.clip_grad_norm_(t.max_grad_norm)
+                            projected_norm, dense_norm = self.opt.last_norms
+                            metrics["actgra/projected_grad_norm"] = float(projected_norm)
+                            metrics["actgra/dense_grad_norm"] = float(dense_norm)
+                        else:
+                            grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
+                        grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
+                        if trained:  # every rank steps (or none does): the parameters are sharded
+                            self.opt.step()
+                            if self.cmr is not None:  # correct the masters before they are published
+                                metrics.update(self.cmr.post_step())
+                            if self.master is not None:
+                                self.master.publish()
+                        self.opt.zero_grad(set_to_none=True)
+                        if self.router_balancer is not None:
+                            metrics.update(self.router_balancer.metrics())
+                            self.router_balancer.step()
+                        if self.reference is not None and t_loss.kl_ref_reset and (step + 1) % t_loss.kl_ref_reset == 0:
+                            self.reference.reset_to(
+                                self.model, self._folded_state() if self.adapters is not None else None
+                            )
+                            logger.info("KL reference reset to the policy at step %d", step + 1)
+                        if self.device.startswith("cuda"):
+                            torch.cuda.synchronize()
                 train_time = time.perf_counter() - t1
                 push = self._push_weights(self.weights.version + 1) if self.parallel.fsdp else 0.0
                 staleness = self.weights.version - batch.version

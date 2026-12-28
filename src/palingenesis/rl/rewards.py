@@ -434,7 +434,7 @@ def whitespace_defects(raw_contents: list[str]) -> list[str]:
     return defects
 
 
-def whitespace_reward(raw_contents: list[str] | None = None, **row) -> float:
+def whitespace_reward(raw_contents: list[str] | None = None) -> float:
     """-1 when any assistant reply has a whitespace defect (whitespace_defects), else 0: a format term for RL,
     weighted in the config (rewards.whitespace.weight, e.g. 0.2)."""
     return -1.0 if whitespace_defects(raw_contents or []) else 0.0
@@ -442,7 +442,28 @@ def whitespace_reward(raw_contents: list[str] | None = None, **row) -> float:
 
 _SHELL_SEPS = frozenset({";", "&&", "||", "|", "&", "\n"})
 _SHELL_WRAPPERS = frozenset({"sudo", "env", "command", "nohup", "nice", "ionice", "time"})
-_GREP_ARG_OPTS = frozenset({"-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file", "--max-count", "--include", "--exclude", "--exclude-dir", "-g", "--glob", "-t", "--type", "-T", "--type-not"})
+_GREP_ARG_OPTS = frozenset(
+    {
+        "-e",
+        "-f",
+        "-m",
+        "-A",
+        "-B",
+        "-C",
+        "--regexp",
+        "--file",
+        "--max-count",
+        "--include",
+        "--exclude",
+        "--exclude-dir",
+        "-g",
+        "--glob",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+    }
+)
 
 
 def _split_shell_segments(cmd: str) -> list[list[str]]:
