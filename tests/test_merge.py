@@ -471,6 +471,7 @@ def test_merge_report_names_the_sources_the_edit_and_the_next_command(tmp_path, 
     [
         (["ram", "--base", "{base}", "{a}", "{b}"], "by several"),
         (["model-stock", "--base", "{base}", "{a}", "{b}"], "Step t"),
+        (["consensus", "{base}", "{a}", "{b}"], "denoised"),
         (["transplant", "--anchor", "{base}", "{a}:{b}:0.5", "--exclude", "embed_head"], "left at the anchor"),
     ],
 )
@@ -571,3 +572,152 @@ def test_search_without_a_valid_score(monkeypatch, tmp_path, capsys):
     out = tmp_path / "best"
     assert _search(monkeypatch, tmp_path, [float("nan")] * 4, "-o", str(out)) == 0
     assert "Nothing was written" in capsys.readouterr().out and not out.exists()
+
+
+def _save_ckpt(path, tensors):
+    path.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.clone() for k, v in tensors.items()}, str(path / "model.safetensors"))
+    (path / "config.json").write_text(json.dumps({"model_type": "toy"}))
+    return path
+
+
+def test_delta_geometry_ulp1_share(tmp_path, capsys):
+    u = 2.0**-7  # exact bf16 1-ULP in [1.0, 2.0)
+    base_t = (1.0 + torch.arange(16, dtype=torch.float32).reshape(4, 4) * u).to(torch.bfloat16)
+    attn_k = "model.layers.0.self_attn.q_proj.weight"
+    mlp_k = "model.layers.0.mlp.down_proj.weight"
+    base = _save_ckpt(tmp_path / "base", {attn_k: base_t, mlp_k: base_t})
+
+    # m1: self_attn moves by +1 ULP (100% 1-ULP), mlp moves half by +1 ULP and half by +3 ULP (50% 1-ULP)
+    mlp_m1 = base_t.float().clone()
+    mlp_m1[:2] += u
+    mlp_m1[2:] += 3 * u
+    m1 = _save_ckpt(
+        tmp_path / "m1", {attn_k: (base_t.float() + u).to(torch.bfloat16), mlp_k: mlp_m1.to(torch.bfloat16)}
+    )
+
+    # m2: all elements move by +3 ULP (0% 1-ULP)
+    m2 = _save_ckpt(
+        tmp_path / "m2",
+        {attn_k: (base_t.float() + 3 * u).to(torch.bfloat16), mlp_k: (base_t.float() + 3 * u).to(torch.bfloat16)},
+    )
+
+    geo = M.delta_geometry([(base, m1), (base, m2), (base, base)], labels=["one", "three", "same"], by_module=True)
+    assert geo["deltas"][0]["ulp1_share"] == pytest.approx(0.75, abs=1e-4)
+    assert geo["deltas"][1]["ulp1_share"] == 0.0
+    assert geo["deltas"][2]["ulp1_share"] is None
+    assert geo["by_module"]["self_attn"]["deltas"][0]["ulp1_share"] == 1.0
+    assert geo["by_module"]["mlp"]["deltas"][0]["ulp1_share"] == 0.5
+    assert geo["by_module"]["self_attn"]["deltas"][1]["ulp1_share"] == 0.0
+
+    # fp32 pairs report ulp1_share=None
+    f0 = _save_ckpt(tmp_path / "f0", {attn_k: base_t.float()})
+    f1 = _save_ckpt(tmp_path / "f1", {attn_k: base_t.float() + u})
+    assert M.delta_geometry([(f0, f1)])["deltas"][0]["ulp1_share"] is None
+
+    # CLI table displays ulp1 column cleanly
+    assert M.main(["geometry", f"one={base}:{m1}", f"three={base}:{m2}", f"same={base}:{base}", "--by-module"]) == 0
+    out = capsys.readouterr().out
+    assert "ulp1" in out and "75.0%" in out and "0.0%" in out
+
+
+def test_consensus_five_regimes_bf16_fp32_even_k_and_cli(tmp_path, capsys):
+    u = 2.0**-7  # exact bf16 1-ULP at 1.5
+    w = 1.5
+
+    def build_three(prefix, dtype):
+        t0 = torch.full((6, 4), w, dtype=torch.float32)
+        t1 = t0.clone()
+        t2 = t0.clone()
+        # Row 0: (0, 0, 0)         unchanged
+        # Row 1: (0, 0, +1u)       single 1-ULP jitter -> exact 0 (erased)
+        t2[1] += u
+        # Row 2: (0, 0, +2u)       single 2-ULP signal -> +2/3 u (fp32) / +1u (bf16)
+        t2[2] += 2 * u
+        # Row 3: (0, +1u, +1u)     2-of-3 consensus -> exact +1u (preserved, zero dilution)
+        t1[3] += u
+        t2[3] += u
+        # Row 4: (0, +2u, +2u)     outlier damping -> +4/3 u (fp32) / +1u (bf16)
+        t1[4] += 2 * u
+        t2[4] += 2 * u
+        # Row 5: (0, +1u, 0)       transient middle spike -> exact 0 (erased)
+        t1[5] += u
+        return [_save_ckpt(tmp_path / f"{prefix}_{i}", {"w": t.to(dtype)}) for i, t in enumerate((t0, t1, t2))]
+
+    # 1. BF16 sources -> BF16 output (auto ULP threshold)
+    bf_models = build_three("bf", torch.bfloat16)
+    M.consensus(bf_models, tmp_path / "out_bf16")
+    wo_bf = weights(tmp_path / "out_bf16")["w"]
+    assert wo_bf.dtype == torch.bfloat16
+    d_bf = wo_bf.float() - w
+    assert torch.equal(d_bf[0], torch.zeros(4))
+    assert torch.equal(d_bf[1], torch.zeros(4))
+    assert torch.allclose(d_bf[2], torch.full((4,), u), atol=0, rtol=0)
+    assert torch.allclose(d_bf[3], torch.full((4,), u), atol=0, rtol=0)
+    assert torch.allclose(d_bf[4], torch.full((4,), u), atol=0, rtol=0)
+    assert torch.equal(d_bf[5], torch.zeros(4))
+    cfg = json.loads((tmp_path / "out_bf16" / "merge_config.json").read_text())
+    assert cfg["method"] == "consensus" and cfg["threshold"] is None and cfg["ulp_scale"] == 1.0
+    assert cfg["unchanged_share"] == pytest.approx(4 / 24, abs=1e-4)
+    assert cfg["denoised_share"] == pytest.approx(12 / 24, abs=1e-4)
+    assert cfg["preserved_share"] == pytest.approx(8 / 24, abs=1e-4)
+
+    # 2. BF16 sources -> FP32 output (still uses source BF16 ULP, exact fractional results)
+    M.consensus(bf_models, tmp_path / "out_bf_to_fp32", dtype="fp32")
+    wo_bf32 = weights(tmp_path / "out_bf_to_fp32")["w"]
+    assert wo_bf32.dtype == torch.float32
+    d_bf32 = wo_bf32 - w
+    assert torch.equal(d_bf32[0], torch.zeros(4))
+    assert torch.equal(d_bf32[1], torch.zeros(4))
+    assert torch.allclose(d_bf32[2], torch.full((4,), 2 * u / 3), atol=1e-6)
+    assert torch.allclose(d_bf32[3], torch.full((4,), u), atol=1e-6)
+    assert torch.allclose(d_bf32[4], torch.full((4,), 4 * u / 3), atol=1e-6)
+    assert torch.equal(d_bf32[5], torch.zeros(4))
+
+    # 3. Pure FP32 sources -> FP32 output with explicit threshold=u
+    fp_models = build_three("fp", torch.float32)
+    M.consensus(fp_models, tmp_path / "out_fp32", threshold=u)
+    d_fp = weights(tmp_path / "out_fp32")["w"] - w
+    assert torch.equal(d_fp[0], torch.zeros(4))
+    assert torch.equal(d_fp[1], torch.zeros(4))
+    assert torch.allclose(d_fp[2], torch.full((4,), 2 * u / 3), atol=1e-6)
+    assert torch.allclose(d_fp[3], torch.full((4,), u), atol=1e-6)
+    assert torch.allclose(d_fp[4], torch.full((4,), 4 * u / 3), atol=1e-6)
+    assert torch.equal(d_fp[5], torch.zeros(4))
+
+    # 4. Pure FP32 default threshold fallback (1e-5 * ulp_scale)
+    p0 = _save_ckpt(tmp_path / "p0", {"w": torch.tensor([1.0, 1.0], dtype=torch.float32)})
+    p1 = _save_ckpt(tmp_path / "p1", {"w": torch.tensor([1.0, 1.0], dtype=torch.float32)})
+    p2 = _save_ckpt(tmp_path / "p2", {"w": torch.tensor([1.0 + 5e-6, 1.0 + 6e-5], dtype=torch.float32)})
+    M.consensus([p0, p1, p2], tmp_path / "out_fp_default")
+    wp = weights(tmp_path / "out_fp_default")["w"]
+    assert wp[0].item() == 1.0  # 5e-6 <= 1e-5: snapped
+    assert wp[1].item() == pytest.approx(1.0 + 2e-5, abs=1e-6)  # 6e-5 > 1e-5: kept at 1/3
+
+    # 5. Even K=4 symmetric median
+    e0 = _save_ckpt(tmp_path / "e0", {"w": torch.tensor([w, w, w], dtype=torch.float32)})
+    e1 = _save_ckpt(tmp_path / "e1", {"w": torch.tensor([w, w + u, w], dtype=torch.float32)})
+    e2 = _save_ckpt(tmp_path / "e2", {"w": torch.tensor([w, w + u, w + u], dtype=torch.float32)})
+    e3 = _save_ckpt(tmp_path / "e3", {"w": torch.tensor([w + u, w + u, w + u], dtype=torch.float32)})
+    M.consensus([e0, e1, e2, e3], tmp_path / "out_k4", threshold=u)
+    de = weights(tmp_path / "out_k4")["w"] - w
+    assert de[0].item() == 0.0  # (0,0,0,+u) -> 0
+    assert de[1].item() == pytest.approx(u, abs=1e-6)  # (0,+u,+u,+u) -> +u
+    assert de[2].item() == pytest.approx(0.5 * u, abs=1e-6)  # (0,0,+u,+u) -> exact midpoint +0.5u
+
+    # 6. Error when < 3 models (without touching existing output) and negative threshold
+    keep_dir = tmp_path / "keep"
+    keep_dir.mkdir()
+    (keep_dir / "keep.txt").write_text("intact")
+    with pytest.raises(M.MergeError, match="at least three"):
+        M.consensus(bf_models[:2], keep_dir, overwrite=True)
+    assert (keep_dir / "keep.txt").exists()
+    with pytest.raises(M.MergeError, match="threshold"):
+        M.consensus(bf_models, tmp_path / "bad_thresh", threshold=-1.0)
+
+    # 7. CLI end-to-end
+    cli_out = tmp_path / "cli_consensus"
+    assert M.main(["consensus", *map(str, bf_models), "--ulp-scale", "1.0", "-o", str(cli_out)]) == 0
+    cli_text = capsys.readouterr().out
+    assert "Consensus" in cli_text and "denoised" in cli_text and "0.3333" not in cli_text
+    assert torch.equal(weights(cli_out)["w"], wo_bf)

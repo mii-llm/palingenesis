@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from palingenesis import merge as M  # noqa: E402
 from palingenesis.precision import (  # noqa: E402
     cast_state_dict,
+    dtype_ulp,
     edit_survival,
+    ordered_int16,
     simulate_cast,
     stochastic_round,
     tensor_seed,
@@ -298,3 +300,64 @@ def test_merge_cli_stochastic_keeps_a_tiny_interpolation(tmp_path, caplog):
     assert abs(s["projection"] - 1) < 0.15 and abs(cfg["edit_survival"]["projection"] - s["projection"]) < 1e-3
     assert M.main([*argv, "--seed", "3", "-o", str(tmp_path / "sr2")]) == 0
     assert torch.equal(_saved(tmp_path / "sr2")["w"], out["w"])  # deterministic given the seed
+
+
+@pytest.mark.parametrize("dtype", TARGETS)
+def test_dtype_ulp_and_ordered_int16(dtype):
+    exp_ulp = 2.0 ** (-7 if dtype == torch.bfloat16 else -10)
+    x = torch.tensor([1.0, -1.0, 1.5, -1.5, 0.0, -0.0, torch.finfo(dtype).max], dtype=torch.float32)
+    u = dtype_ulp(x, dtype)
+    assert u.dtype == torch.float32
+    assert torch.allclose(u[:4], torch.full((4,), exp_ulp), atol=0, rtol=0)
+    assert u[4] > 0 and u[4] == u[5]
+    assert torch.isfinite(u[6]) and u[6] > 0
+
+    a = torch.tensor([0.0, -0.0, 1.0, -1.0, 1.5], dtype=dtype)
+    idx_a = ordered_int16(a)
+    assert idx_a[0].item() == 0 and idx_a[1].item() == 0
+    step1 = torch.tensor([float(u[4]), 0.0, 1.0 + exp_ulp, -1.0 - exp_ulp, 1.5 + exp_ulp], dtype=dtype)
+    assert (ordered_int16(step1) - idx_a).abs().tolist() == [1, 0, 1, 1, 1]
+    step2 = torch.tensor([1.5 + 2 * exp_ulp], dtype=dtype)
+    assert (ordered_int16(step2) - ordered_int16(torch.tensor([1.5], dtype=dtype))).abs().item() == 2
+
+
+def test_merge_tie_inflation_warning_k2_vs_k3(tmp_path, caplog, capsys):
+    # 124 consecutive bf16 values in [1.0, 1.9609375] (62 even LSB, 62 odd LSB), uniform 1-ULP = 2^-7
+    u = 2.0**-7
+    row = 1.0 + torch.arange(124, dtype=torch.float32) * u
+    w0 = row.repeat(16, 1).to(torch.bfloat16)
+    w1 = (w0.float() + u).to(torch.bfloat16)
+
+    # K=2 50/50 bf16 soup on 1-ULP deltas: IEEE tie-to-even amplifies L2 norm by exact sqrt(2)
+    a = _bf16_ckpt(tmp_path / "a", {"w": w0})
+    b = _bf16_ckpt(tmp_path / "b", {"w": w1})
+    with caplog.at_level(logging.WARNING, logger="palingenesis.merge"):
+        assert M.main(["soup", str(a), str(b), "-o", str(tmp_path / "k2")]) == 0
+    out_text = capsys.readouterr().out
+    cfg_k2 = json.loads((tmp_path / "k2" / "merge_config.json").read_text())
+    assert cfg_k2["edit_survival"]["norm_ratio"] == pytest.approx(2.0**0.5, abs=1e-3)
+    assert cfg_k2["edit_survival"]["projection"] == pytest.approx(1.0, abs=1e-3)
+    assert "inflated" in caplog.text and "consensus" in caplog.text
+    assert "inflated" in out_text and "sqrt(2)" in out_text
+
+    # Stochastic rounding does not emit the nearest-rounding tie-inflation warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="palingenesis.merge"):
+        assert M.main(["soup", str(a), str(b), "--rounding", "stochastic", "-o", str(tmp_path / "k2_sr")]) == 0
+    assert "inflated" not in caplog.text
+
+    # K=3 bf16 soup (4 rows b +1u, 4 rows c +1u, 4 rows both +2u, 4 rows unchanged): norm_ratio = 1/sqrt(2) < 1
+    wb3, wc3 = w0.float().clone(), w0.float().clone()
+    wb3[0:4] += u
+    wc3[4:8] += u
+    wb3[8:12] += 2 * u
+    wc3[8:12] += 2 * u
+    b3 = _bf16_ckpt(tmp_path / "b3", {"w": wb3.to(torch.bfloat16)})
+    c3 = _bf16_ckpt(tmp_path / "c3", {"w": wc3.to(torch.bfloat16)})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="palingenesis.merge"):
+        assert M.main(["soup", str(a), str(b3), str(c3), "-o", str(tmp_path / "k3")]) == 0
+    cfg_k3 = json.loads((tmp_path / "k3" / "merge_config.json").read_text())
+    assert cfg_k3["edit_survival"]["norm_ratio"] < 1.0
+    assert cfg_k3["edit_survival"]["projection"] >= 0.5
+    assert caplog.text == ""

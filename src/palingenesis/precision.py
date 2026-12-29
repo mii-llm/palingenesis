@@ -14,6 +14,8 @@ acts as the dither), never when the source is bf16.
     cast_state_dict(state, dtype, rounding)  a whole state dict, per-tensor seeds from (seed, name): order-independent
     edit_survival(before, intended, cast)    how much of the intended edit the saved weights still carry
     simulate_cast(x, fmt)                    nearest rounding to bf16 / fp16 / fp8 (per-tensor amax scale), as float32
+    dtype_ulp(x, dtype)                      exact positive 1-ULP spacing of bf16 / fp16 / fp32 at |x|, as float32
+    ordered_int16(t)                         monotonic signed int32 ULP indices for bf16 / fp16 tensors
 
 Determinism: with `seed`, noise is drawn on the CPU from a seeded torch.Generator and moved to the tensor's device, so
 the result is the same on CPU and CUDA (a `generator` passed explicitly draws on its own device instead). Large tensors
@@ -226,7 +228,8 @@ def edit_survival(
 
     before: the stored source weights (in their stored dtype); after_intended: source + delta (fp32); after_cast: what
     will be saved. All math in float64. Returns
-        norm_ratio    ||cast - before|| / ||delta||        (1 = as large as intended; SR is >= 1: whole-ulp jumps)
+        norm_ratio    ||cast - before|| / ||delta||        (1 = as large as intended; SR is >= 1: whole-ulp jumps;
+                                                            nearest on half-ULP ties inflates up toward sqrt(2))
         projection    <cast - before, delta> / ||delta||^2  (1 = the edit survives in direction and size; ~0 = lost)
         changed_frac  share of elements that differ from before
     Single tensors or dicts with the same keys (summed over keys, streamed one tensor at a time); nan when delta = 0."""
@@ -267,3 +270,31 @@ def simulate_cast(x: torch.Tensor, fmt: str) -> torch.Tensor:
     amax = float(xf.abs().max()) if xf.numel() else 0.0
     scale = amax / fmax if amax > 0 and math.isfinite(amax) else 1.0
     return (xf / scale).clamp(-fmax, fmax).to(f8).float() * scale
+
+
+def dtype_ulp(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Exact positive 1-ULP spacing of `dtype` (bfloat16, float16 or float32) at `|x|`, as float32.
+
+    Symmetric in sign (`|x|`), handles +/-0 (returns the smallest positive subnormal) and saturates at the largest
+    finite value (returns the ULP immediately below max finite instead of inf)."""
+    if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"dtype_ulp supports bfloat16, float16 or float32, not {dtype}")
+    if not x.is_floating_point():
+        raise ValueError(f"dtype_ulp needs a float tensor, not {x.dtype}")
+    fmax = torch.finfo(dtype).max
+    a = x.detach().abs().clamp(max=fmax).to(dtype).contiguous()
+    ity = torch.int16 if dtype in SR_DTYPES else torch.int32
+    bits = a.view(ity)
+    neighbor = torch.where(a == fmax, bits - 1, bits + 1).view(dtype)
+    return (neighbor.float() - a.float()).abs()
+
+
+def ordered_int16(t: torch.Tensor) -> torch.Tensor:
+    """Map IEEE sign-magnitude 16-bit floats (bfloat16 / float16) to monotonic signed int32 ULP indices.
+
+    Both +0.0 and -0.0 map to 0, so `|ordered_int16(b) - ordered_int16(a)|` is the exact ULP step count between
+    finite 16-bit values of the same dtype."""
+    if t.dtype not in SR_DTYPES:
+        raise ValueError(f"ordered_int16 needs bfloat16 or float16, not {t.dtype}")
+    u = t.detach().contiguous().view(torch.int16).to(torch.int32)
+    return torch.where(u < 0, -(u & 0x7FFF), u)

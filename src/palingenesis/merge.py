@@ -11,8 +11,9 @@ interpolation back, soups), task arithmetic, and materializing partial checkpoin
                                                                                     branched lineages; Ilharco et al. 2023,
                                                                                     arXiv 2212.04089; Ortiz-Jiménez et al.
                                                                                     2023, arXiv 2305.12827)
-    delta_geometry(pairs, eps=1e-5)              streaming float64 norms, active share (|d| > eps), pairwise cosine and
-                                                 joint-active sign agreement across (start, end) task vectors before merging
+    delta_geometry(pairs, eps=1e-5)              streaming float64 norms, active share (|d| > eps), 1-ULP share (for
+                                                 bf16/fp16 pairs), pairwise cosine and joint-active sign agreement
+                                                 across (start, end) task vectors before merging
                                                  (McClendon 2026, arXiv 2607.16062; Yuan et al. 2026, arXiv 2601.13572)
     model_stock(base, models, out)               w = base + t (mean_i W_i - base), t per tensor from the mean pairwise
                                                  cosine c of the task vectors W_i - base: t = k c / (1 + (k - 1) c)
@@ -20,6 +21,9 @@ interpolation back, soups), task arithmetic, and materializing partial checkpoin
     ram(base, models, out)                       per element: a change made by one model only is kept whole, a change made
                                                  by several is averaged over them (|W_i - base| > eps counts as a change)
                                                  (RAM, Yuan et al. 2026, arXiv 2601.13572: RL task vectors are sparse)
+    consensus(models, out)                       median-anchored denoising of >= 3 trajectory checkpoints: snap
+                                                 sub-threshold (default 1-ULP) jitter to the median, keep consensus and
+                                                 above-threshold signals (the dual of RAM for sequential trajectories)
     palingenesis.qat.merge.merge_ternary(...)    ternary models merged into a ternary model (code-space vote, sign
                                                  election, consensus on a shared start, or mean + re-ternarisation)
     materialize(checkpoint, template, out)       a partial checkpoint (e.g. a text-only training save) completed with the
@@ -37,7 +41,8 @@ the sources already sit on the bf16 grid. rounding="stochastic" (`--rounding sto
 result with unbiased stochastic rounding (palingenesis.precision), which keeps the edit in expectation. Every merge
 measures the edit's survival against the first model (precision.edit_survival, streamed per tensor alongside the merge:
 one extra float64 pass over each tensor, small next to the I/O) and records it in merge_config.json; with nearest
-rounding to a 16-bit dtype a projection below 0.5 is logged as a warning.
+rounding to a 16-bit dtype a projection below 0.5 (erasure) or norm_ratio above 1.15 (half-ULP tie inflation, e.g. K=2
+50/50 1-ULP merges) is logged as a warning.
 
     pgs merge interpolate <start> <end> --lam 0.3 -o out/
     pgs merge linear A:0.7 B:0.3 -o out/
@@ -47,6 +52,7 @@ rounding to a 16-bit dtype a projection below 0.5 is logged as a warning.
     pgs merge geometry runs/p:runs/a runs/p:runs/c runs/a:runs/b [--eps 1e-5] [--json]
     pgs merge model-stock --base runs/start runs/a runs/b runs/c -o out/
     pgs merge ram --base runs/start runs/agent runs/web -o out/
+    pgs merge consensus runs/s1 runs/s2 runs/s3 -o out/
     pgs merge ternary runs/a/final runs/b/final runs/c/final --method vote -o out/
     pgs merge materialize runs/x/step-200/model --template runs/x/final -o out/
 """
@@ -74,7 +80,7 @@ from safetensors.torch import save_file
 
 from palingenesis import terminal
 from palingenesis._help import Parser
-from palingenesis.precision import ROUNDINGS, SR_DTYPES, SurvivalMeter, cast_tensor
+from palingenesis.precision import ROUNDINGS, SR_DTYPES, SurvivalMeter, cast_tensor, dtype_ulp, ordered_int16
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +99,7 @@ DTYPES = {
     "fp32": torch.float32,
     "float32": torch.float32,
 }
+_ST_DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64}
 
 
 class MergeError(ValueError):
@@ -146,6 +153,9 @@ class Checkpoint:
 
     def shape(self, name: str) -> list[int]:
         return list(self._handle(self.weight_map[name]).get_slice(name).get_shape())
+
+    def dtype(self, name: str) -> torch.dtype | None:
+        return _ST_DTYPES.get(self._handle(self.weight_map[name]).get_slice(name).get_dtype())
 
     def tensor(self, name: str) -> torch.Tensor:
         return self._handle(self.weight_map[name]).get_tensor(name)
@@ -250,7 +260,7 @@ def _combine(
     out = _prepare_out(out, overwrite, sources)
     from_template, written = 0, 0
     meter = SurvivalMeter()
-    narrow_nearest = rounding == "nearest"
+    narrow_nearest = False
     total_size = 0
     index: dict[str, str] = {}
     for shard, shard_names in template.shards().items():
@@ -300,7 +310,8 @@ def _combine(
                     raise MergeError(f"tensor {name!r}: non-finite values after merging")
                 t = cast_tensor(acc, out_dtype or ref.dtype, rounding, seed, name)
                 meter.update(terms[0][0].tensor(name), acc, t)
-                narrow_nearest = narrow_nearest and t.dtype in SR_DTYPES
+                if rounding == "nearest" and t.dtype in SR_DTYPES:
+                    narrow_nearest = True
             if out_dtype is not None and t.dtype != out_dtype and t.is_floating_point():  # template copies too
                 t = cast_tensor(t, out_dtype, rounding, seed, name)
             tensors[name] = t.contiguous()
@@ -326,6 +337,20 @@ def _combine(
             terms[0][0].source,
             survival["projection"],
             100 * survival["changed_frac"],
+        )
+    elif survival is not None and narrow_nearest and survival["norm_ratio"] > 1.15 and survival["changed_frac"] > 0:
+        hint = (
+            "half-ULP ties in K=2 16-bit 1-ULP merges amplify L2 by up to sqrt(2): "
+            "prefer odd K >= 3 averaging (pgs merge consensus / soup) or rounding='stochastic'"
+            if len(terms) == 2
+            else "rounding='stochastic' avoids nearest-rounding norm inflation"
+        )
+        logger.warning(
+            "round-to-nearest to 16 bits inflated the edit norm vs %s (norm_ratio %.3f, projection %.3f); %s",
+            terms[0][0].source,
+            survival["norm_ratio"],
+            survival["projection"],
+            hint,
         )
     report = MergeReport(
         str(out),
@@ -594,9 +619,10 @@ def delta_geometry(
 ) -> dict:
     """Streaming float64 geometry of task vectors (end - start) across arbitrary checkpoint pairs.
 
-    Computes per-delta L2 norm, RMS, active element share (|end - start| > eps), exact pairwise cosine similarity
-    matrix, and sign-agreement share on jointly-active elements — the diagnostics that decide between interpolation /
-    Model Stock (collinear), task arithmetic / transplant (near-orthogonal), and RAM (sparse-disjoint)
+    Computes per-delta L2 norm, RMS, active element share (|end - start| > eps), exact 1-ULP share of changed elements
+    for shared 16-bit (bf16/fp16) pairs (`ulp1_share`), exact pairwise cosine similarity matrix, and sign-agreement
+    share on jointly-active elements — the diagnostics that decide between interpolation / Model Stock (collinear),
+    task arithmetic / transplant (near-orthogonal), RAM (sparse-disjoint), and consensus (1-ULP trajectory noise)
     (Ortiz-Jiménez et al. 2023, arXiv:2305.12827; McClendon 2026, arXiv:2607.16062; Yuan et al. 2026, arXiv:2601.13572).
     With `by_module=True`, breaks every metric down by architecture-agnostic functional block (`classify_module`),
     exposing e.g. embedding/LM-head drift vs. transformer-trunk drift in a single streaming pass.
@@ -642,6 +668,8 @@ def delta_geometry(
 
     dots = [[0.0] * k for _ in range(k)]
     active = [0] * k
+    ulp_changed = [0] * k
+    ulp1_count = [0] * k
     joint_active = [[0] * k for _ in range(k)]
     joint_same = [[0] * k for _ in range(k)]
     n_float = 0
@@ -649,6 +677,8 @@ def delta_geometry(
     total_elems = 0
     mod_dots: dict[str, list[list[float]]] = {}
     mod_active: dict[str, list[int]] = {}
+    mod_ulp_changed: dict[str, list[int]] = {}
+    mod_ulp1_count: dict[str, list[int]] = {}
     mod_elems: dict[str, int] = {}
 
     for done, name in enumerate(keys):
@@ -662,6 +692,8 @@ def delta_geometry(
         if by_module and mtype not in mod_dots:
             mod_dots[mtype] = [[0.0] * k for _ in range(k)]
             mod_active[mtype] = [0] * k
+            mod_ulp_changed[mtype] = [0] * k
+            mod_ulp1_count[mtype] = [0] * k
             mod_elems[mtype] = 0
         deltas = []
         acts = []
@@ -669,7 +701,17 @@ def delta_geometry(
         for i, (s, e) in enumerate(ck_pairs):
             if s.shape(name) != shape or e.shape(name) != shape:
                 raise MergeError(f"tensor {name!r}: shape mismatch across geometry pairs")
-            d = e.tensor(name).double() - s.tensor(name).double()
+            ts, te = s.tensor(name), e.tensor(name)
+            d = te.double() - ts.double()
+            if ts.dtype == te.dtype and ts.dtype in SR_DTYPES:
+                udiff = (ordered_int16(te) - ordered_int16(ts)).abs()
+                nc = int((udiff != 0).sum().item())
+                n1 = int((udiff == 1).sum().item())
+                ulp_changed[i] += nc
+                ulp1_count[i] += n1
+                if by_module:
+                    mod_ulp_changed[mtype][i] += nc
+                    mod_ulp1_count[mtype][i] += n1
             a = d.abs() > eps
             if a.any():
                 any_changed = True
@@ -735,6 +777,7 @@ def delta_geometry(
                 "l2_norm": round(norms[i], 6),
                 "rms": round(norms[i] / math.sqrt(denom), 8),
                 "active_share": round(active[i] / denom, 6),
+                "ulp1_share": round(ulp1_count[i] / ulp_changed[i], 4) if ulp_changed[i] > 0 else None,
             }
             for i in range(k)
         ],
@@ -761,6 +804,11 @@ def delta_geometry(
                         "energy_share": round(md[i][i] / dots[i][i], 4) if dots[i][i] > 0 else 0.0,
                         "rms": round(mn[i] / math.sqrt(me), 8),
                         "active_share": round(mod_active[mtype][i] / me, 6),
+                        "ulp1_share": (
+                            round(mod_ulp1_count[mtype][i] / mod_ulp_changed[mtype][i], 4)
+                            if mod_ulp_changed[mtype][i] > 0
+                            else None
+                        ),
                     }
                     for i in range(k)
                 ],
@@ -904,6 +952,106 @@ def ram(
     )
     total = max(sum(counts.values()), 1)
     return _relabel(report, "ram", {"eps": eps, **{f"{k}_share": round(v / total, 4) for k, v in counts.items()}})
+
+
+def consensus(
+    models: list[str | Path],
+    out: str | Path,
+    *,
+    threshold: float | None = None,
+    ulp_scale: float = 1.0,
+    template: str | Path | None = None,
+    missing: str = "error",
+    dtype=None,
+    overwrite: bool = False,
+    extra: str = "error",
+    rounding: str = "nearest",
+    seed: int = 0,
+    on_tensor: OnTensor | None = None,
+) -> MergeReport:
+    """Median-anchored trajectory denoising for K >= 3 sequential or low-drift checkpoints (the dual of `ram`, which
+    merges sparse parallel branches).
+
+    Per tensor in float32, with `anchor = median(W_1, ..., W_K)` (exact middle element for odd K, mean of the two
+    middle elements for even K) and per-element threshold `tau`:
+        deviated = |W_i - anchor| > tau
+        w = mean_i where(deviated, W_i, anchor)
+
+    Sub-threshold minority jitter (e.g. single-checkpoint 1-ULP noise) snaps cleanly to `anchor`, majority consensus is
+    preserved without dilution, and above-threshold high-SNR moves are kept in the average.
+
+    Threshold `tau`:
+      - `threshold` set: scalar `float(threshold)` (>= 0).
+      - `threshold is None`: `ulp_scale * dtype_ulp(anchor, grid_dtype)` when the resolved output dtype (or any source
+        tensor) is bfloat16 / float16 (preferring the output dtype, else the coarsest 16-bit source grid); otherwise
+        `1e-5 * ulp_scale` for pure float32 checkpoints.
+
+    Template: the first model. `merge_config.json` records `unchanged_share`, `denoised_share` and `preserved_share`."""
+    if len(models) < 3:
+        raise MergeError("consensus needs at least three models")
+    if threshold is not None and (not math.isfinite(threshold) or threshold < 0):
+        raise MergeError(f"threshold must be finite and >= 0, not {threshold!r}")
+    if not math.isfinite(ulp_scale) or ulp_scale < 0:
+        raise MergeError(f"ulp_scale must be finite and >= 0, not {ulp_scale!r}")
+    out_dtype = _parse_dtype(dtype)
+    cks = _checkpoints(models)
+    tpl = Checkpoint(template) if template is not None else cks[0]
+    counts = {"unchanged": 0, "denoised": 0, "preserved": 0}
+
+    def _ulp_grid(name: str) -> torch.dtype | None:
+        target = out_dtype or tpl.dtype(name)
+        if target in SR_DTYPES:
+            return target
+        src_dts = {c.dtype(name) for c in cks}
+        for dt in (torch.bfloat16, torch.float16):
+            if dt in src_dts:
+                return dt
+        return None
+
+    def fn(name, _base, tensors):
+        ws = torch.stack(tensors, dim=0)
+        k = ws.shape[0]
+        if k % 2 == 1:
+            anchor = ws.kthvalue(k // 2 + 1, dim=0).values
+        else:
+            lo = ws.kthvalue(k // 2, dim=0).values
+            hi = ws.kthvalue(k // 2 + 1, dim=0).values
+            anchor = 0.5 * (lo + hi)
+        if threshold is not None:
+            tau: float | torch.Tensor = float(threshold)
+        else:
+            grid = _ulp_grid(name)
+            tau = ulp_scale * dtype_ulp(anchor, grid) if grid is not None else 1e-5 * ulp_scale
+        deviated = (ws - anchor).abs() > tau
+        same = (ws == anchor).all(dim=0)
+        any_dev = deviated.any(dim=0)
+        counts["unchanged"] += int(same.sum().item())
+        counts["denoised"] += int(((~same) & (~any_dev)).sum().item())
+        counts["preserved"] += int(any_dev.sum().item())
+        return torch.where(deviated, ws, anchor).mean(dim=0)
+
+    report = _combine(
+        "consensus",
+        [(c, 1.0 / len(cks)) for c in cks],
+        out,
+        base=None,
+        template=tpl,
+        missing=missing,
+        dtype=dtype,
+        overwrite=overwrite,
+        extra=extra,
+        per_tensor=fn,
+        rounding=rounding,
+        seed=seed,
+        on_tensor=on_tensor,
+    )
+    total = max(sum(counts.values()), 1)
+    meta = {
+        "threshold": threshold,
+        "ulp_scale": ulp_scale,
+        **{f"{k}_share": round(v / total, 4) for k, v in counts.items()},
+    }
+    return _relabel(report, "consensus", meta)
 
 
 def _template_has_tied_embeddings(template_dir: Path) -> bool:
@@ -1131,6 +1279,17 @@ def _print_merge(console: terminal.Console, a, report: MergeReport, seconds: flo
     if survival.get("projection", 1) < 0.5 and getattr(a, "rounding", None) == "nearest":
         terminal.paragraph(console, "Less than half of the edit is in the saved weights. If the cast to 16 bits lost it, "
                            "--rounding stochastic keeps it in expectation.")  # fmt: skip
+    elif (
+        survival.get("norm_ratio", 1) > 1.15
+        and survival.get("changed_frac", 0) > 0
+        and getattr(a, "rounding", None) == "nearest"
+    ):
+        terminal.paragraph(
+            console,
+            f"Round-to-nearest to 16 bits inflated the edit norm (norm ratio {survival['norm_ratio']:.3f}): "
+            "half-ULP ties in 1-ULP merges can amplify L2 by up to sqrt(2). "
+            "Consider odd K >= 3 averaging (pgs merge consensus / soup) or --rounding stochastic.",
+        )
     terminal.result(console, [f"OK: {report}"])
     if a.cmd == "materialize":  # the same weights as its source, which may not load without the template's
         return
@@ -1148,7 +1307,7 @@ def _source_facts(config: dict) -> list[tuple[str, str]]:
     if "deltas" in config:  # transplant: the coefficients of its sources are not weights
         rows = [f"{d['weight']:g} x ({d['end']} - {d['start']})" for d in config["deltas"]]
         return [("Anchor", config["anchor"]), *zip(["Deltas"] + [""] * len(rows), rows)]
-    weighted = config["method"] not in ("ram", "model_stock", "materialize")
+    weighted = config["method"] not in ("ram", "model_stock", "consensus", "materialize")
     rows = [f"{s['coef']:.4g}  {s['model']}" if weighted else s["model"] for s in config["sources"]]
     base = [("Base", config["base"])] if config["base"] else []
     return [*base, *zip(["Sources"] + [""] * len(rows), rows)]
@@ -1167,6 +1326,19 @@ def _method_facts(config: dict) -> list[tuple[str, str]]:
         changed = f"by one model {config['unique_share']:.2%}, by several {config['shared_share']:.2%}"
         rows.append(
             ("Changed", f"{changed}, by none {config['inactive_share']:.2%} of elements (eps {config['eps']:g})")
+        )
+    if "denoised_share" in config:
+        thresh = (
+            f"threshold {config['threshold']:g}"
+            if config.get("threshold") is not None
+            else f"ulp_scale {config['ulp_scale']:g}"
+        )
+        rows.append(
+            (
+                "Consensus",
+                f"unchanged {config['unchanged_share']:.2%}, denoised {config['denoised_share']:.2%}, "
+                f"preserved {config['preserved_share']:.2%} of elements ({thresh})",
+            )
         )
     if "transplanted_tensors" in config:
         text = f"{config['transplanted_tensors']} tensors with the deltas, {config['untouched_tensors']} left at the anchor"
@@ -1208,13 +1380,18 @@ def _print_geometry(res: dict) -> None:
         console.print()
     changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})"
     terminal.paragraph(console, changed, style=terminal.NAME)
-    columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right"), ("from -> to", "left")]
+    has_ulp1 = any(d.get("ulp1_share") is not None for d in res["deltas"])
+    columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right")]
+    if has_ulp1:
+        columns.append(("ulp1", "right"))
+    columns.append(("from -> to", "left"))
     rows = [
         (
             d["label"],
             f"{d['l2_norm']:.4f}",
             f"{d['rms']:.6f}",
             f"{d['active_share']:.2%}",
+            *((f"{d['ulp1_share']:.1%}" if d.get("ulp1_share") is not None else "-",) if has_ulp1 else ()),
             f"{d['start']} -> {d['end']}",
         )
         for d in res["deltas"]
@@ -1230,13 +1407,23 @@ def _print_geometry(res: dict) -> None:
         terminal.table(console, square, [[label, *row] for label, row in zip(labels, rows)])
     if "by_module" in res:
         terminal.heading(console, "By module")
+        mod_ulp1 = any(d.get("ulp1_share") is not None for info in res["by_module"].values() for d in info["deltas"])
         rows = [
-            (kind, f"{info['elements']:,}", d["label"], f"{d['l2_norm']:.4f}", f"{d['energy_share']:.1%}",
-             f"{d['rms']:.6f}", f"{d['active_share']:.2%}")
-            for kind, info in res["by_module"].items() for d in info["deltas"]
-        ]  # fmt: skip
+            (
+                kind,
+                f"{info['elements']:,}",
+                d["label"],
+                f"{d['l2_norm']:.4f}",
+                f"{d['energy_share']:.1%}",
+                f"{d['rms']:.6f}",
+                f"{d['active_share']:.2%}",
+                *((f"{d['ulp1_share']:.1%}" if d.get("ulp1_share") is not None else "-",) if mod_ulp1 else ()),
+            )
+            for kind, info in res["by_module"].items()
+            for d in info["deltas"]
+        ]
         names = [("module", "left"), ("parameters", "right"), ("delta", "left")]
-        names += [(name, "right") for name in ("l2", "energy", "rms", "active")]
+        names += [(name, "right") for name in ("l2", "energy", "rms", "active", *(("ulp1",) if mod_ulp1 else ()))]
         terminal.table(console, names, rows)
         rows = [
             [kind, label, *row]
@@ -1732,6 +1919,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("models", nargs="+")
     p.add_argument("--eps", type=float, default=1e-5, help="|W_i - base| above this counts as a change")
     common(p)
+    p = sub.add_parser(
+        "consensus",
+        help="median-anchored denoising of >= 3 checkpoints (snap sub-ULP jitter, keep consensus and large moves)",
+    )
+    p.add_argument("models", nargs="+", help="three or more checkpoints to combine")
+    p.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="absolute deviation kept instead of snapped to the median (default: auto ULP)",
+    )
+    p.add_argument(
+        "--ulp-scale",
+        type=float,
+        default=1.0,
+        help="multiplier on the auto ULP threshold when --threshold is unset",
+    )
+    common(p)
     p = sub.add_parser("ternary", help="merge ternary models into a ternary model (palingenesis.qat.merge)")
     p.add_argument("models", nargs="*", metavar="MODEL[:WEIGHT]")
     p.add_argument("--method", choices=("requantize", "vote", "ties", "consensus"), default="vote", help="how the ternary codes are combined")
@@ -1806,6 +2011,8 @@ def _run(a, kw: dict) -> MergeReport:
         return transplant(a.anchor, _delta_specs(a.deltas), a.out, include=a.include, exclude=a.exclude, **kw)
     if a.cmd == "ram":
         return ram(a.base, a.models, a.out, eps=a.eps, **kw)
+    if a.cmd == "consensus":
+        return consensus(a.models, a.out, threshold=a.threshold, ulp_scale=a.ulp_scale, **kw)
     if a.cmd == "model-stock":
         return model_stock(a.base, a.models, a.out, filter_wise=a.filter_wise, **kw)
     return materialize(a.checkpoint, a.template, a.out, **kw)
