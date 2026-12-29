@@ -91,6 +91,7 @@ COMMANDS = {
         "internals": "activations, probes, lenses, steering, patching",
     },
     "About": {
+        "components": "list extensible algorithm kinds, built-ins and installed plugins",
         "version": "versions of what matters in a bug report",
         "completion": "complete commands and options with Tab",
     },
@@ -373,6 +374,11 @@ def _run(cmd: str):
 
         case "gradients":
             _run_agent_tool("palingenesis.agent_tooling.check_gradients")
+
+        case "components":
+            from palingenesis.components import main as components_main
+
+            sys.exit(components_main())
 
         case "completion":
             from palingenesis._completion import main as completion_main

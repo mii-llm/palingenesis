@@ -48,8 +48,12 @@ def _mixture(lp: Tensor, lq: Tensor, weight_p: float) -> Tensor:
     return torch.logaddexp(lp + math.log(weight_p), lq + math.log1p(-weight_p))
 
 
-def divergence(lp: Tensor, lq: Tensor, mask: Tensor | None, kind: str, beta: float = 0.5) -> Tensor:
-    """The divergence `kind` (distill.DIVERGENCES) between teacher lp and student lq, per row."""
+_DIVERGENCE_CACHE: dict[str, object] = {}
+
+
+def divergence(lp: Tensor, lq: Tensor, mask: Tensor | None, kind, beta: float = 0.5) -> Tensor:
+    """The divergence `kind` (distill.DIVERGENCES, or a custom `divergences` component / callable)
+    between teacher lp and student lq, per row."""
     lp, lq = _masked(lp.float(), mask), _masked(lq.float(), mask)
     if kind == "forward_kl":
         return _xlogy_terms(lp, lq).sum(-1)
@@ -65,7 +69,16 @@ def divergence(lp: Tensor, lq: Tensor, mask: Tensor | None, kind: str, beta: flo
     if kind == "tvd":
         diff = (lp.exp() - lq.exp()).abs()
         return 0.5 * (diff if mask is None else diff * mask).sum(-1)
-    raise ValueError(f"unknown divergence {kind!r}")
+    if isinstance(kind, str):
+        fn = _DIVERGENCE_CACHE.get(kind)
+        if fn is None:
+            from palingenesis.components import resolve_component
+
+            fn = resolve_component("divergences", kind)
+            _DIVERGENCE_CACHE[kind] = fn
+    else:
+        fn = kind
+    return fn(lp, lq, mask, beta)
 
 
 def log1mexp(x: Tensor) -> Tensor:

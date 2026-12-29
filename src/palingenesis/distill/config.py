@@ -182,8 +182,13 @@ def distill_errors(config) -> list[str]:
     errors: list[str] = []
     if not d.enabled:
         return errors
-    if d.divergence not in DIVERGENCES:
-        errors.append(f"distill.divergence={d.divergence!r} is not one of {', '.join(DIVERGENCES)}.")
+    from palingenesis.components import is_known_or_custom_component
+
+    if not is_known_or_custom_component("divergences", d.divergence):
+        errors.append(
+            f"distill.divergence={d.divergence!r} is not one of {', '.join(DIVERGENCES)} "
+            "(or a custom 'module:attr' / entry point)."
+        )
     if d.divergence in ("jsd", "skew_forward_kl", "skew_reverse_kl") and not 0.0 < d.beta < 1.0:
         errors.append(f"distill.beta must be in (0, 1) for {d.divergence} (got {d.beta}).")
     if d.temperature <= 0:

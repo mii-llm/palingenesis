@@ -24,7 +24,6 @@ import functools
 import inspect
 import json
 import logging
-import math
 import os
 import random
 import shlex
@@ -87,7 +86,7 @@ from palingenesis.opd.trainer import (
     task_names,
     trainer_state,
 )
-from palingenesis.optim import clip_or_measure_grad_norm_
+from palingenesis.optim import clip_or_measure_grad_norm_, lr_scale_at
 from palingenesis.rl.adapters import PolicyAdapters, is_adapter_checkpoint
 from palingenesis.rl.chat import ChatFormat
 from palingenesis.rl.config import (
@@ -966,12 +965,9 @@ class RLTrainer:
 
     def _lr_at(self, step: int) -> float:
         t = self.config.train
-        if step < t.warmup_steps:
-            return t.learning_rate * (step + 1) / t.warmup_steps
-        if t.lr_scheduler == "constant":
-            return t.learning_rate
-        progress = (step - t.warmup_steps) / max(1, t.steps - t.warmup_steps)
-        return t.learning_rate * 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+        return t.learning_rate * lr_scale_at(
+            step, t.steps, t.lr_scheduler, warmup_steps=t.warmup_steps, min_lr_ratio=0.0, warmup_first_step="one"
+        )
 
     def _trainable(self) -> list[torch.nn.Parameter]:
         """The parameters the optimizer steps: the fp32 masters, or the module's own (with adapters: the adapters

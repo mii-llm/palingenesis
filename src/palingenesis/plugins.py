@@ -26,6 +26,8 @@ import contextlib
 import functools
 import logging
 import math
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -236,11 +238,57 @@ def _deft_loss_fused(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor
 GATED_OBJECTIVES = ("deft", "dft", "info_sft", "cadft")
 
 
+@dataclass(slots=True)
+class GateChunk:
+    """Per-chunk tensors handed to a custom two-phase SFT `TokenGate`."""
+
+    logits: torch.Tensor
+    labels: torch.Tensor
+    probs: torch.Tensor
+    p_t: torch.Tensor
+    valid: torch.Tensor
+
+
+class TokenGate:
+    """Two-phase token-gate contract for `chunked_gated_loss` (Section 5.3).
+
+    Override `gate(chunk, state) -> Tensor[B, S]`. Optionally override `prepare(chunk, state)`
+    (and `finalize(state)`) to accumulate batch-level statistics in a no-grad first pass
+    (as `info_sft` and `cadft` do) while the core keeps chunking, FSDP handling, and backward.
+    """
+
+    def prepare(self, chunk: GateChunk, state: dict[str, Any]) -> None:
+        """Optional first no-grad pass over chunks to gather batch statistics."""
+
+    def finalize(self, state: dict[str, Any]) -> Any:
+        """Optional reduction between pass 1 and pass 2; returns `state` passed to `gate()`."""
+        return state
+
+    def gate(self, chunk: GateChunk, state: Any) -> torch.Tensor:
+        raise NotImplementedError
+
+
+def _resolve_token_gate(objective: Any) -> tuple[Any, bool]:
+    """Return `(gate_callable_or_obj, needs_prepare)` for a custom `token_gates` component."""
+    from palingenesis.components import resolve_component
+
+    obj = resolve_component("token_gates", objective)
+    if isinstance(obj, type):
+        obj = obj()
+    if hasattr(obj, "gate") and callable(obj.gate):
+        prep = getattr(type(obj), "prepare", None)
+        needs_prep = prep is not None and prep is not TokenGate.prepare
+        return obj, needs_prep
+    if callable(obj):
+        return obj, False
+    raise ValueError(f"token gate {objective!r} must be a TokenGate or callable(chunk) -> Tensor")
+
+
 def chunked_gated_loss(
     hidden_states: torch.Tensor,
     labels: torch.Tensor,
     lm_head: torch.nn.Module,
-    objective: str,
+    objective: Any,
     num_chunks: int = 8,
     global_valid_tokens: float = 1.0,
     stats: dict | None = None,
@@ -251,27 +299,14 @@ def chunked_gated_loss(
     """Gated cross-entropy, sum_t gate_t * CE_t / global_valid_tokens, with the logits
     built one sequence chunk at a time (never [B, S, V]).
 
-    The gates (all detached, as in their papers) are those of the full-logit losses
-    above, which this matches exactly:
-      deft      p_t ** alpha_t, alpha_t = sum_v p_v**2 (Renyi-2 collision probability)
-      dft       p_t
-      info_sft  q * [logit(p_bar) - logit(q)]_+ with q = p_t, divided by its mean over
-                the batch's scored tokens
-      cadft     p_t * exp(-beta * max(z_b, 0)), z_b the batch z-score of row b's mean NLL
-    info_sft and cadft need batch statistics before any gate is known: one extra
-    no-grad pass over the chunks computes them.
-
-    Args:
-        hidden_states: [B, S, D] from the backbone; labels: [B, S], already shifted
-        lm_head: the output head (a PostProcessedHead included)
-        weights: optional [B, S] per-token weights (data.turn_scaling), multiplied in
-        stats: optional dict filled with "ce_sum" (unweighted CE over scored tokens),
-            "gate_sum" and "valid" (scored-token count), for logging
+    `objective` is one of `GATED_OBJECTIVES` (`deft`, `dft`, `info_sft`, `cadft`) or any
+    custom `token_gates` component (a `TokenGate` subclass/instance with optional two-phase
+    `prepare`/`finalize` + `gate`, or a one-phase `callable(chunk) -> Tensor[B, S]`).
     """
     from torch.distributed._composable.fsdp import FSDPModule
 
-    if objective not in GATED_OBJECTIVES:
-        raise ValueError(f"unknown gated objective {objective!r}; one of {GATED_OBJECTIVES}")
+    is_builtin = isinstance(objective, str) and objective in GATED_OBJECTIVES
+    custom_gate, custom_needs_prep = (None, False) if is_builtin else _resolve_token_gate(objective)
     IGNORE_INDEX = -100
     # A PostProcessedHead (palingenesis.logits) wraps the projection that FSDP manages.
     fsdp_head = getattr(lm_head, "head", lm_head)
@@ -302,10 +337,11 @@ def chunked_gated_loss(
         fsdp_head.set_reshard_after_forward(False)
         fsdp_head.set_reshard_after_backward(False)
 
-    # ── Batch statistics (info_sft: mean raw weight; cadft: per-row mean NLL) ──
+    # ── Batch statistics (info_sft / cadft / two-phase custom TokenGate) ──
     info_mean = None
     row_weight = None
-    if objective in ("info_sft", "cadft"):
+    custom_state: Any = {}
+    if is_builtin and objective in ("info_sft", "cadft"):
         info_total = torch.zeros((), device=device, dtype=torch.float32)
         nll_rows = torch.zeros(labels.shape[0], device=device, dtype=torch.float32)
         count_rows = torch.zeros(labels.shape[0], device=device, dtype=torch.float32)
@@ -331,6 +367,15 @@ def chunked_gated_loss(
             c_raw = nll_rows / count_rows.clamp(min=1)
             z = (c_raw - c_raw.mean()) / c_raw.std().clamp(min=1e-6) if c_raw.numel() > 1 else torch.zeros_like(c_raw)
             row_weight = torch.exp(-cadft_beta * z.clamp(min=0.0))
+    elif custom_gate is not None and custom_needs_prep:
+        with torch.no_grad():
+            for h_chunk, l_chunk in zip(h_chunks, label_chunks):
+                logits = lm_head(h_chunk)
+                probs, valid, p_t = token_stats(logits, l_chunk)
+                custom_gate.prepare(GateChunk(logits, l_chunk, probs, p_t, valid), custom_state)
+                del logits, probs
+        if hasattr(custom_gate, "finalize") and callable(custom_gate.finalize):
+            custom_state = custom_gate.finalize(custom_state)
 
     if requires_grad:
         for c in h_chunks:
@@ -351,14 +396,22 @@ def chunked_gated_loss(
         V = logits.shape[-1]
         probs, valid_mask, p_t = token_stats(logits, l_chunk)
         with torch.no_grad():
-            if objective == "deft":
-                gate = torch.pow(p_t.clamp(min=1e-8), (probs * probs).sum(dim=-1))
-            elif objective == "dft":
-                gate = p_t
-            elif objective == "info_sft":
-                gate = info_raw(p_t) / info_mean
-            else:  # cadft
-                gate = p_t * row_weight[:, None]
+            if is_builtin:
+                if objective == "deft":
+                    gate = torch.pow(p_t.clamp(min=1e-8), (probs * probs).sum(dim=-1))
+                elif objective == "dft":
+                    gate = p_t
+                elif objective == "info_sft":
+                    gate = info_raw(p_t) / info_mean
+                else:  # cadft
+                    gate = p_t * row_weight[:, None]
+            else:
+                chunk = GateChunk(logits.detach(), l_chunk, probs, p_t, valid_mask)
+                gate = (
+                    custom_gate.gate(chunk, custom_state)
+                    if hasattr(custom_gate, "gate") and callable(custom_gate.gate)
+                    else custom_gate(chunk)
+                )
         gate = gate.detach()
         del probs
 

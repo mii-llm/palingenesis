@@ -1214,8 +1214,13 @@ class RLConfig(ConfigBase):
                 )
             if not 0.0 < r.duet_ema <= 1.0:
                 errors.append(f"rollout.duet_ema must be in (0, 1] (got {r.duet_ema}).")
-        if s.backend not in SANDBOX_BACKENDS:
-            errors.append(f"sandbox.backend must be one of {SANDBOX_BACKENDS}, got {s.backend!r}.")
+        from palingenesis.components import is_known_or_custom_component
+
+        if not is_known_or_custom_component("sandboxes", s.backend):
+            errors.append(
+                f"sandbox.backend must be one of {SANDBOX_BACKENDS} or a custom 'module:attr' / entry point, "
+                f"got {s.backend!r}."
+            )
         if s.backend == "agent_sandbox" and uses_code and not s.warmpool:
             errors.append("sandbox.backend agent_sandbox needs sandbox.warmpool (the SandboxWarmPool to claim from).")
         if not (s.connection == "in_cluster" or s.connection.startswith(("gateway:", "url:"))):
@@ -1230,8 +1235,10 @@ class RLConfig(ConfigBase):
                 "for development."
             )
 
-        if loss.type not in LOSSES:
-            errors.append(f"loss.type must be one of {LOSSES}, got {loss.type!r}.")
+        if not is_known_or_custom_component("rl_objectives", loss.type):
+            errors.append(
+                f"loss.type must be one of {LOSSES} or a custom 'module:attr' / entry point, got {loss.type!r}."
+            )
         if loss.baseline not in BASELINES:
             errors.append(f"loss.baseline must be one of {BASELINES}, got {loss.baseline!r}.")
         if loss.baseline == "leave_one_out" and loss.advantage_std == "group":

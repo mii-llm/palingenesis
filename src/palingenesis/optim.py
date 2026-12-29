@@ -70,7 +70,18 @@ def build_optimizer(
       - "paged_adamw8bit": 8-bit AdamW whose states page to CPU memory under pressure
     """
     if optimizer_name not in OPTIMIZERS:
-        raise ValueError(f"train.optimizer={optimizer_name!r} is not one of {', '.join(OPTIMIZERS)}.")
+        import inspect
+
+        from palingenesis.components import resolve_component
+
+        factory = resolve_component("optimizers", optimizer_name)
+        named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        opt_cfg = {"lr": lr, "weight_decay": weight_decay, "llrd_decay": llrd_decay, "seed": seed, "fused": fused}
+        sig = inspect.signature(factory)
+        params = list(sig.parameters.values())
+        if len(params) == 2 and not any(p.name in ("lr", "weight_decay") for p in params):
+            return factory(named_params, opt_cfg)
+        return factory(model, lr=lr, weight_decay=weight_decay)
     if use_muon or optimizer_name == "muon":
         from palingenesis.muon import build_muon
 
@@ -440,59 +451,79 @@ def check_critical_batch_size(
 # ==============================================================================
 
 
+LR_SCHEDULES = ("cosine", "linear", "constant", "power_decay", "wsd")
+_LR_SCHEDULE_CACHE: dict[str, object] = {}
+
+
+def lr_scale_at(
+    step: int,
+    total_steps: int,
+    scheduler_type: object = "cosine",
+    warmup_steps: int = 0,
+    min_lr_ratio: float = 0.0,
+    *,
+    warmup_first_step: str = "zero",
+) -> float:
+    """Shared LR scale multiplier for SFT, RL, and OPD (B4).
+
+    Preserves each trainer's historical defaults:
+      - SFT passes `warmup_first_step="zero"` (step 0 -> 0.0) and `min_lr_ratio=0.1`
+      - RL / OPD pass `warmup_first_step="one"` (step 0 -> 1 / warmup_steps) and `min_lr_ratio=0.0`
+    Also supports custom `lr_schedules` components `(step, total_steps) -> scale`.
+    """
+    if not isinstance(scheduler_type, str) or scheduler_type not in LR_SCHEDULES:
+        if isinstance(scheduler_type, str):
+            fn = _LR_SCHEDULE_CACHE.get(scheduler_type)
+            if fn is None:
+                from palingenesis.components import resolve_component
+
+                fn = resolve_component("lr_schedules", scheduler_type)
+                _LR_SCHEDULE_CACHE[scheduler_type] = fn
+        else:
+            fn = scheduler_type
+        return float(fn(step, total_steps))
+    if warmup_steps > 0 and step < warmup_steps:
+        return (step + 1) / warmup_steps if warmup_first_step == "one" else step / max(1, warmup_steps)
+    if scheduler_type == "constant":
+        return 1.0
+    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    if scheduler_type == "cosine":
+        return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    if scheduler_type == "power_decay":
+        gamma = 4.0
+        return min_lr_ratio + (1.0 - min_lr_ratio) * ((1.0 - progress) ** gamma)
+    if scheduler_type == "wsd":
+        stable_fraction = 0.8
+        if progress < stable_fraction:
+            return 1.0
+        decay_progress = (progress - stable_fraction) / (1.0 - stable_fraction)
+        gamma = 4.0
+        return min_lr_ratio + (1.0 - min_lr_ratio) * ((1.0 - decay_progress) ** gamma)
+    # linear
+    return max(min_lr_ratio, 1.0 - progress * (1.0 - min_lr_ratio))
+
+
 def build_scheduler(
     optimizer, scheduler_type: str, num_steps: int, warmup_ratio: float, min_lr_ratio: float
 ) -> LambdaLR:
-    """LR scheduler with linear warmup + cosine/linear/power decay.
-
-    With LLRD: the scheduler multiplier is applied to ALL groups uniformly,
-    so the relative layer-wise ratios are preserved throughout training.
-
-    Scheduler types:
-      - "cosine": standard cosine annealing (γ=2, capacity saturates at β>3)
-      - "linear": linear decay to min_lr
-      - "constant": no decay after warmup
-      - "power_decay": η(z) = η_peak · (1-z/N)^γ where γ=4 by default
-        From arxiv:2602.06797: optimal for "easy tasks" (s ≥ 1-1/β).
-        Power-decay with γ=2β-1 ≈ 4-5 avoids cosine's capacity saturation.
-      - "wsd": warmup-stable-decay (optimal for "hard tasks", s < 1-1/β)
-        Maintains peak LR for 80% of training, then decays with power profile.
-    """
-    if scheduler_type != "constant" and not 0.0 <= min_lr_ratio <= 1.0:
-        raise ValueError(
-            f"min_lr_ratio must be in [0, 1] for {scheduler_type!r} schedule (got {min_lr_ratio:g}); "
-            "a ratio > 1 would ramp the learning rate up instead of decaying it."
-        )
+    """LR scheduler with linear warmup + cosine/linear/power/wsd decay (or a custom `lr_schedules` component)."""
+    if scheduler_type != "constant" and isinstance(scheduler_type, str) and scheduler_type in LR_SCHEDULES:
+        if not 0.0 <= min_lr_ratio <= 1.0:
+            raise ValueError(
+                f"min_lr_ratio must be in [0, 1] for {scheduler_type!r} schedule (got {min_lr_ratio:g}); "
+                "a ratio > 1 would ramp the learning rate up instead of decaying it."
+            )
     warmup_steps = int(num_steps * warmup_ratio)
 
     def lr_fn(step: int) -> float:
-        if step < warmup_steps:
-            return step / max(1, warmup_steps)
-        if scheduler_type == "constant":
-            return 1.0
-        progress = (step - warmup_steps) / max(1, num_steps - warmup_steps)
-        progress = min(progress, 1.0)
-        if scheduler_type == "cosine":
-            return min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
-        if scheduler_type == "power_decay":
-            # Power-decay: η(z) = η_peak · (1 - progress)^γ
-            # γ = 4 is near-optimal for typical LLMs (β ≈ 2.5-3.0, so 2β-1 ≈ 4-5)
-            # This avoids cosine's capacity saturation phenomenon.
-            gamma = 4.0
-            decay = (1.0 - progress) ** gamma
-            return min_lr_ratio + (1 - min_lr_ratio) * decay
-        if scheduler_type == "wsd":
-            # Warmup-Stable-Decay: keep peak LR for 80% post-warmup, then power decay
-            # From arxiv:2602.06797: optimal for hard tasks where signal is slow to learn
-            stable_fraction = 0.8
-            if progress < stable_fraction:
-                return 1.0
-            decay_progress = (progress - stable_fraction) / (1.0 - stable_fraction)
-            gamma = 4.0
-            decay = (1.0 - decay_progress) ** gamma
-            return min_lr_ratio + (1 - min_lr_ratio) * decay
-        # Default: linear
-        return max(min_lr_ratio, 1 - progress * (1 - min_lr_ratio))
+        return lr_scale_at(
+            step,
+            num_steps,
+            scheduler_type,
+            warmup_steps=warmup_steps,
+            min_lr_ratio=min_lr_ratio,
+            warmup_first_step="zero",
+        )
 
     return LambdaLR(optimizer, lr_fn)
 

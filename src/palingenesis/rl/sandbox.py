@@ -93,7 +93,7 @@ class Sandbox(Protocol):
 
 
 def make_sandbox(config) -> Sandbox:
-    """The backend `config` (a SandboxConfig) selects."""
+    """The backend `config` (a SandboxConfig) selects: built-in or a custom `sandboxes` component."""
     if config.backend == "docker":
         return DockerSandbox(config.image, config.workers, config.slots_per_worker, config.memory_mb)
     if config.backend == "agent_sandbox":
@@ -104,7 +104,22 @@ def make_sandbox(config) -> Sandbox:
             config.workers,
             config.slots_per_worker,
         )
-    return SubprocessSandbox(config.workers * config.slots_per_worker)
+    if config.backend == "subprocess":
+        return SubprocessSandbox(config.workers * config.slots_per_worker)
+    from palingenesis.components import resolve_component
+
+    resolved = resolve_component("sandboxes", config.backend)
+    if hasattr(resolved, "run") and hasattr(resolved, "close") and not isinstance(resolved, type):
+        return resolved
+    import inspect
+
+    sig = inspect.signature(resolved)
+    params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return resolved(config) if params else resolved()
 
 
 class SubprocessSandbox:

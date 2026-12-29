@@ -81,6 +81,8 @@ class PluginContext:
     # the trainer running the plugin: "train" (pgs train), "distill" (pgs distill) or "rl" (pgs rl)
     trainer: str = "train"
     _logged: dict[str, float] = field(default_factory=dict)
+    _legacy_owners: dict[str, str] = field(default_factory=dict)
+    _active_plugin: str = ""
 
     @property
     def progress(self) -> float:
@@ -88,11 +90,25 @@ class PluginContext:
         return min(1.0, self.step / self.total_steps) if self.total_steps > 0 else 0.0
 
     def log(self, key: str, value: float) -> None:
-        """Record a scalar for the next logging step (the last value wins)."""
-        self._logged[key] = float(value)
+        """Record a scalar for the next logging step.
+
+        Keys logged inside a plugin hook are automatically namespaced as `plugins/<name>/<key>`
+        so plugins never overwrite each other (the legacy unprefixed key is also emitted when
+        unclaimed by another plugin for one minor-version transition).
+        """
+        val = float(value)
+        if self._active_plugin and not key.startswith("plugins/"):
+            self._logged[f"plugins/{self._active_plugin}/{key}"] = val
+            owner = self._legacy_owners.get(key)
+            if owner is None or owner == self._active_plugin:
+                self._legacy_owners[key] = self._active_plugin
+                self._logged[key] = val
+        else:
+            self._logged[key] = val
 
     def pop_logged(self) -> dict[str, float]:
         out, self._logged = self._logged, {}
+        self._legacy_owners.clear()
         return out
 
 
@@ -439,6 +455,9 @@ class PluginManager:
         if dupes:
             raise PluginError(f"two plugins share the name(s) {sorted(dupes)}: set `name` on one of them")
         self._hooks: dict[str, tuple] = {h: tuple(self.implementing(h)) for h in _HOOKS}
+        self._named_hooks: dict[str, tuple[tuple[str, Any], ...]] = {
+            h: tuple((self._name(p), p) for p in ps) for h, ps in self._hooks.items()
+        }
 
     @staticmethod
     def _name(plugin) -> str:
@@ -463,125 +482,240 @@ class PluginManager:
     # -- dispatch
 
     def setup(self) -> None:
-        for p in self._hooks["setup"]:
-            p.setup(self.ctx)
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["setup"]:
+                ctx._active_plugin = name
+                p.setup(ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def transform_model(self, model: nn.Module) -> nn.Module:
-        for p in self._hooks["transform_model"]:
-            out = p.transform_model(model, self.ctx)
-            if out is not None:
-                model = out
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["transform_model"]:
+                ctx._active_plugin = name
+                out = p.transform_model(model, ctx)
+                if out is not None:
+                    model = out
+        finally:
+            ctx._active_plugin = prev
         return model
 
     def feature_requests(self) -> list[FeatureSpec]:
         specs = []
-        for p in self._hooks["feature_requests"]:
-            for i, s in enumerate(p.feature_requests(self.ctx) or []):
-                if not s.name:
-                    s.name = f"{self._name(p)}/{i}"
-                specs.append(s)
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["feature_requests"]:
+                ctx._active_plugin = name
+                for i, s in enumerate(p.feature_requests(ctx) or []):
+                    if not s.name:
+                        s.name = f"{name}/{i}"
+                    specs.append(s)
+        finally:
+            ctx._active_plugin = prev
         return specs
 
     def param_groups(self, model: nn.Module) -> list[dict]:
         out = []
-        for p in self._hooks["param_groups"]:
-            out.extend(p.param_groups(model, self.ctx) or [])
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["param_groups"]:
+                ctx._active_plugin = name
+                out.extend(p.param_groups(model, ctx) or [])
+        finally:
+            ctx._active_plugin = prev
         return out
 
     def on_train_start(self, model) -> None:
-        for p in self._hooks["on_train_start"]:
-            p.on_train_start(model, self.ctx)
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["on_train_start"]:
+                ctx._active_plugin = name
+                p.on_train_start(model, ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def on_forward_start(self, model, batch) -> None:
-        for p in self._hooks["on_forward_start"]:
-            p.on_forward_start(model, batch, self.ctx)
+        hooks = self._named_hooks["on_forward_start"]
+        if not hooks:
+            return
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_forward_start(model, batch, ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def transform_targets(self, targets, batch):
-        for p in self._hooks["transform_targets"]:
-            out = p.transform_targets(targets, batch, self.ctx)
-            if out is not None:
-                targets = out
+        hooks = self._named_hooks["transform_targets"]
+        if not hooks:
+            return targets
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                out = p.transform_targets(targets, batch, ctx)
+                if out is not None:
+                    targets = out
+        finally:
+            ctx._active_plugin = prev
         return targets
 
     def loss(self, inputs: LossInputs) -> tuple[torch.Tensor | None, dict[str, float]]:
         """The sum of the plugins' loss terms (unscaled) and their values for logging."""
-        hooks = self._hooks["loss"]
+        hooks = self._named_hooks["loss"]
         if not hooks:
             return None, {}
         import torch
 
         total, logged = None, {}
-        for p in hooks:
-            out = p.loss(inputs, self.ctx)
-            if out is None:
-                continue
-            terms = out if isinstance(out, dict) else {"loss": out}
-            for key, value in terms.items():
-                if not torch.is_tensor(value) or value.numel() != 1:
-                    raise PluginError(f"plugin {self._name(p)}: loss term {key!r} must be a scalar tensor")
-                total = value.reshape(()) if total is None else total + value.reshape(())
-                logged[f"plugins/{self._name(p)}/{key}"] = float(value.detach())
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                out = p.loss(inputs, ctx)
+                if out is None:
+                    continue
+                terms = out if isinstance(out, dict) else {"loss": out}
+                for key, value in terms.items():
+                    if not torch.is_tensor(value) or value.numel() != 1:
+                        raise PluginError(f"plugin {name}: loss term {key!r} must be a scalar tensor")
+                    total = value.reshape(()) if total is None else total + value.reshape(())
+                    logged[f"plugins/{name}/{key}"] = float(value.detach())
+        finally:
+            ctx._active_plugin = prev
         return total, logged
 
     def on_before_optimizer_step(self, model, optimizer) -> None:
-        for p in self._hooks["on_before_optimizer_step"]:
-            p.on_before_optimizer_step(model, optimizer, self.ctx)
+        hooks = self._named_hooks["on_before_optimizer_step"]
+        if not hooks:
+            return
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_before_optimizer_step(model, optimizer, ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def on_after_optimizer_step(self, model, optimizer) -> None:
-        for p in self._hooks["on_after_optimizer_step"]:
-            p.on_after_optimizer_step(model, optimizer, self.ctx)
+        hooks = self._named_hooks["on_after_optimizer_step"]
+        if not hooks:
+            return
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_after_optimizer_step(model, optimizer, ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def metrics(self, model) -> dict[str, float]:
         out = {}
-        for p in self._hooks["metrics"]:
-            for k, v in (p.metrics(model, self.ctx) or {}).items():
-                out[f"plugins/{self._name(p)}/{k}"] = float(v)
-        out.update(self.ctx.pop_logged())
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["metrics"]:
+                ctx._active_plugin = name
+                for k, v in (p.metrics(model, ctx) or {}).items():
+                    out[f"plugins/{name}/{k}"] = float(v)
+        finally:
+            ctx._active_plugin = prev
+        out.update(ctx.pop_logged())
         return out
 
     def export_state_dict(self, state: dict, model) -> dict:
-        for p in self._hooks["export_state_dict"]:
-            out = p.export_state_dict(state, model, self.ctx)
-            if out is not None:
-                state = out
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in self._named_hooks["export_state_dict"]:
+                ctx._active_plugin = name
+                out = p.export_state_dict(state, model, ctx)
+                if out is not None:
+                    state = out
+        finally:
+            ctx._active_plugin = prev
         return state
 
     def on_export_saved(self, path) -> None:
-        hooks = self._hooks["on_export_saved"]
+        hooks = self._named_hooks["on_export_saved"]
         if not hooks:
             return
-        self.ctx.export_dir = str(path)
+        ctx = self.ctx
+        ctx.export_dir = str(path)
+        prev = ctx._active_plugin
         try:
-            for p in hooks:
-                p.on_export_saved(Path(path), self.ctx)
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_export_saved(Path(path), ctx)
         finally:
-            self.ctx.export_dir = ""
+            ctx._active_plugin = prev
+            ctx.export_dir = ""
 
     def on_export_discarded(self) -> None:
-        for p in self._hooks["on_export_discarded"]:
-            p.on_export_discarded(self.ctx)
+        hooks = self._named_hooks["on_export_discarded"]
+        if not hooks:
+            return
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_export_discarded(ctx)
+        finally:
+            ctx._active_plugin = prev
 
     def rollout_weights(self, named: Iterable) -> Iterable:
-        for p in self._hooks["rollout_weights"]:
-            out = p.rollout_weights(named, self.ctx)
-            if out is not None:
-                named = out
+        hooks = self._named_hooks["rollout_weights"]
+        if not hooks:
+            return named
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                out = p.rollout_weights(named, ctx)
+                if out is not None:
+                    named = out
+        finally:
+            ctx._active_plugin = prev
         return named
 
     def transforms_rollout_weights(self) -> bool:
         return bool(self._hooks["rollout_weights"])
 
     def state_dict(self) -> dict:
-        return {self._name(p): p.state_dict() for p in self._hooks["state_dict"]}
+        return {name: p.state_dict() for name, p in self._named_hooks["state_dict"]}
 
     def load_state_dict(self, state: dict) -> None:
-        for p in self._hooks["load_state_dict"]:
-            if self._name(p) in state:
-                p.load_state_dict(state[self._name(p)])
+        for name, p in self._named_hooks["load_state_dict"]:
+            if name in state:
+                p.load_state_dict(state[name])
 
     def on_train_end(self, model) -> None:
-        for p in self._hooks["on_train_end"]:
-            p.on_train_end(model, self.ctx)
+        hooks = self._named_hooks["on_train_end"]
+        if not hooks:
+            return
+        ctx = self.ctx
+        prev = ctx._active_plugin
+        try:
+            for name, p in hooks:
+                ctx._active_plugin = name
+                p.on_train_end(model, ctx)
+        finally:
+            ctx._active_plugin = prev
 
 
 def load_plugins(config_specs: list, extra: list | None = None) -> list[TrainerPlugin]:

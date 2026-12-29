@@ -44,6 +44,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RLConfig": ("palingenesis.rl.config", "RLConfig"),
     "OPDConfig": ("palingenesis.opd.config", "OPDConfig"),
     "EvalConfig": ("palingenesis.eval.config", "EvalConfig"),
+    # Components & testing
+    "ComponentError": ("palingenesis.components", "ComponentError"),
+    "resolve_component": ("palingenesis.components", "resolve_component"),
+    "list_components": ("palingenesis.components", "list_components"),
+    "testing": ("palingenesis", "testing"),
     # Plugins
     "TrainerPlugin": ("palingenesis.hooks", "TrainerPlugin"),
     "Ramp": ("palingenesis.hooks", "Ramp"),
@@ -57,6 +62,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "ComponentError",
     "Config",
     "ConfigError",
     "DPO",
@@ -79,10 +85,15 @@ __all__ = [
     "SFT",
     "TrainerPlugin",
     "__version__",
+    "list_components",
     "open",
+    "resolve_component",
+    "testing",
 ]
 
 if TYPE_CHECKING:
+    from palingenesis import testing
+    from palingenesis.components import ComponentError, list_components, resolve_component
     from palingenesis.config import Config, ConfigError
     from palingenesis.errors import PalingenesisError
     from palingenesis.eval.config import EvalConfig, EvalConfigError
@@ -96,6 +107,10 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str):
+    if name == "testing":
+        mod = importlib.import_module("palingenesis.testing")
+        globals()[name] = mod
+        return mod
     target = _EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module 'palingenesis' has no attribute {name!r}")

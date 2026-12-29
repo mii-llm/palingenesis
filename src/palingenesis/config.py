@@ -934,10 +934,13 @@ class Config(ConfigBase):
                     "Consider enabling adagc=true for per-tensor clipping instead."
                 )
 
-        from palingenesis.optim import OPTIMIZERS
+        from palingenesis.components import COMPONENT_KINDS, is_known_or_custom_component
 
-        if self.train.optimizer not in OPTIMIZERS:
-            errors.append(f"train.optimizer={self.train.optimizer!r} is not one of {', '.join(OPTIMIZERS)}.")
+        if not is_known_or_custom_component("optimizers", self.train.optimizer):
+            errors.append(
+                f"train.optimizer={self.train.optimizer!r} is not one of "
+                f"{', '.join(COMPONENT_KINDS['optimizers'].builtins)} (or a custom 'module:attr' / entry point)."
+            )
         if self.train.optimizer == "muon":
             if self.train.muon_ns not in ("gram", "standard"):
                 errors.append(f"train.muon_ns must be gram or standard, got {self.train.muon_ns!r}.")

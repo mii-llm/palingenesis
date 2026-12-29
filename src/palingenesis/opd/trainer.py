@@ -67,7 +67,7 @@ from palingenesis.opd.teachers import (
     right_pad,
 )
 from palingenesis.opd.token_bridge import TokenBridge, TokenBridgeError, check_compatible
-from palingenesis.optim import clip_or_measure_grad_norm_
+from palingenesis.optim import clip_or_measure_grad_norm_, lr_scale_at
 from palingenesis.rollouts import DROPPED_METRIC, RolloutSink, completion_record, flush_on_signal, pick
 from palingenesis.seco import use_chunk_attention
 from palingenesis.terminal import duration, job_fact
@@ -605,12 +605,14 @@ class OPDTrainer:
 
     def _lr_at(self, step: int) -> float:
         train = self.config.train
-        if step < train.warmup_steps:
-            return train.learning_rate * (step + 1) / train.warmup_steps
-        if train.lr_scheduler == "constant":
-            return train.learning_rate
-        t = (step - train.warmup_steps) / max(1, train.steps - train.warmup_steps)
-        return train.learning_rate * 0.5 * (1 + math.cos(math.pi * min(t, 1.0)))
+        return train.learning_rate * lr_scale_at(
+            step,
+            train.steps,
+            train.lr_scheduler,
+            warmup_steps=train.warmup_steps,
+            min_lr_ratio=0.0,
+            warmup_first_step="one",
+        )
 
     # -------------------------------------------------------------------- loss
 

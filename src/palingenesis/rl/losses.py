@@ -69,6 +69,7 @@ top-k candidates V_t (q_v = μ(v), p_v = π(v)) and one ratio for the tail outsi
 import logging
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -546,6 +547,24 @@ def _keep_factor(config, ratio: Tensor, advantage: Tensor, p: Tensor | None = No
         return ((p - q).abs() <= config.ipo_eps).float() * capped
     if config.type == "decoupled" and getattr(config, "proximal", "step") == "step":  # u = 1: f(ρ) = W(ρ)
         return (ratio <= config.is_cap).float() if getattr(config, "behaviour_weight", "clamp") == "mask" else capped
+    if not isinstance(config.type, str) or config.type not in ("gspo", "aspo", "reinforce", "decoupled"):
+        obj_fn = _resolve_rl_objective(config.type)
+        custom_kf = getattr(obj_fn, "keep_factor", None)
+        if callable(custom_kf):
+            return custom_kf(config, ratio, advantage, p, q)
+        if getattr(obj_fn, "supports_centering", False):
+            ctx = TokenContext(
+                ratio=ratio,
+                log_ratio=ratio.clamp(min=1e-30).log(),
+                advantage=advantage,
+                forced=None,
+                config=config,
+                _p=p,
+                _q=q,
+            )
+            out = obj_fn(ctx)
+            factor = out[0] if isinstance(out, tuple) else out
+            return torch.where(ratio > 0, factor / ratio.clamp(min=1e-30), torch.zeros_like(ratio))
     raise ValueError(f"loss.score_centering is not defined for loss.type {config.type!r}")
 
 
@@ -592,6 +611,69 @@ def sampling_metrics(values: dict[str, float]) -> dict[str, float]:
 
 
 # ------------------------------------------------------------------ objective
+
+
+@dataclass(slots=True)
+class TokenContext:
+    """Per-token tensors passed to a custom RL objective factor function (`rl_objectives`).
+
+    All fields broadcast together, so one function works for sampled tokens and candidate tokens:
+        loss = -sum(weight * factor(t) * advantage * sequence_mask * log_pi)
+    Return `factor` or `(factor, clipped)`. `p`, `q`, and `u` are computed lazily on first access
+    so objectives that only read `ratio` / `advantage` pay zero extra `.exp()` launches.
+    """
+
+    ratio: Tensor
+    log_ratio: Tensor
+    advantage: Tensor
+    forced: Tensor | None
+    config: Any
+    _lp: Tensor | None = None
+    _behaviour: Tensor | None = None
+    _proximal: Tensor | None = None
+    _sampled_valid: Tensor | None = None
+    _p: Tensor | None = None
+    _q: Tensor | None = None
+    _u: Tensor | None = None
+
+    @property
+    def p(self) -> Tensor:
+        if self._p is None:
+            self._p = self._lp.exp() if self._lp is not None else torch.zeros_like(self.ratio)
+        return self._p
+
+    @property
+    def q(self) -> Tensor:
+        if self._q is None:
+            self._q = self._behaviour.exp() if self._behaviour is not None else torch.zeros_like(self.ratio)
+        return self._q
+
+    @property
+    def u(self) -> Tensor:
+        if self._u is None:
+            if self._proximal is None or self._lp is None:
+                self._u = torch.ones_like(self.ratio)
+            else:
+                log_u = self._lp - self._proximal
+                if self._sampled_valid is not None:
+                    log_u = log_u.masked_fill(~self._sampled_valid, 0.0)
+                self._u = log_u.exp()
+        return self._u
+
+
+_RL_OBJECTIVE_CACHE: dict[str, Any] = {}
+
+
+def _resolve_rl_objective(spec: Any) -> Any:
+    if not isinstance(spec, str):
+        return spec
+    obj = _RL_OBJECTIVE_CACHE.get(spec)
+    if obj is None:
+        from palingenesis.components import resolve_component
+
+        obj = resolve_component("rl_objectives", spec)
+        _RL_OBJECTIVE_CACHE[spec] = obj
+    return obj
 
 
 def _scale_advantage(advantage: Tensor, config) -> Tensor:
@@ -668,7 +750,24 @@ def clipped_mask(
                 log_u = log_u.masked_fill(~sampled.valid, 0.0)
             u = log_u.exp()
             return ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
-        raise ValueError(f"unknown loss.type {kind!r}")
+        obj_fn = _resolve_rl_objective(kind)
+        if getattr(obj_fn, "whole_sequence", False):
+            return torch.zeros_like(ratio, dtype=torch.bool)
+        ctx = TokenContext(
+            ratio=ratio,
+            log_ratio=log_ratio,
+            advantage=advantage,
+            forced=None,
+            config=config,
+            _lp=lp.detach(),
+            _behaviour=behaviour,
+            _proximal=proximal,
+            _sampled_valid=sampled.valid if sampled is not None else None,
+        )
+        out = obj_fn(ctx)
+        if isinstance(out, tuple) and len(out) == 2:
+            return out[1].bool()
+        return torch.zeros_like(ratio, dtype=torch.bool)
 
 
 def policy_loss(
@@ -832,7 +931,42 @@ def policy_loss(
             stats["behaviour_weight"] = held.sum() if forced is None else held.masked_fill(forced, 0.0).sum()
             stats["proximal_dev"] = (u - 1).abs().sum()
         else:
-            raise ValueError(f"unknown loss.type {config.type!r}")
+            obj_fn = _resolve_rl_objective(config.type)
+            if getattr(obj_fn, "whole_sequence", False):
+                return obj_fn(
+                    lp,
+                    behaviour,
+                    advantage,
+                    weight,
+                    seq,
+                    n_seq,
+                    seq_len,
+                    config,
+                    forced=forced,
+                    sampled=sampled,
+                    proximal=proximal,
+                    fresh=fresh,
+                    details=details,
+                )
+            ctx = TokenContext(
+                ratio=ratio,
+                log_ratio=log_ratio,
+                advantage=advantage,
+                forced=forced,
+                config=config,
+                _lp=lp.detach(),
+                _behaviour=behaviour,
+                _proximal=proximal,
+                _sampled_valid=sampled.valid if sampled is not None else None,
+            )
+            out = obj_fn(ctx)
+            if isinstance(out, tuple) and len(out) == 2:
+                factor, clipped = out
+                clipped = clipped.bool()
+            else:
+                factor = out
+                clipped = torch.zeros_like(ratio, dtype=torch.bool)
+            coef = factor * advantage
         coef = coef * s_mask
         stats["clipped"] = clipped.sum().float()
         if details is not None:
