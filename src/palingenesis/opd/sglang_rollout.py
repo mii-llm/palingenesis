@@ -71,6 +71,7 @@ from torch import Tensor
 
 from palingenesis.opd.rollout import (
     Candidates,
+    EngineCapabilities,
     Rollout,
     Sampling,
     _die_with_parent,
@@ -942,6 +943,16 @@ class SGLangRollout(_Completions):
     advances during `stream_step`, while the engine's scheduler process decodes continuously.
     """
 
+    capabilities = EngineCapabilities(
+        fsdp_push="pause_and_gather",
+        colocated=True,
+        supports_sleep=True,
+        supports_prefix_caching=True,
+        supports_routing_replay=False,
+        needs_close=True,
+        is_remote=False,
+    )
+
     STEP_SECONDS = 0.02  # stream_step returns after this long when nothing finished (weight updates go between)
     POLL_SECONDS = 1.0  # how often a waiting call checks that the engine's scheduler is still alive
     IDLE_SECONDS = 120.0  # how long sleep and a weight update wait for the scheduler to be idle
@@ -1415,6 +1426,16 @@ class SGLangServerRollout(_Completions):
 
     The server flushes its radix cache with the last bucket of every update. Sleep and wake do nothing: a server
     keeps its memory (start it with a gpu_memory_utilization that leaves the trainer room)."""
+
+    capabilities = EngineCapabilities(
+        fsdp_push="pause_and_gather",
+        colocated=False,
+        supports_sleep=False,
+        supports_prefix_caching=True,
+        supports_routing_replay=False,
+        needs_close=True,
+        is_remote=False,
+    )
 
     GROUP = "pgs_weights"
 

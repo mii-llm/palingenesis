@@ -51,6 +51,12 @@ from torch import Tensor, nn
 
 from palingenesis.accelerator import is_rocm
 from palingenesis.hf_configs import restore_native_configs
+from palingenesis.opd.capabilities import (
+    EngineCapabilities as EngineCapabilities,
+)
+from palingenesis.opd.capabilities import (
+    engine_capabilities as engine_capabilities,
+)
 from palingenesis.terminal import duration
 
 if TYPE_CHECKING:
@@ -295,8 +301,10 @@ class VersionSpans:
         return [[r for r in run if r[0] < length or r[0] == 0] for run, length in zip(runs, lengths)]
 
 
+
 class RolloutEngine(Protocol):
     version: int  # optimizer steps reflected in the engine's weights (-1: none loaded)
+    capabilities: EngineCapabilities
 
     def generate(self, prompts: list[list[int]], max_new_tokens: list[int], temperature) -> list[Rollout]:
         """One completion per prompt; `temperature`: a float (0 = greedy), a Sampling or one per prompt.
@@ -392,6 +400,16 @@ class _RecordLogprobs:
 
 class HFRollout:
     """Batched model.generate on the trainer's model (bf16 autocast), left-padded."""
+
+    capabilities = EngineCapabilities(
+        fsdp_push="noop",
+        colocated=True,
+        supports_sleep=False,
+        supports_prefix_caching=False,
+        supports_routing_replay=True,
+        needs_close=False,
+        is_remote=False,
+    )
 
     def __init__(self, model: nn.Module, stop_ids: tuple[int, ...], pad_id: int, micro_seqs: int, vision=None):
         self.model = model
@@ -591,6 +609,15 @@ class VLLMColocateRollout:
     """
 
     track_tokens = False  # rollout.inflight tag / resume (set by the generation client)
+    capabilities = EngineCapabilities(
+        fsdp_push="pause_and_gather",
+        colocated=True,
+        supports_sleep=True,
+        supports_prefix_caching=True,
+        supports_routing_replay=True,
+        needs_close=False,
+        is_remote=False,
+    )
 
     def __init__(
         self,
@@ -1086,6 +1113,16 @@ class VLLMServerRollout:
     update endpoints; the server loads them with the model's load_weights), and
     resumes. The copies live until the server has loaded them.
     """
+
+    capabilities = EngineCapabilities(
+        fsdp_push="pause_and_gather",
+        colocated=False,
+        supports_sleep=False,
+        supports_prefix_caching=True,
+        supports_routing_replay=False,
+        needs_close=False,
+        is_remote=False,
+    )
 
     def __init__(self, server: VLLMServer, stop_ids: tuple[int, ...]):
         if is_rocm():

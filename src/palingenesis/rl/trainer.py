@@ -61,6 +61,7 @@ from palingenesis.opd.rollout import (
     VLLMServer,
     VLLMServerRollout,
     checkpoint_named_parameters,
+    engine_capabilities,
     precision_options,
     serve_flags,
 )
@@ -1670,9 +1671,10 @@ class RLTrainer:
 
     def _push_weights(self, version: int) -> float:
         """FSDP: gather the new weights (one parameter at a time, on every rank) and load them into
-        this rank's engine, on the trainer thread. Seconds spent."""
+        this rank's engine, on the trainer thread, routed by `engine_capabilities(self.engine)`. Seconds spent."""
         start = time.perf_counter()
-        if isinstance(self.engine, (VLLMColocateRollout, SGLangRollout, SGLangServerRollout)):
+        caps = engine_capabilities(self.engine)
+        if caps.fsdp_push == "pause_and_gather":
             # no batch is being collected and the engine does not step: partial rollouts (max_staleness > 0) keep
             # decoding between batches, and continue with the new weights. rollout.sync publish: between two engine
             # steps of the batch being collected, without waiting for it to end
@@ -1684,13 +1686,15 @@ class RLTrainer:
                     full = self.adapters.fold_stream(full, measure=True)
                 named = checkpoint_named_parameters(self.model, full)
                 self.engine.update_weights(named, version)
-        elif hasattr(self.engine, "make_client"):  # remote engines: every rank gathers, rank 0 stages and sends
+        elif caps.fsdp_push == "gather":  # remote engines: every rank gathers, rank 0 stages and sends
             full = self.plugins.rollout_weights(self.parallel.full_parameters(self.model))
             if self.adapters is not None:
                 full = self.adapters.fold_stream(full, measure=True)
             self.engine.update_weights(checkpoint_named_parameters(self.model, full), version)
-        else:
+        elif caps.fsdp_push == "noop":  # HFRollout generates directly from the trainer's module
             self.engine.update_weights((), version)
+        else:
+            raise ValueError(f"unsupported EngineCapabilities.fsdp_push={caps.fsdp_push!r}")
         return time.perf_counter() - start
 
     # ------------------------------------------------------------------- train
@@ -1997,8 +2001,8 @@ class RLTrainer:
             if self.dumps is not None:
                 self.dumps.close()
             self.tracker.finish(1 if failed else 0)
-            if hasattr(self.engine, "make_client") or isinstance(self.engine, (SGLangRollout, SGLangServerRollout)):
-                self.engine.close()  # SGLang: its scheduler process holds GPU memory until it is stopped
+            if engine_capabilities(self.engine).needs_close and callable(getattr(self.engine, "close", None)):
+                self.engine.close()  # SGLang / RemotePool / custom engines that own external processes
             if self.server is not None:
                 self.server.close()
             for server in self.servers.values():
@@ -2075,17 +2079,23 @@ class RLTrainer:
         limit = self.config.rollout.max_staleness
         current = self.weights.version  # (a version below 0 or above the trainer's is another run's: never trained)
 
-        def _versions(g: list[Trajectory]) -> list[int]:
+        def _traj_versions(t: Trajectory) -> list[int]:
             # Only consider trajectories that actually ran at least one turn (have recorded versions);
             # a rollout that failed before turn 1 has versions=[] / version=0 and must not mark its group stale.
-            return [v for t in g for v in t.versions]
+            # Fall back to [t.version] only for lightweight stubs that omit the `versions` attribute.
+            vs = getattr(t, "versions", None)
+            return list(vs) if vs is not None else [t.version]
+
+        def _versions(g: list[Trajectory]) -> list[int]:
+            return [v for t in g for v in _traj_versions(t)]
 
         if getattr(self, "mask_stale", False):
             # a group stays while one of its rollouts ended on a version young enough: its older tokens are masked
             # in the loss (an episode that spans more than max_staleness updates is not dropped whole, which
             # would select for short episodes)
             def young(t: Trajectory) -> bool:
-                return bool(t.versions) and 0 <= current - max(t.versions) <= limit
+                tvs = _traj_versions(t)
+                return bool(tvs) and 0 <= current - max(tvs) <= limit
 
             fresh = []
             for g in groups:

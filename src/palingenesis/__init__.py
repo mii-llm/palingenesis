@@ -34,13 +34,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RL": ("palingenesis.sdk.recipes", "RL"),
     "OPD": ("palingenesis.sdk.recipes", "OPD"),
     "Eval": ("palingenesis.sdk.recipes", "Eval"),
-    # Results, runs & scoping
+    # Results, runs, jobs & scoping
     "Report": ("palingenesis.sdk.result", "Report"),
     "Result": ("palingenesis.sdk.result", "Result"),
     "Run": ("palingenesis.sdk.run", "Run"),
     "Step": ("palingenesis.sdk.run", "Step"),
+    "Job": ("palingenesis.sdk.launch", "Job"),
+    "launch": ("palingenesis.sdk.launch", "launch"),
+    "attach": ("palingenesis.sdk.launch", "attach"),
     "open": ("palingenesis.sdk.result", "open_run"),
     "RunScope": ("palingenesis.sdk.scope", "RunScope"),
+    # Engine capabilities
+    "EngineCapabilities": ("palingenesis.opd.capabilities", "EngineCapabilities"),
     # Configs
     "Config": ("palingenesis.config", "Config"),
     "RLConfig": ("palingenesis.rl.config", "RLConfig"),
@@ -68,9 +73,11 @@ __all__ = [
     "Config",
     "ConfigError",
     "DPO",
+    "EngineCapabilities",
     "Eval",
     "EvalConfig",
     "EvalConfigError",
+    "Job",
     "KD",
     "OPD",
     "OPDConfig",
@@ -89,6 +96,8 @@ __all__ = [
     "Step",
     "TrainerPlugin",
     "__version__",
+    "attach",
+    "launch",
     "list_components",
     "open",
     "resolve_component",
@@ -102,8 +111,10 @@ if TYPE_CHECKING:
     from palingenesis.errors import PalingenesisError
     from palingenesis.eval.config import EvalConfig, EvalConfigError
     from palingenesis.hooks import PluginError, Ramp, TrainerPlugin
+    from palingenesis.opd.capabilities import EngineCapabilities
     from palingenesis.opd.config import OPDConfig, OPDConfigError
     from palingenesis.rl.config import RLConfig, RLConfigError
+    from palingenesis.sdk.launch import Job, attach, launch
     from palingenesis.sdk.recipes import DPO, KD, OPD, RL, SFT, Eval
     from palingenesis.sdk.result import Report, Result
     from palingenesis.sdk.result import open_run as open

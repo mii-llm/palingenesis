@@ -104,6 +104,18 @@ class RemotePool:
     signature, stop tokens, chat-template arguments, context length and head precision; a worker that was started
     with other values is refused. `concurrency`: rollout.concurrency kv's settings (None: no cap)."""
 
+    from palingenesis.opd.rollout import EngineCapabilities as _EngineCapabilities
+
+    capabilities = _EngineCapabilities(
+        fsdp_push="gather",
+        colocated=False,
+        supports_sleep=False,
+        supports_prefix_caching=True,
+        supports_routing_replay=False,
+        needs_close=True,
+        is_remote=True,
+    )
+
     def __init__(
         self,
         addresses: list[str],
