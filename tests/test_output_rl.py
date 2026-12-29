@@ -318,4 +318,7 @@ def test_a_distillation_run_that_stops_at_a_chunk(tmp_path, caplog):
     opd_trainer(tmp_path, **{"train.stop_at": 1}).train()
     text = log_text(caplog)
     assert "run: steps        0 to 1 of a schedule of 3" in text and "stop_at 1 reached" in text
-    assert "end: stopped" in text and f"the same command continues from {tmp_path / 'run' / 'step_1'}" in text
+    assert (
+        "end: stopped" in text
+        and f"with train.stop_at above 1, or 0, the same command continues from {tmp_path / 'run' / 'step_1'}" in text
+    )

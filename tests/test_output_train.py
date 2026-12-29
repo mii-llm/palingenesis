@@ -171,6 +171,15 @@ def test_sigterm_to_a_forked_worker_is_the_worker_s_own():
     assert code == -signal.SIGTERM and log.count("end: terminated") == 1
 
 
+def test_sigterm_still_ends_the_process_when_a_library_took_the_wakeup_descriptor():
+    code, log = _terminated("""
+        signal.set_wakeup_fd(-1)
+        print("ready", flush=True)
+        time.sleep(60)
+    """)
+    assert code == -signal.SIGTERM and log.count("end: terminated") == 1
+
+
 def test_sigterm_leaves_an_installed_handler_alone():
     from palingenesis import runlog
 

@@ -131,7 +131,8 @@ def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Cal
 
     The process still dies from the signal, at once: a handler in Python would only run when the main thread leaves the
     call it is in, and a rank stuck in a collective would survive. So the interpreter's C handler wakes a thread, which
-    logs, puts the default action back and sends the signal again."""
+    logs, puts the default action back and sends the signal again. The Python handler does the same, in case a library
+    has replaced the wakeup descriptor since: the signal must never be swallowed."""
     if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
         return
     read, write = os.pipe()
@@ -141,11 +142,11 @@ def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Cal
         os.close(read)
         os.close(write)
         return
-    signal.signal(signal.SIGTERM, lambda *_: None)
+    first = threading.Lock()
 
     def end():
-        while signal.SIGTERM not in os.read(read, 64):  # other signals arrive here too
-            pass
+        if not first.acquire(blocking=False):
+            return
         try:
             kept = checkpoint()
             kept = f"last complete checkpoint: {kept}" if kept else "no checkpoint written by this process"
@@ -154,10 +155,17 @@ def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Cal
             ctypes.pythonapi.PyOS_setsig(signal.SIGTERM, None)  # signal.signal() works in the main thread only
             os.kill(os.getpid(), signal.SIGTERM)
 
+    def listen():
+        while signal.SIGTERM not in os.read(read, 64):  # other signals arrive here too
+            pass
+        end()
+
+    signal.signal(signal.SIGTERM, lambda *_: end())
+
     def forget():  # a forked worker shares the pipe: its own SIGTERM is not this process's
         if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, None):
             signal.set_wakeup_fd(-1)
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     os.register_at_fork(after_in_child=forget)
-    threading.Thread(target=end, name="sigterm-log", daemon=True).start()
+    threading.Thread(target=listen, name="sigterm-log", daemon=True).start()

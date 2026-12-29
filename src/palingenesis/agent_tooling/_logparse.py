@@ -22,8 +22,8 @@ import re
 
 _STEP = re.compile(r"(?:^|[\s|])step=(\d+)\s")
 _KV = re.compile(r"(?<![\w/])([a-z_/]+)=([^\s,]+)")
-# RL / OPD: "<kind> <step> | k=v k=v ..." (the logger's own prefix may precede it)
-_KIND = re.compile(r"(?:^|[\s|])(step|train|eval) (\d+) \| (.*)$")
+# RL / OPD: "<kind> <step> | k=v k=v ..." (the logger's own prefix may precede it); "eval_tasks step 50 | ..." is not one
+_KIND = re.compile(r"(?:^|[\s|])(?<!eval_tasks )(step|train|eval) (\d+) \| (.*)$")
 
 
 def _number(value: str) -> float | None:

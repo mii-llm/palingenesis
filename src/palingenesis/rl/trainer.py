@@ -1836,7 +1836,8 @@ class RLTrainer:
         from palingenesis.agent_tooling.rollouts import EXPLAIN, THRESHOLDS
 
         limits = {name: (THRESHOLDS[share], EXPLAIN[share]) for name, share in ALARMS.items()}
-        return RunLog(logger, self.start_step, t.steps, limits, checkpoint=self.resume_path, main=main)
+        pause = max(t.eval_every, t.save_steps)
+        return RunLog(logger, self.start_step, t.steps, limits, self.resume_path, main, pause)
 
     def _parity_check(self, metrics: dict[str, float]) -> None:
         """Step 0 of a fresh run: log the sampler/trainer mismatch before any update, and warn when it is large."""

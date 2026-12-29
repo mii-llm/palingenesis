@@ -31,6 +31,11 @@ LOG = """\
 # ── log parsing ─────────────────────────────────────────────────────────────
 
 
+def test_the_eval_tasks_line_does_not_replace_the_step_it_names():
+    text = "INFO | step 50 | loss=1.5 reward=0.4\nINFO | eval_tasks step 50 | gsm8k/plain score=0.41"
+    assert [(s["step"], s["loss"]) for s in parse_steps(text)] == [(50, 1.5)]
+
+
 def test_parse_steps_reads_every_objective_and_skips_eval_lines():
     steps = parse_steps(LOG)
     assert [s["step"] for s in steps] == [9, 10, 11, 12]

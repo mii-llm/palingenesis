@@ -934,7 +934,8 @@ class OPDTrainer:
                 if not (config.train.save_steps and end % config.train.save_steps == 0) and end > self.start_step:
                     self.save(f"step_{end}", end)
                 logger.info("stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps)
-                run.end("stopped", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
+                hint = resume_hint(config.train.resume_from, run.checkpoint)
+                run.end("stopped", [("resume", f"with train.stop_at above {end}, or 0, {hint}")])
             else:
                 if config.train.eval_every:
                     run.evaluating()
@@ -984,7 +985,8 @@ class OPDTrainer:
         ]
         runlog.summary(logger, "run", rows)
         limits = {"truncated": (_alarm_limit("length_share"), TRUNCATED)}
-        return RunLog(logger, self.start_step, end, limits, checkpoint=self.resume_path)
+        pause = max(t.eval_every, t.save_steps)
+        return RunLog(logger, self.start_step, end, limits, self.resume_path, pause_every=pause)
 
     def _summarize(self, stats: dict[str, float], batch: Batch) -> dict[str, float]:
         metrics = {k: v for k, v in batch.stats.items()}
@@ -1290,12 +1292,14 @@ PROGRESS_S = 30.0  # `progress:` lines are at least this far apart, whatever log
 class RunLog:
     """The `progress:` and `end:` lines of `pgs distill` and `pgs rl` (palingenesis.runlog), next to the metric lines.
     It only reads what the trainer has computed. `main`: off on the ranks that do not log, which still name their own
-    failure."""
+    failure. `pause_every`: steps between two evaluations or checkpoints, which the time left averages over."""
 
-    def __init__(self, log, start: int, total: int, limits: dict, checkpoint: str | None = None, main: bool = True):
+    def __init__(
+        self, log, start: int, total: int, limits: dict, checkpoint=None, main: bool = True, pause_every: int = 0
+    ):
         self.log, self.main, self.checkpoint = log, main, checkpoint
         self.first, self.done, self.total = start, start, total
-        self.pace, self.alarms = runlog.Pace(total), runlog.Alarms(log, limits)
+        self.pace, self.alarms = runlog.Pace(total, max(runlog.RECENT, 2 * pause_every)), runlog.Alarms(log, limits)
         self.at = "before the first step"  # what the trainer is doing, for the line of a failure
         self.evals: list[tuple[int, dict]] = []
         self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
