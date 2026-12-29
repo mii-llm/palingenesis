@@ -69,7 +69,16 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from palingenesis.opd.rollout import Candidates, Rollout, Sampling, _die_with_parent, _free_port, samplings
+from palingenesis.opd.rollout import (
+    Candidates,
+    Rollout,
+    Sampling,
+    _die_with_parent,
+    _free_port,
+    note_server_wait,
+    samplings,
+)
+from palingenesis.terminal import duration
 
 logger = logging.getLogger(__name__)
 
@@ -1281,7 +1290,8 @@ class SGLangServer:
         self._wait_ready(startup_timeout)
 
     def _wait_ready(self, timeout: float) -> None:
-        deadline = time.time() + timeout
+        start = noted = time.time()
+        deadline = start + timeout
         while time.time() < deadline:
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(
@@ -1291,9 +1301,16 @@ class SGLangServer:
             try:
                 with urllib.request.urlopen(f"{self.url}/health", timeout=5) as r:
                     if r.status == 200:
+                        logger.info(
+                            "startup: %s server of %s ready after %s",
+                            "SGLang",
+                            self.model,
+                            duration(time.time() - start),
+                        )
                         return
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
                 pass
+            noted = note_server_wait("SGLang", self, start, noted, timeout)
             time.sleep(2)
         raise TimeoutError(f"SGLang server for {self.model} not ready after {timeout:.0f}s at {self.url}")
 

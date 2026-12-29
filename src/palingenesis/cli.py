@@ -9,9 +9,14 @@ Usage:
 """
 
 import difflib
+import importlib
+import json
 import os
-import re
+import platform
+import subprocess
 import sys
+from importlib import metadata
+from pathlib import Path
 
 from palingenesis import __version__, terminal
 
@@ -24,53 +29,80 @@ BANNER = rf"""
                                         v{__version__}
 """
 
-HELP = f"""{BANNER}
+INTRO = """\
   Post-train LLMs from one config: SFT, Agentic RL,
   on-policy distillation, DPO/ProD, QAT, and merging.
 
   Alias: pgs (short form)
+"""
 
-Commands:
-  init        Write an example config to start from (pgs init --list)
-  train       Start training (use with torchrun for multi-GPU); off-policy distillation with distill.enabled
-  distill     On-policy distillation: the student samples, its teachers score, KL update
-  distill-cache  Precompute a teacher's top-k targets for off-policy distillation (HF or vLLM)
-  distill-score  Annotate an mcqa distillation pool with the teacher's answers (filter before training)
-  distill-self   Build verified self-distillation (OPSD) rows from Think or Best-of-K rollouts/evals
-  rl          Reinforcement learning: rollouts scored by rewards (math, code, tools, your own)
-  harbor      Harbor tasks (Docker envs with tests): check oracle/nop, inspect, fetch from the Hub, RL rows
-  env         Environment catalogue: list, info, test (oracle / degenerate audit), run (pass@k), rows, new
-  scenario    Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout
-  harness     Harness profiles for Harbor tasks: list, record a real harness's requests (capture)
-  quantize    Post-training FP4 / FP8 quantisation into a vLLM checkpoint (NVFP4, MXFP4, FP8; compressed-tensors)
-  merge       Weight-space merging: interpolate, linear, soup, task-arithmetic, transplant, geometry, model-stock, ram, materialize
-  surgery     Margin surgery: a minimal weight edit restoring a decision's margins (run, margins, span)
-  internals   Read the model's internals: capture, probes, lenses, compare checkpoints, steering, patching
-  autopilot   Autonomous training: profile, sweep LR, train, monitor, stop
-  prepare     Clean data (broken rows, duplicates), hold out an eval set, select a budget;
-              raw text (--mode pretrain): duplicates, near-duplicates, n-gram decontamination
-  prepare-multi  Prepare several sources, each on its own, with a row/token share manifest
-  s0-tune     S0 Tuning: zero-overhead adaptation for hybrid models (Qwen3.5, FalconH1)
-  diagnose    Run health diagnostics (pre/post/full)
-  inspect     Visualize tokenization and masking
-  validate    Validate masking across many samples
-  profile     Estimate GPU memory usage
-  fit         Measure the fastest memory settings (checkpointing, SeCO) that fit a GPU memory budget
-  bench       Measure a config and variants of it: tokens/s, peak memory, GPU time by kind (--profile), SeCO's stages
-  monitor     Check status of a running training
-  loss        Analyze loss curve from log file
-  rollouts    Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst
-  audit       Audit RL / distillation trajectories: behaviour signals over steps, what to read (flips, suspicious
-              successes, loops, failures), hypotheses; Markdown packet for people and agents, wandb export
-  eval        Evaluate a checkpoint on tasks (gsm8k, math500, mmlu_pro, ifeval, bfcl_simple, your YAML) through the
-              training stack: k samples, thinking modes, results in the pgs compare format
-  compare     Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k
-  diff-run    Diff two eval/rollout runs: paired tests, flipped episodes, first diverging turn, DPO repair export
-  screen      RL pool difficulty: k rollouts per row with the RL config's rewards, keep rows with 0 < pass rate < 1
-  pairs       Preference pairs: build contrastive twins, mine length-matched pairs from rollouts, check a pair file
-  dpo         DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)
-  version     Show version info
+# What `pgs --help` lists, by what the user wants to do
+COMMANDS = {
+    "Start": {
+        "init": "Write an example config to start from (pgs init --list)",
+        "autopilot": "Autonomous training: profile, sweep LR, train, monitor, stop",
+    },
+    "Train": {
+        "train": "Start training (use with torchrun for multi-GPU); off-policy distillation with distill.enabled",
+        "distill": "On-policy distillation: the student samples, its teachers score, KL update",
+        "rl": "Reinforcement learning: rollouts scored by rewards (math, code, tools, your own)",
+        "s0-tune": "S0 Tuning: zero-overhead adaptation for hybrid models (Qwen3.5, FalconH1)",
+    },
+    "Prepare data": {
+        "prepare": "Clean data (broken rows, duplicates), hold out an eval set, select a budget; raw text (--mode "
+        "pretrain): duplicates, near-duplicates, n-gram decontamination",
+        "prepare-multi": "Prepare several sources, each on its own, with a row/token share manifest",
+        "pairs": "Preference pairs: build contrastive twins, mine length-matched pairs from rollouts, check a pair "
+        "file",
+        "dpo": "DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)",
+        "screen": "RL pool difficulty: k rollouts per row with the RL config's rewards, keep rows with "
+        "0 < pass rate < 1",
+        "distill-cache": "Precompute a teacher's top-k targets for off-policy distillation (HF or vLLM)",
+        "distill-score": "Annotate an mcqa distillation pool with the teacher's answers (filter before training)",
+        "distill-self": "Build verified self-distillation (OPSD) rows from Think or Best-of-K rollouts/evals",
+    },
+    "Check a config before a run": {
+        "diagnose": "Run health diagnostics (pre/post/full)",
+        "inspect": "Visualize tokenization and masking",
+        "validate": "Validate masking across many samples",
+        "gradients": "Check gradient flow (1 forward-backward pass)",
+        "profile": "Estimate GPU memory usage",
+        "fit": "Measure the fastest memory settings (checkpointing, SeCO) that fit a GPU memory budget",
+        "bench": "Measure a config and variants of it: tokens/s, peak memory, GPU time by kind (--profile), SeCO's "
+        "stages",
+    },
+    "RL environments": {
+        "env": "Environment catalogue: list, info, test (oracle / degenerate audit), run (pass@k), rows, new",
+        "harbor": "Harbor tasks (Docker envs with tests): check oracle/nop, inspect, fetch from the Hub, RL rows",
+        "harness": "Harness profiles for Harbor tasks: list, record a real harness's requests (capture)",
+        "scenario": "Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout",
+    },
+    "Follow a run": {
+        "monitor": "Check status of a running training",
+        "loss": "Analyze loss curve from log file",
+        "rollouts": "Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst",
+        "audit": "Audit RL / distillation trajectories: behaviour signals over steps, what to read (flips, suspicious "
+        "successes, loops, failures), hypotheses; Markdown packet for people and agents, wandb export",
+    },
+    "Evaluate and compare": {
+        "eval": "Evaluate a checkpoint on tasks (gsm8k, math500, mmlu_pro, ifeval, bfcl_simple, your YAML) through "
+        "the training stack: k samples, thinking modes, results in the pgs compare format",
+        "compare": "Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k",
+        "diff-run": "Diff two eval/rollout runs: paired tests, flipped episodes, first diverging turn, DPO repair export",
+    },
+    "Read or edit weights": {
+        "merge": "Weight-space merging: interpolate, linear, soup, task-arithmetic, transplant, geometry, "
+        "model-stock, ram, materialize",
+        "quantize": "Post-training FP4 / FP8 quantisation into a vLLM checkpoint (NVFP4, MXFP4, FP8; compressed-tensors)",
+        "surgery": "Margin surgery: a minimal weight edit restoring a decision's margins (run, margins, span)",
+        "internals": "Read the model's internals: capture, probes, lenses, compare checkpoints, steering, patching",
+    },
+    "About": {
+        "version": "Show version info",
+    },
+}
 
+USAGE = """\
 Every command takes --plain: no colour, no progress bars, one fixed width, as in a log file (PGS_PLAIN=1: always)
 
 Usage:
@@ -95,11 +127,16 @@ For multi-GPU training, use torchrun:
 
 def main():
     sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
+    if sys.argv[1:2] == ["help"]:  # pgs help, pgs help <command>
+        sys.argv[1:] = [*sys.argv[2:3], "--help"]
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
-        print(HELP)
+        _print_help()
         sys.exit(0)
 
     cmd = sys.argv[1]
+    if cmd in CONFIG_COMMANDS and _asks_help(sys.argv[2:]):
+        _print_config_help(cmd)
+        sys.exit(0)
     # Remove the command from argv for downstream parsers
     sys.argv = [sys.argv[0]] + sys.argv[2:]
 
@@ -274,26 +311,80 @@ def main():
         case "gradients":
             _run_agent_tool("palingenesis.agent_tooling.check_gradients")
 
-        case "version":
-            console = terminal.make_console()
-            terminal.title(console, "palingenesis", __version__)
-            terminal.facts(
-                console,
-                [("PyTorch", _torch_version()), ("Transformers", _transformers_version()), ("GPU", _gpu_info()),
-                 ("Liger Kernel", _liger_version())],
-            )  # fmt: skip
+        case "version" | "--version":
+            _print_version()
 
         case _:
-            near = difflib.get_close_matches(cmd, re.findall(r"^  ([a-z][a-z0-9-]*) {2,}", HELP, re.M), n=1)
+            near = difflib.get_close_matches(cmd, [name for group in COMMANDS.values() for name in group], n=1)
             hint = f" Did you mean pgs {near[0]}?" if near else ""
             print(f"pgs: error: unknown command {cmd!r}.{hint} See pgs --help.", file=sys.stderr)
             sys.exit(2)
 
 
+def _print_help():
+    console = terminal.make_console()
+    if terminal.is_terminal(console):
+        print(BANNER)
+    else:
+        terminal.title(console, "palingenesis", __version__)
+    print(INTRO)
+    print("Commands (pgs <command> --help: its options):")
+    for group, commands in COMMANDS.items():
+        console.print()
+        terminal.title(console, group)
+        rows = terminal.Rows(console, [("", 13, "left"), ("", None, "left")])
+        for name, what in commands.items():
+            rows.row(name, what)
+    print()
+    print(USAGE)
+
+
+# The commands whose options are all in the config file, without an argparse parser of their own: what --help says of
+# the config file, and the module torchrun starts
+CONFIG_COMMANDS = {
+    "train": (
+        "the config; `--config` itself can be left out. Without a file, a built-in demo config is trained",
+        "palingenesis.train",
+    ),
+    "distill": ("the config", ""),
+    "rl": ("the config", "palingenesis.rl.trainer"),
+}
+CONFIG_DOCS = "https://mii-llm.github.io/palingenesis/reference/configuration/"
+
+
+def _asks_help(argv: list[str]) -> bool:
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    return "--help" in options or "-h" in options
+
+
+def _print_config_help(cmd: str):
+    """--help of a command that reads a config, without importing the trainer."""
+    config, module = CONFIG_COMMANDS[cmd]
+    console = terminal.make_console()
+    print(f"usage: pgs {cmd} --config FILE.yaml [--section.option value ...]\n")
+    terminal.paragraph(console, COMMANDS["Train"][cmd])
+    print()
+    terminal.facts(
+        console,
+        [
+            ("--config FILE.yaml", config),
+            ("--section.option value", "replaces an option of the config, for example --train.learning_rate 1e-5"),
+            ("--plain", "no colour, no progress bars, one fixed width, as in a log file"),
+            ("-h, --help", "print this and exit"),
+        ],
+    )
+    terminal.heading(console, "An example config, and a run")
+    example = {"train": "sft"}.get(cmd, cmd)
+    terminal.command_line(console, f"pgs init {example} && pgs {cmd} --config {example}.yaml")
+    if module:
+        terminal.heading(console, "Several GPUs")
+        terminal.command_line(console, f"torchrun --nproc_per_node=8 -m {module} --config {example}.yaml")
+    terminal.heading(console, "Every option and its default")
+    terminal.command_line(console, CONFIG_DOCS)
+
+
 def _run_agent_tool(module_name: str):
     """Run a palingenesis.agent_tooling module's main() function."""
-    import importlib
-
     importlib.import_module(module_name).main()
 
 
@@ -360,8 +451,6 @@ def _run_prepare_multi():
     parser.add_argument("--min_chars", type=int, default=0, help="Raw-text sources: drop documents shorter than this")
     args = parser.parse_args()
 
-    from pathlib import Path
-
     with Path(args.sources).open() as f:
         sources_config = yaml.safe_load(f)
 
@@ -403,14 +492,12 @@ def _run_s0_tune():
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
     parser.add_argument("--weight_decay", type=float, default=1e-4, help="L2 penalty on states")
     parser.add_argument("--epochs", type=int, default=50, help="Training epochs")
-    parser.add_argument("--batch_size", type=int, default=4, help="Batch size")
+    parser.add_argument("--batch_size", type=int, default=4, help="Not used: every step has one row")
     parser.add_argument("--max_seq_length", type=int, default=4096, help="Max sequence length")
     parser.add_argument("--messages_field", default="messages", help="Messages field in data")
     args = parser.parse_args()
 
-    import json
     import logging
-    from pathlib import Path
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -443,56 +530,16 @@ def _run_s0_tune():
     )
 
     # Create S0 trainer
-    from palingenesis.s0_tuning import S0Trainer
+    from palingenesis.s0_tuning import S0Trainer, chat_batches, train_epochs
 
     device = next(model.parameters()).device
     trainer = S0Trainer(model, alpha=args.alpha, weight_decay=args.weight_decay, lr=args.lr, device=device)
 
-    # Prepare batches
-    from palingenesis.data import IGNORE_INDEX
-
-    batches = []
-    for sample in samples:
-        messages = sample.get(args.messages_field, [])
-        if not messages:
-            continue
-        try:
-            templated = tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=False,
-                return_assistant_tokens_mask=True,
-                return_dict=True,
-                truncation=True,
-                max_length=args.max_seq_length,
-            )
-            input_ids = torch.tensor(templated["input_ids"], dtype=torch.long).unsqueeze(0)
-            mask_key = "assistant_masks" if "assistant_masks" in templated else "assistant_tokens_mask"
-            assistant_mask = torch.tensor(templated[mask_key], dtype=torch.bool)
-            labels = input_ids.clone().squeeze(0)
-            labels[~assistant_mask] = IGNORE_INDEX
-            attn = torch.ones_like(input_ids)
-            batches.append(
-                {
-                    "input_ids": input_ids,
-                    "attention_mask": attn,
-                    "labels": labels.unsqueeze(0),
-                }
-            )
-        except Exception:
-            continue
-
-    logger.info(f"Prepared {len(batches)} training batches")
-
-    # Train
-    for epoch in range(args.epochs):
-        epoch_loss = 0.0
-        for batch in batches:
-            loss = trainer.step(batch)
-            epoch_loss += loss
-        avg_loss = epoch_loss / max(len(batches), 1)
-        if (epoch + 1) % 10 == 0 or epoch == 0:
-            logger.info(f"Epoch {epoch + 1}/{args.epochs}: avg_loss={avg_loss:.4f}")
+    try:
+        batches = chat_batches(samples, tokenizer, args.messages_field, args.max_seq_length)
+    except ValueError as e:
+        sys.exit(f"pgs s0-tune: error: {e}")
+    train_epochs(trainer, batches, args.epochs)
 
     # Save
     trainer.save(args.output)
@@ -508,15 +555,6 @@ def _torch_version() -> str:
         return "not installed"
 
 
-def _transformers_version() -> str:
-    try:
-        import transformers
-
-        return transformers.__version__
-    except ImportError:
-        return "not installed"
-
-
 def _gpu_info() -> str:
     try:
         from palingenesis.accelerator import describe
@@ -526,13 +564,61 @@ def _gpu_info() -> str:
         return "unknown"
 
 
-def _liger_version() -> str:
+def _package(name: str, module: str = "") -> str:
+    """The installed version of a package; with `module`, also why that module cannot be imported."""
     try:
-        import liger_kernel
-
-        return getattr(liger_kernel, "__version__", "installed")
-    except ImportError:
+        version = metadata.version(name)
+    except metadata.PackageNotFoundError:
         return "not installed"
+    try:
+        if module:
+            importlib.import_module(module)
+    except Exception as e:  # noqa: BLE001 - a broken package is what a bug report is about
+        return f"{version}, import fails: {terminal.visible(str(e))}"
+    return version
+
+
+def _commit(package: Path) -> str:
+    """The commit of the running code, when it is a checkout or was installed from a git URL."""
+    commit = ""
+    try:
+        if (package.parents[1] / ".git").exists():  # src/palingenesis of a checkout
+            git = ["git", "-C", str(package), "describe", "--always", "--dirty", "--abbrev=12", "--exclude=*"]
+            commit = subprocess.run(git, capture_output=True, text=True, timeout=10).stdout.strip()
+        else:
+            url = metadata.distribution("palingenesis").read_text("direct_url.json")
+            commit = json.loads(url or "{}").get("vcs_info", {}).get("commit_id", "")
+    except (OSError, subprocess.SubprocessError, metadata.PackageNotFoundError):
+        pass
+    if commit.endswith("-dirty"):
+        return f"{commit.removesuffix('-dirty')} with local changes"
+    return commit or "unknown"
+
+
+def _print_version():
+    from palingenesis.compat import transformers_error
+
+    package = Path(__file__).resolve().parent
+    console = terminal.make_console()
+    terminal.title(console, "palingenesis", __version__)
+    terminal.facts(
+        console,
+        [
+            ("Installed in", str(package)),
+            ("Commit", _commit(package)),
+            ("Python", f"{platform.python_version()}, {platform.platform()}"),
+            ("PyTorch", _torch_version()),
+            ("Transformers", _package("transformers", "transformers")),
+            ("GPU", _gpu_info()),
+            ("Liger Kernel", _package("liger-kernel", "liger_kernel")),
+            ("flash-linear-attention", _package("flash-linear-attention")),
+            ("causal-conv1d", _package("causal-conv1d")),
+            ("bitsandbytes", _package("bitsandbytes")),
+            ("vLLM", _package("vllm")),
+        ],
+    )
+    if error := transformers_error("memory.seco"):
+        terminal.issues(console, [f"WARNING: {error}"])
 
 
 if __name__ == "__main__":

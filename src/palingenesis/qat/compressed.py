@@ -35,12 +35,15 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 import shutil
+import sys
 from pathlib import Path
 
 import torch
 from torch import Tensor
 
+from palingenesis import terminal
 from palingenesis.qat.formats import Quantized, e8m0_encode, global_scale_from_amax, pack_e2m1
 
 logger = logging.getLogger(__name__)
@@ -316,6 +319,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.activations == "nvfp4" and not args.calibration:
         parser.error("--activations nvfp4 needs --calibration (a text file): its input scales are static")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
+    facts = [
+        ("Model", args.model),
+        ("Format", f"{args.format} weights, {args.activations} activations, {args.scales} scales"),
+        ("Output", args.out + (f" and {args.dequantized} (dequantized bf16)" if args.dequantized else "")),
+    ]
+    terminal.title(console, "pgs quantize")
+    terminal.facts(console, [*terminal.log_facts(console), *facts])
+    terminal.timed(console, f"running: load the model on {args.device}")
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(args.device)
     plugin = FloatQAT(
@@ -332,21 +345,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.calibration:
         model.train()  # the activation observers record in training mode
         lines = [ln for ln in Path(args.calibration).read_text().splitlines() if ln.strip()]
-        with torch.no_grad():
-            for line in lines:
+        with torch.no_grad(), terminal.progress(console, "calibrate", len(lines), "lines") as done:
+            for number, line in enumerate(lines, 1):
                 ids = tok(line, return_tensors="pt", truncation=True, max_length=2048).input_ids.to(args.device)
                 model(input_ids=ids)
+                done(number)
         model.eval()
+    terminal.timed(console, "running: quantise the weights")
     state = plugin.export_state_dict(dict(model.state_dict()), model, ctx)
     out = Path(args.out)
     out.resolve().parent.mkdir(parents=True, exist_ok=True)
+    terminal.timed(console, "running: write the checkpoint")
     if args.dequantized:
         save_hf_model(model, tok, Path(args.dequantized), state=state, source_layout=True)
         write_checkpoint(Path(args.dequantized), out, plugin._pending, plugin.scheme, plugin._report)
+        before = _weight_bytes(Path(args.dequantized))
     else:  # the dequantized model only as the packed one's source (same layout and files), then removed
         with tempfile.TemporaryDirectory(dir=out.resolve().parent) as tmp:
             save_hf_model(model, tok, Path(tmp) / "dequantized", state=state, source_layout=True)
             write_checkpoint(Path(tmp) / "dequantized", out, plugin._pending, plugin.scheme, plugin._report)
+            before = _weight_bytes(Path(tmp) / "dequantized")
     errors = [r["relative_error"] for r in plugin._report.values()]
     summary = {
         "out": str(out),
@@ -358,8 +376,36 @@ def main(argv: list[str] | None = None) -> int:
     }
     if plugin.scheme in SERVING_NOTES:
         summary["note"] = SERVING_NOTES[plugin.scheme]
+    _print_report(console, plugin, before, out)
     print(json.dumps(summary))
     return 0
+
+
+def _weight_bytes(checkpoint: Path) -> int:
+    return sum(file.stat().st_size for file in checkpoint.glob("*.safetensors"))
+
+
+def _print_report(console: terminal.Console, plugin, before: int, out: Path) -> None:
+    """before: the bytes of the same weights in bf16."""
+    report, after = plugin._report, _weight_bytes(out)
+    errors = sorted(((r["relative_error"], name) for name, r in report.items()), reverse=True)
+    saturated = max(r["saturated_blocks"] for r in report.values())
+    kept = f"{len(plugin.skipped):,} kept in full precision{' (named above)' if plugin.skipped else ''}"
+    facts = [
+        ("Layers", f"{len(report):,} quantised, {kept}"),
+        ("Size", f"{before / 1e9:,.3f} GB in bf16 -> {after / 1e9:,.3f} GB ({after / max(before, 1):.0%})"),
+        ("Error", f"mean {sum(e for e, _ in errors) / len(errors):.3g}, largest {errors[0][0]:.3g}"),
+        ("Saturated", f"at most {saturated:.1%} of the blocks of a layer"),
+        ("Output", str(out)),
+    ]
+    terminal.heading(console, "Quantised")
+    terminal.facts(console, facts)
+    terminal.heading(console, "Layers with the largest error (squared error / squared weight)")
+    rows = [(name, f"{e:.3g}", f"{report[name]['saturated_blocks']:.1%}") for e, name in errors[:5]]
+    terminal.table(console, [("layer", "left"), ("error", "right"), ("saturated", "right")], rows)
+    console.print()
+    terminal.paragraph(console, "Next: serve it, or compare it with the original on your tasks (pgs eval)")
+    terminal.command_line(console, f"vllm serve {shlex.quote(str(out))}")
 
 
 if __name__ == "__main__":

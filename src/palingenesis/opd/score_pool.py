@@ -32,10 +32,12 @@ import argparse
 import json
 import logging
 import time
+from collections import defaultdict
 
 import torch
 from transformers import AutoTokenizer
 
+from palingenesis import terminal
 from palingenesis.logits import final_hidden_states, output_head
 from palingenesis.opd.config import OPDConfig
 from palingenesis.opd.formatting import build_messages, encode_prompt, letter_token_ids, load_reference_shots
@@ -61,7 +63,7 @@ def score_rows(
 ):
     """Yield rows annotated with teacher_answer / teacher_correct."""
     head = output_head(model)
-    t0 = time.time()
+    t0 = logged = time.time()
     for start in range(0, len(rows), batch_size):
         chunk = rows[start : start + batch_size]
         prompts = [
@@ -87,12 +89,32 @@ def score_rows(
                 "teacher_answer": answer,
                 "teacher_correct": answer == row["answer"],
             }
-        if (start // batch_size) % log_every == 0:
+        now = time.time()
+        if (start // batch_size) % log_every == 0 or now - logged > 30:
+            logged = now
             done = start + len(chunk)
-            rate = done / max(time.time() - t0, 1e-9)
+            rate = done / max(now - t0, 1e-9)
             logger.info(
                 "scored %d/%d rows (%.1f rows/s, ETA %.0f min)", done, len(rows), rate, (len(rows) - done) / rate / 60
             )
+
+
+def report_accuracy(console: terminal.Console, counts: dict[str, list[float]]) -> None:
+    """The teacher's accuracy per category, next to what guessing gets. counts: category -> [rows, correct, the sum
+    over the rows of 1 / options]."""
+    rows = [(name, *_accuracy_cells(count)) for name, count in sorted(counts.items(), key=lambda c: -c[1][0])]
+    total = [sum(column) for column in zip(*counts.values())]
+    if len(rows) != 1:
+        rows.append(("all", *_accuracy_cells(total or [0, 0, 0])))
+    terminal.heading(console, "Teacher accuracy")
+    terminal.table(
+        console, [("category", "left"), *((h, "right") for h in ("rows", "correct", "accuracy", "chance"))], rows
+    )
+
+
+def _accuracy_cells(count: list[float]) -> tuple[str, str, str, str]:
+    n, correct, chance = count
+    return f"{n:,}", f"{correct:,}", f"{correct / max(n, 1):.1%}", f"{chance / max(n, 1):.1%}"
 
 
 def main():
@@ -119,6 +141,10 @@ def main():
         raise SystemExit(f"no mcqa source {name!r} in {args.config} (mcqa sources: {mcqa})")
     source, teacher = config.sources[name], config.teachers[config.teacher_of(name)]
     device = pick_device()
+    console = terminal.make_console()
+    terminal.title(console, "pgs distill-score")
+    facts = [("Teacher", teacher.model), ("Pool", f"{source.path} (source {name})"), ("Output", args.out)]
+    terminal.facts(console, [*terminal.log_facts(console), *facts])
 
     logger.info("Loading teacher %s (bf16) on %s", teacher.model, device)
     tok = AutoTokenizer.from_pretrained(teacher.tokenizer or teacher.model, trust_remote_code=teacher.trust_remote_code)
@@ -137,6 +163,7 @@ def main():
     logger.info("Scoring %d rows (%d-shot fast mode, batch %d)", len(rows), len(shots), args.batch_size)
 
     n_correct = 0
+    counts: dict[str, list[float]] = defaultdict(lambda: [0, 0, 0.0])
     with open(args.out, "w") as f:
         for i, scored in enumerate(
             score_rows(
@@ -153,6 +180,10 @@ def main():
             )
         ):
             n_correct += scored["teacher_correct"]
+            count = counts[str(scored.get("category") or "(none)")]
+            count[0] += 1
+            count[1] += scored["teacher_correct"]
+            count[2] += 1 / len(scored["options"])
             f.write(json.dumps(scored, ensure_ascii=False) + "\n")
             if (i + 1) % 10000 == 0:
                 f.flush()
@@ -163,6 +194,13 @@ def main():
         len(rows),
         100 * n_correct / max(1, len(rows)),
         args.out,
+    )
+    report_accuracy(console, counts)
+    console.print()
+    terminal.paragraph(
+        console,
+        "Next: no row was removed and pgs distill does not read teacher_correct: filter or reweight the rows, then "
+        f"point sources.{name}.path at the result.",
     )
 
 

@@ -22,15 +22,17 @@ import logging
 import math
 import os
 import random
+import shlex
 import shutil
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 import torch
 from torch import Tensor
 from transformers import AutoTokenizer
 
+from palingenesis import runlog
 from palingenesis.accelerator import check_visible_devices
 from palingenesis.hooks import PolicyPlugins
 from palingenesis.kernels import apply_liger_kernel, model_type_of
@@ -65,6 +67,7 @@ from palingenesis.opd.teachers import (
 from palingenesis.opd.token_bridge import TokenBridge, TokenBridgeError, check_compatible
 from palingenesis.rollouts import DROPPED_METRIC, RolloutSink, completion_record, flush_on_signal, pick
 from palingenesis.seco import use_chunk_attention
+from palingenesis.terminal import duration, job_fact
 
 logger = logging.getLogger(__name__)
 
@@ -243,9 +246,11 @@ class OPDTrainer:
             total_steps=config.train.steps,
         )
         logger.info("Loading student %s (fp32 master weights, bf16 autocast) on %s", student_path, self.device)
-        self.student = self.plugins.transform_model(
-            load_causal_lm(student_path, torch.float32, trust_remote_code=config.model.trust_remote_code).to(self.device)
-        )
+        with runlog.phase(logger, "loading the student"):
+            student = load_causal_lm(
+                student_path, torch.float32, trust_remote_code=config.model.trust_remote_code
+            ).to(self.device)
+        self.student = self.plugins.transform_model(student)
         # MoE students: router balancing and routing statistics. No routing replay: the loss scores the student's
         # current distribution on its own samples, it has no importance ratio against the rollout engine.
         self.router_balancer = RouterBalancer.attach(self.student, config.moe)
@@ -266,13 +271,14 @@ class OPDTrainer:
         use_chunk_attention(self.student)  # fused attention under autocast (fp32 master weights)
         for name, teacher in config.teachers.items():
             if teacher.backend == "hf":
-                teachers[name] = HFTeacher(
-                    teacher.model,
-                    teacher.device or self.device,
-                    teacher.offload,
-                    seed=config.train.seed,
-                    trust_remote_code=teacher.trust_remote_code,
-                )
+                with runlog.phase(logger, f"loading teacher {name}"):
+                    teachers[name] = HFTeacher(
+                        teacher.model,
+                        teacher.device or self.device,
+                        teacher.offload,
+                        seed=config.train.seed,
+                        trust_remote_code=teacher.trust_remote_code,
+                    )
                 use_chunk_attention(teachers[name].model)
         self._enable_packing(teachers)
         if config.model.compile:
@@ -284,32 +290,34 @@ class OPDTrainer:
         if rollout.backend == "hf":
             engine = HFRollout(self.student, self.stop_ids, self.pad_id, rollout.micro_seqs)
         elif rollout.backend == "vllm":
-            engine = VLLMColocateRollout(
-                config.model.student,
-                self.stop_ids,
-                rollout.gpu_memory_utilization,
-                rollout.max_model_len,
-                rollout.enforce_eager,
-                config.train.seed,
-                sleep_mode=rollout.sleep and rollout.max_staleness == 0,
-                prefix_caching=rollout.prefix_caching,
-                max_num_seqs=rollout_max_num_seqs(config),
-            )
-        elif rollout.backend == "sglang":
-            try:
-                engine = SGLangRollout(
+            with runlog.phase(logger, "starting the rollout engine (vllm)"):
+                engine = VLLMColocateRollout(
                     config.model.student,
                     self.stop_ids,
-                    gpu_memory_utilization=rollout.gpu_memory_utilization,
-                    max_model_len=rollout.max_model_len,
-                    enforce_eager=rollout.enforce_eager,
-                    seed=config.train.seed,
+                    rollout.gpu_memory_utilization,
+                    rollout.max_model_len,
+                    rollout.enforce_eager,
+                    config.train.seed,
                     sleep_mode=rollout.sleep and rollout.max_staleness == 0,
                     prefix_caching=rollout.prefix_caching,
-                    max_num_seqs=rollout.max_num_seqs,
-                    engine_kwargs=rollout.sglang_args,
-                    bucket_mb=rollout.weight_bucket_mb,
+                    max_num_seqs=rollout_max_num_seqs(config),
                 )
+        elif rollout.backend == "sglang":
+            try:
+                with runlog.phase(logger, "starting the rollout engine (sglang)"):
+                    engine = SGLangRollout(
+                        config.model.student,
+                        self.stop_ids,
+                        gpu_memory_utilization=rollout.gpu_memory_utilization,
+                        max_model_len=rollout.max_model_len,
+                        enforce_eager=rollout.enforce_eager,
+                        seed=config.train.seed,
+                        sleep_mode=rollout.sleep and rollout.max_staleness == 0,
+                        prefix_caching=rollout.prefix_caching,
+                        max_num_seqs=rollout.max_num_seqs,
+                        engine_kwargs=rollout.sglang_args,
+                        bucket_mb=rollout.weight_bucket_mb,
+                    )
             except ValueError as e:
                 raise OPDConfigError(str(e)) from None
         elif rollout.backend == "sglang_server":
@@ -369,7 +377,10 @@ class OPDTrainer:
         # a race between streams. On the default stream only its host work overlaps.
         overlap = rollout.max_staleness > 0 and rollout.backend.endswith("_server") and self.device == "cuda"
         self.pipeline = self._make_pipeline(engine, overlap)
-        self.source = source or self._make_source()
+        if source is None:
+            with runlog.phase(logger, "loading the prompts"):
+                source = self._make_source()
+        self.source = source
         self.skipped_long = 0  # prompts too long for rollout.max_model_len (see _draw)
         self.orchestrator = Orchestrator(self.pipeline, self._draw, rollout.temperature, rollout.max_staleness)
         if config.train.optimizer == "adamw":
@@ -825,27 +836,33 @@ class OPDTrainer:
         end = stop_at if 0 < stop_at < config.train.steps else config.train.steps
         if self.start_step >= end:
             logger.warning("the checkpoint is at step %d, the run stops at %d: nothing to train", self.start_step, end)
+        run = self.run_log = self._start_run_log(end)
         self.plugins.on_train_start(self.student, self.start_step)  # before the first rollout uses the student
         if self.weights.named is not None and config.rollout.backend != "hf" and self.start_step == 0:
             # the engine started from the checkpoint: it samples from the plugins' weights from the first rollout
             with self.weights.lock:
                 self.rollout_engine.update_weights(self.weights.named(), self.weights.version)
+        self.orchestrator.on_wait = run.waiting
         self.orchestrator.start(end=end)
         failed = True  # until the run ends normally
         dumps = self.dumps
         try:
             if config.train.eval_every and self.start_step == 0:
+                run.evaluating()
                 self._log("eval", self.evaluate(), 0)
             if self.start_step == 0:
                 self._eval_tasks(0, end)
             start_time = time.time()
             for step in range(self.start_step, end):
                 t0 = time.perf_counter()
+                run.at = f"waiting for the rollouts of step {step + 1}"
                 batch = self.orchestrator.next(self.weights.version)
                 waited = time.perf_counter() - t0
+                run.at = f"in step {step + 1}"
                 if not batch.samples:
                     logger.warning("step %d: no non-empty completions, skipping", step)
                     self.weights.publish()  # the producer waits for this step's version
+                    run.done = step + 1
                     continue
                 lr = self._lr_at(step)
                 for i, group in enumerate(self.opt.param_groups):
@@ -897,11 +914,13 @@ class OPDTrainer:
                 if step % config.logging.log_every == 0:
                     metrics.update(self.plugins.metrics(self.student, step + 1))
                     self._log("step", metrics, step + 1)
+                run.step(step + 1, metrics, _progress, logged=step % config.logging.log_every == 0)
                 if (
                     config.train.eval_every
                     and (step + 1) % config.train.eval_every == 0
                     and step + 1 < config.train.steps
                 ):
+                    run.evaluating()
                     self._log("eval", self.evaluate(), step + 1)
                 self._eval_tasks(step + 1, end)
                 if config.train.save_steps and (step + 1) % config.train.save_steps == 0:
@@ -910,17 +929,26 @@ class OPDTrainer:
                         self.async_eval.saved(step + 1, Path(config.train.output_dir) / f"step_{step + 1}")
             if end < config.train.steps:  # a chunk of a longer schedule: evaluate and save the stop step, resumable
                 if config.train.eval_every and end % config.train.eval_every and end > self.start_step:
+                    run.evaluating()
                     self._log("eval", self.evaluate(), end)
                 if not (config.train.save_steps and end % config.train.save_steps == 0) and end > self.start_step:
                     self.save(f"step_{end}", end)
                 logger.info("stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps)
+                run.end("stopped", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
             else:
                 if config.train.eval_every:
+                    run.evaluating()
                     self._log("eval", self.evaluate(), config.train.steps)
                 self.plugins.on_train_end(self.student)
                 self.save("final")
-                self._async_finish(str(Path(config.train.output_dir) / "final"))
+                final = str(Path(config.train.output_dir) / "final")
+                run.waiting_for_eval(getattr(self, "async_eval", None), config.eval_tasks.final_timeout_s)
+                self._async_finish(final)
+                run.end("finished", end_rows(config.train.output_dir, final, config.logging.dump_trajectories))
             failed = False
+        except BaseException as error:  # before the teardown, which can take minutes
+            run.failed(error)
+            raise
         finally:
             if getattr(self, "async_eval", None) is not None:
                 self.async_eval.close(wait=False)
@@ -933,6 +961,30 @@ class OPDTrainer:
             if dumps is not None:
                 dumps.close()
             self.tracker.finish(1 if failed else 0)
+
+    def _start_run_log(self, end: int) -> "RunLog":
+        """The run's readable lines: what it does, before the first rollouts (palingenesis.runlog)."""
+        config = self.config
+        t, r = config.train, config.rollout
+        saves = "only the final model: a run that is killed starts over (train.save_steps 0)"
+        if t.save_steps:
+            saves = f"every {t.save_steps} steps ({kept_checkpoints(t.keep_checkpoints)})"
+        steps = f"{self.start_step} to {end}" + (f" of a schedule of {t.steps}" if end < t.steps else "")
+        rollouts = f"{r.batch_prompts} prompts x {r.group_size} a step, {r.backend}, max_staleness {r.max_staleness}"
+        rows = [
+            ("started", job_fact()[1]),
+            ("student", config.model.student),
+            ("teachers", ", ".join(f"{name} ({x.model}, {self.kinds[name]})" for name, x in config.teachers.items())),
+            ("output", str(t.output_dir)),
+            ("steps", f"{steps}, learning rate {t.learning_rate:g} ({t.lr_scheduler})"),
+            ("rollouts", rollouts),
+            ("evaluation", f"every {t.eval_every} steps and at the end" if t.eval_every else "none (train.eval_every 0)"),
+            *([("eval tasks", task_names(config.eval_tasks))] if config.eval_tasks.enabled else []),
+            ("checkpoints", saves),
+        ]
+        runlog.summary(logger, "run", rows)
+        limits = {"truncated": (_alarm_limit("length_share"), TRUNCATED)}
+        return RunLog(logger, self.start_step, end, limits, checkpoint=self.resume_path)
 
     def _summarize(self, stats: dict[str, float], batch: Batch) -> dict[str, float]:
         metrics = {k: v for k, v in batch.stats.items()}
@@ -1045,6 +1097,8 @@ class OPDTrainer:
         task_eval = getattr(self, "task_eval", None)  # subclasses with their own __init__
         if task_eval is None or not task_eval.due(step, end):
             return
+        if getattr(self, "run_log", None) is not None:
+            self.run_log.evaluating(task_names(self.config.eval_tasks))
         p = self.pipeline
         self.student.eval()
         try:
@@ -1133,6 +1187,8 @@ class OPDTrainer:
 
     def _log(self, kind: str, metrics: dict[str, float], step: int) -> None:
         logger.info("%s %d | %s", kind, step, " ".join(f"{k}={v:.4g}" for k, v in sorted(metrics.items())))
+        if kind == "eval" and getattr(self, "run_log", None) is not None:
+            self.run_log.evaluated(step, metrics)
         self.tracker.log({(f"eval/{k}" if kind == "eval" else k): v for k, v in metrics.items()}, step)
 
     def _dump_items(self, batch: Batch, step: int) -> list[dict]:
@@ -1171,6 +1227,9 @@ class OPDTrainer:
 
         path = Path(self.config.train.output_dir) / name
         logger.info("Saving checkpoint -> %s", path)
+        start = time.monotonic()
+        if getattr(self, "run_log", None) is not None:
+            self.run_log.at = f"saving {path}"
         with self.weights.lock:  # a rollout engine may be copying the weights (max_staleness > 0)
             if not self.plugins:
                 save_hf_model(self.student, self.tok, path, source_layout=True)
@@ -1198,6 +1257,8 @@ class OPDTrainer:
             os.replace(path / (TRAINER_STATE_FILE + ".tmp"), path / TRAINER_STATE_FILE)
         for old in prunable_checkpoints(self.config.train.output_dir, self.config.train.keep_checkpoints):
             shutil.rmtree(old, ignore_errors=True)
+        if getattr(self, "run_log", None) is not None:
+            self.run_log.saved(path, time.monotonic() - start, resumable=step is not None)
 
     def _load_state(self, path: str) -> str | None:
         """Restore the optimizer, the policy version and the random states; the wandb run id.
@@ -1219,6 +1280,144 @@ class OPDTrainer:
         self.orchestrator.dropped = state["dropped_samples"]
         logger.info("Resumed from %s at step %d", path, self.start_step)
         return state["wandb_id"]
+
+
+TRUNCATED = "completions reach their token budget before they end: raise max_new_tokens of their source"
+EVAL_SCORES = ("reward", "dev_kl", "dev_acc")  # what the end of a run compares: first evaluation and last
+PROGRESS_S = 30.0  # `progress:` lines are at least this far apart, whatever logging.log_every
+
+
+class RunLog:
+    """The `progress:` and `end:` lines of `pgs distill` and `pgs rl` (palingenesis.runlog), next to the metric lines.
+    It only reads what the trainer has computed. `main`: off on the ranks that do not log, which still name their own
+    failure."""
+
+    def __init__(self, log, start: int, total: int, limits: dict, checkpoint: str | None = None, main: bool = True):
+        self.log, self.main, self.checkpoint = log, main, checkpoint
+        self.first, self.done, self.total = start, start, total
+        self.pace, self.alarms = runlog.Pace(total), runlog.Alarms(log, limits)
+        self.at = "before the first step"  # what the trainer is doing, for the line of a failure
+        self.evals: list[tuple[int, dict]] = []
+        self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
+        self._began, self._shown = time.monotonic(), None
+
+    def say(self, text: str) -> None:
+        if self.main:
+            self.log.info(f"progress: {text}")
+
+    def waiting(self, seconds: float, detail: str = "") -> None:
+        self.say(f"{self.at}: {duration(seconds)} so far{detail}")
+
+    def evaluating(self, what: str = "the held-out prompts") -> None:
+        self.at = f"in evaluation after step {self.done}"
+        note = " (it may first wait for the batch of rollouts being generated)" if self.done == self.first else ""
+        self.say(f"evaluating on {what} after step {self.done}{note}")
+
+    def waiting_for_eval(self, evaluator, timeout: float) -> None:
+        if evaluator is not None and timeout > 0:
+            self.at = "waiting for the evaluator after the last step"
+            self.say(f"waiting for the evaluator's last results, at most {duration(timeout)}")
+
+    def evaluated(self, step: int, metrics: dict) -> None:
+        scores = {k: v for k, v in metrics.items() if k.split("/")[0] in EVAL_SCORES and k.count("/") <= 1}
+        if scores:
+            self.evals.append((step, scores))
+
+    def saved(self, path, seconds: float, resumable: bool) -> None:
+        if resumable:
+            self.checkpoint = str(path)
+        self.say(f"{'checkpoint to resume from' if resumable else 'model'} written in {duration(seconds)}: {path}")
+
+    def step(self, step: int, metrics: dict, describe, logged: bool) -> None:
+        """At the end of every step: its pace and alarms; when its metrics were logged, `describe(metrics, recent)`."""
+        self.done = step
+        if not self.main:
+            return
+        self.pace.step(step)
+        self.alarms.check(step, {**metrics, **_truncated(metrics)})
+        text = describe(metrics, self._recent)
+        now = time.monotonic()
+        if logged and (self._shown is None or now - self._shown >= PROGRESS_S or step >= self.total):
+            self._shown = now
+            self.say(self.pace.describe())
+            self.say(text)
+
+    def _recent(self, name: str, value: float) -> str:
+        """`0.41 (last 10 steps 0.39)`; it sees every step, logged or not."""
+        values = self.recent[name]
+        values.append(float(value))
+        mean = f" (last {len(values)} steps {sum(values) / len(values):.3g})" if len(values) > 1 else ""
+        return f"{value:.3g}{mean}"
+
+    def end(self, state: str, rows: list[tuple[str, str]]) -> None:
+        if not self.main:
+            return
+        steps = f"step {self.done:,} of {self.total:,}"
+        out = [(state, f"{runlog.now()}, {steps}, after {duration(time.monotonic() - self._began)}")]
+        if self.evals:
+            (first, before), (last, after) = self.evals[0], self.evals[-1]
+            shown = [f"{k} {before[k]:.3g} -> {v:.3g}" for k, v in after.items() if k in before]
+            if last > first and shown:
+                out.append(("held-out", f"step {first} -> step {last}: " + ", ".join(shown)))
+        runlog.summary(self.log, "end", [*out, ("alarms", self.alarms.seen()), *rows])
+
+    def failed(self, error: BaseException) -> None:
+        runlog.failed(self.log, error, f"{self.at} ({self.done:,} of {self.total:,} steps done)", self.checkpoint)
+
+
+def _truncated(metrics: dict) -> dict:
+    """Distillation logs the share of completions that ended by themselves; RL logs `truncated` itself."""
+    return {} if "truncated" in metrics or "stop_rate" not in metrics else {"truncated": 1 - metrics["stop_rate"]}
+
+
+def _alarm_limit(share: str) -> float:
+    from palingenesis.agent_tooling.rollouts import THRESHOLDS
+
+    return THRESHOLDS[share]
+
+
+def kept_checkpoints(keep: int) -> str:
+    return f"the last {keep} kept" if keep > 0 else "all kept"
+
+
+def short_seconds(seconds: float) -> str:
+    return f"{seconds:.1f}s" if seconds < 10 else duration(seconds)
+
+
+def _progress(metrics: dict, recent) -> str:
+    """The distillation step in words: distance to each teacher, completions, where the time went."""
+    parts = [f"{k.replace('/', ' to ', 1)} {recent(k, v)}" for k, v in sorted(metrics.items()) if k.startswith("kl/")]
+    parts.append(f"{metrics['completion_len']:.0f} tokens a completion")
+    if "stop_rate" in metrics:
+        parts.append(f"{metrics['stop_rate']:.0%} ended by themselves")
+    return ", ".join(parts) + "; " + step_time(metrics)
+
+
+def step_time(metrics: dict) -> str:
+    waited, train = short_seconds(metrics["time/wait_batch"]), short_seconds(metrics["time/train"])
+    return f"step took {short_seconds(metrics['time/step'])}: {waited} waiting for rollouts, {train} training"
+
+
+def resume_hint(resume_from: str | None, checkpoint: str | None) -> str:
+    if checkpoint is None:
+        return "no checkpoint of this run to resume from"
+    how = "the same command" if resume_from == "auto" else f"--train.resume_from {shlex.quote(checkpoint)}"
+    return f"{how} continues from {checkpoint}"
+
+
+def task_names(eval_tasks) -> str:
+    names = (t if isinstance(t, str) else str(t.get("name", "inline task")) for t in eval_tasks.tasks)
+    return ", ".join(names)
+
+
+def end_rows(output_dir: str, model: str | None, dumped: bool) -> list[tuple[str, str]]:
+    """Where the results are and what reads them."""
+    rows = [("model", model)] if model else []
+    if dumped:
+        rows.append(("next", f"pgs rollouts --dir {shlex.quote(str(output_dir))}"))
+    if model:
+        rows.append(("next", f"pgs eval --model {shlex.quote(model)} --suite core"))
+    return rows
 
 
 def checkpoint_steps(output_dir: str, complete: bool = True) -> list[str]:

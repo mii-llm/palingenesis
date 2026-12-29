@@ -51,11 +51,14 @@ from torch import Tensor, nn
 
 from palingenesis.accelerator import is_rocm
 from palingenesis.hf_configs import restore_native_configs
+from palingenesis.terminal import duration
 
 if TYPE_CHECKING:
     import numpy as np
 
 logger = logging.getLogger(__name__)
+
+READY_NOTE_S = 60.0  # seconds between two lines about a server that is still starting
 
 
 @dataclass(frozen=True)
@@ -947,6 +950,23 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def note_server_wait(kind: str, server, start: float, noted: float, timeout: float) -> float:
+    """Every READY_NOTE_S seconds, a line about the server that is still starting; returns when the last one was."""
+    now = time.time()
+    if now - noted < READY_NOTE_S:
+        return noted
+    where = server.url if server.process is None else f"its log: {server.log_path or 'inherited'}"
+    logger.info(
+        "startup: waiting for the %s server of %s, %s of at most %s (%s)",
+        kind,
+        server.model,
+        duration(now - start),
+        duration(timeout),
+        where,
+    )
+    return now
+
+
 class VLLMServer:
     """A `vllm serve` process launched by the trainer, or an existing one at `url`.
 
@@ -959,6 +979,7 @@ class VLLMServer:
     ):
         self.model = model
         self.process = None
+        self.log_path = log_path
         if url:
             self.url = url.rstrip("/")
         else:
@@ -994,7 +1015,8 @@ class VLLMServer:
         self._wait_ready(startup_timeout)
 
     def _wait_ready(self, timeout: float) -> None:
-        deadline = time.time() + timeout
+        start = noted = time.time()
+        deadline = start + timeout
         while time.time() < deadline:
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(
@@ -1003,9 +1025,13 @@ class VLLMServer:
             try:
                 with urllib.request.urlopen(f"{self.url}/health", timeout=5) as r:
                     if r.status == 200:
+                        logger.info(
+                            "startup: %s server of %s ready after %s", "vLLM", self.model, duration(time.time() - start)
+                        )
                         return
             except (urllib.error.URLError, ConnectionError, TimeoutError):
                 pass
+            noted = note_server_wait("vLLM", self, start, noted, timeout)
             time.sleep(2)
         raise TimeoutError(f"vLLM server for {self.model} not ready after {timeout:.0f}s at {self.url}")
 

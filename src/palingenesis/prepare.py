@@ -41,11 +41,15 @@ import json
 import logging
 import math
 import random
+import shlex
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
+
+from palingenesis import terminal
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +182,8 @@ def score_entries(
             eta_s = (total_tokens - scored_tokens) / max(tok_rate, 1e-6)
             logger.info(
                 f"  Scored {scored_count}/{len(entries)} samples "
-                f"({rate:.1f} samples/s, {tok_rate / 1000:.1f}K tok/s, ETA {eta_s / 60:.0f}m)"
+                f"({rate:.1f} samples/s, {tok_rate / 1000:.1f}K tok/s, ETA {eta_s / 60:.0f}m), "
+                f"{terminal.duration(elapsed)} elapsed, about {terminal.duration(eta_s)} left"
             )
     if hes_top_k_pct:
         _normalize_hes(samples)
@@ -856,6 +861,7 @@ def prepare_data(
     scorer = scorer or Scorer(model_name)
     chat = scorer.chat(max_seq_length, messages_field, chat_options)
     if dedupe:
+        logger.info(f"Removing exact duplicates from {len(samples)} samples")
         samples = drop_exact_duplicates(samples, report, messages_field, chat.tools_field)
     samples, entries = tokenize_rows(samples, chat, report, keep_tokens=scoring, num_workers=num_workers)
 
@@ -999,6 +1005,10 @@ def prepare_data(
         f"Cleaning: {report.loaded} loaded, removed {dict(sorted(report.reasons.items())) or 'none'}, "
         f"{report.truncated} cut to max_seq_length={max_seq_length} (every removed row: {dropped_file})"
     )
+    if bad := next((d for d in report.dropped if d["reason"] == "unrenderable"), None):
+        logger.warning(
+            f"{report.reasons['unrenderable']} row(s) cannot be rendered; the first is row {bad['row']}: {bad['error']}"
+        )
     logger.info(f"Output: {out_file} ({len(samples)} samples, {meta['tokens'].get('total', 0):,} tokens)")
     if ppls:
         logger.info(
@@ -1008,6 +1018,76 @@ def prepare_data(
         logger.info(f"Familiarity distribution: {buckets}")
 
     return out_file
+
+
+def _print_header(console: terminal.Console, command: str, facts: list[tuple[str, str]]) -> None:
+    terminal.title(console, command)
+    terminal.facts(console, [*terminal.log_facts(console), *facts])
+
+
+def _share(count: int, total: int) -> str:
+    share = count / max(total, 1)
+    return "<0.1%" if 0 < share < 0.001 else f"{share:.1%}"
+
+
+def print_report(console: terminal.Console, meta: dict) -> None:
+    """Where the loaded rows went, from prepared_meta.json: the counts add up to the rows loaded."""
+    cleaning, written, held_out = meta["cleaning"], meta["num_samples"], meta["eval_holdout"]
+    loaded = cleaning["loaded"]
+    parts = [*cleaning["dropped"].items(), ("held out for eval", held_out)]
+    parts.append(("not selected (budget)", meta.get("selection", {"pool": written})["pool"] - written))
+    rows = [(name, f"{n:,}", _share(n, loaded)) for name, n in parts if n]
+    terminal.heading(console, "Rows")
+    terminal.table(
+        console,
+        [("", "left"), ("rows", "right"), ("share", "right")],
+        [("loaded", f"{loaded:,}", ""), *rows, ("written", f"{written:,}", _share(written, loaded))],
+    )
+    facts = []
+    if tokens := meta["tokens"]:
+        lengths = f"p50 {tokens['length_p50']:,}, p95 {tokens['length_p95']:,}, longest {tokens['length_max']:,}"
+        facts.append(("Tokens", f"{tokens['total']:,}, {tokens['trained_share']:.1%} of them trained"))
+        facts.append(("Row length", f"{lengths} tokens"))
+    if cut := cleaning["truncated_to_max_seq_length"]:
+        facts.append(("Cut", f"{cut:,} rows to {meta['max_seq_length']:,} tokens"))
+    facts.append(("Output", meta["output_file"]))
+    if meta["eval_file"]:
+        facts.append(("Eval set", meta["eval_file"]))
+    if cleaning["dropped"]:
+        facts.append(("Dropped", f"{meta['dropped_file']} (every dropped row and its reason)"))
+    console.print()
+    terminal.facts(console, facts)
+
+
+def _print_next(console: terminal.Console, command: str) -> None:
+    console.print()
+    terminal.paragraph(console, "Next:")
+    terminal.command_line(console, command)
+
+
+def _read_meta(output_dir: str | Path) -> dict:
+    return json.loads((Path(output_dir) / PREPARED_META).read_text())
+
+
+def _prepare_source(manifest: dict, name: str, prepare: Callable[..., Path], *args, **kwargs) -> Path:
+    """One source of prepare_multi_source; an error says which source it was and what is finished."""
+    try:
+        return prepare(*args, **kwargs)
+    except ValueError:
+        done = ", ".join(s["name"] for s in manifest["sources"]) or "none"
+        logger.error(f"Source {name} failed: manifest.json is not written (sources finished before it: {done})")
+        raise
+
+
+def _decontamination_index(files, ngram: int, fields, shared_share: float):
+    from palingenesis.text_clean import NgramIndex
+
+    bench = NgramIndex.from_files(files, ngram, fields, shared_share)
+    logger.info(
+        f"Decontamination: {len(bench.hashes):,} {bench.n}-word n-grams from {bench.strings:,} strings in "
+        f"{len(bench.files)} file(s) ({bench.too_short:,} strings shorter than {bench.n} words give none)"
+    )
+    return bench
 
 
 def prepare_text(
@@ -1055,18 +1135,14 @@ def prepare_text(
     directory (`dataset: <output_path>`).
     """
     from palingenesis.data_clean import ROW_INDEX, CleanReport
-    from palingenesis.text_clean import NgramIndex, clean_documents, words
+    from palingenesis.text_clean import clean_documents, words
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     if not 0.0 <= near_dedupe <= 1.0:
         raise ValueError(f"near_dedupe must be in [0, 1] (a Jaccard similarity; 0 = off), got {near_dedupe}")
     if bench is None and decontaminate:
-        bench = NgramIndex.from_files(
+        bench = _decontamination_index(
             decontaminate, decontaminate_ngram, decontaminate_fields, decontaminate_shared_share
-        )
-        logger.info(
-            f"Decontamination: {len(bench.hashes):,} {bench.n}-word n-grams from {bench.strings:,} strings in "
-            f"{len(bench.files)} file(s) ({bench.too_short:,} strings shorter than {bench.n} words give none)"
         )
 
     logger.info(f"Loading raw text from: {data_path} (split={dataset_split}, field={text_field!r})")
@@ -1251,26 +1327,44 @@ def prepare_multi_source(
     scorer = Scorer(model_name)
     bench = None
     if decontaminate and any(s.get("mode", "sft") == "pretrain" for s in sources):
-        from palingenesis.text_clean import NgramIndex
-
-        bench = NgramIndex.from_files(
+        bench = _decontamination_index(
             decontaminate, decontaminate_ngram, decontaminate_fields, decontaminate_shared_share
         )
 
-    for src_config in sources:
+    console = terminal.make_console()
+    budget = "all rows, except where a source has its own budget"
+    if budget_per_source:
+        budget = f"{budget_per_source:,} rows per source, strategy {strategy}"
+    _print_header(
+        console,
+        "pgs prepare-multi",
+        [
+            ("Model", model_name),
+            ("Sources", f"{len(sources)}, each prepared on its own"),
+            ("Budget", budget),
+            ("Output", str(output_base)),
+        ],
+    )
+    if not sources:
+        logger.warning("The source list is empty: nothing to prepare. It is a YAML list, or a `sources:` key with one.")
+
+    for number, src_config in enumerate(sources, 1):
         name = src_config.get("name", src_config.get("dataset", "unknown"))
         dataset_id = src_config.get("dataset")
         weight = src_config.get("weight", 1.0)
 
         logger.info(f"\n{'=' * 60}")
-        logger.info(f"Processing source: {name} (dataset={dataset_id}, weight={weight})")
+        logger.info(f"Processing source: {name} (dataset={dataset_id}, weight={weight}) [{number}/{len(sources)}]")
         mode = src_config.get("mode", "sft")
         if mode not in ("sft", "pretrain"):
             raise ValueError(f"Source '{name}': mode must be sft or pretrain, got {mode!r}")
 
-        src_output = output_base / name.replace("/", "_").replace(" ", "_")
+        src_output = output_base / _source_dir(name)
         if mode == "pretrain":
-            out_file = prepare_text(
+            out_file = _prepare_source(
+                manifest,
+                name,
+                prepare_text,
                 dataset_id,
                 str(src_output),
                 text_field=src_config.get("text_field", "text"),
@@ -1299,7 +1393,10 @@ def prepare_multi_source(
                 }
             )
             continue
-        out_file = prepare_data(
+        out_file = _prepare_source(
+            manifest,
+            name,
+            prepare_data,
             model_name,
             dataset_id,
             str(src_output),
@@ -1352,6 +1449,31 @@ def prepare_multi_source(
         json.dump(manifest, f, indent=2)
     logger.info(f"\nManifest saved to {manifest_file}")
     logger.info(f"Total sources: {len(manifest['sources'])}")
+    if sources:
+        _print_sources(console, sources, manifest["sources"])
+
+
+# Keys of a prepare-multi source that say how to prepare it: they are applied, so the training entry has none of them.
+_PREPARE_KEYS = ("split", "budget", "max_samples", "dedupe", "near_dedupe", "min_chars", "eval_holdout", "seed")
+
+
+def _print_sources(console: terminal.Console, sources: list[dict], prepared: list[dict]) -> None:
+    rows = []
+    for src in prepared:
+        loaded, dropped = src["cleaning"]["loaded"], sum(src["cleaning"]["dropped"].values())
+        shares = (f"{src['normalized_weight']:.1%}", f"{src['token_share']:.1%}")
+        counts = (f"{loaded:,}", _share(dropped, loaded), f"{src['num_samples']:,}")
+        rows.append((src["name"], *counts, *shares, f"{src['weight']:g}"))
+    terminal.heading(console, "Sources")
+    headings = ("loaded", "dropped", "written", "examples", "tokens", "weight")
+    terminal.table(console, [("source", "left"), *((h, "right") for h in headings)], rows)
+    terminal.paragraph(console, "examples, tokens: the share of a training mix at these weights", style=terminal.QUIET)
+    console.print()
+    terminal.paragraph(console, "Next: train on them with these data.sources entries:")
+    for src, done in zip(sources, prepared):
+        entry = {k: v for k, v in src.items() if k not in _PREPARE_KEYS}
+        entry["dataset"] = str(Path(done["output_path"]).parent)
+        terminal.command_line(console, f"- {json.dumps(entry, ensure_ascii=False)}")
 
 
 def prepare_from_config(config) -> Path:
@@ -1368,6 +1490,11 @@ def prepare_from_config(config) -> Path:
     pre = config.preprocess
     if any(isinstance(s, dict) and s.get("mode") == "pretrain" for s in config.data.sources):
         return prepare_text_sources_from_config(config)
+    if config.data.sources:
+        logger.warning(
+            f"data.sources ({len(config.data.sources)} chat sources) is not prepared here: this prepares data.dataset "
+            f"({config.data.dataset}). For the sources use pgs prepare-multi --sources <yaml>"
+        )
     return prepare_data(
         model_name=config.model.name_or_path,
         data_path=config.data.dataset,
@@ -1407,6 +1534,14 @@ def prepare_from_config(config) -> Path:
     )
 
 
+def _source_name(src: dict, index: int) -> str:
+    return str(src.get("name") or Path(str(src["dataset"])).stem or f"source{index}")
+
+
+def _source_dir(name: str) -> str:
+    return name.replace("/", "_").replace(" ", "_")
+
+
 def prepare_text_sources_from_config(config) -> Path:
     """Clean every `mode: pretrain` entry of data.sources (prepare_text) into
     preprocess.output_dir/<source name>/, with the preprocess: options dedupe, near_dedupe,
@@ -1414,8 +1549,6 @@ def prepare_text_sources_from_config(config) -> Path:
     sources are left to `pgs prepare-multi`. Logs the data.sources entries to train on (the
     same entries, `dataset` pointing at the cleaned output) and returns the output directory.
     """
-    from palingenesis.text_clean import NgramIndex
-
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     pre = config.preprocess
     text_sources = [(i, s) for i, s in enumerate(config.data.sources) if s.get("mode", "sft") == "pretrain"]
@@ -1430,13 +1563,12 @@ def prepare_text_sources_from_config(config) -> Path:
     output_base = Path(pre.output_dir)
     bench = None
     if pre.decontaminate:
-        bench = NgramIndex.from_files(
+        bench = _decontamination_index(
             pre.decontaminate, pre.decontaminate_ngram, pre.decontaminate_fields, pre.decontaminate_shared_share
         )
     cleaned = []
     for i, src in text_sources:
-        name = str(src.get("name") or Path(str(src["dataset"])).stem or f"source{i}")
-        src_output = output_base / name.replace("/", "_").replace(" ", "_")
+        src_output = output_base / _source_dir(_source_name(src, i))
         prepare_text(
             src["dataset"],
             str(src_output),
@@ -1467,18 +1599,21 @@ def main():
          pgs prepare --config cfg.yaml --preprocess.budget 5000 --preprocess.eval_holdout 200
       2. Standalone flags: pgs prepare --model M --data D --output prepared/
     """
-    if "--config" in sys.argv:
+    if "--config" in sys.argv and not {"-h", "--help"} & set(sys.argv):
         from palingenesis.config import Config
 
         config = Config.from_cli()
-        prepare_from_config(config)
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+        _prepare_and_report(config, sys.argv[1:])
         return
 
     import argparse
 
     parser = argparse.ArgumentParser(
         description="Clean SFT data (broken rows, duplicates), hold out an eval set and select a budget; "
-        "optionally score it with the model (response perplexity)"
+        "optionally score it with the model (response perplexity)",
+        epilog="Or take everything from a training config: pgs prepare --config train.yaml "
+        "[--preprocess.budget 5000 --preprocess.eval_holdout 200 ...]",
     )
     parser.add_argument(
         "--model",
@@ -1584,7 +1719,13 @@ def main():
     )
     args = parser.parse_args()
 
+    console = terminal.make_console()
     if args.mode == "pretrain":
+        _print_header(
+            console,
+            "pgs prepare",
+            [("Data", f"{args.data}, split {args.split}, raw text in {args.text_field!r}"), ("Output", args.output)],
+        )
         tokenizer = None
         if args.model:
             from transformers import AutoTokenizer
@@ -1608,12 +1749,25 @@ def main():
             seed=args.seed,
             tokenizer=tokenizer,
         )
+        print_report(console, _read_meta(args.output))
+        entry = {"dataset": args.output, "mode": "pretrain", "text_field": args.text_field}
+        console.print()
+        terminal.paragraph(console, "Next: train on it with this data.sources entry:")
+        terminal.command_line(console, f"- {json.dumps(entry, ensure_ascii=False)}")
         return
     if not args.model:
         parser.error("--model is required (except with --mode pretrain)")
     if args.near_dedupe or args.decontaminate or args.min_chars:
         parser.error("--near_dedupe, --decontaminate and --min_chars clean raw text: add --mode pretrain")
 
+    scoring = args.score or args.hes or args.min_ppl > 0 or args.max_ppl > 0 or args.strategy != "random"
+    _print_header(
+        console,
+        "pgs prepare",
+        _chat_facts(
+            args.model, args.data, args.split, args.output, scoring, args.budget, args.token_budget, args.strategy
+        ),
+    )
     prepare_data(
         model_name=args.model,
         data_path=args.data,
@@ -1643,6 +1797,55 @@ def main():
         seed=args.seed,
         num_workers=args.num_workers,
     )
+    meta = _read_meta(args.output)
+    print_report(console, meta)
+    options = ["--data.dataset", args.output]
+    if args.messages_field != "messages":
+        options += ["--data.messages_field", args.messages_field]
+    if meta["eval_file"]:
+        options += ["--data.eval_dataset", meta["eval_file"]]
+    _print_next(console, f"pgs train --config <train.yaml> {shlex.join(options)}")
+
+
+def _chat_facts(
+    model: str, data: str, split: str, output: str, scoring: bool, budget: int | None, token_budget: int, strategy: str
+) -> list[tuple[str, str]]:
+    limits = [f"{budget:,} rows"] if budget else []
+    limits += [f"{token_budget:,} tokens"] if token_budget else []
+    return [
+        ("Model", f"{model} ({'scores every row: a forward pass' if scoring else 'its tokenizer only'})"),
+        ("Data", f"{data}, split {split}"),
+        ("Budget", f"{' and '.join(limits)}, strategy {strategy}" if limits else "all rows"),
+        ("Output", output),
+    ]
+
+
+def _prepare_and_report(config, argv: list[str]) -> None:
+    """`pgs prepare --config`: the header, the run, what it wrote and the training command (argv: this command's
+    arguments, so that its overrides hold in training too)."""
+    pre, data = config.preprocess, config.data
+    console = terminal.make_console()
+    text = [s for s in data.sources if isinstance(s, dict) and s.get("mode") == "pretrain"]
+    if text:
+        facts = [("Sources", f"{len(text)} raw-text sources of data.sources"), ("Output", pre.output_dir)]
+        _print_header(console, "pgs prepare", facts)
+        output_base = prepare_from_config(config)
+        for i, src in enumerate(data.sources):
+            if src.get("mode") == "pretrain":
+                name = _source_name(src, i)
+                console.print()
+                terminal.title(console, name)
+                print_report(console, _read_meta(output_base / _source_dir(name)))
+        return
+    scoring = pre.score or pre.hes or pre.min_ppl > 0 or pre.max_ppl > 0 or pre.strategy != "random"
+    model = config.model.name_or_path
+    source = (model, data.dataset, data.dataset_split, pre.output_dir)
+    _print_header(console, "pgs prepare", _chat_facts(*source, scoring, pre.budget, pre.token_budget, pre.strategy))
+    prepare_from_config(config)
+    print_report(console, _read_meta(pre.output_dir))
+    if not data.sources:  # preprocess.enabled does not go with data.sources
+        enable = [] if pre.enabled else ["--preprocess.enabled", "true"]
+        _print_next(console, f"pgs train {shlex.join([*argv, *enable])}")
 
 
 if __name__ == "__main__":

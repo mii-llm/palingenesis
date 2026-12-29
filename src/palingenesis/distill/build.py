@@ -28,6 +28,7 @@ from collections.abc import Iterator
 import numpy as np
 import torch
 
+from palingenesis import terminal
 from palingenesis.distill.cache import CacheMeta, CacheWriter, sequence_key, trained_positions, vocab_fingerprint
 from palingenesis.distill.config import TeacherSpec, parse_teachers
 from palingenesis.distill.views import TeacherView, input_field, positions_field
@@ -257,6 +258,7 @@ def build_cache(
 
     from palingenesis.distill.teachers import OnlineTeacher, shared_vocabulary
 
+    begun = time.perf_counter()
     specs = {s.name: s for s in parse_teachers(config.distill.teachers)}
     if teacher not in specs:
         raise ValueError(f"no teacher {teacher!r} in distill.teachers ({', '.join(specs) or 'none'})")
@@ -271,6 +273,17 @@ def build_cache(
     k = top_k or spec.top_k
     rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    console = terminal.make_console(sys.stderr)  # stdout is the counts
+    if rank == 0:
+        rows = f"at most {max_docs:,} documents{' per rank' if world > 1 else ''}" if max_docs else "all documents"
+        facts = [
+            ("Teacher", f"{teacher}: {spec.model}, backend {backend}"),
+            ("Targets", f"top {k} log-probs per position ({lp_dtype}), temperature {temperature:g}"),
+            ("Documents", f"{rows} of the training config" + (f", on {world} ranks" if world > 1 else "")),
+            ("Output", out),
+        ]
+        terminal.title(console, "pgs distill-cache")
+        terminal.facts(console, [*terminal.log_facts(console), *facts])
     device = torch.device(f"cuda:{local_rank}") if torch.cuda.is_available() else torch.device("cpu")
 
     tok = student_tokenizer or AutoTokenizer.from_pretrained(
@@ -329,6 +342,7 @@ def build_cache(
         # serving default (256) does not fit next to a large teacher.
         options.setdefault("max_num_seqs", 16)
         options = {key: v for key, v in options.items() if v}
+        logger.info("rank %d: starting vLLM with %s", rank, options)
         try:
             llm = LLM(model=spec.model, tokenizer=spec.tokenizer or spec.model, max_logprobs=k, dtype=spec.dtype, **options)
         finally:
@@ -341,16 +355,20 @@ def build_cache(
             return score_vllm(llm, batch, teacher, k, bridge, student_vocab)
         return score_hf(online, batch, teacher, k, temperature, student_vocab)
 
-    start = time.perf_counter()
-    seen = 0
+    start = logged = time.perf_counter()
+    logger.info("rank %d: scoring starts (%s to load the teacher)", rank, terminal.duration(start - begun))
+    seen = untrained = 0
+    topk_mass = 0.0
     pending: list[tuple[dict, int, int]] = []
 
     def flush():
+        nonlocal topk_mass
         if not pending:
             return
         results = score([d for d, _, _ in pending])
         for (doc, key, check), (pos, ids, lp, gold) in zip(pending, results):
             writer.add(key, check, int(doc["input_ids"].numel()), pos, ids, lp, gold)
+            topk_mass += float(np.exp(lp).sum())
         pending.clear()
 
     buffer: list[dict] = []
@@ -360,13 +378,17 @@ def build_cache(
             break
         seen += 1
         if not bool((doc["labels"][1:] != IGNORE_INDEX).any()):
+            untrained += 1
             continue
         buffer.append(doc)
         if len(buffer) >= 256:
             _drain(buffer, pending, writer, budget, flush, name=teacher)
             buffer = []
-        if seen % 1000 == 0:
-            logger.info("rank %d: %d documents read, %d written", rank, seen, writer.written_docs)
+        now = time.perf_counter()
+        if seen % 1000 == 0 or now - logged > 30:
+            logged = now
+            pace = _pace(seen, max_docs, now - start)
+            logger.info("rank %d: %d documents read, %d written, %s", rank, seen, writer.written_docs, pace)
     _drain(buffer, pending, writer, budget, flush, name=teacher)
     flush()
     skipped = seen - writer.written_docs
@@ -378,7 +400,23 @@ def build_cache(
         "seconds": time.perf_counter() - start,
     }
     logger.info("rank %d: cache %s: %s", rank, out, stats)
+    new = writer.written_docs
+    facts = [
+        ("Documents", f"{writer.resumed + new:,} ({writer.resumed:,} from before, {new:,} new)"),
+        ("Skipped", f"{skipped - untrained:,} already in the cache or repeated, {untrained:,} without a trained token"),
+        ("Targets", f"{writer.written_rows:,} new positions, scored in {terminal.duration(stats['seconds'])}"),
+    ]
+    if writer.written_rows:
+        mass = topk_mass / writer.written_rows
+        facts.append(("Top-k mass", f"{mass:.3f} mean probability of the {k} tokens kept (1 = the whole distribution)"))
+    terminal.heading(console, f"Cache {out}" + (f", rank {rank} of {world}" if world > 1 else ""))
+    terminal.facts(console, facts)
     return stats
+
+
+def _pace(done: int, total: int, seconds: float) -> str:
+    rate = f"{done / max(seconds, 1e-9):.1f} documents/s, {terminal.duration(seconds)} elapsed"
+    return f"{rate}, at most {terminal.duration(seconds / done * (total - done))} left" if total else rate
 
 
 def _drain(buffer, pending, writer, budget, flush, name):
@@ -448,6 +486,12 @@ def main(argv: list[str] | None = None) -> int:
         },
     )
     print(stats)
+    if int(os.environ.get("RANK", 0)) == 0:
+        console = terminal.make_console(sys.stderr)
+        cache = args.out or next(s.cache for s in parse_teachers(config.distill.teachers) if s.name == args.teacher)
+        console.print()
+        terminal.paragraph(console, "Next: train on the cache with this setting of the training config:")
+        terminal.command_line(console, f"distill.teachers.{args.teacher}.cache: {cache}")
     return 0
 
 

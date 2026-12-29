@@ -10,10 +10,14 @@ carry it where days matter. None of them contains `step=N`, `step N |` or `loss=
 `pgs monitor` and `pgs loss` read.
 """
 
+import ctypes
 import logging
+import os
+import signal
+import threading
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
@@ -34,21 +38,23 @@ def summary(logger: logging.Logger, prefix: str, rows: Sequence[tuple[str, str]]
 
 
 @contextmanager
-def phase(logger: logging.Logger, what: str) -> Iterator[None]:
-    """`startup: what` when slow work starts and how long it took when it is done, so that a log that stops says where."""
-    logger.info(f"startup: {what}")
+def phase(logger: logging.Logger, what: str, prefix: str = "startup") -> Iterator[None]:
+    """`startup: what` when slow work starts and how long it took when it is done, so that a log that stops says where.
+    prefix: "progress" for work in the middle of the run."""
+    logger.info(f"{prefix}: {what}")
     start = time.monotonic()
     yield
-    logger.info(f"startup: done in {duration(time.monotonic() - start)}: {what}")
+    logger.info(f"{prefix}: done in {duration(time.monotonic() - start)}: {what}")
 
 
 class Pace:
     """The time a run still takes, from the wall time between its last steps: evaluations and checkpoints between them
-    count, the first step (compilation) does not."""
+    count, the first step (compilation) does not. recent: over how many steps; where evaluations and checkpoints are
+    rare and long, enough to hold several of them, or the time left jumps after each."""
 
-    def __init__(self, total: int):
+    def __init__(self, total: int, recent: int = RECENT):
         self.total = total
-        self._ends: deque[tuple[int, float]] = deque(maxlen=RECENT + 1)
+        self._ends: deque[tuple[int, float]] = deque(maxlen=recent + 1)
 
     def step(self, step: int) -> None:
         """To be called at the end of every step, with the number of steps done."""
@@ -113,4 +119,45 @@ def failed(logger: logging.Logger, error: BaseException, where: str, checkpoint:
     kind = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
     kept = f"last complete checkpoint: {checkpoint}" if checkpoint else "no checkpoint written by this process"
     cause = type(error).__name__ + (f": {reason}" if reason else "")
+    if error.__cause__ is not None:  # `raise ... from`: a worker thread's own error says more than its re-raise
+        first = next(iter(str(error.__cause__).strip().splitlines()), "")
+        cause += f", from {type(error.__cause__).__name__}" + (f": {first}" if first else "")
     logger.error(f"end: {kind}  {now()}, {where}: {cause} ({kept})")
+
+
+def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Callable[[], str | None]) -> None:
+    """Log one line when SIGTERM (a Slurm time limit, scancel, torchrun stopping its workers) ends this process, which
+    otherwise leaves no trace. Does nothing when a handler is installed already, or off the main thread.
+
+    The process still dies from the signal, at once: a handler in Python would only run when the main thread leaves the
+    call it is in, and a rank stuck in a collective would survive. So the interpreter's C handler wakes a thread, which
+    logs, puts the default action back and sends the signal again."""
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        return
+    read, write = os.pipe()
+    os.set_blocking(write, False)
+    if (previous := signal.set_wakeup_fd(write, warn_on_full_buffer=False)) != -1:  # someone else listens there
+        signal.set_wakeup_fd(previous)
+        os.close(read)
+        os.close(write)
+        return
+    signal.signal(signal.SIGTERM, lambda *_: None)
+
+    def end():
+        while signal.SIGTERM not in os.read(read, 64):  # other signals arrive here too
+            pass
+        try:
+            kept = checkpoint()
+            kept = f"last complete checkpoint: {kept}" if kept else "no checkpoint written by this process"
+            logger.error(f"end: terminated  {now()}, {where()}: SIGTERM received ({kept})")
+        finally:
+            ctypes.pythonapi.PyOS_setsig(signal.SIGTERM, None)  # signal.signal() works in the main thread only
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def forget():  # a forked worker shares the pipe: its own SIGTERM is not this process's
+        if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, None):
+            signal.set_wakeup_fd(-1)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    os.register_at_fork(after_in_child=forget)
+    threading.Thread(target=end, name="sigterm-log", daemon=True).start()

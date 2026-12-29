@@ -189,21 +189,32 @@ MORE = {
 }
 PARTS = {"rollout": "time/rollout", "train": "time/train", "waiting": "time/wait_batch"}  # of an RL / distillation step
 _TOTAL = re.compile(r"total_steps=(\d+)")
+_END = re.compile(r"\| end: (finished|stopped|failed|interrupted|terminated) +(.*)$")
+_RUNNING = re.compile(r"\| run: |(?:^|[\s|])step(?:=| )\d+ (?:loss=|\| )")  # a run starts, or a step is logged
 _PROBLEM = re.compile(r"\| (?:WARNING|ERROR|CRITICAL) \| ?(.*)$|\bstep=\d+ (SPIKE SKIPPED.*)$")
 
 
 def log_state(path: str, text: str) -> dict:
     """What the log says besides its steps: when it was last written, its last line, its warnings, the last step the
-    trainer announced, whether the run ended."""
+    trainer announced, whether the run ended and how."""
     lines = text.rstrip().splitlines()
     problems = [next(filter(None, m.groups()), "") for line in lines if (m := _PROBLEM.search(line))]
     totals = _TOTAL.findall(text)
+    ended = None
+    for line in lines:  # a log may hold several runs, one resumed from the other
+        if m := _END.search(line):
+            ended = (m[1], m[2])
+        elif _RUNNING.search(line):
+            ended = None
+    # The trainers write "Done." before they save the final model; logs without `run:` lines have nothing later
+    old = not any("| run: " in line for line in lines)
     return {
         "written": os.path.getmtime(path),
         "last_line": lines[-1].strip() if lines else "",
         "problems": problems,
         "total_steps": int(totals[-1]) if totals else None,
-        "done": any(re.search(r"\bDone\. \d+ steps in ", line) for line in lines[-20:]),
+        "done": bool(ended) or old and any(re.search(r"\bDone\. \d+ steps in ", line) for line in lines[-20:]),
+        "ended": ended,
     }
 
 
@@ -211,9 +222,9 @@ def _log_rows(state: dict | None) -> list[tuple[str, str | Text]]:
     if not state:
         return []
     age = max(time.time() - state["written"], 0)
-    return [
-        ("Last write", f"{datetime.fromtimestamp(state['written']):%Y-%m-%d %H:%M:%S}, {terminal.duration(age)} ago")
-    ]
+    written = f"{datetime.fromtimestamp(state['written']):%Y-%m-%d %H:%M:%S}, {terminal.duration(age)} ago"
+    ended = [("Run ended", f"{state['ended'][0]}, {terminal.visible(state['ended'][1])}")] if state.get("ended") else []
+    return [*ended, ("Last write", written)]
 
 
 def _time_left(result: dict, last_step: int | None, done: bool) -> str:
@@ -292,6 +303,10 @@ def print_full(
     terminal.facts(console, rows)
     console.print()
     terminal.issues(console, [f"OK: {i}" if "normally" in i else i for i in result["issues"]])
+    if state.get("ended") and state["ended"][0] in ("failed", "interrupted", "terminated"):
+        terminal.issues(
+            console, [f"WARNING: the run {state['ended'][0]} before its end; the lines above judge its steps."]
+        )
     quiet = max(300, 10 * result["step_time_s"])
     if state and not state["done"] and (last_step is None or step < last_step):
         age = time.time() - state["written"]

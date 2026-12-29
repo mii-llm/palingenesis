@@ -64,6 +64,7 @@ from palingenesis.multimodal import (
     split_images,
     vision_of,
 )
+from palingenesis.terminal import duration
 from palingenesis.validate_data import THINK_TAGS
 
 logger = logging.getLogger(__name__)
@@ -3283,8 +3284,12 @@ def materialize_pretokenized(final_ds_factory, cache_dir, fingerprint: str, conf
         for v in buf.values():
             v.clear()
 
+    start = shown = time.monotonic()
     try:
         for ex in final_ds:
+            if time.monotonic() - shown >= 30:
+                shown = time.monotonic()
+                logger.info(f"startup: pre-tokenizing, {count:,} sequence(s) in {duration(shown - start)}")
             if has_pos is None:
                 has_pos = "position_ids" in ex
             buf["input_ids"].append(ex["input_ids"].tolist())

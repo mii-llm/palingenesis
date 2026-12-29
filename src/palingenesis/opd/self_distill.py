@@ -201,6 +201,45 @@ def build_self_distill_rows(
     return out, report
 
 
+def _print_report(console: terminal.Console, report: dict[str, Any], args: argparse.Namespace) -> None:
+    read, kept = report["rows_in"], report["prompts_kept"]
+    limit = args.max_reasoning_chars
+    drops = [
+        ("skipped_unscored", "no score, prompt or answer", "--reward-field"),
+        ("skipped_failed", f"score below {args.min_reward:g}", "--min-reward"),
+        ("skipped_no_reasoning", "no reasoning", "--mode best_of_k, which does not need it"),
+        ("skipped_too_long", f"reasoning over {limit:,} chars" if limit else "no limit set", "--max-reasoning-chars"),
+    ]
+    passed = read - sum(report[key] for key, _, _ in drops)
+    counts = [("rows_in", read, ""), *((key, report[key], why) for key, why, _ in drops)]
+    counts += [("not_best", passed - kept, "passed, but another row of the same prompt is better")]
+    counts += [("prompts_kept", kept, "written, one row per prompt")]
+    terminal.title(console, "pgs distill-self", " ".join(args.inputs))
+    if facts := terminal.log_facts(console):
+        terminal.facts(console, facts)
+    console.print()
+    rows = [(key, f"{count:,}", f"{count / max(read, 1):.1%}", why) for key, count, why in counts]
+    terminal.table(console, [("", "left"), ("rows", "right"), ("share", "right"), ("", "left")], rows)
+    console.print()
+    others = ("mode", "mean_reasoning_chars", "mean_answer_chars", "output")
+    terminal.facts(console, [(key, str(report[key])) for key in others])
+    console.print()
+    if kept:
+        terminal.paragraph(console, "Next: pgs distill --config <distill.yaml> with")
+        for line in (
+            "teachers.self.model: self",
+            f"sources.<name>: {{format: messages, path: {report['output']}, privileged_field: privileged}}",
+        ):
+            terminal.command_line(console, line)
+        return
+    if not read:
+        terminal.issues(console, ["CRITICAL: No row kept, the output file is empty: the input has no rows."])
+        return
+    key, reason, option = max(drops, key=lambda drop: report[drop[0]])
+    why = f"the most common reason is {key}, {reason} ({report[key]:,} of {read:,} rows)"
+    terminal.issues(console, [f"CRITICAL: No row kept, the output file is empty: {why}. See {option}."])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="pgs distill-self",
@@ -235,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        terminal.facts(terminal.make_console(), [(k, str(v)) for k, v in report.items()])
+        _print_report(terminal.make_console(), report, args)
     return 0 if out else 1
 
 

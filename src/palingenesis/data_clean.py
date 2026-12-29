@@ -13,6 +13,7 @@ import math
 import os
 import random
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,8 @@ try:  # optional: dedupe keys are the same without it, only slower
     import orjson
 except ImportError:
     orjson = None
+
+from palingenesis import terminal
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +230,13 @@ def _start_method() -> str:
     return "spawn"
 
 
+def _time_left(start: float, done: int, total: int) -> str:
+    """The end of a progress line: `(12s elapsed, about 48s left)`."""
+    spent = time.monotonic() - start
+    left = terminal.duration(spent / done * (total - done))
+    return f"({terminal.duration(spent)} elapsed, about {left} left)"
+
+
 def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: int) -> list[tuple]:
     """Outcomes of every row in input order, from `workers` processes that each hold their own
     ChatDataset. Contiguous shards keep the order; what the workers add to their ChatDataset's
@@ -256,6 +266,7 @@ def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: in
         initargs=(chat, logging.getLogger().getEffectiveLevel()),
     )
     outcomes: list[tuple] = []
+    start = time.monotonic()
     try:
         futures = [
             executor.submit(_tokenize_shard, samples[i : i + shard_rows], keep_tokens)
@@ -268,7 +279,8 @@ def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: in
             previous = len(outcomes)
             outcomes += shard_outcomes
             if len(outcomes) // 5000 > previous // 5000:
-                logger.info(f"  Tokenized {len(outcomes)}/{len(samples)}")
+                left = _time_left(start, len(outcomes), len(samples))
+                logger.info(f"  Tokenized {len(outcomes)}/{len(samples)} {left}")
     except BrokenProcessPool as exc:
         raise RuntimeError(
             "a tokenization worker died (out of memory?); run again with fewer processes "
@@ -304,6 +316,7 @@ def tokenize_rows(
         outcomes = (_tokenize_one(chat, sample, keep_tokens) for sample in samples)
 
     kept, entries = [], []
+    start = time.monotonic()
     for i, (sample, outcome) in enumerate(zip(samples, outcomes)):
         if outcome[0] == "drop":
             _, reason, detail = outcome
@@ -319,7 +332,7 @@ def tokenize_rows(
             entries.append((len(kept), torch.from_numpy(outcome[4]), torch.from_numpy(outcome[5])))
         kept.append(sample)
         if workers <= 1 and i and i % 5000 == 0:
-            logger.info(f"  Tokenized {i}/{len(samples)}")
+            logger.info(f"  Tokenized {i}/{len(samples)} {_time_left(start, i, len(samples))}")
     return kept, entries
 
 

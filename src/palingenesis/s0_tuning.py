@@ -37,6 +37,8 @@ Usage:
 """
 
 import logging
+import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +47,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from palingenesis import terminal
 from palingenesis.loss import shift_labels
 
 logger = logging.getLogger(__name__)
@@ -477,6 +480,11 @@ class S0Trainer:
                 p.grad is not None and float(p.grad.detach().abs().max().item()) > 0.0
                 for p in self.s0_states.parameters()
             )
+            if not has_nonzero and not valid_mask.any():
+                raise RuntimeError(
+                    "S0 states received zero gradient on the first training step: the first row has no trained token "
+                    "(the chat template marks no assistant tokens in it)."
+                )
             if not has_nonzero:
                 raise RuntimeError(
                     "S0 states received zero gradient on the first training step: the model's recurrent "
@@ -505,6 +513,91 @@ class S0Trainer:
         state_dict = torch.load(path, map_location=self.device, weights_only=True)
         self.s0_states.load_state_dict(state_dict["s0_states"])
         logger.info(f"S0 states loaded from {path}")
+
+
+def chat_batches(
+    samples: list[dict], tokenizer, messages_field: str = "messages", max_seq_length: int = 4096
+) -> list[dict[str, torch.Tensor]]:
+    """One batch per row, with loss on the assistant tokens the chat template marks. Logs the rows left out and why;
+    raises ValueError when nothing could be trained."""
+    from palingenesis.data import IGNORE_INDEX
+
+    batches: list[dict[str, torch.Tensor]] = []
+    dropped: Counter[str] = Counter()
+    first_error = ""
+    trained = without_loss = 0
+    for sample in samples:
+        messages = sample.get(messages_field, [])
+        if not messages:
+            dropped[f"no {messages_field!r}"] += 1
+            continue
+        try:
+            templated = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=False,
+                return_assistant_tokens_mask=True,
+                return_dict=True,
+                truncation=True,
+                max_length=max_seq_length,
+            )
+            input_ids = torch.tensor(templated["input_ids"], dtype=torch.long).unsqueeze(0)
+            mask_key = "assistant_masks" if "assistant_masks" in templated else "assistant_tokens_mask"
+            assistant_mask = torch.tensor(templated[mask_key], dtype=torch.bool)
+            labels = input_ids.clone().squeeze(0)
+            labels[~assistant_mask] = IGNORE_INDEX
+        except Exception as e:
+            dropped["cannot be rendered"] += 1
+            first_error = first_error or repr(e)[:200]
+            continue
+        count = int((labels[1:] != IGNORE_INDEX).sum())
+        trained += count
+        without_loss += count == 0
+        batches.append(
+            {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids), "labels": labels.unsqueeze(0)}
+        )
+
+    logger.info(f"Prepared {len(batches)} training batches")
+    reasons = ", ".join(f"{count} {reason}" for reason, count in dropped.items()) or "none"
+    if first_error:
+        reasons += f"; the first error: {first_error}"
+    logger.info(f"Rows: {len(samples)} read, {len(batches)} used, dropped: {reasons}; {trained:,} trained tokens")
+    if not batches:
+        raise ValueError(f"no usable row of {len(samples)} (dropped: {reasons}): nothing to train on")
+    if not trained:
+        raise ValueError(
+            f"no trained token in {len(batches)} rows: the tokenizer's chat template marks no assistant tokens "
+            "(it needs {% generation %} blocks)"
+        )
+    if without_loss:
+        logger.warning(f"{without_loss} of {len(batches)} rows have no trained token: their steps have zero loss")
+    return batches
+
+
+def train_epochs(trainer: S0Trainer, batches: list[dict[str, torch.Tensor]], epochs: int) -> list[float]:
+    """The mean loss of every epoch, one step per batch."""
+    total = epochs * len(batches)
+    logger.info(f"Training: {epochs} epochs x {len(batches)} rows = {total:,} steps (one row per step)")
+    start = logged = time.monotonic()
+    losses: list[float] = []
+    step = 0
+    for epoch in range(epochs):
+        epoch_loss = 0.0
+        for batch in batches:
+            epoch_loss += trainer.step(batch)
+            step += 1
+            now = time.monotonic()
+            if now - logged > 30:
+                logged = now
+                left = terminal.duration((now - start) / step * (total - step))
+                logger.info(f"  Step {step:,}/{total:,} (epoch {epoch + 1}/{epochs}), about {left} left")
+        losses.append(epoch_loss / len(batches))
+        if (epoch + 1) % 10 == 0 or epoch == 0:
+            logger.info(f"Epoch {epoch + 1}/{epochs}: avg_loss={losses[-1]:.4f}")
+    if losses:
+        spent = terminal.duration(time.monotonic() - start)
+        logger.info(f"Loss: {losses[0]:.4f} (epoch 1) -> {losses[-1]:.4f} (epoch {epochs}) in {spent}")
+    return losses
 
 
 # ══════════════════════════════════════════════════════════════════════════════

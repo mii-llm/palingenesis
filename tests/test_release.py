@@ -47,6 +47,16 @@ def test_init_writes_and_refuses_to_overwrite(tmp_path, monkeypatch, capsys):
     assert init_main(["--list"]) == 0 and "distill" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("name", sorted(EXAMPLES))
+def test_init_prints_commands_to_copy(tmp_path, capsys, name):
+    path = tmp_path / "my config.yaml"
+    assert init_main([name, str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"{EXAMPLES[name][0]} --config '{path}'" in out
+    checked = f"pgs validate '{path}'" in out
+    assert checked == ("check them" in out) == (EXAMPLES[name][0] == "pgs train")
+
+
 def test_from_cli_with_an_empty_list_ignores_sys_argv(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["ipykernel_launcher", "-f", "/kernel.json", "--train.learning_rate", "1"])
     config = Config.from_cli(args=[])

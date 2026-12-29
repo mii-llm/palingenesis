@@ -52,6 +52,8 @@ from palingenesis.opd.teachers import TeacherScores
 
 logger = logging.getLogger(__name__)
 
+WAIT_NOTE_S = 60.0  # seconds without a batch between two calls of Orchestrator.on_wait
+
 
 @dataclass
 class Request:
@@ -300,6 +302,7 @@ class Orchestrator:
         self.max_staleness = max_staleness
         self.queue: queue.Queue = queue.Queue(maxsize=max_staleness + 1)
         self.stop_event = threading.Event()
+        self.on_wait: Callable[[float], None] | None = None  # told the seconds next() has waited, now and then
         self.dropped = 0
         self.end: int | None = None  # the producer serves training steps below this (None = until stopped)
         self.replaced = 0  # batches dropped as stale: each one is produced again for the same step
@@ -343,10 +346,20 @@ class Orchestrator:
         except BaseException as e:  # noqa: BLE001 — re-raised on the trainer's thread
             self.queue.put(e)
 
+    def _take(self) -> Any:
+        """queue.get(), with a word to on_wait every WAIT_NOTE_S seconds."""
+        start = time.monotonic()
+        while self.on_wait is not None:
+            try:
+                return self.queue.get(timeout=WAIT_NOTE_S)
+            except queue.Empty:
+                self.on_wait(time.monotonic() - start)
+        return self.queue.get()
+
     def next(self, version: int) -> Batch:
         """The next batch that is at most max_staleness versions behind `version`."""
         while True:
-            item = self.queue.get()
+            item = self._take()
             if isinstance(item, BaseException):
                 raise RuntimeError("rollout producer failed") from item
             if version - item.version > self.max_staleness:

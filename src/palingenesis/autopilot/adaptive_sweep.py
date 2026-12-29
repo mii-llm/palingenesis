@@ -31,6 +31,8 @@ import math
 import time
 from dataclasses import dataclass, field
 
+from palingenesis import terminal
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +56,8 @@ class TrialResult:
     @property
     def loss_reduction(self) -> float:
         """Fraction of loss reduced: (initial - final) / initial."""
+        if math.isnan(self.initial_loss):
+            return math.nan
         if self.initial_loss <= 0 or not math.isfinite(self.final_loss):
             return -float("inf")
         return (self.initial_loss - self.final_loss) / self.initial_loss
@@ -535,6 +539,16 @@ def should_early_stop_trial(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _measured(value: float, spec: str = ".4f", unit: str = "") -> str:
+    return "n/a" if math.isnan(value) else f"{value:{spec}}{unit}"
+
+
+def _log_time_left(start: float, done: int, total: int) -> None:
+    if done < total:
+        left = terminal.duration((time.perf_counter() - start) / done * (total - done))
+        logger.info(f"    {done} of at most {total} trials done, about {left} of the sweep left")
+
+
 def adaptive_lr_sweep(
     run_trial_fn,
     model_params_b: float = 4.0,
@@ -561,6 +575,7 @@ def adaptive_lr_sweep(
         (best_lr_corrected, all_results)
     """
     all_results: list[TrialResult] = []
+    start = time.perf_counter()
 
     # ── Phase 1: Coarse sweep ─────────────────────────────────────────────
     logger.info("=" * 50)
@@ -577,9 +592,10 @@ def adaptive_lr_sweep(
 
         all_results.append(result)
         logger.info(
-            f"    loss: {result.initial_loss:.4f} -> {result.final_loss:.4f} "
-            f"(reduction={result.loss_reduction * 100:.1f}%, {result.time_s:.1f}s)"
+            f"    loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
+            f"(reduction={_measured(result.loss_reduction * 100, '.1f', '%')}, {result.time_s:.1f}s)"
         )
+        _log_time_left(start, len(all_results), n_coarse + n_refine)
 
     # ── Phase 2: Refinement ───────────────────────────────────────────────
     refine_candidates = generate_refinement_candidates(all_results, n_refine)
@@ -597,9 +613,10 @@ def adaptive_lr_sweep(
 
             all_results.append(result)
             logger.info(
-                f"    loss: {result.initial_loss:.4f} -> {result.final_loss:.4f} "
+                f"    loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
                 f"(score={result.score:.4f}, {result.time_s:.1f}s)"
             )
+            _log_time_left(start, len(all_results), n_coarse + len(refine_candidates))
 
     # ── Phase 3: Select best + adaptive horizon correction ────────────────
     logger.info("=" * 50)
@@ -610,7 +627,10 @@ def adaptive_lr_sweep(
     if not valid_results:
         # All trials failed — fall back to conservative estimate
         fallback_lr = 2e-5
-        logger.warning(f"All trials diverged. Falling back to LR={fallback_lr:.1e}")
+        logger.warning(
+            f"All trials diverged. Falling back to LR={fallback_lr:.1e}, which no trial "
+            "tested (a trial stopped by an error counts as diverged: see the warnings above)"
+        )
         return fallback_lr, all_results
 
     valid_results.sort(key=lambda r: r.score)

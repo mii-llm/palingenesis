@@ -259,6 +259,12 @@ class RLPipeline:
         with self.client.paused():
             return self.weights.sync(self.engine)
 
+    def in_progress(self) -> str:
+        """What the batch being collected has done so far. Only reads counters, so any thread may ask."""
+        clients = (getattr(self, "clients", None) or {"": self.client}).values()
+        running = sum(getattr(c, "active", 0) for c in clients)
+        return f"{getattr(self, 'groups_finished', 0)} groups finished, {running} rollouts running"
+
     def concurrency_metrics(self) -> dict[str, float]:
         """rollout.concurrency kv and rollout.token_allowance: the gates' and the allowance's metrics."""
         clients = getattr(self, "clients", None) or {"": self.client}
@@ -301,9 +307,12 @@ class RLPipeline:
         finished: list[list[Trajectory]] = []  # every finished group (kept or not): unbiased pass@k / family stats
         duet_sizes: list[int] = []
 
+        self.groups_finished = 0
+
         def account(group: list[Trajectory]) -> bool:
             nonlocal dropped_tokens
             counts["groups"] += 1
+            self.groups_finished = counts["groups"]
             if self.allowance is not None:
                 self.allowance.observe([t.context_tokens for t in group])
             if self.duet is not None and group:

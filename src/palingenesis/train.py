@@ -28,6 +28,8 @@ import logging
 import math
 import os
 import re
+import shlex
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -38,7 +40,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from palingenesis import accelerator, multimodal
+from palingenesis import __version__, accelerator, multimodal, runlog
 from palingenesis.checkpoint import (
     TRAINING_META_FILE,
     BestModelTracker,
@@ -152,6 +154,7 @@ from palingenesis.plugins import (
 )
 from palingenesis.seco import PACKED_VARLEN, chunkwise_forward_backward, use_chunk_attention
 from palingenesis.tensor_parallel import TensorParallelError
+from palingenesis.terminal import duration, job_fact
 from palingenesis.tree_packing import forward_packed
 
 logger = logging.getLogger(__name__)
@@ -160,6 +163,9 @@ logger = logging.getLogger(__name__)
 # Logits budget per fallback loss chunk (FSDP2 / gated / non-Triton; CUDA bias-free
 # linear heads use the 128 MiB in-place fused Triton Linear CE kernel directly).
 LOSS_CHUNK_TARGET_GB = 0.25
+
+PROGRESS_EVERY_S = 1800.0  # how often a dated `progress:` line comes between the step lines
+SKIPPED_IN_A_ROW = 10  # updates skipped for a non-finite gradient norm before the log warns that nothing trains
 
 
 def _dynamic_num_chunks(
@@ -277,7 +283,11 @@ class _AccumWindowIter:
     def __iter__(self):
         it = iter(self._batches)
         micro_idx = 0
+        shown = time.monotonic()
         while micro_idx < self._skip_count:
+            if time.monotonic() - shown >= 30:
+                shown = time.monotonic()
+                logger.info(f"startup: skipped {micro_idx:,} of {self._skip_count:,} micro-steps for resume")
             try:
                 next(it)
             except StopIteration:
@@ -509,12 +519,20 @@ def train(config: Config, plugins: list | None = None) -> TrainResult:
 
     plugins: palingenesis.hooks.TrainerPlugin objects (or "module:Class" strings), run after the ones the
     config lists in `plugins.custom`."""
-    run: dict = {"tracker": None, "plugins": plugins, "offloader": None, "async_eval": None}
+    return _run(config, {"plugins": plugins})
+
+
+def _run(config: Config, run: dict) -> TrainResult:
+    """train() with the state of the run in the caller's hands (see _new_run)."""
+    _new_run(run)
     ok = False
     try:
         result = _train(config, run)
         ok = True
         return result
+    except BaseException as error:  # now: closing the trackers and the process group can take minutes, or hang
+        runlog.failed(logger, error, _where(run), run["checkpoint"])
+        raise
     finally:
         if run["offloader"] is not None:  # its hooks on the model's layers, its pinned host memory
             run["offloader"].close()
@@ -523,6 +541,29 @@ def train(config: Config, plugins: list | None = None) -> TrainResult:
         if run["tracker"] is not None:
             run["tracker"].finish(exit_code=0 if ok else 1)
         cleanup_distributed()
+
+
+def _new_run(run: dict) -> None:
+    """The state of a run that outlives _train_on: what train() closes at the end (tracker, offloader, async_eval), and
+    for the log what it is doing (phase), the last step done and the last complete checkpoint."""
+    for key in ("tracker", "offloader", "async_eval", "step", "checkpoint"):
+        run.setdefault(key, None)
+    run.setdefault("phase", "starting")
+    run.setdefault("started", time.monotonic())
+
+
+def _where(run: dict) -> str:
+    phase, step = run.get("phase", "starting"), run.get("step")
+    return f"while {phase}" + (f", after step {step}" if step and "step" not in phase else "")
+
+
+@contextlib.contextmanager
+def _phase(run: dict, what: str, prefix: str = "startup"):
+    """runlog.phase, remembered in the run: an error or a signal says what it interrupted."""
+    before, run["phase"] = run["phase"], what
+    with runlog.phase(logger, what, prefix):
+        yield
+    run["phase"] = before
 
 
 def _train(config: Config, run: dict) -> TrainResult:
@@ -561,6 +602,11 @@ def _train(config: Config, run: dict) -> TrainResult:
 
 def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: int, device) -> TrainResult:
     """The training run proper on `device`: a CUDA device in training, the CPU in the library's tests."""
+    _new_run(run)
+    facts = [("launched", f"{job_fact()[1]}, pgs {__version__}")]
+    if "command" in run:
+        facts.append(("command", run["command"]))
+    runlog.summary(logger, "run", [*facts, ("output", config.train.output_dir)])
 
     # ── Config validation (raises on hard incompatibilities) ─────────────
     for warning in config.validate():
@@ -639,23 +685,25 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         # training from scratch: the architecture of the config, fresh weights, the same on every rank
         from palingenesis import model_init
 
-        model = model_init.random_init(
-            config.model.name_or_path,
-            seed=model_init.init_seed(config),
-            dtype=model_dtype,
-            attn_implementation=config.model.attn_implementation,
-            trust_remote_code=config.model.trust_remote_code,
-            tokenizer=tokenizer,
-        )
+        with _phase(run, "initializing the model"):
+            model = model_init.random_init(
+                config.model.name_or_path,
+                seed=model_init.init_seed(config),
+                dtype=model_dtype,
+                attn_implementation=config.model.attn_implementation,
+                trust_remote_code=config.model.trust_remote_code,
+                tokenizer=tokenizer,
+            )
     else:
         logger.info(f"Loading model: {config.model.name_or_path}")
-        model = load_model(
-            config.model.name_or_path,
-            torch_dtype=model_dtype,
-            attn_implementation=config.model.attn_implementation,
-            trust_remote_code=config.model.trust_remote_code,
-            low_cpu_mem_usage=True,  # Load shard-by-shard, no 2x RAM spike
-        )
+        with _phase(run, "loading the model"):
+            model = load_model(
+                config.model.name_or_path,
+                torch_dtype=model_dtype,
+                attn_implementation=config.model.attn_implementation,
+                trust_remote_code=config.model.trust_remote_code,
+                low_cpu_mem_usage=True,  # Load shard-by-shard, no 2x RAM spike
+            )
     if vision is not None:
         multimodal.check_model(model, vision)
         multimodal.set_vision_trainable(model, config.multimodal.train_vision_tower, config.multimodal.train_projector)
@@ -726,13 +774,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if config.distill.enabled:
         from palingenesis.distill.distiller import build_distiller
 
-        distiller = build_distiller(
-            config,
-            tokenizer,
-            device,
-            mesh=mesh if is_fsdp else None,
-            extra_features=plugin_mgr.feature_requests() if plugin_mgr else None,
-        )
+        with _phase(run, "loading the distillation teachers"):
+            distiller = build_distiller(
+                config,
+                tokenizer,
+                device,
+                mesh=mesh if is_fsdp else None,
+                extra_features=plugin_mgr.feature_requests() if plugin_mgr else None,
+            )
         if vision is not None and distiller.caches:
             raise ConfigError(
                 f"multimodal.enabled with cached teachers ({', '.join(distiller.caches)}) is not supported: cached "
@@ -780,13 +829,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             else:
                 ref_path = dpo.reference_model or config.model.name_or_path
                 logger.info(f"DPO: loading frozen reference model: {ref_path}")
-                ref_model = load_model(
-                    ref_path,
-                    torch_dtype=model_dtype,
-                    attn_implementation=config.model.attn_implementation,
-                    trust_remote_code=config.model.trust_remote_code,
-                    low_cpu_mem_usage=True,
-                )
+                with _phase(run, "loading the reference model"):
+                    ref_model = load_model(
+                        ref_path,
+                        torch_dtype=model_dtype,
+                        attn_implementation=config.model.attn_implementation,
+                        trust_remote_code=config.model.trust_remote_code,
+                        low_cpu_mem_usage=True,
+                    )
                 multimodal.disable_cache(ref_model)
                 ref_model.requires_grad_(False)
                 ref_model.eval()
@@ -995,6 +1045,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if config.train.freeze_embeddings:
         _freeze_embeddings(model)
 
+    # counted before FSDP shards them; under tensor / pipeline parallelism this rank's part
+    n_params = sum(p.numel() for p in model.parameters())
+    n_trained = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
     # ── Selective Differentiation (arxiv:2404.12406): eliminate activation memory for frozen layers ──
     if config.memory.selective_diff and config.train.freeze_non_attention:
         from palingenesis.memory import apply_selective_diff_v2
@@ -1122,6 +1176,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     # ── Dataset ───────────────────────────────────────────────────────────
     logger.info("Loading dataset(s)")
+    run["phase"] = "loading the data"
     _estimate = None  # sizes the LR schedule without a pass over the data (None: exact scan)
     bs = config.train.per_device_batch_size
     # off-policy distillation: teacher renderings, source tags for routing, cached targets (in the workers)
@@ -1285,6 +1340,9 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     # ── Optimizer + Scheduler ─────────────────────────────────────────────
     total_steps = _resolve_total_steps(config, data_world, _make_dataloader, device, _estimate)
+    # "~" in the log lines: the number of steps is an estimate, the data decides when the run ends
+    approx = "" if config.train.max_steps > 0 or config.train.exact_steps or _estimate is None else "~"
+    run["phase"] = "starting"
     plugin_ctx.total_steps = total_steps
     # Parameter-group overrides (plugins: latent weights, scales; distillation projections), applied
     # before the scheduler records each group's learning rate.
@@ -1457,7 +1515,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         use_chunked_loss = False  # SeCO runs chunked CE per sequence chunk itself
         from palingenesis.seco import verify_chunked_forward
 
-        diff = verify_chunked_forward(model)
+        with _phase(run, "checking the chunked forward"):
+            diff = verify_chunked_forward(model)
         logger.info(f"SeCO: chunked forward matches the full forward (relative difference {diff:.1e})")
         logger.info(
             f"SeCO: chunk_size={config.memory.seco_chunk_size} "
@@ -1525,7 +1584,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # use (lm_head + the model's logit transform, if any) reproduces the logits of
     # the model's own forward before training on it.
     if lm_head is not None:
-        diff = verify_output_head(model, lm_head)
+        with _phase(run, "checking the output head"):
+            diff = verify_output_head(model, lm_head)
         logger.info(f"Output head verified against the model's forward (relative difference {diff:.1e})")
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -1763,10 +1823,20 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     resume_path = _resolve_resume(config)
 
     if resume_path:
-        meta = load_checkpoint(
-            model, optimizer, scheduler, resume_path, is_fsdp, device, layout=tp.layout() if tp is not None else None
-        )
+        with _phase(run, f"loading the checkpoint {resume_path}"):
+            meta = load_checkpoint(
+                model,
+                optimizer,
+                scheduler,
+                resume_path,
+                is_fsdp,
+                device,
+                layout=tp.layout() if tp is not None else None,
+            )
         start_step = meta.get("step", 0)
+        run["step"] = start_step
+        if start_step > 0:
+            run["checkpoint"] = resume_path
         start_epoch = meta.get("epoch", 0)
         # The checkpoint records the index of the LAST micro-batch it trained on: the
         # run continues with the next one, at the start of an accumulation window.
@@ -1878,9 +1948,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         plugin_mgr.on_train_start(model)
 
     # The model before any update: the baseline every later eval compares against.
+    last_eval: tuple[int, float] | None = None  # (step, eval loss)
+    compiles = ", which compiles the layers" if config.model.compile else ""
     if has_eval and start_step == 0:
-        baseline = _evaluate()
+        with _phase(run, f"evaluating before training{compiles}"):
+            baseline = _evaluate()
         if baseline:
+            last_eval = (0, baseline["eval/loss"])
             tracker.log(baseline, step=0)
             logger.info(f"step=0 eval={baseline['eval/loss']:.4f}{_per_source_eval(baseline)} (before training)")
 
@@ -1896,6 +1970,32 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     )
     if start_step > 0:
         logger.info(f"Resuming from step {start_step} — {max(total_steps - start_step, 0)} steps remaining")
+    every = [f"evaluation {config.data.eval_every} steps" if has_eval else "no evaluation"]
+    if config.train.save_steps > 0:
+        kept = f"the last {config.train.keep_checkpoints}" if config.train.keep_checkpoints > 0 else "all"
+        every.append(f"checkpoint {config.train.save_steps} steps ({kept} kept)")
+    else:
+        every.append("no checkpoints")
+    part = ", this rank's part" if tp is not None or pipe is not None else ""
+    runlog.summary(
+        logger,
+        "run",
+        [
+            (
+                "model",
+                f"{config.model.name_or_path}, {_count(n_params)} parameters, {_count(n_trained)} trained "
+                f"({n_trained / max(n_params, 1):.1%}){part}, {config.model.torch_dtype}",
+            ),
+            (
+                "training",
+                f"{_objective(config)}, {config.train.optimizer}, learning rate {config.train.learning_rate:.2e}, "
+                + (f"{world_size} processes ({parallel_strategy})" if world_size > 1 else "one process"),
+            ),
+            ("data", _data_fact(config)),
+            ("every", ", ".join(every)),
+            ("start", f"step {start_step:,}, from {resume_path}" if start_step > 0 else "fresh"),
+        ],
+    )
     if pipe is not None:
         pipe.train(True)
     input_replicas = (tp.size if tp is not None else 1) * (pipe.size if pipe is not None else 1)
@@ -1943,8 +2043,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         progress = step / max(total_steps, 1)
         return max(ga_ramp_start, min(grad_accum, ga_ramp_start + int((grad_accum - ga_ramp_start) * progress)))
 
+    # for the log: the time left, over enough steps to hold a few evaluations and checkpoints
+    often = [n for n in (config.data.eval_every if has_eval else 0, config.train.save_steps) if n > 0]
+    pace = runlog.Pace(total_steps, recent=min(max([runlog.RECENT, *(2 * n for n in often)]), 5000))
+    first_loss = last_loss = None
+    skipped_in_a_row = 0
+    loss_alarm = False
+    peak_gb = None
+    logger.info(
+        f"startup: running the first step, which starts the data loader{' and compiles the layers' * bool(compiles)}"
+    )
+    run["phase"], run["step"] = "running the first step", start_step
+
     t_start = time.perf_counter()
     t_step = time.perf_counter()
+    t_progress = time.monotonic()
 
     # Ranks end an epoch together: each rank packs its own shard, so their micro-batch
     # counts can differ, and a rank stepping alone would wait in a collective forever. They
@@ -2578,7 +2691,16 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         logger.warning(
                             f"step={global_step} SPIKE SKIPPED (grad_norm={gn_val:.1f}, avg={_spike_detector.mean:.2f})"
                         )
+                        skipped_in_a_row = 0 if math.isfinite(gn_val) else skipped_in_a_row + 1
+                        if skipped_in_a_row == SKIPPED_IN_A_ROW and is_main():
+                            logger.warning(
+                                f"alarm at step {global_step}: the gradient norm was not finite in the last "
+                                f"{SKIPPED_IN_A_ROW} steps, and their updates were skipped (train.spike_detection): "
+                                "the model is not training. Find the cause with "
+                                "`python -m palingenesis.agent_tooling.check_gradients --config <config>`."
+                            )
                     else:
+                        skipped_in_a_row = 0
                         if _hyperball is not None:
                             _hyperball.step()  # base step + Hyperball update on constrained matrices
                         else:
@@ -2637,6 +2759,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         gn_val = float(grad_norm.item())
 
                 dt = time.perf_counter() - t_step
+                pace.step(global_step)
+                run["step"] = global_step
+                if global_step == start_step + 1:
+                    run["phase"] = "training"
+                    logger.info(f"startup: done in {duration(time.perf_counter() - t_start)}: the first step")
                 plugin_ctx.step = global_step
                 if router_balancer is not None:
                     router_balancer.step()
@@ -2743,9 +2870,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
                     # ── Validation Loss ────────────────────────────────
                     if is_eval_step:
-                        eval_metrics = _evaluate()
+                        with _phase(run, f"evaluating at step {global_step}", "progress"):
+                            eval_metrics = _evaluate()
                         metrics.update(eval_metrics)
                         eval_loss = eval_metrics.get("eval/loss")
+                        if eval_loss is not None:
+                            last_eval = (global_step, eval_loss)
                         # Generalization gap: eval CE - train CE (rising gap =
                         # overfitting). Must compare CE to CE — against a DEFT
                         # value the gap would be dominated by unit mismatch.
@@ -2756,7 +2886,10 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                                 metrics["eval/gap"] = eval_loss - step_loss
                         # Best model tracking: save if eval loss is new minimum
                         if eval_loss is not None and _best_tracker is not None:
-                            with _averaged_weights():  # the weights that were evaluated
+                            improved = math.isfinite(eval_loss) and eval_loss < _best_tracker.best_loss
+                            saving = _phase(run, f"saving the best model, of step {global_step}", "progress")
+                            # the weights that were evaluated
+                            with saving if improved else contextlib.nullcontext(), _averaged_weights():
                                 _best_tracker.update(eval_loss, global_step, model, tokenizer, is_fsdp)
 
                     if _async_eval is not None and is_main():  # evaluations that arrived, at their own steps
@@ -2764,7 +2897,15 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             tracker.log({f"eval/{k}": v for k, v in results.items()}, step=evaluated)
                         metrics.update(_async_eval.metrics())
                     tracker.log(metrics, step=global_step)
+                    first_loss, last_loss = step_loss if first_loss is None else first_loss, step_loss
+                    peak_gb = metrics.get("health/cuda_peak_gb", peak_gb)
                     if is_main():
+                        if not loss_alarm and not math.isfinite(step_loss):
+                            loss_alarm = True
+                            logger.warning(
+                                f"alarm at step {global_step}: the training loss is {step_loss}, for the first time in "
+                                "this run. `pgs loss --log_file <this log>` shows the steps before it."
+                            )
                         eval_str = (
                             f" eval={metrics.get('eval/loss', 0):.4f}{_per_source_eval(metrics)}"
                             if "eval/loss" in metrics
@@ -2785,10 +2926,26 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                                 f" acc={metrics['train/rewards/accuracies']:.3f}"
                                 f" margin={metrics['train/rewards/margins']:.3f}"
                             )
+                        if eval_str and _best_tracker is not None and _best_tracker.best_step >= 0:
+                            eval_str += f" best={_best_tracker.best_loss:.4f} best_step={_best_tracker.best_step}"
+                        left = pace.left()
+                        left_str = f" left={approx}{duration(left).replace(' ', '')}" if left is not None else ""
                         logger.info(
                             f"step={global_step} loss={step_loss:.4f}{ce_str} lr={lr:.2e} "
                             f"tok/s={tok_s:.0f} grad_norm={gn:.3f} dt={dt:.2f}s{entropy_str}{RouterBalancer.summary(metrics)}{eval_str}"
+                            f" total={total_steps}{left_str}"
                         )
+                        if time.monotonic() - t_progress >= PROGRESS_EVERY_S:
+                            t_progress = time.monotonic()
+                            said = [runlog.now(), pace.describe()]
+                            if approx:
+                                said.append("the number of steps is an estimate")
+                            if world_size > 1:
+                                said.append(f"about {tok_s * world_size:,.0f} tok/s over all ranks")
+                            if peak_gb is not None:
+                                said.append(f"peak GPU memory {peak_gb:.1f} GB")
+                            said.append(f"last checkpoint: {run['checkpoint'] or 'none'}")
+                            logger.info(f"progress: {', '.join(said)}")
 
                 # Gradients were already released right after optimizer.step() (or after health.on_step()).
                 if _grad_release is None and _needs_grads_for_health:
@@ -2803,7 +2960,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     _async_eval.push(global_step, _served_weights())
                 # eval_tasks: generation with the model itself, once the step's gradients are released
                 if _task_eval is not None and _task_eval.due(global_step, total_steps):
-                    task_metrics = _task_eval.run_on_model(model, global_step)
+                    with _phase(run, f"running the evaluation tasks at step {global_step}", "progress"):
+                        task_metrics = _task_eval.run_on_model(model, global_step)
                     if task_metrics:
                         tracker.log({f"eval/{k}": v for k, v in task_metrics.items()}, step=global_step)
                         logger.info(
@@ -2828,24 +2986,28 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
                 # ── Checkpoint ────────────────────────────────────────
                 if config.train.save_steps > 0 and global_step % config.train.save_steps == 0:
-                    if plugin_mgr:
-                        _save_plugin_state(plugin_mgr, config.train.output_dir, global_step)
-                    _save_trainer_extras(config.train.output_dir, global_step, _ema, _hyperball, _mona, is_fsdp=is_fsdp)
-                    with _averaged_weights():  # the model a checkpoint holds is the one to evaluate and serve
-                        save_checkpoint(
-                            model,
-                            tokenizer,
-                            optimizer,
-                            scheduler,
-                            global_step,
-                            config.train.output_dir,
-                            is_fsdp,
-                            epoch=epoch,
-                            micro_step=micro_step,
-                            keep_latest_k=config.train.keep_checkpoints,
-                            data_ranks=data_world,
-                            layout=tp.layout() if tp is not None else None,
+                    with _phase(run, f"saving the checkpoint of step {global_step}", "progress"):
+                        if plugin_mgr:
+                            _save_plugin_state(plugin_mgr, config.train.output_dir, global_step)
+                        _save_trainer_extras(
+                            config.train.output_dir, global_step, _ema, _hyperball, _mona, is_fsdp=is_fsdp
                         )
+                        with _averaged_weights():  # the model a checkpoint holds is the one to evaluate and serve
+                            save_checkpoint(
+                                model,
+                                tokenizer,
+                                optimizer,
+                                scheduler,
+                                global_step,
+                                config.train.output_dir,
+                                is_fsdp,
+                                epoch=epoch,
+                                micro_step=micro_step,
+                                keep_latest_k=config.train.keep_checkpoints,
+                                data_ranks=data_world,
+                                layout=tp.layout() if tp is not None else None,
+                            )
+                    run["checkpoint"] = str(Path(config.train.output_dir) / f"step-{global_step}")
                     if _async_eval is not None:  # transport checkpoint: leased until the evaluator loaded it
                         _async_eval.saved(global_step, Path(config.train.output_dir) / f"step-{global_step}")
 
@@ -2881,6 +3043,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # ── Finish ────────────────────────────────────────────────────────────
     total_time = time.perf_counter() - t_start
     logger.info(f"Done. {global_step} steps in {total_time:.1f}s")
+    run["phase"] = "finishing"
+    # Every rank ends its loop at the same step (_lockstep), so each one gets here. Before the final save and
+    # evaluation: they keep rank 0 longer than the others.
+    tokens_all, trained_all = tokens_total, trained_tokens_total / (input_replicas if pipe is not None else 1)
+    if world_size > 1 and dist.is_initialized():
+        totals = torch.tensor([tokens_all, trained_all], device=device, dtype=torch.float64)
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        tokens_all, trained_all = totals.tolist()
 
     gc_ctrl.cleanup()
 
@@ -2892,7 +3062,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if plugin_mgr:
         plugin_mgr.on_train_end(model)
     if config.train.save_final:
-        with _averaged_weights():
+        with _phase(run, "saving the final model", "progress"), _averaged_weights():
             save_final(
                 model,
                 tokenizer,
@@ -2906,12 +3076,46 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             Path(config.train.output_dir) / "final" if config.train.save_final else (last if last.is_dir() else None)
         )
         named = _served_weights() if _async_eval.transport == "push" else None
-        for evaluated, results in _async_eval.finish(global_step, str(final) if final else None, named):
+        with _phase(run, "waiting for the evaluator", "progress"):
+            finished = list(_async_eval.finish(global_step, str(final) if final else None, named))
+        for evaluated, results in finished:
             tracker.log({f"eval/{k}": v for k, v in results.items()}, step=evaluated)
     tracker.log(
         {"train/total_steps": global_step, "train/total_time_s": total_time, "train/tokens_total": tokens_total},
         step=global_step,
     )
+    steps = f"{global_step:,} of {approx}{total_steps:,}"
+    if global_step < total_steps:
+        steps += " (the data ended first)"
+    if _spike_detector is not None:
+        steps += f", {_spike_detector.spikes_detected:,} updates skipped by spike detection"
+    since = f" since step {start_step:,}" if start_step > 0 else ""
+    over = ", over all ranks" if world_size > 1 else ""
+    out = Path(config.train.output_dir)
+    ended = [
+        (
+            "finished",
+            f"{runlog.now()}, {duration(time.monotonic() - run['started'])} in all, {duration(total_time)} training",
+        ),
+        ("steps", steps),
+        ("tokens", f"{tokens_all:,.0f} read, {trained_all:,.0f} trained on{over}{since}"),
+    ]
+    if first_loss is not None:
+        ended.append(("loss", f"{first_loss:.4f} (first logged{since}) -> {last_loss:.4f} (last logged)"))
+    if _best_tracker is not None and _best_tracker.best_step >= 0:
+        best_step = _best_tracker.best_step
+        ended.append(("best eval", f"{_best_tracker.best_loss:.4f} at step {best_step:,} -> {out / 'best' / 'model'}"))
+    if last_eval is not None:
+        gap = global_step - last_eval[0]
+        note = f", {gap:,} steps before the end" if gap else ""
+        ended.append(("last eval", f"{last_eval[1]:.4f} at step {last_eval[0]:,}{note}"))
+    ended.append(("checkpoint", run["checkpoint"] or "none"))
+    ended.append(
+        ("final model", str(out / "final") if config.train.save_final else "not saved (train.save_final: false)")
+    )
+    if config.train.save_final:
+        ended.append(("next", f"pgs eval --model {shlex.quote(str(out / 'final'))} --suite core"))
+    runlog.summary(logger, "end", ended)
     return TrainResult(
         output_dir=config.train.output_dir,
         global_step=global_step,
@@ -2924,6 +3128,36 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _count(n: int) -> str:
+    return f"{n / 1e9:.2f}B" if n >= 1e9 else f"{n / 1e6:.2f}M"
+
+
+def _objective(config: Config) -> str:
+    """What the run optimizes, for the log."""
+    if config.dpo.enabled:
+        return f"DPO ({config.dpo.loss_type})"
+    if config.distill.enabled:
+        return f"off-policy distillation ({config.distill.divergence})"
+    if config.plugins.pre_rl:
+        return "SFT (pre_rl)"
+    if gated := next((o for o in GATED_OBJECTIVES if getattr(config.plugins, o)), None):
+        return f"SFT ({gated})"
+    return "SFT"
+
+
+def _data_fact(config: Config) -> str:
+    """Where the rows come from and what shape they get, for the log."""
+    data = config.data
+    if data.pretokenize:
+        name = f"pre-tokenized in {data.pretokenize_path}"
+    elif data.sources:
+        names = [str(source.get("dataset", "?")) for source in data.sources]
+        name = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+    else:
+        name = f"prepared in {config.preprocess.output_dir}" if config.preprocess.enabled else data.dataset
+    return f"{name}, up to {data.max_seq_length:,} tokens a sequence{', packed' * bool(data.packing)}"
 
 
 def _enable_async_tp(tp) -> None:
@@ -3467,7 +3701,10 @@ def _freeze_embeddings(model: torch.nn.Module):
 
 def main():
     config = Config.from_cli()
-    train(config)
+    run = {"command": f"pgs train {shlex.join(sys.argv[1:])}"}
+    if os.environ.get("RANK", "0") == "0":
+        runlog.on_sigterm(logger, lambda: _where(run), lambda: run.get("checkpoint"))
+    _run(config, run)
 
 
 if __name__ == "__main__":

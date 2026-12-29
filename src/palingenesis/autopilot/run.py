@@ -13,12 +13,15 @@ Output structure:
 
 import json
 import logging
+import math
+import os
 import time
 from pathlib import Path
 
 import torch
 from transformers import AutoTokenizer
 
+from palingenesis import terminal
 from palingenesis.autopilot.adaptive_sweep import (
     TrialResult,
     adaptive_lr_sweep,
@@ -66,6 +69,14 @@ def autopilot(
     if state.get("completed_phases"):
         logger.info(f"  Resuming: phases {state['completed_phases']} already done")
     logger.info("=" * 70)
+    logger.info(f"  Model: {model}")
+    logger.info(f"  Data: {dataset} (split={dataset_split}, seq_length={seq_length})")
+    logger.info(f"  Plan: {_plan(state.get('completed_phases', []), lr_sweep_steps, do_ablation, max_steps)}")
+    if not val_dataset:
+        logger.warning(
+            f"No --val_dataset: trials are compared on the training split ({dataset_split}), so validation losses are "
+            "optimistic"
+        )
 
     # Always need tokenizer
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=trust_remote_code)
@@ -199,7 +210,7 @@ def autopilot(
                 # in-train eval would just double the cost of every trial.
                 trial_cfg.data.eval_dataset = ""
 
-                result = TrialResult(lr=lr, final_loss=float("inf"), initial_loss=0.0)
+                result = TrialResult(lr=lr, final_loss=float("inf"), initial_loss=math.nan)
                 try:
                     from palingenesis.train import train as full_train
 
@@ -226,7 +237,7 @@ def autopilot(
 
                     val_metrics = evaluate(trial_model, val_dl, device, max_batches=30)
                     result.final_loss = val_metrics["val_loss"]
-                    result.initial_loss = val_metrics.get("initial_loss", result.final_loss * 1.5)
+                    result.initial_loss = val_metrics.get("initial_loss", math.nan)
 
                     del trial_model
                     torch.cuda.empty_cache()
@@ -397,6 +408,8 @@ def autopilot(
     }
     with open(output_path / "autopilot_report.json", "w") as f:
         json.dump(report, f, indent=2, default=str)
+    if int(os.environ.get("RANK", 0)) == 0:
+        _print_report(terminal.make_console(), report, output_path)
 
     # Cleanup
     set_skip_cleanup(False)
@@ -406,6 +419,56 @@ def autopilot(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _plan(done: list[str], sweep_steps: int, ablate: bool, max_steps: int) -> str:
+    """The training runs that are left to do."""
+    parts = []
+    if "lr_sweep" not in done:
+        parts.append(f"at most 8 learning rate trials x {sweep_steps} steps")
+    if ablate and "ablation" not in done:
+        parts.append(f"data ablations of {sweep_steps * 2} steps each")
+    if "training" not in done:
+        parts.append(f"full training of {max_steps:,} steps")
+    return ", then ".join(parts) or "nothing left to train, only the report"
+
+
+def _print_report(console: terminal.Console, report: dict, output_path: Path) -> None:
+    trials = sorted(report["sweep_results"], key=lambda r: r["score"])
+    terminal.title(console, "pgs autopilot", report["model"])
+    if trials:
+        terminal.heading(console, "Learning rate trials")
+        rows = [
+            (f"{r['lr']:.2e}", "-" if math.isinf(r["score"]) else f"{r['final_loss']:.4f}", _trial_state(r, i))
+            for i, r in enumerate(trials)
+        ]
+        terminal.table(console, [("rate", "right"), ("val loss", "right"), ("", "left")], rows)
+    if report["ablation_results"]:
+        terminal.heading(console, "Data ablations")
+        rows = [
+            (r["name"], f"{r['val_loss']:.4f}", f"{r['val_accuracy']:.3f}", f"{r['weight_drift']:.3f}")
+            for r in report["ablation_results"]
+        ]
+        headings = [("trial", "left"), ("val loss", "right"), ("accuracy", "right"), ("drift", "right")]
+        terminal.table(console, headings, rows)
+    recommended = report["recommended_config"]
+    batch, accumulation = (
+        recommended[f"train.{key}"] for key in ("per_device_batch_size", "gradient_accumulation_steps")
+    )
+    console.print()
+    facts = [
+        ("Trained with", f"learning rate {report['best_lr']:.2e}, batch {batch} x {accumulation} accumulation steps"),
+        ("Steps", f"{report['max_steps']:,}"),
+        ("Model", f"{output_path}/final"),
+        ("Report", str(output_path / "autopilot_report.json")),
+    ]
+    terminal.facts(console, facts)
+
+
+def _trial_state(trial: dict, rank: int) -> str:
+    if math.isinf(trial["score"]):
+        return "diverged or failed"
+    return "best (the rate used is this one, corrected for the length of the full training)" if rank == 0 else ""
 
 
 def _build_config(
@@ -521,8 +584,9 @@ def _build_val_dataloader(
 
     try:
         raw = _load_dataset_source(dataset_name, split, streaming=True)
-    except Exception:
+    except Exception as e:
         # Fallback: use training split
+        logger.warning(f"Validation split {split!r} of {dataset_name} cannot be read ({e!r}): using its train split")
         raw = _load_dataset_source(dataset_name, "train", streaming=True)
 
     from palingenesis.accelerator import should_pin_memory

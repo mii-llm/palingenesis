@@ -36,7 +36,7 @@ from typing import Any, Callable
 import torch
 from transformers import AutoTokenizer
 
-from palingenesis import multimodal
+from palingenesis import multimodal, runlog
 from palingenesis.accelerator import check_visible_devices
 from palingenesis.hooks import PolicyPlugins
 from palingenesis.kernels import (
@@ -70,7 +70,18 @@ from palingenesis.opd.sglang_rollout import (
 )
 from palingenesis.opd.sglang_rollout import engine_options as sglang_engine_options
 from palingenesis.opd.teachers import end_of_turn_id, load_causal_lm, right_pad
-from palingenesis.opd.trainer import TRAINER_STATE_FILE, checkpoint_steps, prunable_checkpoints, student_stop_ids
+from palingenesis.opd.trainer import (
+    TRAINER_STATE_FILE,
+    RunLog,
+    checkpoint_steps,
+    end_rows,
+    kept_checkpoints,
+    prunable_checkpoints,
+    resume_hint,
+    step_time,
+    student_stop_ids,
+    task_names,
+)
 from palingenesis.rl.adapters import PolicyAdapters, is_adapter_checkpoint
 from palingenesis.rl.chat import ChatFormat
 from palingenesis.rl.config import (
@@ -106,6 +117,7 @@ from palingenesis.rl.sandbox import make_sandbox
 from palingenesis.rl.trajectory import Trajectory
 from palingenesis.rollouts import DROPPED_METRIC, RolloutSink, rl_record
 from palingenesis.seco import use_chunk_attention
+from palingenesis.terminal import job_fact
 from palingenesis.tree_packing import PackedRow, forward_packed, pack
 
 logger = logging.getLogger(__name__)
@@ -116,6 +128,16 @@ logger = logging.getLogger(__name__)
 # temperature difference, FP8 rollouts, kernels that disagree), and the importance weights correct a bug, not rounding.
 MISMATCH_K3_STEP0_WARN = 1e-2
 REPLICA_CHECK_EVERY = 50  # steps between checks that the replicas of a replicated base hold the same adapters
+
+# Step metrics with an alarm: the share of `pgs rollouts` whose limit and explanation they take
+ALARMS = {
+    "truncated": "length_share",
+    "turn_limit": "turns_share",
+    "tool_errors": "tool_error_rate",
+    "rollout_errors": "error_share",
+    "groups/zero_variance": "zero_variance_share",
+    "behavior/text_loop": "loop_share",
+}
 
 # Statistics summed over data-parallel ranks (the rest are averaged)
 _SUMMED = {
@@ -251,8 +273,10 @@ class RLTrainer:
             raise RLConfigError(
                 "no reward: configure rewards:, pass rewards=[...], or use an environment with get_reward"
             )
-        train_rows, eval_rows = self._rows(dataset, eval_dataset)
+        with runlog.phase(logger, "loading and measuring the prompts"):
+            train_rows, eval_rows = self._rows(dataset, eval_dataset)
         eval_rows = _eval_subset(eval_rows, t.eval_samples, config.data.seed)
+        self.eval_total = len(eval_rows)  # over all ranks
         # every rank owns a disjoint shard of the prompts (a group never spans ranks)
         self.eval_rows = eval_rows[rank::world]
         d = config.data
@@ -395,15 +419,16 @@ class RLTrainer:
             ", FSDP2" if fsdp else "",
             "cpu, then sharded" if fsdp else self.device,
         )
-        if self.vision is not None:  # the checkpoint's own architecture: language model, vision tower, projector
-            self.model = multimodal.load_model(self.resume_path or m.policy, dtype=torch.float32)
-            multimodal.check_model(self.model, self.vision, "the policy")
-            multimodal.set_vision_trainable(self.model, m.train_vision_tower, m.train_projector)
-        elif self.adapters is not None:
-            # the base is always the policy's own checkpoint: a resumed run adds the checkpoint's adapters to it
-            self.model = self.adapters.apply(load_causal_lm(m.policy, torch.float32), self.resume_path)
-        else:
-            self.model = load_causal_lm(self.resume_path or m.policy, torch.float32)
+        with runlog.phase(logger, "loading the policy"):
+            if self.vision is not None:  # the checkpoint's own architecture: language model, vision tower, projector
+                self.model = multimodal.load_model(self.resume_path or m.policy, dtype=torch.float32)
+                multimodal.check_model(self.model, self.vision, "the policy")
+                multimodal.set_vision_trainable(self.model, m.train_vision_tower, m.train_projector)
+            elif self.adapters is not None:
+                # the base is always the policy's own checkpoint: a resumed run adds the checkpoint's adapters to it
+                self.model = self.adapters.apply(load_causal_lm(m.policy, torch.float32), self.resume_path)
+            else:
+                self.model = load_causal_lm(self.resume_path or m.policy, torch.float32)
         self.model = self.plugins.transform_model(self.model)  # before sharding, masters and checkpointing
         if self.resume_path:
             # exports follow the layout of the checkpoint the model was loaded from (checkpoint.save_hf_model,
@@ -518,9 +543,10 @@ class RLTrainer:
                 )
                 ref_path = self.reference.path
             else:
-                self.reference = ReferencePolicy(
-                    ref_path, self.device, self.pad_id, t.micro_tokens, temperature=config.rollout.temperature
-                )
+                with runlog.phase(logger, "loading the KL reference"):
+                    self.reference = ReferencePolicy(
+                        ref_path, self.device, self.pad_id, t.micro_tokens, temperature=config.rollout.temperature
+                    )
             logger.info(
                 "KL reference: %s (kl_coef %g, reset every %d steps)",
                 ref_path,
@@ -562,15 +588,18 @@ class RLTrainer:
 
             if self.routing_replay and r.routing_replay == "auto":
                 try:  # a vLLM without the option, or a setup it refuses it for: train without replay
-                    self.engine = colocated({**extra, "enable_return_routed_experts": True})
+                    with runlog.phase(logger, "starting the rollout engine (vllm)"):
+                        self.engine = colocated({**extra, "enable_return_routed_experts": True})
                 except (TypeError, ValueError, NotImplementedError) as e:
                     logger.warning("vLLM cannot return the routed experts (%s): no routing replay", e)
                     self.routing_replay = False
-                    self.engine = colocated(extra)
+                    with runlog.phase(logger, "starting the rollout engine (vllm)"):
+                        self.engine = colocated(extra)
             else:
-                self.engine = colocated(
-                    {**extra, "enable_return_routed_experts": True} if self.routing_replay else extra
-                )
+                with runlog.phase(logger, "starting the rollout engine (vllm)"):
+                    self.engine = colocated(
+                        {**extra, "enable_return_routed_experts": True} if self.routing_replay else extra
+                    )
         elif r.backend == "remote":
             from palingenesis.rl.pool.client import RemotePool
 
@@ -581,37 +610,39 @@ class RLTrainer:
             self.push_mode = self._push_mode()
             from palingenesis.rl.concurrency import settings_from
 
-            self.engine = RemotePool(
-                r.engines[rank::world],
-                push_to=list(r.engines) if self.parallel.main else [],
-                blocking=r.max_staleness == 0,
-                concurrency=settings_from(config),  # rollout.concurrency kv: caps sized from the engines' KV use
-                link=r.push_link,
-                verify=r.push_verify,
-                bucket_mb=r.push_bucket_mb,
-                wire_dtype=r.push_dtype,
-                min_engines=r.min_engines,
-                reconnect_s=r.reconnect_s,
-                identity={
-                    "model": model_signature(self.model.config),
-                    "stop_ids": sorted(int(i) for i in self.stop_ids),
-                    "chat_template_kwargs": dict(m.chat_template_kwargs or {}),
-                    "max_model_len": r.max_model_len,
-                    "fp32_head": bool(r.fp32_head),
-                    # the worker's --max-logprobs must cover the sampler's candidates (rollout.top_p / top_k, ...)
-                    **({"max_logprobs": sampler_candidates(config)} if sampler_candidates(config) else {}),
-                    **({"lora_rank": config.lora.rank} if self.push_mode == "native" else {}),
-                    # the workers' --inflight: per-token versions come from the engine that samples
-                    **({"inflight": r.inflight} if r.inflight != "continue" else {}),
-                },
-            )
+            with runlog.phase(logger, f"connecting to {len(r.engines)} engine worker(s)"):
+                self.engine = RemotePool(
+                    r.engines[rank::world],
+                    push_to=list(r.engines) if self.parallel.main else [],
+                    blocking=r.max_staleness == 0,
+                    concurrency=settings_from(config),  # rollout.concurrency kv: caps sized from the engines' KV use
+                    link=r.push_link,
+                    verify=r.push_verify,
+                    bucket_mb=r.push_bucket_mb,
+                    wire_dtype=r.push_dtype,
+                    min_engines=r.min_engines,
+                    reconnect_s=r.reconnect_s,
+                    identity={
+                        "model": model_signature(self.model.config),
+                        "stop_ids": sorted(int(i) for i in self.stop_ids),
+                        "chat_template_kwargs": dict(m.chat_template_kwargs or {}),
+                        "max_model_len": r.max_model_len,
+                        "fp32_head": bool(r.fp32_head),
+                        # the worker's --max-logprobs must cover the sampler's candidates (rollout.top_p / top_k, ...)
+                        **({"max_logprobs": sampler_candidates(config)} if sampler_candidates(config) else {}),
+                        **({"lora_rank": config.lora.rank} if self.push_mode == "native" else {}),
+                        # the workers' --inflight: per-token versions come from the engine that samples
+                        **({"inflight": r.inflight} if r.inflight != "continue" else {}),
+                    },
+                )
             # every rank goes on only after rank 0 has greeted every worker: from then on a worker tags what it
             # samples as not this run's until rank 0's first update has reached it
             self.parallel.sum([0.0])
             if self.push_mode != "full" and self.parallel.main:
                 self.engine.payload = self._wire_frames
         elif r.backend == "sglang":
-            self.engine = self._sglang_engine(rank)
+            with runlog.phase(logger, "starting the rollout engine (sglang)"):
+                self.engine = self._sglang_engine(rank)
         elif r.backend == "sglang_server":
             self.engine = SGLangServerRollout(
                 self.server,
@@ -1573,6 +1604,7 @@ class RLTrainer:
         failed = True  # until the run ends normally (a stop request included)
         if self.start_step >= t.steps:
             logger.warning("the checkpoint is at step %d of %d: nothing to train", self.start_step, t.steps)
+        run = self.run_log = self._start_run_log()
         self.plugins.on_train_start(self.model, self.start_step)  # every rank (a plugin may gather)
         if self.plugins.transforms_rollout_weights() and self.start_step == 0:
             # the engine started from the checkpoint: it samples from the plugins' weights from the first rollout
@@ -1585,6 +1617,7 @@ class RLTrainer:
         if self.parallel.fsdp and self.engine.version < self.weights.version:
             self._push_weights(self.weights.version)  # resumed: the engine holds the initial weights
         previous = {sig: signal.signal(sig, self._request_stop) for sig in (signal.SIGUSR1, signal.SIGTERM)}
+        self.orchestrator.on_wait = lambda seconds: run.waiting(seconds, f", {self.pipeline.in_progress()}")
         self.orchestrator.start(end=t.steps)
         try:
             if t.eval_every and self.start_step == 0:
@@ -1595,8 +1628,10 @@ class RLTrainer:
             t_loss = self.config.loss
             for step in range(self.start_step, t.steps):
                 t0 = time.perf_counter()
+                run.at = f"waiting for the rollouts of step {step + 1}"
                 batch: RLBatch = self.orchestrator.next(self.weights.version)
                 waited = time.perf_counter() - t0
+                run.at = f"in step {step + 1}"
                 groups = self._fresh(batch.samples)
                 lr = self._lr_at(step) * getattr(getattr(self, "sentinel", None), "lr_scale", 1.0)
                 for i, group in enumerate(self.opt.param_groups):
@@ -1724,12 +1759,14 @@ class RLTrainer:
                         )
                     if step % config.logging.log_every == 0:
                         self._log("step", metrics, step + 1)
+                    run.step(step + 1, metrics, _progress, logged=step % config.logging.log_every == 0)
                     if stopping or self._should_stop():
                         if not stopping:
                             self.orchestrator.stop_event.set()
                             self.weights.notify()
                         logger.warning("stop requested: saving a resumable checkpoint at step %d and exiting", step + 1)
                         self.save(f"step_{step + 1}", step + 1)
+                        run.end("stopped", [("resume", resume_hint(t.resume_from, run.checkpoint))])
                         failed = False
                         return
                     if will_eval:
@@ -1745,11 +1782,16 @@ class RLTrainer:
             self.plugins.on_train_end(self.model)
             if t.save_final:
                 self.save("final")
+            last = Path(t.output_dir) / f"step_{t.steps}"
+            final = Path(t.output_dir) / "final" if t.save_final else (last if last.is_dir() else None)
             if self.async_eval is not None:
-                last = Path(t.output_dir) / f"step_{t.steps}"
-                final = Path(t.output_dir) / "final" if t.save_final else (last if last.is_dir() else None)
+                run.waiting_for_eval(self.async_eval, config.eval_tasks.final_timeout_s)
                 self._async_finish(str(final) if final else None)
+            run.end("finished", end_rows(t.output_dir, str(final) if final else None, config.logging.dump_trajectories))
             failed = False
+        except BaseException as error:  # before the teardown, which can take minutes
+            run.failed(error)
+            raise
         finally:
             if self.async_eval is not None:
                 self.async_eval.close(wait=False)
@@ -1767,6 +1809,34 @@ class RLTrainer:
             for server in self.servers.values():
                 server.close()
             self.parallel.close()
+
+    def _start_run_log(self) -> RunLog:
+        """The run's readable lines: what it does, before the first rollouts (palingenesis.runlog)."""
+        config, main = self.config, self.parallel.main
+        t, r, turn = config.train, config.rollout, config.rollout.max_new_tokens
+        saves = f"every {t.save_steps} steps ({kept_checkpoints(t.keep_checkpoints)})" if t.save_steps else "none"
+        evaluation = f"{self.eval_total} held-out prompts, " + (f"every {t.eval_every} steps and " * bool(t.eval_every))
+        rows = [
+            ("started", job_fact()[1]),
+            ("policy", config.model.policy + (f", LoRA rank {config.lora.rank}" if config.lora.rank else "")),
+            ("output", str(t.output_dir)),
+            ("steps", f"{self.start_step} to {t.steps}, learning rate {t.learning_rate:g} ({t.lr_scheduler})"),
+            (
+                "rollouts",
+                f"{r.batch_prompts} prompts x {r.group_size} a step, at most {turn} tokens a turn, {r.backend}, "
+                f"max_staleness {r.max_staleness}",
+            ),
+            ("evaluation", evaluation + "at the end" if self.eval_total else "no held-out prompts"),
+            *([("eval tasks", task_names(config.eval_tasks))] if config.eval_tasks.enabled else []),
+            ("checkpoints", f"{saves}; SIGUSR1 or SIGTERM during training saves one and stops"),
+            *([("ranks", str(self.parallel.world))] if self.parallel.world > 1 else []),
+        ]
+        if main:
+            runlog.summary(logger, "run", rows)
+        from palingenesis.agent_tooling.rollouts import EXPLAIN, THRESHOLDS
+
+        limits = {name: (THRESHOLDS[share], EXPLAIN[share]) for name, share in ALARMS.items()}
+        return RunLog(logger, self.start_step, t.steps, limits, checkpoint=self.resume_path, main=main)
 
     def _parity_check(self, metrics: dict[str, float]) -> None:
         """Step 0 of a fresh run: log the sampler/trainer mismatch before any update, and warn when it is large."""
@@ -1852,6 +1922,8 @@ class RLTrainer:
     def evaluate(self) -> dict[str, float]:
         """Mean rewards on the held-out prompts (every rank its shard), one rollout each at
         train.eval_temperature."""
+        if self.eval_rows and getattr(self, "run_log", None) is not None:
+            self.run_log.evaluating(f"{self.eval_total} held-out prompts")
         self.model.eval()
         try:
             stats = self.pipeline.evaluate(self.eval_rows, self.config.train.eval_temperature) if self.eval_rows else {}
@@ -1966,6 +2038,8 @@ class RLTrainer:
         task_eval = getattr(self, "task_eval", None)
         if task_eval is None or not task_eval.due(step, self.config.train.steps):
             return
+        if getattr(self, "run_log", None) is not None:
+            self.run_log.evaluating(task_names(self.config.eval_tasks))
         p = self.pipeline
         self.model.eval()
         try:
@@ -1987,6 +2061,8 @@ class RLTrainer:
         if not self.parallel.main or not metrics:
             return
         logger.info("%s %d | %s", kind, step, " ".join(f"{k}={v:.4g}" for k, v in sorted(metrics.items())))
+        if kind == "eval" and getattr(self, "run_log", None) is not None:
+            self.run_log.evaluated(step, metrics)
         self.tracker.log({(f"eval/{k}" if kind == "eval" else k): v for k, v in metrics.items()}, step)
 
     def save(self, name: str, step: int | None = None) -> None:
@@ -2004,6 +2080,9 @@ class RLTrainer:
         path = Path(self.config.train.output_dir) / name
         if self.parallel.main:
             logger.info("Saving checkpoint -> %s", path)
+        start, run = time.monotonic(), getattr(self, "run_log", None)
+        if run is not None:
+            run.at = f"saving {path}"
         # The rollout engine idle (no generation with the trained model, no weight copy), in the
         # pipeline's lock order: pipeline, then weights.
         with self.pipeline.lock, self.weights.lock:
@@ -2067,6 +2146,8 @@ class RLTrainer:
             for old in prunable_checkpoints(self.config.train.output_dir, self.config.train.keep_checkpoints):
                 shutil.rmtree(old, ignore_errors=True)
         self.parallel.barrier()
+        if run is not None:
+            run.saved(path, time.monotonic() - start, resumable=step is not None)
 
     def _load_state(self, path: str) -> str | None:
         """Restore the optimizer, samplers and random states (the weights came with the model)."""
@@ -2100,6 +2181,20 @@ class RLTrainer:
             self.sentinel.load_state_dict(state["sentinel"])
         logger.info("Resumed from %s at step %d", path, self.start_step)
         return state["wandb_id"]
+
+
+def _progress(metrics: dict[str, float], recent: Callable[[str, float], str]) -> str:
+    """The RL step in words: rewards over every finished group (`reward` covers only the groups that train, whose mix
+    shifts), how rollouts went, where the time went."""
+    parts = []
+    for name, key in (("reward", "outcome/reward_all"), ("pass@1", "outcome/pass@1")):
+        if key in metrics:
+            parts.append(f"{name} {recent(name, metrics[key])}")
+    if "truncated" in metrics:
+        parts.append(f"{metrics['truncated']:.0%} truncated")
+    if "groups/zero_variance" in metrics:
+        parts.append(f"{metrics['groups/zero_variance']:.0%} of groups all the same reward")
+    return "; ".join([*([", ".join(parts)] if parts else []), step_time(metrics)])
 
 
 def _plain_linear(head) -> bool:
