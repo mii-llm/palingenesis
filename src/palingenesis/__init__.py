@@ -37,6 +37,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # Results, runs, jobs & scoping
     "Report": ("palingenesis.sdk.result", "Report"),
     "Result": ("palingenesis.sdk.result", "Result"),
+    "EvalResult": ("palingenesis.sdk.result", "EvalResult"),
+    "CompareResult": ("palingenesis.sdk.result", "CompareResult"),
+    "compare": ("palingenesis.sdk.result", "compare"),
     "Run": ("palingenesis.sdk.run", "Run"),
     "Step": ("palingenesis.sdk.run", "Step"),
     "Job": ("palingenesis.sdk.launch", "Job"),
@@ -44,6 +47,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "attach": ("palingenesis.sdk.launch", "attach"),
     "open": ("palingenesis.sdk.result", "open_run"),
     "RunScope": ("palingenesis.sdk.scope", "RunScope"),
+    # Environment catalogue (lazy, torch-free)
+    "envs": ("palingenesis.rl", "catalog"),
     # Engine capabilities
     "EngineCapabilities": ("palingenesis.opd.capabilities", "EngineCapabilities"),
     # Configs
@@ -69,6 +74,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "CompareResult",
     "ComponentError",
     "Config",
     "ConfigError",
@@ -77,6 +83,7 @@ __all__ = [
     "Eval",
     "EvalConfig",
     "EvalConfigError",
+    "EvalResult",
     "Job",
     "KD",
     "OPD",
@@ -97,6 +104,8 @@ __all__ = [
     "TrainerPlugin",
     "__version__",
     "attach",
+    "compare",
+    "envs",
     "launch",
     "list_components",
     "open",
@@ -113,10 +122,11 @@ if TYPE_CHECKING:
     from palingenesis.hooks import PluginError, Ramp, TrainerPlugin
     from palingenesis.opd.capabilities import EngineCapabilities
     from palingenesis.opd.config import OPDConfig, OPDConfigError
+    from palingenesis.rl import catalog as envs
     from palingenesis.rl.config import RLConfig, RLConfigError
     from palingenesis.sdk.launch import Job, attach, launch
     from palingenesis.sdk.recipes import DPO, KD, OPD, RL, SFT, Eval
-    from palingenesis.sdk.result import Report, Result
+    from palingenesis.sdk.result import CompareResult, EvalResult, Report, Result, compare
     from palingenesis.sdk.result import open_run as open
     from palingenesis.sdk.run import Run, Step
     from palingenesis.sdk.scope import RunScope
@@ -125,6 +135,10 @@ if TYPE_CHECKING:
 def __getattr__(name: str):
     if name == "testing":
         mod = importlib.import_module("palingenesis.testing")
+        globals()[name] = mod
+        return mod
+    if name == "envs":
+        mod = importlib.import_module("palingenesis.rl.catalog")
         globals()[name] = mod
         return mod
     target = _EXPORTS.get(name)

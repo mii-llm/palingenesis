@@ -1314,7 +1314,12 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
     if row_probes and config.data.sources:
         kd_data["tag_sources"] = True
     in_memory_data = run.get("data")
-    if in_memory_data is not None:
+    _manual_mode = bool(run.get("step_control") is not None and run["step_control"].manual)
+    if _manual_mode and in_memory_data is None:
+        dataloader = None
+        _make_dataloader = lambda: ()  # noqa: E731
+        logger.info("  Manual step-0 researcher mode: skipping train dataloader")
+    elif in_memory_data is not None:
         if config.preprocess.enabled:
             raise ConfigError("data= cannot be combined with preprocess.enabled (preprocess replaces the dataset).")
         if config.data.pretokenize:
@@ -1523,7 +1528,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         dataloader = _make_dataloader()
 
     # ── Optimizer + Scheduler ─────────────────────────────────────────────
-    total_steps = _resolve_total_steps(config, data_world, _make_dataloader, device, _estimate)
+    total_steps = (
+        (config.train.max_steps if config.train.max_steps > 0 else 1000)
+        if _manual_mode and in_memory_data is None
+        else _resolve_total_steps(config, data_world, _make_dataloader, device, _estimate)
+    )
     # "~" in the log lines: the number of steps is an estimate, the data decides when the run ends
     approx = "" if config.train.max_steps > 0 or config.train.exact_steps or _estimate is None else "~"
     run["phase"] = "starting"
@@ -2246,7 +2255,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 + (f"{world_size} processes ({parallel_strategy})" if world_size > 1 else "one process"),
             ),
             ("schedule", _schedule_fact(config)),
-            ("data", _data_fact(config, run.get("data"))),
+            ("data", _data_fact(config, run.get("data"), manual=_manual_mode)),
             *([("held out", _eval_fact(eval_batches, _pref_evaluator, _multi_evaluator))] if has_eval else []),
             ("every", ", ".join(every)),
             *([("metrics", f"{tracker.file} (every metric of every logged step)")] if tracker.file else []),
@@ -2396,7 +2405,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 refuse = "run.forward_backward() is not supported with pipeline parallelism."
             elif config.memory.seco and loss_fn is not None:
                 refuse = "run.forward_backward(loss_fn=...) is not supported with memory.seco=true."
-            return forward_backward_window(
+            out = forward_backward_window(
                 model,
                 window,
                 device=device,
@@ -2405,6 +2414,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 loss_fn=loss_fn,
                 refuse_reason=refuse,
             )
+            nonlocal tokens_total, trained_tokens_total
+            tok_n = int(out.get("tokens", 0))
+            tokens_total += tok_n
+            trained_tokens_total += tok_n
+            return out
 
         def _sdk_optim_step():
             nonlocal global_step
@@ -2451,8 +2465,14 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         )
         step_ctrl.forward_backward_fn = _sdk_fb
         step_ctrl.optim_step_fn = _sdk_optim_step
+        if step_ctrl.manual:
+            gc_ctrl.cleanup()
+            yield _Step(n=global_step, logged=False, lr=float(optimizer.param_groups[0]["lr"]))
+            stopped_by_user = True
 
-    if config.train.max_steps > 0 and global_step >= config.train.max_steps:
+    if stopped_by_user:
+        epoch_range = range(0)
+    elif config.train.max_steps > 0 and global_step >= config.train.max_steps:
         logger.warning(
             "Resumed at step %d, which already reaches train.max_steps=%d — 0 steps will run "
             "(raise train.max_steps or choose a new train.output_dir).",
@@ -3679,9 +3699,11 @@ def _memory_fact(peak_gb: float, device: torch.device) -> str:
     return f"peak {peak_gb:.1f} GB allocated of {total:.1f} ({1 - peak_gb / total:.0%} free), {torch.cuda.memory_reserved(device) / 1e9:.1f} GB reserved now"
 
 
-def _data_fact(config: Config, in_memory_data=None) -> str:
+def _data_fact(config: Config, in_memory_data=None, *, manual: bool = False) -> str:
     """Where the rows come from and what shape they get, for the log."""
     data = config.data
+    if manual and in_memory_data is None:
+        return "manual (caller-supplied batches)"
     if in_memory_data is not None:
         n = f" ({len(in_memory_data):,} rows)" if hasattr(in_memory_data, "__len__") else ""
         name = f"in-memory{n}"

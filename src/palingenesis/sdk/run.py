@@ -83,6 +83,7 @@ class StepController:
     __slots__ = (
         "lr_scale",
         "stop_requested",
+        "manual",
         "evaluate_fn",
         "save_fn",
         "sample_fn",
@@ -93,9 +94,10 @@ class StepController:
         "_refs",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, manual: bool = False) -> None:
         self.lr_scale: float = 1.0
         self.stop_requested: bool = False
+        self.manual: bool = manual
         self.evaluate_fn: Callable[[], dict[str, float]] | None = None
         self.save_fn: Callable[[str | None], Path | str | None] | None = None
         self.sample_fn: Callable[..., list[str]] | None = None
@@ -289,13 +291,15 @@ class Run:
         gen_factory: Callable[[StepController], Iterator[Step]],
         result_builder: Callable[[Any], Result],
         use_scope: bool = True,
+        manual: bool = False,
     ):
         self.recipe = recipe
         self.output_dir = Path(output_dir)
+        self.manual = manual
         self._gen_factory: Callable[[StepController], Iterator[Step]] | None = gen_factory
         self._result_builder: Callable[[Any], Result] | None = result_builder
         self._scope: RunScope | None = RunScope() if use_scope else None
-        self._ctrl = StepController()
+        self._ctrl = StepController(manual=manual)
         self._gen: Iterator[Step] | None = None
         self._result: Result | None = None
         self._closed: bool = False
@@ -308,10 +312,19 @@ class Run:
         self._gen = self._gen_factory(self._ctrl)
         self._gen_factory = None  # release closure over config / in-memory data / plugins once started
         self._started = True
+        if self.manual:
+            # Advance to step-0 boundary immediately so forward_backward() / optim_step() / save() /
+            # evaluate() / sample() are live on entry without running a dataloader step first.
+            try:
+                step0 = next(self._gen)
+                self._ctrl.last_step = step0
+            except StopIteration as done:
+                if self._result_builder is not None:
+                    self._result = self._result_builder(done.value)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close(interrupted=(exc_type is not None or self._result is None))
+        self.close(interrupted=(exc_type is not None or (not self.manual and self._result is None)))
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -422,14 +435,23 @@ class Run:
         self._closed = True
         self._ctrl.interrupted = interrupted
         gen, self._gen = self._gen, None
+        result_builder, self._result_builder = self._result_builder, None
         if gen is not None:
+            if self.manual and not interrupted and self._result is None:
+                # Let the trainer finalize (save_final + TrainResult) cleanly on normal exit from manual mode
+                try:
+                    next(gen)
+                except StopIteration as done:
+                    if result_builder is not None:
+                        self._result = result_builder(done.value)
+                except BaseException:
+                    pass
             try:
                 gen.close()
             except BaseException:
                 pass
         self._ctrl.clear_refs()
         self._gen_factory = None
-        self._result_builder = None
         scope, self._scope = self._scope, None
         if scope is not None:
             scope.__exit__(None, None, None)

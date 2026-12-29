@@ -24,19 +24,31 @@ from palingenesis.errors import PalingenesisError
 from palingenesis.eval.config import EvalConfig, EvalConfigError
 from palingenesis.opd.config import OPDConfig, OPDConfigError
 from palingenesis.rl.config import RLConfig, RLConfigError
-from palingenesis.sdk.result import Report, Result, open_run
+from palingenesis.sdk.result import EvalResult, Report, Result, open_run
 from palingenesis.sdk.run import Run
 from palingenesis.sdk.scope import RunScope, check_irreversible_conflict
 
 
 def _coerce_config(config: Any, cls: type, label: str):
+    if config is None:
+        return cls()
     if isinstance(config, cls):
         return copy.deepcopy(config)
     if isinstance(config, (str, Path)):
         return cls.from_yaml(config)
     if isinstance(config, dict):
         return cls.from_dict(config, where=label)
-    raise ConfigError(f"{label}: expected {cls.__name__}, YAML path, or dict, got {type(config).__name__}.")
+    raise ConfigError(f"{label}: expected {cls.__name__}, YAML path, dict, or None, got {type(config).__name__}.")
+
+
+def _apply_overrides(cfg: Any, shortcuts: dict[str, Any], overrides: dict[str, Any] | None, label: str):
+    """Apply clean shortcut kwargs and optional `overrides` onto a fresh config copy."""
+    for key, val in shortcuts.items():
+        if val is not None:
+            cfg.set(key, val, where=label)
+    if overrides:
+        cfg = cfg.replace(overrides)
+    return cfg
 
 
 def _check_in_memory_arg(data: Any, label: str) -> list[str]:
@@ -58,15 +70,44 @@ class _TrainRecipe:
 
     def __init__(
         self,
-        config: Config | str | Path | dict[str, Any],
+        config: Config | str | Path | dict[str, Any] | None = None,
         *,
+        model: str | Path | None = None,
         data: Any = None,
         eval_data: Any = None,
         tokenizer: Any = None,
         plugins: Sequence[Any] = (),
         name: str | None = None,
+        output_dir: str | Path | None = None,
+        lr: float | None = None,
+        steps: int | None = None,
+        epochs: int | None = None,
+        batch_size: int | None = None,
+        grad_accum: int | None = None,
+        seq_len: int | None = None,
+        packing: bool | None = None,
+        lora_rank: int | None = None,
+        overrides: dict[str, Any] | None = None,
     ):
-        self.config: Config = _coerce_config(config, Config, self._recipe_name)
+        cfg: Config = _coerce_config(config, Config, self._recipe_name)
+        shortcuts: dict[str, Any] = {
+            "model.name_or_path": str(model) if model is not None else None,
+            "train.output_dir": str(output_dir) if output_dir is not None else None,
+            "train.learning_rate": lr,
+            "train.max_steps": steps,
+            "train.epochs": epochs,
+            "train.per_device_batch_size": batch_size,
+            "train.gradient_accumulation_steps": grad_accum,
+            "data.max_seq_length": seq_len,
+            "data.packing": packing,
+        }
+        self.config = _apply_overrides(cfg, shortcuts, overrides, self._recipe_name)
+        if lora_rank is not None and lora_rank > 0:
+            r = int(lora_rank)
+            self.config.plugins.custom = [
+                *list(self.config.plugins.custom),
+                {"class": "palingenesis.lora:LoRA", "args": {"rank": r, "alpha": r * 2}},
+            ]
         self.data = data
         self.eval_data = eval_data
         self.tokenizer = tokenizer
@@ -179,8 +220,12 @@ class _TrainRecipe:
             config=self.config.to_dict(),
         )
 
-    def start(self, *, scope: bool = True) -> Run:
-        """Start a steppable `Run` context manager (`with recipe.start() as run: for step in run: ...`)."""
+    def start(self, *, scope: bool = True, manual: bool = False) -> Run:
+        """Start a steppable `Run` context manager (`with recipe.start() as run: for step in run: ...`).
+
+        With `manual=True`, pauses immediately at step 0 (skipping the train dataloader when no `data=` is
+        given) so researchers can drive `run.forward_backward(...)` and `run.optim_step()` from step 0.
+        """
         from palingenesis.train import train_steps
 
         if not self.config.model.use_liger_kernel:
@@ -225,6 +270,7 @@ class _TrainRecipe:
             gen_factory=_make_gen,
             result_builder=_make_result,
             use_scope=scope,
+            manual=manual,
         )
 
 
@@ -261,15 +307,34 @@ class RL:
 
     def __init__(
         self,
-        config: RLConfig | str | Path | dict[str, Any],
+        config: RLConfig | str | Path | dict[str, Any] | None = None,
         *,
+        model: str | Path | None = None,
         rewards: list | dict | None = None,
-        env: Callable | None = None,
+        env: Callable | str | None = None,
         data: Any = None,
         eval_data: Any = None,
         name: str | None = None,
+        output_dir: str | Path | None = None,
+        lr: float | None = None,
+        steps: int | None = None,
+        loss: str | None = None,
+        backend: str | None = None,
+        overrides: dict[str, Any] | None = None,
     ):
-        self.config: RLConfig = _coerce_config(config, RLConfig, "RL")
+        cfg: RLConfig = _coerce_config(config, RLConfig, "RL")
+        shortcuts: dict[str, Any] = {
+            "model.policy": str(model) if model is not None else None,
+            "train.output_dir": str(output_dir) if output_dir is not None else None,
+            "train.learning_rate": lr,
+            "train.steps": steps,
+            "loss.type": loss,
+            "rollout.backend": backend,
+        }
+        if isinstance(env, str):
+            shortcuts["env.type"] = env
+            env = None
+        self.config = _apply_overrides(cfg, shortcuts, overrides, "RL")
         self.rewards = rewards
         self.env = env
         self.data = data
@@ -411,11 +476,23 @@ class OPD:
 
     def __init__(
         self,
-        config: OPDConfig | str | Path | dict[str, Any],
+        config: OPDConfig | str | Path | dict[str, Any] | None = None,
         *,
+        student: str | Path | None = None,
         name: str | None = None,
+        output_dir: str | Path | None = None,
+        lr: float | None = None,
+        steps: int | None = None,
+        overrides: dict[str, Any] | None = None,
     ):
-        self.config: OPDConfig = _coerce_config(config, OPDConfig, "OPD")
+        cfg: OPDConfig = _coerce_config(config, OPDConfig, "OPD")
+        shortcuts: dict[str, Any] = {
+            "model.student": str(student) if student is not None else None,
+            "train.output_dir": str(output_dir) if output_dir is not None else None,
+            "train.learning_rate": lr,
+            "train.steps": steps,
+        }
+        self.config = _apply_overrides(cfg, shortcuts, overrides, "OPD")
         if name:
             self.config.logging.run_name = name
 
@@ -513,8 +590,41 @@ class OPD:
 class Eval:
     """Checkpoint evaluation recipe wrapping `palingenesis.eval`."""
 
-    def __init__(self, config: EvalConfig | str | Path | dict[str, Any]):
-        self.config: EvalConfig = _coerce_config(config, EvalConfig, "Eval")
+    def __init__(
+        self,
+        config: EvalConfig | str | Path | dict[str, Any] | None = None,
+        *,
+        model: str | Path | None = None,
+        tasks: Sequence[str] | str | None = None,
+        suite: str | None = None,
+        k: int | None = None,
+        modes: Sequence[str] | None = None,
+        limit: int | None = None,
+        output_dir: str | Path | None = None,
+        backend: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ):
+        cfg: EvalConfig = _coerce_config(config, EvalConfig, "Eval")
+        if model is not None:
+            cfg.model.path = str(model)
+        if output_dir is not None:
+            cfg.run.output_dir = str(output_dir)
+        if k is not None:
+            cfg.run.k = int(k)
+        if modes is not None:
+            cfg.run.modes = list(modes)
+        if limit is not None:
+            cfg.run.limit = int(limit)
+        if backend is not None:
+            cfg.engine["backend"] = str(backend)
+        if suite or tasks:
+            from palingenesis.eval.config import load_suite, load_task
+
+            task_refs = [t.strip() for t in tasks.split(",") if t.strip()] if isinstance(tasks, str) else list(tasks or ())
+            cfg.tasks = (load_suite(suite) if suite else []) + [load_task(ref) for ref in task_refs]
+        if overrides:
+            cfg = cfg.replace(overrides)
+        self.config = cfg
 
     def check(self) -> Report:
         """Validate evaluation config without loading weights or GPU."""
@@ -533,10 +643,11 @@ class Eval:
             errors.append(str(exc))
         return Report(ok=not errors, recipe="Eval", errors=errors, warnings=warnings, facts=facts)
 
-    def run(self, *, scope: bool = True) -> dict[str, Any]:
-        """Run evaluation to completion inside `RunScope`."""
+    def run(self, *, scope: bool = True) -> EvalResult:
+        """Run evaluation to completion inside `RunScope` and return a typed `EvalResult`."""
         from palingenesis.eval.cli import run as run_eval
 
         ctx = RunScope() if scope else contextlib.nullcontext()
         with ctx:
-            return run_eval(copy.deepcopy(self.config))
+            raw = run_eval(copy.deepcopy(self.config))
+        return EvalResult.from_report(raw)

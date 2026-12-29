@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import html
+import inspect
 import json
 import os
 import shutil
@@ -85,29 +86,45 @@ def _prepare_launch_extras(recipe: Any, cfg: Any) -> None:
         if serialized_specs and hasattr(cfg, "plugins") and hasattr(cfg.plugins, "custom"):
             cfg.plugins.custom = [*list(cfg.plugins.custom), *serialized_specs]
 
-    # 2. Rewards (RL): Python callables/dicts cannot be faithfully sent through launch_config.yaml
+    # 2. Rewards (RL): top-level importable functions/callables serialize into cfg.rewards as
+    #    'module:qualname'; notebook/local closures and stateful instances are refused loudly.
     rewards = getattr(recipe, "rewards", None)
     if rewards:
-        items = rewards.items() if isinstance(rewards, dict) else enumerate(rewards)
-        for key, val in items:
-            where = f"rewards.{key}" if isinstance(rewards, dict) else f"rewards[{key}]"
-            if isinstance(val, (bool, int, float, str, Path)):
+        from palingenesis.rl.config import RewardConfig
+
+        items = list(rewards.items()) if isinstance(rewards, dict) else [(f"reward_{i}", v) for i, v in enumerate(rewards)]
+        for name_key, val in items:
+            where = f"rewards.{name_key}" if isinstance(rewards, dict) else f"rewards[{name_key}]"
+            weight = 1.0
+            fn_obj = val
+            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], (int, float)):
+                fn_obj, weight = val[0], float(val[1])
+            if isinstance(fn_obj, str):
+                cfg.rewards[str(name_key)] = RewardConfig(fn=fn_obj, weight=weight)
+            elif isinstance(fn_obj, (bool, int, float, Path)):
                 continue
-            if _is_notebook_or_local(val):
-                notebook_bad.append(f"{where} ({_describe_obj(val)})")
+            elif _is_notebook_or_local(fn_obj):
+                notebook_bad.append(f"{where} ({_describe_obj(fn_obj)})")
+            elif inspect.isfunction(fn_obj) or isinstance(fn_obj, type):
+                rname = str(name_key) if isinstance(rewards, dict) else getattr(fn_obj, "__name__", str(name_key))
+                cfg.rewards[rname] = RewardConfig(fn=f"{fn_obj.__module__}:{fn_obj.__qualname__}", weight=weight)
             else:
                 unserializable.append(
-                    f"{where} ({_describe_obj(val)} — configure it via config.rewards with 'module:fn' instead)"
+                    f"{where} ({_describe_obj(fn_obj)} instance — configure it via config.rewards with 'module:fn' instead)"
                 )
 
-    # 3. Env (RL): Python callable env factory
+    # 3. Env (RL): top-level importable env classes/functions serialize into cfg.env.type
     env_obj = getattr(recipe, "env", None)
-    if env_obj is not None and not isinstance(env_obj, str):
-        if _is_notebook_or_local(env_obj):
+    if env_obj is not None:
+        if isinstance(env_obj, str):
+            cfg.env.type = env_obj
+        elif _is_notebook_or_local(env_obj):
             notebook_bad.append(f"env ({_describe_obj(env_obj)})")
+        elif inspect.isfunction(env_obj) or isinstance(env_obj, type):
+            cfg.env.type = f"{env_obj.__module__}:{env_obj.__qualname__}"
         else:
             unserializable.append(
-                f"env ({_describe_obj(env_obj)} — configure it via config.env.type with 'module:EnvClass' instead)"
+                f"env ({_describe_obj(env_obj)} instance — configure it via config.env.type with 'module:EnvClass' instead)"
             )
 
     # 4. In-memory tokenizer override (SFT/DPO/KD)
@@ -298,6 +315,40 @@ class Job:
     def tail(self, n: int = 20) -> list[str]:
         """Return the last `n` lines of the job's log file in O(tail bytes)."""
         return _tail_lines(self.log_path, n)
+
+    def follow(self, *, poll_s: float = 0.25, tail: int = 20, stream: Any = None) -> None:
+        """Stream live log lines until the job exits or `KeyboardInterrupt` (never stops the detached job)."""
+        out = stream if stream is not None else sys.stdout
+        path = self.log_path
+        pos = 0
+        if path.is_file():
+            if tail > 0:
+                for line in _tail_lines(path, tail):
+                    out.write(line + "\n")
+                out.flush()
+            pos = path.stat().st_size
+        try:
+            while True:
+                if path.is_file():
+                    size = path.stat().st_size
+                    if size > pos:
+                        with path.open("rb") as fh:
+                            fh.seek(pos)
+                            chunk = fh.read(size - pos)
+                        pos = size
+                        out.write(chunk.decode("utf-8", errors="replace"))
+                        out.flush()
+                if not self.running:
+                    # Final drain in case trailing lines flushed just as the process exited
+                    if path.is_file() and path.stat().st_size > pos:
+                        with path.open("rb") as fh:
+                            fh.seek(pos)
+                            out.write(fh.read().decode("utf-8", errors="replace"))
+                        out.flush()
+                    break
+                time.sleep(poll_s)
+        except KeyboardInterrupt:
+            pass
 
     def stop(self, timeout: float = 30.0) -> None:
         """Send SIGTERM to the job's process group and wait up to `timeout` seconds before SIGKILL."""
