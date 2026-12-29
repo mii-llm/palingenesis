@@ -58,7 +58,7 @@ Do not use it when:
 ## Diagnose first
 
 ```bash
-# mean / SE / greedy share per model; with --prefix-side both also common and differential
+# mean / SE / greedy share per model; with --prefix-side both also common (pos+neg) and differential (pos-neg)
 pgs surgery margins --model runs/ref --model runs/shifted --twins data/twins_dev.jsonl --decision "<tool_call>" --prefix-side both
 
 # is the target behaviour inside the span of K group gradients? (high for the decision, low for a control decision)

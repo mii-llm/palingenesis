@@ -109,7 +109,7 @@ pgs bench --config my.yaml --variant base: --variant sel:train.gradient_checkpoi
                            --variant eager:model.compile=false --repeat 2     # compare settings
 ```
 
-Read the findings at the end of each variant first: they name the largest costs (a function with its share of GPU
+Read the findings first, just above the final comparison: they name the largest costs (a function with its share of GPU
 time, the GPU idle share and the sync points behind it, gradients held between steps, graph breaks). Options:
 [CLI reference](../reference/cli.md#bench).
 

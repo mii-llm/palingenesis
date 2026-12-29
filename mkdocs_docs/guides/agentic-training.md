@@ -244,7 +244,7 @@ Before training on agentic data, check the masking on a few rows:
 pgs inspect --config configs/agentic_traces.yaml --num_samples 3
 ```
 
-It shows which tokens get loss (highlighted) and which are masked. For an agent trace you should see:
+It shows each run of tokens as `trained` or `masked` (long samples are shortened; `--full` prints everything). For an agent trace you should see:
 
 - System prompt, including the tool definitions: **masked**
 - User message: **masked**

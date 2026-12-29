@@ -124,16 +124,17 @@ Per residual, on the train store's grouped split (70 / 10 / 20 % of groups by de
 | **calibration** | Platt scaling on validation. Valid for that distribution only: recalibrate per domain and language |
 | **thresholds** | logit thresholds flagging 1 %, 5 %, 10 % of validation negatives, for gates; every test set reports the TPR and FPR they give there |
 | **test** | AUROC with a 95 % cluster-bootstrap interval (groups resampled), Brier, log loss, equal-mass ECE |
-| **controls** | `control`: the same fit on random labels drawn per group (a control task); it must stay near 0.5, otherwise groups leak across splits. `selectivity` = AUROC − control AUROC. `dmean`: the diff-of-means AUROC next to the chosen fit. Residual 0 (the embeddings) is in every sweep: a high AUROC there means the label is lexical (at `last_prompt` every row ends with the same template token, so residual 0 is constant there and sits at 0.5: use a `*_mean` position for this check). `length-only AUROC`: the prompt length alone. |
+| **controls** | `control`: the same fit on random labels drawn per group (a control task); it must stay near 0.5, otherwise groups leak across splits. `test-ctrl` (`selectivity` in the JSON) = AUROC − control AUROC. `dmean`: the diff-of-means AUROC next to the chosen fit. Residual 0 (the embeddings) is in every sweep: a high AUROC there means the label is lexical (at `last_prompt` every row ends with the same template token, so residual 0 is constant there and sits at 0.5: use a `*_mean` position for this check). `length-only AUROC`: the prompt length alone. |
 | **transfer** | every `--test` store (other datasets, other languages) is scored by the train-split probe. Rows whose `group` is in the probe's train or validation split (the translation of a training question) are left out and counted (`excluded_seen_groups`). Every row needs a label. |
 
 ```
-  r mixer              val   test [95% CI]   dmean   ctrl    sel        popqa           it
-  0 embedding        0.612  0.598 [0.571,0.624]  0.571  0.507  0.091        0.553        0.520
- ...
- 18 linear_attention 0.921  0.917 [0.903,0.930]  0.902  0.496  0.421        0.928        0.922
- ...
-best layer (validation): 18   length-only AUROC: test 0.541, popqa 0.522, it 0.515
+  layer  mixer               val         test [95% CI]  dmean  control  test-ctrl  popqa     it
+      0  embedding         0.612  0.598 [0.571, 0.624]  0.571    0.507      0.091  0.553  0.520
+  ...
+   * 18  linear_attention  0.921  0.917 [0.903, 0.930]  0.902    0.496      0.421  0.928  0.922
+  ...
+  * best layer (validation): 18   test 0.917 [0.903, 0.930], control 0.496
+  length-only AUROC: test 0.541, popqa 0.522, it 0.515
 ```
 
 (Illustrative numbers.) Each probe is saved as `layer_<r>.safetensors` and the validation pick as `best.safetensors`,
@@ -159,7 +160,8 @@ pgs internals compare --a acts/base_train --b acts/sft_train
 ```
 
 ```
-  r  cka 0.981  cos 0.974  norm x1.03  auroc A->A 0.917  A->B 0.889  B->B 0.920  dir cos 0.912
+  layer    CKA  cosine  norm ratio  AUROC A->A  AUROC A->B  AUROC B->B  dir cos
+     18  0.981   0.974       x1.03       0.917       0.889       0.920    0.912
 ```
 
 Per residual:
@@ -228,12 +230,13 @@ pgs internals causal --model runs/sft/final --probe probes/sft/best.safetensors 
 ```
 
 ```
-layer 18, 400 prompts, base margin -6.214
-  alpha -2.00: margin -7.902
+  layer 18, 400 prompts, base margin -6.214
+  steering     margin
+  alpha -2.00  -7.902
   ...
-  alpha +2.00: margin -2.117
-slope 1.446 vs random 0.031 ± 0.052 (z 27.2)
-ablation: margin change -0.884 vs random 0.004 ± 0.011
+  alpha +2.00  -2.117
+  slope 1.446 vs random 0.031 ± 0.052 (z 27.2)
+  ablation: margin change -0.884 vs random 0.004 ± 0.011
 ```
 
 (Illustrative numbers.) The probe's diff-of-means vector is added at its residual with each `alpha`: the residual

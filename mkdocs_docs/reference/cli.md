@@ -1,6 +1,13 @@
 # CLI Reference
 
-*All commands of the `palingenesis` entry point (alias `pgs`). `pgs --help` lists them.*
+*All commands of the `palingenesis` entry point (alias `pgs`). `pgs --help` lists them, `pgs <command> --help` gives a
+command's options.*
+
+Every command prints the same lines on a terminal and in a log file. On a terminal it adds colour, spinners and progress
+bars. In a file, a pipe or a Slurm log there are no escape codes and no redrawn lines: reports begin with the start time,
+the host and the job, and long steps print a timed line with the count, the elapsed time and the time left. `--plain`
+(any command) or `PGS_PLAIN=1` gives the log form on a terminal too. With `--json`, stdout holds the JSON and the
+progress goes to stderr.
 
 Commands that read a training config take overrides of single options as `--section.option value` (for example
 `--train.learning_rate 1e-5`), applied after the YAML: `pgs train`, `pgs fit`, `pgs prepare` (with `--config`) and
@@ -385,19 +392,22 @@ Options: `--model`, `--data` (JSONL or JSON with `messages`; required), `--outpu
 ### diagnose
 
 Pre- and post-training health checks: memory estimate, masking and config sanity (`pre`), the loss curve of a log
-(`post`), or both (`full`). Exit code 1 when the overall status is not healthy.
+(`post`), or `pre` plus one forward and backward pass on the GPU (`full`). Each check is printed when it finishes, with
+its numbers; the report ends with the next command for each check that found something. Exit code 1 when the overall status is not healthy.
 
 ```bash
 pgs diagnose --config config.yaml --mode pre --json
 pgs diagnose --config config.yaml --mode post --log_file outputs/train.log
 ```
 
-Options: `--config` (required), `--mode pre|post|full` (default `pre`), `--log_file` (post and full), `--gpu_memory_gb`
-(default 80), `--json`.
+Options: `--config` (required), `--mode pre|post|full` (default `pre`), `--log_file` (`post` only), `--gpu` /
+`--gpu_memory_gb` (GiB, default 80 whatever this machine has), `--json`.
 
 ### inspect
 
-Show tokenization and masking for sample data (`--num_samples`, default 3). Exit code 1 on a critical masking issue.
+Show tokenization and masking for sample data (`--num_samples`, default 3): each run of tokens with its text and whether
+it is `trained` or `masked` (`x0.42`: the weight of its loss; `tool`: tool output that is trained on). Long samples are
+shortened and say by how much; `--full` prints everything. Exit code 1 on a critical masking issue.
 
 ```bash
 pgs inspect --config config.yaml --num_samples 5
@@ -423,7 +433,7 @@ pgs profile --config config.yaml --world_size 16    # one rank's share under FSD
 pgs profile --config config.yaml --measure
 ```
 
-Options: `--config` (required), `--gpu` / `--gpu_memory_gb` (GiB, default 80), `--world_size`, `--measure`.
+Options: `--config` (required), `--gpu` / `--gpu_memory_gb` (GiB, default: this GPU, 80 without one), `--world_size`, `--measure`.
 
 ### fit
 
@@ -527,7 +537,8 @@ pgs rollouts --dir outputs/rl --since 200 --json
 ```
 
 Options: `--dir` (the run's `output_dir` or its `rollouts/` directory; required), `--since N`, `--step N`
-(repeatable), `--top N` (rows in each slowest / worst list, default 5), `--threshold name=value`, `--json`.
+(repeatable), `--top N` (rows in each slowest / worst list, default 5), `--threshold name=value`, `--show ID` (print one trajectory, by
+the id the report gives), `--json`.
 
 ### audit
 
@@ -635,7 +646,7 @@ Compare two checkpoint evaluation or rollout JSONL dumps (`before` vs `after`) o
 pgs diff-run eval/v4/items.jsonl eval/v5/items.jsonl --mine-out repairs.jsonl --max-len-ratio 2.5 --json
 ```
 
-Options: `--score-field` (`score`), `--threshold` (`0.5`), `--mine-out`, `--max-len-ratio` (`0` = off), `--seed` (`0`), `--json`.
+Options: `--score-field` (`score`), `--threshold` (`0.5`), `--mine-out`, `--max-len-ratio` (`0` = off), `--seed` (`0`), `--show N` (flipped items to list in each direction, `5`; `0` = all), `--json`.
 
 ### screen
 
@@ -660,7 +671,7 @@ pgs pairs check dpo_rows.jsonl --require_balanced
 
 ### gradients
 
-One forward and backward pass with the training config: gradient norms per layer, vanishing or exploding gradients,
+One forward and backward pass with the training config: gradient norms per tensor and per layer, vanishing or exploding gradients,
 parameters that get no gradient. Needs a GPU for real models. Exit code 1 when an issue is found.
 
 ```bash
@@ -669,7 +680,7 @@ pgs gradients --config config.yaml
 
 ### version
 
-Show installed versions.
+Show the installed versions, where palingenesis is installed and its commit: what a bug report needs.
 
 ```bash
 pgs version

@@ -50,10 +50,11 @@ In Python: `palingenesis.rollouts.read_records(directory, steps=None)` yields th
 pgs rollouts --dir outputs/rl                    # the output_dir, or its rollouts/ directory
 pgs rollouts --dir outputs/rl --since 200        # dumped steps >= 200
 pgs rollouts --dir outputs/rl --json             # for an agent
+pgs rollouts --dir outputs/rl --show 20-0-3      # one trajectory, by the id the report gives
 pgs rollouts --dir outputs/rl --threshold loop_share=0.05 --threshold length_share=0.1
 ```
 
-It reports the finish-reason shares, reward and component means, the zero-variance share (RL), the sampled KL to the teacher (`pgs distill`), tool calls per tool (calls, error rate, latency percentiles), the loop share, the slowest turns and tool calls, and the worst trajectories (lowest reward, longest, highest KL) with the tail of their last answer. It exits with 1 when a share crosses its threshold:
+It reports, over all dumped steps and by step, the finish-reason shares, reward and component means, the zero-variance share (RL), the sampled KL to the teacher (`pgs distill`), tool calls per tool (calls, error rate, latency percentiles), the loop share, why rollouts failed, the slowest turns and tool calls, and the worst trajectories (lowest reward, longest, highest KL) with the tail of their last answer. It exits with 1 when a share crosses its threshold:
 
 | Alarm | Default | Usually means |
 |---|---|---|

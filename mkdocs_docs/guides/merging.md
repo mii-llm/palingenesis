@@ -155,7 +155,7 @@ save_hf_model(model, tok, out, source_layout=True, dtype=torch.bfloat16, roundin
   calibration data and error feedback.
 
 !!! check "How to check a merge"
-    Read `merge_config.json` in the output: `edit_survival.projection` near 1 means the edit was written (below 0.5 with
+    Read the `Edit` line of the report (`edit_survival` in `merge_config.json`): a projection near 1 means the edit was written (below 0.5 with
     nearest rounding, a warning is logged: re-run with `--rounding stochastic`). Then evaluate the merge on the same
     battery as its sources, as below.
 

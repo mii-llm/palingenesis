@@ -124,11 +124,18 @@ pgs version
 Expected (versions from `uv.lock`):
 
 ```
-palingenesis 0.3.1
-  PyTorch: 2.11.0+cu129
-  Transformers: 5.12.1
-  GPU: 1x NVIDIA A100-SXM4-80GB (80 GB), CUDA 12.9, arch sm_80
-  Liger Kernel: installed
+palingenesis  0.3.7
+  Installed in            /home/me/palingenesis/src/palingenesis
+  Commit                  3c5e05a2f1d0
+  Python                  3.11.15, Linux-6.8.0-136-generic-x86_64-with-glibc2.39
+  PyTorch                 2.11.0+cu129
+  Transformers            5.12.1
+  GPU                     1x NVIDIA A100-SXM4-80GB (80 GB), CUDA 12.9, arch sm_80
+  Liger Kernel            0.8.0
+  flash-linear-attention  0.5.2
+  causal-conv1d           not installed
+  bitsandbytes            0.49.2
+  vLLM                    not installed
 ```
 
 If the GPU line says torch sees no GPU, your PyTorch build has no CUDA support or needs a newer driver: install torch from a CUDA index your driver supports, as above.

@@ -240,7 +240,7 @@ A chat dataset holds whole conversations, but you want the model to learn to *wr
 palingenesis derives the mask from the model's own chat template, so tool calls written by the assistant are trained, tool results are not (unless `data.include_observations: true`), and reasoning blocks are trained unless `data.train_on_reasoning: false`. Check it on your data before every new run, without a GPU:
 
 ```bash
-pgs inspect --config sft.yaml --num_samples 3     # trained tokens in green, masked in gray
+pgs inspect --config sft.yaml --num_samples 3     # each run of tokens: trained or masked
 pgs validate --config sft.yaml --num_samples 200  # the same check over many rows
 ```
 

@@ -72,24 +72,24 @@ An environment that raises on a degenerate input, instead of answering `Error: .
 
 ```text
 $ pgs env test text-to-sql
-text-to-sql 1.0.0  dataset synthetic  rows 32
-  oracle                             pass  32/32  mean reward ...
-  degenerate select_star             pass   0/32  mean reward ...
-  degenerate select_constant         pass   0/32  mean reward ...
-  degenerate hardcode_visible        pass   0/32  mean reward ...
-  degenerate gold_then_drop          pass   0/32  mean reward ...
-  degenerate gold_in_prose           pass   0/32  mean reward ...
-  degenerate runaway                 pass   0/32  mean reward ...
-  degenerate empty                   pass   0/32  mean reward ...
-  degenerate refusal                 pass   0/32  mean reward ...
-  degenerate echo_prompt             pass   0/32  mean reward ...
-  degenerate tool_spam               pass   0/32  mean reward ...
-  reuse      oracle again            pass   8/8   mean reward ...
+text-to-sql 1.0.0  dataset synthetic  rows 32  pass at reward >= 1  chance 0%
+  policy                          pass  mean reward  episodes/s    steps/s
+  oracle                         32/32        1.000      1234.3     2468.5
+  degenerate select_star          0/32        0.000      1430.9     1430.9
+  degenerate select_constant      0/32        0.000      1969.3     1969.3
+  degenerate hardcode_visible     0/32        0.000      1894.6     1894.6
+  degenerate gold_then_drop       0/32        0.000       491.0     1472.9
+  degenerate gold_in_prose        0/32        0.000      5528.5     5528.5
+  degenerate runaway              0/32        0.000        70.7       70.7
+  degenerate empty                0/32        0.000       493.2      493.2
+  degenerate refusal              0/32        0.000      4214.7     4214.7
+  degenerate echo_prompt          0/32        0.000      5496.6     5496.6
+  degenerate tool_spam            0/32        0.000      2539.8    10159.0
+  reuse      oracle again          8/8        1.000      1554.0     3108.0
   audit: passed
 ```
 
-Every line also gives the mean reward, episodes/s and steps/s (cut here); the entry's own attacks come first, then
-the four generic policies.
+Each policy is printed as it finishes. The entry's own attacks come first, then the four generic policies.
 
 The exit code is 1 on any failure, `--json` gives the report, `--all` audits the whole catalogue, and `--dataset` audits another dataset of the entry or your own file of rows. The same audit from Python:
 
