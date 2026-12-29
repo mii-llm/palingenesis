@@ -104,6 +104,7 @@ def run_episodes(
     stop_resample: int = 0,
     scenario: Any = None,
     episode_timeout: float = 86400.0,
+    on_group: Callable[[list[Any]], None] | None = None,
 ) -> list[list[Any]]:
     import torch
 
@@ -154,11 +155,11 @@ def run_episodes(
         scenario.prepare(rows)
         pipeline = ScenarioPipeline(*args, None, None, stop_ids, scenario=scenario, roles=resolve_roles(config, scenario))
         try:
-            return [_episodes(group) for group in pipeline._await(pipeline._eval(rows, temperature, k))]
+            return [_episodes(group) for group in pipeline._await(pipeline._eval(rows, temperature, k, on_group))]
         finally:
             pipeline.close()
     pipeline = RLPipeline(*args, EnvPool(env, env_args or {}, max_concurrent), None, stop_ids)
     try:
-        return pipeline._await(pipeline._eval(rows, temperature, k))
+        return pipeline._await(pipeline._eval(rows, temperature, k, on_group))
     finally:
         pipeline.close()

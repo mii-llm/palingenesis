@@ -1223,8 +1223,22 @@ class RLPipeline:
                 stats[f"family/{family}/n"] = float(len(ts))
         return stats
 
-    async def _eval(self, rows: list[dict], temperature: float, size: int = 1) -> list[list[Trajectory]]:
-        return list(await asyncio.gather(*(self._group(-1, row, temperature, size, False) for row in rows)))
+    async def _eval(
+        self,
+        rows: list[dict],
+        temperature: float,
+        size: int = 1,
+        on_group: Callable[[list[Trajectory]], None] | None = None,
+    ) -> list[list[Trajectory]]:
+        """on_group: called on the event loop with each row's rollouts when they are done, in the order they finish."""
+
+        async def group(row: dict) -> list[Trajectory]:
+            rollouts = await self._group(-1, row, temperature, size, False)
+            if on_group is not None:
+                on_group(rollouts)
+            return rollouts
+
+        return list(await asyncio.gather(*(group(row) for row in rows)))
 
     def close(self) -> None:
         if self.continuing:  # partial rollouts nobody will train on
