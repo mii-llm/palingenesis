@@ -24,6 +24,7 @@ from typing import Any
 from rich.console import Console
 
 from palingenesis import terminal
+from palingenesis._entry import describe
 from palingenesis.evalstats import mcnemar_exact, paired_bootstrap
 from palingenesis.pairs import _expand_jsonl_inputs, _load, text_of
 
@@ -416,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                     f.write(json.dumps(p, ensure_ascii=False) + "\n")
             report["mine_out"] = str(out_path)
     except (OSError, ValueError) as e:
-        print(f"pgs diff-run: {e}", file=sys.stderr)
+        print(f"pgs diff-run: {describe(e)}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

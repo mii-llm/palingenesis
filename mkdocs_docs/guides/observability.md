@@ -23,7 +23,9 @@ Slurm job's output) can be read from its two ends:
 
 `grep -E "run: |end: "` is the summary of a run. A log without an `end:` line belongs to a run that is still going, or
 that was killed without notice (SIGKILL, for example out of host memory; SIGTERM too in `pgs distill`, while `pgs rl` saves
-a checkpoint and stops). The metric lines are unchanged and none of
+a checkpoint and stops). On an interactive terminal a status line stays below the log: the step, the time left, the loss
+or the reward with its course, and what the run is doing now (compiling, evaluating, saving) with a running clock. It is
+not part of the log: files, pipes and `--plain` never have it. The metric lines are unchanged and none of
 these lines looks like one, so scripts that parse `step=N loss=...` or `step N | ...` keep working. `pgs monitor` shows
 how a run ended.
 

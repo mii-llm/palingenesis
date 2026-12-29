@@ -43,6 +43,19 @@ def test_an_override_is_read_in_both_forms_or_refused(schema, sft):
             schema.from_cli(argv)
 
 
+def test_eval_reads_overrides_in_both_forms_too():
+    from palingenesis.eval.cli import _parser, build_config
+    from palingenesis.eval.config import EvalConfigError
+
+    def built(*argv):
+        return build_config(*_parser().parse_known_args(["--model", "m", "--tasks", "gsm8k", *argv]))[0]
+
+    assert built("--run.limit", "7").run.limit == built("--run.limit=7").run.limit == 7
+    for argv in (["--run.limit"], ["run.limit=7"], ["eval.yaml"]):
+        with pytest.raises(EvalConfigError, match="command line"):
+            built(*argv)
+
+
 def test_the_config_may_come_first_or_with_its_option():
     assert cli_arguments(["a.yaml", "--x.y", "1"]) == cli_arguments(["--config=a.yaml", "--x.y=1"])
     assert cli_arguments(["--data.sources", "a.yaml"]) == (None, [("data.sources", "a.yaml")])  # a value
@@ -158,6 +171,17 @@ def complete(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     commands = {name: what for group in cli.COMMANDS.values() for name, what in group.items()}
     return lambda *words: [value for value, _ in _completion.complete(list(words), commands)]
+
+
+def test_pgs_alone_is_one_screen_on_a_terminal_and_the_whole_help_in_a_pipe(monkeypatch, capsys):
+    whole = pgs().stdout
+    assert whole == pgs("--help").stdout and "torchrun" in whole
+    monkeypatch.setattr(cli.terminal, "is_terminal", lambda console: True)
+    monkeypatch.setattr(sys, "argv", ["pgs"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    out = capsys.readouterr().out
+    assert out.count("\n") < 40 and all(name in out for name in cli._names() if name != "version")
 
 
 def test_completion_follows_the_command_line(complete):

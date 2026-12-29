@@ -1014,8 +1014,9 @@ built-in tasks are the files of `configs/eval/` (`pgs eval --list`).
 
 ## CLI overrides
 
-`pgs train`, `pgs rl`, `pgs distill`, `pgs distill-score` and `pgs eval` apply `--section.option value` after the
-config file is loaded:
+`pgs train`, `pgs rl`, `pgs distill`, `pgs distill-score` and `pgs eval` apply `--section.option value` (or
+`--section.option=value`) after the config file is loaded. An option without a value, an unknown option and any other
+argument are errors:
 
 ```bash
 pgs train --config base.yaml \

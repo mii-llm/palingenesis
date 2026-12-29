@@ -160,10 +160,12 @@ def _paragraphs(lines: list[str]) -> str:
 
 def _first_sentence(doc: str) -> str:
     first = doc.split("\n")[0]
-    for end in (". ", ": ", "; "):
-        head, found, _ = first.partition(end)
-        if found and len(head) > 15 and head.count("(") == head.count(")") and not head.count("`") % 2:
-            first = head
+    for end in (r"(?<!e\.g)(?<!i\.e)\. ", ": ", "; "):  # not at "e.g. "
+        for found in re.finditer(end, first):
+            head = first[: found.start()]
+            if len(head) > 15 and head.count("(") == head.count(")") and not head.count("`") % 2:
+                first = head
+                break
     return first.rstrip(".:;")
 
 

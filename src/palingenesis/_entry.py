@@ -26,6 +26,14 @@ def no_such_file(path: str) -> str:
     return f"no such file: {path}" + (f". Did you mean {near[0]}?" if near else "")
 
 
+def describe(error: Exception) -> str:
+    """What to print of an error that a command reports itself: `no such file: a.jsonl`, not `[Errno 2] ...`."""
+    if isinstance(error, OSError) and error.filename is not None:
+        path = str(error.filename)
+        return no_such_file(path) if isinstance(error, FileNotFoundError) else f"{error.strerror}: {path}"
+    return str(error)
+
+
 @contextmanager
 def ending(command: str, argv: Sequence[str]) -> Iterator[None]:
     """command: `pgs train`; argv: what the user typed after `pgs`."""
@@ -70,9 +78,7 @@ def _mistake(error: Exception, argv: Sequence[str]) -> tuple[str, int]:
         )  # no such model, a gated one, no network
     typed = {value for arg in argv for value in (arg, arg.partition("=")[2])}
     if isinstance(error, OSError) and error.filename is not None and str(error.filename) in typed:
-        if isinstance(error, FileNotFoundError):
-            return no_such_file(str(error.filename)), 2
-        return f"{error.strerror}: {error.filename}", 2
+        return describe(error), 2
     return "", 1
 
 

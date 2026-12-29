@@ -9,15 +9,24 @@ the host and the job, and long steps print a timed line with the count, the elap
 (any command) or `PGS_PLAIN=1` gives the log form on a terminal too. With `--json`, stdout holds the JSON and the
 progress goes to stderr.
 
-Commands that read a training config take overrides of single options as `--section.option value` (for example
-`--train.learning_rate 1e-5`), applied after the YAML: `pgs train`, `pgs fit`, `pgs prepare` (with `--config`) and
+The config (or the log, or the folder) a command works on can be its first argument: `pgs train sft.yaml`,
+`pgs fit sft.yaml`, `pgs monitor train.log`, `pgs rollouts outputs/rl`. The options `--config`, `--log_file` and `--dir`
+do the same.
+
+Commands that read a training config take overrides of single options as `--section.option value` or
+`--section.option=value` (for example `--train.learning_rate 1e-5`), applied after the YAML: `pgs train`, `pgs fit`, `pgs prepare` (with `--config`) and
 `pgs distill-cache` (the `pgs train` config); `pgs rl` and `pgs screen` (the RL config); `pgs distill` and
 `pgs distill-score` (the distillation config); `pgs eval` (the evaluation config). The options are in the
-[configuration reference](configuration.md).
+[configuration reference](configuration.md), and in the terminal: [`pgs help`](#help).
+
+A mistake in the command or the config (a missing file, an unknown option, a wrong type) is one line that says how to fix
+it, with exit code 2, before anything is loaded. `PGS_TRACEBACK=1` shows the Python traceback of every error.
 
 | I want to | Command |
 |---|---|
 | start from an example config | [`pgs init`](#init) |
+| know what a config option does | [`pgs help train.learning_rate`](#help) |
+| complete commands and options with Tab | [`pgs completion`](#completion) |
 | train (SFT, DPO, off-policy distillation, LoRA) | [`pgs train`](#train) |
 | know whether a config fits in memory | [`pgs profile`](#profile) |
 | find the fastest memory setting that fits | [`pgs fit`](#fit) |
@@ -685,3 +694,29 @@ Show the installed versions, where palingenesis is installed and its commit: wha
 ```bash
 pgs version
 ```
+
+### help
+
+What a config option does, with its type, its default and how to set it; the text is the one of the
+[configuration reference](configuration.md). A section lists its options; any other word looks for it in the names of the
+options, then in their descriptions.
+
+```bash
+pgs help train.learning_rate     # an option, in each command that reads it
+pgs help memory                  # a section
+pgs help packing                 # a word
+pgs help fit                     # a command: the same as pgs fit --help
+```
+
+### completion
+
+Completes commands, their options and values, and the config options (`pgs train sft.yaml --train.learn<Tab>`; fish and
+zsh show their default and description). `pgs completion` alone prints how to install it for your shell:
+
+```bash
+pgs completion fish > ~/.config/fish/completions/pgs.fish    # fish
+echo 'eval "$(pgs completion bash)"' >> ~/.bashrc            # bash
+echo 'eval "$(pgs completion zsh)"' >> ~/.zshrc              # zsh, after compinit
+```
+
+The options of each command are read once per installed version and kept in `~/.cache/palingenesis/completion.json`.

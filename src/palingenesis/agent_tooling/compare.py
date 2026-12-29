@@ -35,6 +35,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._entry import describe
 from palingenesis.evalstats import (
     bootstrap_ci,
     mcnemar_exact,
@@ -342,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.strict and (len(a) > common or len(b) > common):
                 raise ValueError(f"--strict: {len(a) - common} item(s) only in A, {len(b) - common} only in B")
     except (OSError, ValueError) as e:
-        print(f"pgs compare: {e}", file=sys.stderr)
+        print(f"pgs compare: {describe(e)}", file=sys.stderr)
         return 1
     console = terminal.make_console(sys.stderr if args.json else None)
     if not args.json:

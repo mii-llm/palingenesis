@@ -8,6 +8,7 @@ Usage:
     palingenesis version
 """
 
+import argparse
 import difflib
 import importlib
 import json
@@ -17,6 +18,8 @@ import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
+
+from rich.text import Text
 
 from palingenesis import __version__, terminal
 from palingenesis._entry import ending
@@ -104,11 +107,25 @@ COMMANDS = {
     },
 }
 
+# A first run, in order: what `pgs` alone shows
+FIRST_STEPS = (
+    ("pgs init sft", "write an example config (--list: the others)"),
+    ("pgs validate sft.yaml", "are the right tokens trained?"),
+    ("pgs fit sft.yaml", "the fastest settings that fit this GPU"),
+    ("pgs train sft.yaml", "train; add --train.max_steps 20 for a trial"),
+)
+MORE = (
+    ("pgs --help", "what every command does"),
+    ("pgs <command> --help", "the options of one"),
+    ("pgs help train.learning_rate", "a config option, or a word to look for"),
+    ("pgs completion", "commands and options with Tab"),
+)
+
 USAGE = """\
 Every command takes --plain: no colour, no progress bars, one fixed width, as in a log file (PGS_PLAIN=1: always)
 
 Usage:
-  pgs init sft && pgs train --config sft.yaml
+  pgs init sft && pgs train sft.yaml
   pgs train --config configs/quickstart.yaml
   pgs distill --config configs/distill_math.yaml
   pgs rl --config configs/rl_math.yaml
@@ -142,6 +159,9 @@ def main():
         sys.exit(0)
     if sys.argv[1:2] == ["help"]:  # pgs help, pgs help <command>
         sys.argv[1:] = [*sys.argv[2:3], "--help"]
+    if len(sys.argv) < 2 and terminal.is_terminal(terminal.make_console()):
+        _print_start()
+        sys.exit(0)
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         _print_help()
         sys.exit(0)
@@ -379,6 +399,8 @@ def _run(cmd: str):
             sys.exit(completion_main())
 
         case "version" | "--version":
+            description = "The versions of the library and of what it runs on; for a bug report."
+            argparse.ArgumentParser(prog="pgs version", description=description).parse_args()
             _print_version()
 
         case _:
@@ -404,6 +426,19 @@ def _print_topic(topic: str):
     hint = f" Did you mean pgs help {near[0]}?" if near else ""
     print(f"pgs: error: no command and no config option matches {topic!r}.{hint}", file=sys.stderr)
     sys.exit(2)
+
+
+def _print_start():
+    """`pgs` alone, on a terminal: one screen. A log gets the whole help."""
+    console = terminal.make_console()
+    terminal.title(console, f"palingenesis {__version__}", "post-train LLMs from one config file")
+    console.print()
+    terminal.facts(console, [(group, ", ".join(commands)) for group, commands in COMMANDS.items() if group != "About"])
+    for title, rows in (("A first run", FIRST_STEPS), ("More", MORE)):
+        console.print()
+        terminal.title(console, title)
+        terminal.table(console, [("", "left"), ("", "left")], [(Text(command, "bold"), what) for command, what in rows])
+    console.print()
 
 
 def _print_help():

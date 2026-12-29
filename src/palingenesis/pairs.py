@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from palingenesis import terminal
+from palingenesis._entry import describe
 
 _WORD = re.compile(r"\w+|[^\w\s]")
 # check: rows whose chosen answer equals a row's rejected one, compared with it for a near-identical prompt (a common
@@ -808,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
                     errors += report["unbalanced_twin_pairs"]
                 code = 1 if errors else 0
     except (OSError, ValueError) as e:
-        print(f"pgs pairs: {e}", file=sys.stderr)
+        print(f"pgs pairs: {describe(e)}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

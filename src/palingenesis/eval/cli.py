@@ -116,6 +116,7 @@ def _task_refs(spec: str) -> list[str]:
 
 def build_config(args, overrides: list[str]):
     """The EvalConfig of a command line: --config, then the flags, then --section.option overrides."""
+    from palingenesis.config import ConfigError, cli_arguments
     from palingenesis.eval.config import EvalConfig, EvalConfigError, SamplingConfig, load_suite, load_task
 
     config = EvalConfig.from_yaml(args.config) if args.config else EvalConfig()
@@ -165,14 +166,14 @@ def build_config(args, overrides: list[str]):
     config.run.resume = config.run.resume or args.resume
     config.run.head = config.run.head or args.head
     config.run.save_samples = config.run.save_samples and not args.no_samples
-    i = 0
-    while i < len(overrides):
-        if not overrides[i].startswith("--") or i + 1 >= len(overrides):
-            raise EvalConfigError(
-                f"command line: unexpected argument {overrides[i]!r} (overrides are --section.option value)."
-            )
-        config.set(overrides[i][2:], overrides[i + 1])
-        i += 2
+    try:
+        path, options = cli_arguments(overrides)
+    except ConfigError as error:
+        raise EvalConfigError(str(error)) from None
+    if path is not None:
+        raise EvalConfigError(f"command line: unexpected argument {path!r}: the config is --config {path}.")
+    for key, value in options:
+        config.set(key, value)
     return config, cli_sampling
 
 
