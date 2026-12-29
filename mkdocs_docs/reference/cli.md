@@ -222,7 +222,7 @@ pgs quantize --model M --format nvfp4 --activations nvfp4 --calibration texts.tx
 
 Options: `--format {nvfp4,mxfp4,fp8,fp8_block}`, `--activations {none,fp8,nvfp4,mxfp4}`, `--scales {max,mse}`,
 `--mx_rounding {floor,even,ceil}`, `--exclude REGEX ...`, `--calibration FILE` (NVFP4 activations' static scale),
-`--device`. Prints one JSON line (layers, mean and max relative weight error).
+`--device`. Prints its report on stderr and one JSON line on stdout (layers, mean and max relative weight error).
 
 ### merge
 
