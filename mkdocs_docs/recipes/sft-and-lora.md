@@ -119,7 +119,7 @@ torchrun --nproc_per_node=4 -m palingenesis.cli train --config sft_fast.yaml
 
 ## 4. What to watch & verify
 
-1. **Before running:** `pgs validate-masking --config sft_fast.yaml --num_samples 100` to confirm only assistant tokens carry loss.
+1. **Before running:** `pgs validate sft_fast.yaml --num_samples 100` to confirm only assistant tokens carry loss.
 2. **During training:** watch `train/loss` (smooth decay), `grad_norm`, and `train/repeat_p` / `train/stop_p` (if training chat/reasoning models).
 3. **After training:** evaluate both plain and thinking modes against your base model:
 

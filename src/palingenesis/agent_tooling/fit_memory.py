@@ -2,9 +2,9 @@
 """The fastest memory settings of a training config that fit a GPU memory budget, measured.
 
 Usage:
-    pgs fit --config configs/long_context.yaml                 # budget: this GPU
-    pgs fit --config configs/long_context.yaml --gpu 40        # budget: 40 GiB
-    pgs fit --config my.yaml --first-fit                       # stop at the first setting that fits
+    pgs fit configs/long_context.yaml                 # budget: this GPU
+    pgs fit configs/long_context.yaml --gpu 40        # budget: 40 GiB
+    pgs fit my.yaml --first-fit                       # stop at the first setting that fits
 
 Long sequences are bounded by activation memory, and the settings that lower it cost
 speed: activation checkpointing (none -> selective -> full) recomputes part or all of
@@ -15,21 +15,32 @@ Which one is the fastest that still fits depends on the model, the sequence leng
 the GPU, so this tool measures: for each setting, the real trainer runs a few optimizer
 steps on worst-case rows (every row at data.max_seq_length, as `pgs profile --measure`
 does) in its own process, and reports the peak allocated memory and the throughput. The
-recommendation is the fastest setting whose peak stays under the budget.
+recommendation is the fastest setting whose peak stays under the budget; the summary also names the settings
+that give up speed for memory.
 
-Exit code 0 when a setting fits, 1 when none does.
+Exit code 0 when a setting fits, 1 when none does, 2 for a mistake in the command or the config, 130 when interrupted.
 """
 
 import copy
 import json
+import shlex
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 
+import yaml
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
 from palingenesis.config import Config, ConfigError
 
 RESULT_PREFIX = "FIT_RESULT "
 SECO_CHUNKS = (8192, 4096, 2048, 1024)
+# "Balanced" in the summary: at least this share of the fastest setting's speed, at most this share of its peak
+BALANCED_SPEED, BALANCED_PEAK = 0.9, 0.9
 
 
 @dataclass
@@ -40,6 +51,7 @@ class Candidate:
     overrides: dict[str, object] = field(default_factory=dict)
     skipped: str = ""  # why it is not measured (a combination the config refuses)
     result: dict | None = None
+    label: str = ""  # what the report calls it
 
     def flags(self) -> list[str]:
         """The overrides as command-line options of `pgs train`."""
@@ -67,6 +79,19 @@ def apply_overrides(config: Config, overrides: dict[str, object]) -> Config:
         section, option = key.split(".", 1)
         setattr(getattr(out, section), option, value)
     return out
+
+
+def describe(config: Config) -> str:
+    """The memory settings of a config in words."""
+    memory = config.memory
+    if memory.seco:
+        text = f"SeCO, {memory.seco_chunk_size}-token chunks" + (" + K/V offload" if memory.seco_kv_offload else "")
+    else:
+        mode = config.train.gradient_checkpointing
+        text = f"{'no' if mode == 'none' else mode} checkpointing"
+    if memory.activation_offload:
+        text += " + activation offload"
+    return text + (" + CPU offload" if config.parallel.cpu_offload else "")
 
 
 def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidate]:
@@ -119,6 +144,7 @@ def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidat
     for c in out:
         try:
             merged = apply_overrides(config, c.overrides)
+            c.label = describe(merged) if c.overrides else f"as configured ({describe(merged)})"
             merged.validate()
             if unified_memory and (
                 merged.memory.activation_offload is True
@@ -136,6 +162,25 @@ def recommend(measured: list[Candidate], limit_gb: float) -> Candidate | None:
     """The fastest candidate whose peak is within the limit (None when none fits)."""
     fitting = [c for c in measured if c.fits(limit_gb) and c.tokens_per_sec]
     return max(fitting, key=lambda c: c.tokens_per_sec) if fitting else None
+
+
+def balanced(measured: list[Candidate], limit_gb: float, best: Candidate) -> Candidate | None:
+    """The setting with the lowest peak among those nearly as fast as `best`, when it saves enough to matter."""
+    near = [
+        c
+        for c in measured
+        if c.fits(limit_gb)
+        and (c.tokens_per_sec or 0) >= BALANCED_SPEED * best.tokens_per_sec
+        and c.peak_gb <= BALANCED_PEAK * best.peak_gb
+    ]
+    return min(near, key=lambda c: (c.peak_gb, -c.tokens_per_sec)) if near else None
+
+
+def smallest(measured: list[Candidate], limit_gb: float, than: Candidate) -> Candidate | None:
+    """The setting with the lowest peak, when it is clearly below that of `than`."""
+    fitting = [c for c in measured if c.fits(limit_gb) and c.tokens_per_sec]
+    least = min(fitting, key=lambda c: (c.peak_gb, -c.tokens_per_sec))
+    return least if least.peak_gb <= BALANCED_PEAK * than.peak_gb else None
 
 
 def measure_in_subprocess(config_path: str, extra_args: list[str], candidate: Candidate, steps: int) -> dict:
@@ -175,52 +220,145 @@ def _measure_one(config: Config, steps: int) -> dict:
         return {"error": f"{type(e).__name__}: {str(e)[:200]}"}
 
 
-def table(cands: list[Candidate], limit_gb: float, best: Candidate | None) -> str:
-    rows = [f"  {'setting':<42} {'peak GiB':>9} {'tok/s':>9}  verdict"]
-    for c in cands:
+class Report:
+    """The report of a run, printed while it is measured."""
+
+    def __init__(self, console: Console, cands: list[Candidate], limit_gb: float):
+        self.console, self.cands, self.limit_gb = console, cands, limit_gb
+        self.last_reason = ""
+        # On a wide terminal and in a log also the position and the time of each setting
+        self.wide = console.width >= 96
+        label = max(len(c.label or c.name) for c in cands)
+        if not self.wide:
+            label = max(16, min(label, console.width - 35))  # what the other columns leave
+        columns = [("setting", label, "left"), ("peak GiB", 8, "right"), ("tok/s", 7, "right")]
+        if self.wide:
+            columns = [("", 5, "right"), *columns, ("time", 6, "right")]
+        self.rows = terminal.Rows(console, [*columns, ("result", None, "left")])
+
+    def add(self, position: str, c: Candidate, seconds: float | None = None) -> None:
+        """One setting's row, and why it was not measured when it was not."""
+        result = c.result or {}
+        peak = speed = "-"
+        reason = ""
         if c.skipped:
-            verdict, peak, speed = f"not applicable: {c.skipped}", "-", "-"
-        elif c.result is None:
-            verdict, peak, speed = "not measured", "-", "-"
-        elif c.result.get("oom"):
-            verdict, peak, speed = "out of memory on this GPU", "OOM", "-"
-        elif c.result.get("error"):
-            verdict, peak, speed = f"failed: {c.result['error']}", "-", "-"
+            state, reason = Text("skipped", terminal.QUIET), c.skipped
+        elif result.get("oom"):
+            state = Text("out of memory", terminal.BAD)
+        elif result.get("error"):
+            state, reason = Text("failed", terminal.BAD), result["error"]
         else:
-            peak, speed = f"{c.peak_gb:.1f}", f"{c.tokens_per_sec:.0f}" if c.tokens_per_sec else "-"
-            verdict = "fits" if c.fits(limit_gb) else "over the budget"
-            if c is best:
-                verdict += "  <- fastest that fits"
-        rows.append(f"  {c.name:<42} {peak:>9} {speed:>9}  {verdict}")
-    return "\n".join(rows)
+            peak = f"{c.peak_gb:.1f}"
+            speed = f"{c.tokens_per_sec:,.0f}" if c.tokens_per_sec else "-"
+            state = Text("fits", terminal.GOOD) if c.fits(self.limit_gb) else Text("over limit", terminal.WARN)
+        name = Text(c.label or c.name, terminal.QUIET if c.skipped else "")
+        cells = [name, peak, speed]
+        if self.wide:
+            took = terminal.duration(seconds) if seconds is not None else "-"
+            cells = [Text(position, terminal.QUIET), *cells, Text(took, terminal.QUIET)]
+        self.rows.row(*cells, state)
+        if reason and reason != self.last_reason:  # often the same for several settings in a row
+            terminal.paragraph(self.console, reason, indent=9 if self.wide else 4, style=terminal.QUIET)
+        self.last_reason = reason
+
+    def summary(self, best: Candidate, first_fit: bool) -> None:
+        """What the numbers say: the fastest setting, and what giving up speed buys."""
+        trade = None if first_fit else balanced(self.cands, self.limit_gb, best)
+        least = None if first_fit else smallest(self.cands, self.limit_gb, trade or best)
+        for name, c in (("First fit" if first_fit else "Fastest", best), ("Balanced", trade), ("Smallest", least)):
+            if c is None:
+                continue
+            numbers = f"{c.peak_gb:.1f} GiB, {c.tokens_per_sec:,.0f} tok/s"
+            if c is not best:
+                less, slower = 1 - c.peak_gb / best.peak_gb, 1 - c.tokens_per_sec / best.tokens_per_sec
+                numbers += f": {less:.0%} less memory, {slower:.0%} slower"
+            terminal.facts(self.console, [(f"{name:<9}", Text(c.label or c.name, terminal.NAME)), ("", numbers)])
+
+    def next_steps(self, best: Candidate, first_fit: bool, config_path: str, overrides: list[str]) -> None:
+        """The command to train with, the same as config lines, and the options of the balanced setting."""
+        console = self.console
+        command = shlex.join(["pgs", "train", "--config", config_path, *overrides, *best.flags()])
+        if best.overrides:
+            terminal.paragraph(console, f"To train with the {'first' if first_fit else 'fastest'} setting that fits:")
+            terminal.command_line(console, command)
+            terminal.paragraph(console, "or in the config:")
+            for line in yaml.safe_dump(_sections(best.overrides), sort_keys=False).splitlines():
+                terminal.command_line(console, line)
+        else:
+            terminal.paragraph(console, "Keep the config as it is. To train:")
+            terminal.command_line(console, command)
+        trade = None if first_fit else balanced(self.cands, self.limit_gb, best)
+        if trade is not None:
+            console.print()
+            if trade.overrides:
+                terminal.paragraph(console, "For longer sequences or larger batches, use the balanced setting:")
+                terminal.command_line(console, " ".join(trade.flags()))
+            else:
+                terminal.paragraph(
+                    console, "For longer sequences or larger batches, keep the config as it is: the balanced setting."
+                )
+
+    def nothing_fits(self) -> None:
+        """Why no setting can be recommended, and what to change."""
+        measured = [c for c in self.cands if c.peak_gb is not None]
+        if not measured and not any((c.result or {}).get("oom") for c in self.cands):
+            text = "No setting could be measured: the reasons are above. This is not about memory."
+            return terminal.paragraph(self.console, text, style=terminal.BAD)
+        terminal.paragraph(self.console, "No setting fits.", style=terminal.BAD)
+        if measured:
+            c = min(measured, key=lambda c: c.peak_gb)
+            over = c.peak_gb - self.limit_gb
+            if over > 0:
+                text = f"Closest: {c.label or c.name}, {c.peak_gb:.1f} GiB: {over:.1f} GiB over the limit."
+                terminal.paragraph(self.console, text)
+        for text in (
+            "What to change, one of:",
+            "- lower data.max_seq_length",
+            "- lower train.per_device_batch_size, and raise train.gradient_accumulation_steps to keep the effective batch",
+            "- freeze part of the model (train.freeze_non_attention on hybrids)",
+            "- split sequences over GPUs (parallel.context_parallel)",
+        ):
+            terminal.paragraph(self.console, text)
+
+
+def _sections(overrides: dict[str, object]) -> dict[str, dict[str, object]]:
+    """The overrides as the config file nests them."""
+    out: dict[str, dict[str, object]] = {}
+    for key, value in overrides.items():
+        section, option = key.split(".", 1)
+        out.setdefault(section, {})[option] = value
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--config", required=True)
+    parser = _args.config_parser("fit", __doc__.split("\n")[0], overrides=True)
     parser.add_argument(
         "--gpu_memory_gb",
         "--gpu",
         type=float,
         default=0.0,
         dest="gpu_memory_gb",
+        metavar="GIB",
         help="budget in GiB (default: this GPU; on a GPU that shares the host's RAM, the host memory available now)",
     )
     parser.add_argument(
         "--headroom",
         type=float,
         default=0.92,
+        metavar="SHARE",
         help="share of the budget the measured peak may use (default 0.92: allocator fragmentation and "
         "everything else on the GPU take the rest)",
     )
-    parser.add_argument("--steps", type=int, default=3, help="optimizer steps per setting (the last one is timed)")
+    parser.add_argument(
+        "--steps", type=int, default=3, metavar="N", help="optimizer steps per setting (default 3; the last is timed)"
+    )
     parser.add_argument("--first-fit", action="store_true", help="stop at the first setting that fits")
-    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON on stdout (progress: stderr)")
     parser.add_argument("--measure-one", action="store_true", help=argparse.SUPPRESS)
-    args, rest = parser.parse_known_args(argv)
-    config = Config.from_cli(["--config", args.config, *rest])
+    args, rest = _args.parse(parser, argv)
+    config = _args.load(parser, lambda: Config.from_cli(["--config", args.config, *rest]))
 
     if args.measure_one:
         print(RESULT_PREFIX + json.dumps(_measure_one(config, args.steps)))
@@ -232,32 +370,35 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("pgs fit measures on a GPU: none is available")
     from palingenesis.accelerator import is_unified_memory, memory_budget_bytes
 
+    unified = is_unified_memory()
     budget_gb = args.gpu_memory_gb or memory_budget_bytes() / 2**30
     limit_gb = budget_gb * args.headroom
-    progress = sys.stderr if args.json else sys.stdout
-    if is_unified_memory() and not args.gpu_memory_gb:
-        print(
+    console = terminal.make_console(sys.stderr if args.json else sys.stdout)
+    terminal.title(console, "pgs fit", config.model.name_or_path)
+    gpu = getattr(torch.cuda.get_device_properties(0), "name", "GPU 0")
+    facts = [
+        ("Rows", f"{config.train.per_device_batch_size} x {config.data.max_seq_length:,} tokens per micro-batch"),
+        ("GPU", gpu),
+        ("Limit", f"{limit_gb:.1f} GiB ({args.headroom:.0%} of {budget_gb:.1f} GiB)"),
+    ]
+    if not terminal.is_live(console):
+        facts.insert(0, terminal.job_fact())
+    terminal.facts(console, facts)
+    if unified and not args.gpu_memory_gb:
+        terminal.paragraph(
+            console,
             "Unified memory: the GPU allocates from the host's RAM, so the budget is the host memory available "
             "now (--gpu overrides it). The training process's own host memory is not in the measured peaks.",
-            file=progress,
         )
-    print(
-        f"Budget {budget_gb:.0f} GiB (peak allowed: {limit_gb:.1f} GiB) | {config.model.name_or_path} | "
-        f"{config.train.per_device_batch_size} x {config.data.max_seq_length} tokens per micro-batch",
-        file=progress,
-    )
-    cands = candidates(config, unified_memory=is_unified_memory())
-    for c in cands:
-        if c.skipped:
-            continue
-        print(f"  measuring: {c.name} ...", file=progress, flush=True)
-        c.result = measure_in_subprocess(args.config, rest, c, args.steps)
-        if args.first_fit and c.fits(limit_gb):
-            break
+    console.print()
+
+    cands = candidates(config, unified_memory=unified)
+    report = Report(console, cands, limit_gb)
+    interrupted = _measure_all(report, args, rest)
     best = recommend(cands, limit_gb)
 
-    if args.json:
-        report = {
+    if args.json and not interrupted:
+        out = {
             "budget_gb": budget_gb,
             "limit_gb": limit_gb,
             "candidates": [
@@ -266,32 +407,60 @@ def main(argv: list[str] | None = None) -> int:
             "recommended": best.name if best else None,
             "recommended_overrides": best.overrides if best else None,
         }
-        print(json.dumps(report, indent=2))
-        return 0 if best else 1
-
-    print()
-    print(table(cands, limit_gb, best))
-    print()
-    if best is None:
-        print(
-            "  No setting fits. Lower data.max_seq_length or train.per_device_batch_size (raise "
-            "train.gradient_accumulation_steps to keep the effective batch), freeze part of the model "
-            "(train.freeze_non_attention on hybrids), or split sequences over GPUs (parallel.context_parallel)."
+        print(json.dumps(out, indent=2))
+    elif best is not None:
+        console.print()
+        report.summary(best, args.first_fit)
+        console.print()
+        if not interrupted:  # part of the settings is no ground for a recommendation
+            report.next_steps(best, args.first_fit, args.config, rest)
+            console.print()
+        terminal.paragraph(
+            console,
+            "Every row was at data.max_seq_length: shorter rows train faster in every setting. The speed is that of "
+            "one optimizer step, so read differences of a few percent as noise.",
+            style=terminal.QUIET,
         )
-        return 1
-    if best.overrides:
-        print(f"  Recommended: {best.name}. Add to the command line:\n    {' '.join(best.flags())}")
-        print("  or to the config:")
-        for key, value in best.overrides.items():
-            section, option = key.split(".", 1)
-            print(f"    {section}.{option}: {str(value).lower() if isinstance(value, bool) else value}")
-    else:
-        print("  Recommended: the config as it is.")
-    print(
-        "  Throughput is measured on worst-case rows (every row at data.max_seq_length); shorter rows train "
-        "faster in every setting."
-    )
-    return 0
+    elif not interrupted:
+        console.print()
+        report.nothing_fits()
+    if interrupted:
+        return 130
+    return 0 if best else 1
+
+
+def _measure_all(report: Report, args, overrides: list[str]) -> bool:
+    """Measure the settings one by one, printing each row as it is known. Returns whether Ctrl-C ended it."""
+    cands, console = report.cands, report.console
+    todo = sum(not c.skipped for c in cands)
+    times: list[float] = []
+    start = time.perf_counter()
+    report.rows.header()
+    interrupted = stopped = False
+    for i, c in enumerate(cands, 1):
+        position = f"{i}/{len(cands)}"
+        if c.skipped:
+            report.add(position, c)
+            continue
+        left = sum(times) / len(times) * (todo - len(times)) if times and not args.first_fit else 0
+        note = f"about {terminal.duration(left)} left" if left else ""
+        began = time.perf_counter()
+        try:
+            with terminal.activity(console, position, c.label, note):
+                c.result = measure_in_subprocess(args.config, overrides, c, args.steps)
+        except KeyboardInterrupt:
+            interrupted = True
+            break
+        times.append(time.perf_counter() - began)
+        report.add(position, c, times[-1])
+        if args.first_fit and c.fits(report.limit_gb):
+            stopped = True
+            break
+    done = f"{len(times)} of {todo} settings run in {terminal.duration(time.perf_counter() - start)}"
+    ending = ": interrupted" if interrupted else " (--first-fit)" if stopped else ""
+    console.print()
+    terminal.paragraph(console, done + ending, style=terminal.WARN if interrupted else terminal.QUIET)
+    return interrupted
 
 
 if __name__ == "__main__":

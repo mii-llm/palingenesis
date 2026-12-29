@@ -405,10 +405,12 @@ pgs inspect --config config.yaml --num_samples 5
 
 ### validate
 
-Validate masking correctness across many samples (`--num_samples`, default 100). Exit code 1 on a critical issue.
+Validate masking correctness across many samples (`--num_samples`, default 100): how many tokens are trained, how that
+share is spread over the samples, and what looks wrong. Exit code 1 on a critical issue (0 with warnings only), 2 for a
+mistake in the command or the config.
 
 ```bash
-pgs validate --config config.yaml --num_samples 200
+pgs validate config.yaml --num_samples 200      # or --config config.yaml
 ```
 
 ### profile
@@ -425,12 +427,12 @@ Options: `--config` (required), `--gpu` / `--gpu_memory_gb` (GiB, default 80), `
 
 ### fit
 
-Measure the fastest memory settings (activation checkpointing mode, SeCO chunk size) that fit a memory budget, with the real trainer on worst-case rows (every row at `data.max_seq_length`), each setting in its own process. The report gives the peak and the throughput of each setting and recommends the fastest one under the budget, as command-line options and config lines; exit code 1 when none fits.
+Measure the fastest memory settings (activation checkpointing mode, SeCO chunk size) that fit a memory budget, with the real trainer on worst-case rows (every row at `data.max_seq_length`), each setting in its own process. The report gives the peak and the throughput of each setting as it is measured, recommends the fastest one under the budget, as a command and as config lines, and names the settings that give up speed for memory. Exit code 1 when none fits, 2 for a mistake in the command or the config, 130 when interrupted (the settings already measured are summarised).
 
 ```bash
-pgs fit --config config.yaml              # budget: this GPU
-pgs fit --config config.yaml --gpu 24     # budget: 24 GiB
-pgs fit --config config.yaml --first-fit  # stop at the first setting that fits
+pgs fit config.yaml              # budget: this GPU; or --config config.yaml
+pgs fit config.yaml --gpu 24     # budget: 24 GiB
+pgs fit config.yaml --first-fit  # stop at the first setting that fits
 ```
 
 | Option | Default | Meaning |
@@ -439,7 +441,7 @@ pgs fit --config config.yaml --first-fit  # stop at the first setting that fits
 | `--headroom` | `0.92` | share of the budget the measured peak may use |
 | `--steps` | `3` | optimizer steps per setting (the last one is timed) |
 | `--first-fit` | off | stop at the first setting that fits |
-| `--json` | off | print the report as JSON |
+| `--json` | off | print the report as JSON on stdout (progress goes to stderr) |
 
 What it measures and how to read it: [Single GPU: trading speed for memory](../guides/single-gpu.md#trading-speed-for-memory-pgs-fit).
 

@@ -5,7 +5,7 @@ Checks that the data pipeline correctly masks non-assistant tokens and
 only trains on assistant content. Reports statistics and flags problems.
 
 Usage:
-    python -m palingenesis.agent_tooling.validate_masking --config configs/llama3_8b.yaml --num_samples 100
+    pgs validate configs/llama3_8b.yaml --num_samples 100
 
 What it checks:
     - Trained tokens ratio is reasonable (5-80% for multi-turn chat)
@@ -13,17 +13,27 @@ What it checks:
     - No samples have 100% trained tokens (masking disabled)
     - Label boundaries align with role transitions
     - Padding tokens are never trained on
+
+Exit code 0 when there is no critical issue (warnings included), 1 when there is one, 2 for a mistake in the command
+or the config.
 """
 
+import shlex
 import sys
+from collections.abc import Callable
 
-from palingenesis.agent_tooling._pipeline import load_tokenizer, training_samples
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
+from palingenesis.agent_tooling._pipeline import dataset_id, load_tokenizer, training_samples
 from palingenesis.config import Config
 from palingenesis.data import IGNORE_INDEX
 
 
-def validate(config: Config, num_samples: int = 100) -> dict:
-    """Run masking validation. Returns a report dict."""
+def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], None] | None = None) -> dict:
+    """Run masking validation. Returns a report dict. on_sample: called with the number of samples read so far."""
     tokenizer = load_tokenizer(config)
     chat_ds = training_samples(config, tokenizer)  # exactly what the trainer consumes
 
@@ -70,6 +80,8 @@ def validate(config: Config, num_samples: int = 100) -> dict:
         results["pad_tokens_trained"] += ((attn == 0) & trained_mask).sum().item()
 
         processed += 1
+        if on_sample is not None:
+            on_sample(processed)
 
     results["total_samples"] = processed
 
@@ -115,46 +127,80 @@ def validate(config: Config, num_samples: int = 100) -> dict:
     return results
 
 
-def print_report(results: dict):
-    print("=" * 70)
-    print("MASKING VALIDATION REPORT")
-    print("=" * 70)
-    print(f"  Samples processed: {results['total_samples']}")
-    print(f"  Total tokens: {results['total_tokens']:,}")
-    print(
-        f"  Trained tokens: {results['total_trained']:,} ({100 * results['total_trained'] / max(results['total_tokens'], 1):.1f}%)"
-    )
-    print(f"  Avg sequence length: {sum(results['seq_lengths']) / max(len(results['seq_lengths']), 1):.0f}")
-    print(f"  Samples w/ 0% trained: {results['samples_all_masked']}")
-    print(f"  Samples w/ 100% trained: {results['samples_all_trained']}")
-    print(f"  Pad tokens incorrectly trained: {results['pad_tokens_trained']}")
+# An issue starts with its level ("OK: ...", see validate): the word the report prints for it, and its colour
+LEVELS = {
+    "OK": ("OK", terminal.GOOD),
+    "WARNING": ("WARNING", terminal.WARN),
+    "BUG": ("ERROR", terminal.BAD),
+    "CRITICAL": ("ERROR", terminal.BAD),
+}
 
-    if results["train_ratios"]:
-        ratios = results["train_ratios"]
-        print(
-            f"  Train ratio: min={min(ratios):.1%} median={sorted(ratios)[len(ratios) // 2]:.1%} max={max(ratios):.1%}"
-        )
 
-    print()
+def print_report(results: dict, console: Console | None = None, num_samples: int | None = None):
+    """The statistics, then the verdict. num_samples: how many samples were asked for."""
+    console = console or terminal.make_console()
+    total = results["total_samples"]
+    if total:
+        lengths, ratios = results["seq_lengths"], results["train_ratios"]
+        share = results["total_trained"] / max(results["total_tokens"], 1)
+        fewer = f" (all there are; {num_samples:,} asked for)" if num_samples and total < num_samples else ""
+        spread = f"min {min(ratios):.1%}, median {sorted(ratios)[total // 2]:.1%}, max {max(ratios):.1%}"
+        if not console.options.ascii_only:
+            spread += f"   0% {terminal.histogram(ratios)} 100%"
+        rows: list[tuple[str, str | Text]] = [
+            ("Samples", f"{total:,}{fewer}"),
+            ("Length", f"{sum(lengths) / total:,.0f} tokens on average, {max(lengths):,} at most"),
+            ("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"),
+            ("Per sample", spread),
+            ("Nothing trained", _count(results["samples_all_masked"], "sample")),
+            ("Everything trained", _count(results["samples_all_trained"], "sample")),
+            ("Padding trained", _count(results["pad_tokens_trained"], "token")),
+        ]
+        terminal.facts(console, rows)
+        console.print()
     for issue in results["issues"]:
-        prefix = "  ✓" if issue.startswith("OK") else "  ⚠"
-        print(f"{prefix} {issue}")
-    print()
+        level, _, message = issue.partition(": ")
+        word, style = LEVELS[level]
+        terminal.paragraph(console, Text.assemble((word, style), "  ", message))
 
 
-def main():
-    import argparse
+def _count(n: int, what: str) -> Text:
+    """A count that should be 0."""
+    return Text(f"{n:,} {what}{'' if n == 1 else 's'}", terminal.WARN if n else "")
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--num_samples", type=int, default=100)
-    args = parser.parse_args()
 
-    config = Config.from_yaml(args.config)
-    results = validate(config, args.num_samples)
-    print_report(results)
+def main(argv: list[str] | None = None):
+    parser = _args.config_parser("validate", __doc__.split("\n")[0])
+    parser.add_argument("--num_samples", type=int, default=100, metavar="N", help="samples to read (default 100)")
+    args, rest = _args.parse(parser, argv)
+    if rest:
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    config = _args.load(parser, lambda: Config.from_yaml(args.config))
+
+    console = terminal.make_console()
+    terminal.quiet_progress_bars()
+    terminal.title(console, "pgs validate", config.model.name_or_path)
+    sources = config.data.sources
+    data = f"{len(sources)} sources (data.sources)" if sources and not config.dpo.enabled else dataset_id(config)
+    facts: list[tuple[str, str | Text]] = [
+        ("Data", data),
+        ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)"),
+    ]
+    if not terminal.is_live(console):
+        facts.insert(0, terminal.job_fact())
+    terminal.facts(console, facts)
+    console.print()
+
+    with terminal.progress(console, "reading samples", args.num_samples) as on_sample:
+        results = validate(config, args.num_samples, on_sample)
+    print_report(results, console, args.num_samples)
     # Exit 1 if critical issues
-    sys.exit(1 if any("CRITICAL" in i or "BUG" in i for i in results["issues"]) else 0)
+    failed = any(i.startswith(("CRITICAL", "BUG")) for i in results["issues"])
+    if not failed:
+        console.print()
+        terminal.paragraph(console, "Next, the fastest memory settings for this GPU:", style=terminal.QUIET)
+        terminal.command_line(console, shlex.join(["pgs", "fit", args.config]))
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

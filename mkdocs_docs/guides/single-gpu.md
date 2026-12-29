@@ -42,8 +42,8 @@ There are three ways down: train fewer parameters (LoRA, see the [LoRA guide](lo
 Activation memory grows with the sequence, and every setting that lowers it costs speed: activation checkpointing recomputes part (`selective`) or all (`full`) of each layer in the backward, and SeCO (`memory.seco`) runs the sequence chunk by chunk. Which one is the fastest that still fits depends on the model, the sequence length and the GPU, so measure it:
 
 ```bash
-pgs fit --config my.yaml            # budget: this GPU
-pgs fit --config my.yaml --gpu 24   # budget: 24 GiB
+pgs fit my.yaml            # budget: this GPU
+pgs fit my.yaml --gpu 24   # budget: 24 GiB
 ```
 
 Each setting runs the real trainer for a few steps on worst-case rows (every row at `data.max_seq_length`) in its own process; the report gives the peak and the throughput of each, and recommends the fastest one under the budget with the options to set. The settings it measures:
@@ -59,10 +59,25 @@ Each setting runs the real trainer for a few steps on worst-case rows (every row
 | `--headroom` | `0.92` | share of the budget the measured peak may use (allocator fragmentation and everything else on the GPU take the rest) |
 | `--steps` | `3` | optimizer steps per setting (the last one is timed) |
 | `--first-fit` | off | stop at the first setting that fits |
-| `--json` | off | print the report as JSON |
+| `--json` | off | print the report as JSON on stdout (progress goes to stderr) |
 | `--section.option value` | | config overrides, as for `pgs train` |
 
-The report ends with the recommendation, as command-line options and as config lines (`Recommended: ... Add to the command line: ...`). When nothing fits, `pgs fit` exits with code 1 and suggests what to lower next: `data.max_seq_length` or `train.per_device_batch_size` (raise `train.gradient_accumulation_steps` to keep the effective batch), freezing part of the model (`train.freeze_non_attention` on hybrids), or splitting sequences over GPUs (`parallel.context_parallel`).
+Each setting's row is printed when it is measured. The report ends with up to three settings, then the command to train with (and the same as config lines, when the config has to change):
+
+```
+  Fastest    as configured (selective checkpointing)
+             7.2 GiB, 5,270 tok/s
+  Balanced   selective checkpointing + activation offload
+             4.7 GiB, 5,048 tok/s: 35% less memory, 4% slower
+  Smallest   full checkpointing + CPU offload
+             3.3 GiB, 3,206 tok/s: 54% less memory, 39% slower
+```
+
+(Qwen2.5-0.5B-Instruct, one 8,192-token row per micro-batch, on a 12 GB RTX 3060.) `Fastest` is the recommendation. `Balanced` is the lowest peak among the settings that keep at least 90% of its speed, and `Smallest` the lowest peak of all; each is left out when it saves less than 10% of the memory. The speed is that of one optimizer step: read differences of a few percent as noise.
+
+On a cluster, send the output to a file as usual (`sbatch`, `> fit.log`): it is the same report without the live line and the colours, each row written as soon as it is measured, headed by the start time, the host and the Slurm job.
+
+When nothing fits, `pgs fit` exits with code 1, says how far the closest setting is from the limit and suggests what to change: `data.max_seq_length` or `train.per_device_batch_size` (raise `train.gradient_accumulation_steps` to keep the effective batch), freezing part of the model (`train.freeze_non_attention` on hybrids), or splitting sequences over GPUs (`parallel.context_parallel`).
 
 Qwen3.5-0.8B, one 16,384-token row per micro-batch, on an H100:
 

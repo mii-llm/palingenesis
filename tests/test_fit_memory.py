@@ -102,8 +102,6 @@ def test_the_fastest_setting_within_the_limit_is_recommended():
     assert recommend(cands, 73.6) is fast
     assert recommend(cands, 36.8) is mid
     assert recommend(cands, 10.0) is None
-    text = fit_memory.table(cands, 36.8, mid)
-    assert "over the budget" in text and "fastest that fits" in text and "out of memory" in text
 
 
 @pytest.mark.parametrize(
