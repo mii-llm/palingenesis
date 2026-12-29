@@ -175,6 +175,18 @@ def bootstrap_ci(
     """Percentile bootstrap of a statistic (default the mean) of per-item values: {"estimate", "lo", "hi", "n"}.
     `clusters`: a label per item; whole clusters are resampled (items of one cluster are not independent), so the
     interval is wider when they are correlated. Deterministic for a seed."""
+    return _bootstrap(values, resamples, confidence, seed, clusters, statistic)[0]
+
+
+def _bootstrap(
+    values: Sequence[float],
+    resamples: int,
+    confidence: float,
+    seed: int,
+    clusters: Sequence[Hashable] | None,
+    statistic: Callable[[list[float]], float] | None = None,
+) -> tuple[dict[str, float], list[float]]:
+    """bootstrap_ci's result and the sorted statistics of the resamples."""
     values = [float(v) for v in values]
     if not values:
         raise ValueError("bootstrap_ci of no values")
@@ -189,12 +201,13 @@ def bootstrap_ci(
         draws.append(stat(sample))
     draws.sort()
     tail = (1 - confidence) / 2
-    return {
+    out = {
         "estimate": stat(values),
         "lo": _percentile(draws, tail),
         "hi": _percentile(draws, 1 - tail),
         "n": float(len(values)),
     }
+    return out, draws
 
 
 def paired_bootstrap(
@@ -211,16 +224,9 @@ def paired_bootstrap(
     if len(a) != len(b):
         raise ValueError(f"paired_bootstrap needs the same items: {len(a)} and {len(b)} values")
     diffs = [float(y) - float(x) for x, y in zip(a, b)]
-    out = bootstrap_ci(diffs, resamples, confidence, seed, clusters)
+    out, means = _bootstrap(diffs, resamples, confidence, seed, clusters)
     estimate = out["estimate"]
-    rng = random.Random(seed)
-    groups = _clusters(len(diffs), clusters)
-    other_side = 0
-    for _ in range(resamples):
-        sample = [diffs[i] for _ in groups for i in groups[rng.randrange(len(groups))]]
-        mean = sum(sample) / len(sample)
-        if (estimate >= 0 and mean <= 0) or (estimate <= 0 and mean >= 0):
-            other_side += 1
+    other_side = sum((estimate >= 0 and mean <= 0) or (estimate <= 0 and mean >= 0) for mean in means)
     p = min(1.0, 2 * max(other_side, 1) / resamples)
     return {"diff": estimate, "lo": out["lo"], "hi": out["hi"], "p": p, "n": out["n"]}
 

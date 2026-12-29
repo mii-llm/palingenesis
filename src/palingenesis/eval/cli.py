@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import shlex
 import sys
 from pathlib import Path
 
@@ -88,7 +89,7 @@ def _list_tasks() -> int:
         task = load_task(name)
         kind = "loglikelihood" if task.output == "choices" else f"scorer {task.scorer or ', '.join(task.rewards)}"
         rows.append([name, f"{task.dataset} [{task.split}]", kind, task.description])
-    terminal.table(console, [("task", "left"), ("dataset", "left"), ("scoring", "left"), ("", "left")], rows)
+    terminal.table(console, [("task", "left"), ("dataset", "left"), ("scoring", "left"), ("description", "left")], rows)
     console.print()
     terminal.title(console, "Suites", "(pgs eval --suite <name>)")
     terminal.facts(console, [(name, ", ".join(t.name for t in load_suite(name))) for name in builtin_suites()])
@@ -194,6 +195,7 @@ def run(config, cli_sampling=None, engine=None, tokenizer=None) -> dict:
         from palingenesis.eval.config import EvalConfigError
 
         raise EvalConfigError("\n".join(problems))
+    logger.info("reading the data of %d task%s", len(config.tasks), "s"[: len(config.tasks) > 1])
     # the data first: a missing column or an offline dataset fails before the engine takes the GPU
     items = {task.name: build_items(task, r.limit, num_fewshot=r.num_fewshot, head=r.head) for task in config.tasks}
     prepare_seconds = time.perf_counter() - started
@@ -241,6 +243,10 @@ def run(config, cli_sampling=None, engine=None, tokenizer=None) -> dict:
                 config.model.stop_tokens,
                 r.seed,
             )
+            logger.info(
+                "starting %d %s engine%s, max_model_len %s",
+                layout.engines, options.get("backend"), "s"[: layout.engines > 1], engine_config.rollout.max_model_len,
+            )  # fmt: skip
             t0 = time.perf_counter()
             evaluator.engine = engine = start_engines(
                 config.model.path,
@@ -255,8 +261,10 @@ def run(config, cli_sampling=None, engine=None, tokenizer=None) -> dict:
             logger.info(
                 "engine ready in %.1fs (%d engine%s)", engine_seconds, layout.engines, "s"[: layout.engines > 1]
             )
+        planned = sum(len(task.modes or r.modes) for task in config.tasks)
         for task in config.tasks:
             for mode in task.modes or r.modes:
+                logger.info("result %d/%d: %s [%s]", len(summaries) + 1, planned, task.name, mode)
                 summary = evaluator.run(
                     task,
                     mode,
@@ -270,6 +278,8 @@ def run(config, cli_sampling=None, engine=None, tokenizer=None) -> dict:
                 if r.contamination:
                     from palingenesis.eval.contamination import task_report
 
+                    paths = ", ".join(map(str, r.contamination))
+                    logger.info("eval %s [%s]: looking for its prompts in %s", task.name, mode, paths)
                     summary["contamination"] = task_report(
                         items[task.name],
                         read_rows(Path(summary["results"])),
@@ -328,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.push_to_hub:
         from palingenesis.eval.report import push_to_hub
 
+        logger.info("uploading the results to %s", args.push_to_hub)
         try:
             report["hub"] = push_to_hub(report["output_dir"], args.push_to_hub)
         except Exception as e:  # noqa: BLE001 — the results are on disk either way
@@ -335,17 +346,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        from palingenesis.eval.report import print_results
+        from palingenesis.eval.report import print_details, print_results, run_facts
 
         console = terminal.make_console()
         terminal.title(console, "pgs eval", str(report["model"]))
-        print_results(console, report["results"], categories=args.categories)
+        terminal.facts(console, run_facts(report))
+        console.print()
+        print_results(console, report["results"], args.categories, config.run.confidence)
+        print_details(console, report["results"])
         console.print()
         where = [("Results", f"{report['output_dir']} (summary.json, report.md)")]
         if report.get("hub"):
             where.append(("Pushed to", str(report["hub"])))
         terminal.facts(console, where)
-        terminal.paragraph(console, "To compare two runs: pgs compare a.jsonl b.jsonl", style=terminal.QUIET)
+        terminal.paragraph(console, "To compare with another run, task by task:")
+        results = Path(report["results"][0]["results"])
+        terminal.command_line(console, f"pgs compare OTHER_RUN/{shlex.quote(results.name)} {shlex.quote(str(results))}")
     return 0 if any(s["items"] for s in report["results"]) else 1
 
 

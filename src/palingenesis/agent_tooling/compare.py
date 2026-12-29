@@ -25,9 +25,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
+from collections.abc import Callable
 
 from rich.console import Console
 from rich.text import Text
@@ -42,6 +44,7 @@ from palingenesis.evalstats import (
 )
 
 SCORE_KEYS = ("scores", "correct", "score", "reward", "rewards")
+SAMPLE_KEYS = ("finish", "tokens", "loop")
 
 
 def _number(value, where: str) -> float:
@@ -55,7 +58,14 @@ def _number(value, where: str) -> float:
 def load_results(path: str, id_field: str = "id", cluster_field: str = "cluster") -> dict[str, dict]:
     """{item id: {"scores": [float, ...], "cluster": label or None}} from a JSONL result file. Each row needs an id
     and one of scores / correct / score / reward / rewards (a number, a boolean or a list of them)."""
+    return _read(path, id_field, cluster_field)[0]
+
+
+def _read(path: str, id_field: str, cluster_field: str) -> tuple[dict[str, dict], dict[str, list]]:
+    """load_results' items, and what the rows of `pgs eval` say of their samples: {"finish" | "tokens" | "loop": one
+    value per sample}, empty lists for a file that does not say."""
     items: dict[str, dict] = {}
+    samples: dict[str, list] = {key: [] for key in SAMPLE_KEYS}
     with open(path) as f:
         for line_no, line in enumerate(f, 1):
             if not line.strip():
@@ -80,9 +90,12 @@ def load_results(path: str, id_field: str = "id", cluster_field: str = "cluster"
             if item in items:
                 raise ValueError(f"{where}: item {item!r} appears twice (one row per item: put its samples in a list)")
             items[item] = {"scores": scores, "cluster": row.get(cluster_field)}
+            for key, values in samples.items():
+                if isinstance(row.get(key), list):
+                    values += row[key]
     if not items:
         raise ValueError(f"{path}: no rows")
-    return items
+    return items, samples
 
 
 def _per_item(items: list[dict], k: int | None, threshold: float) -> list[float]:
@@ -103,7 +116,21 @@ def _ks(requested: list[int], samples: int) -> list[int]:
     return [k for k in requested if 1 <= k <= samples]
 
 
-def summarize(items: dict[str, dict], ks: list[int], threshold: float, resamples: int, confidence: float, seed: int):
+def _fewest_samples(*files: dict[str, dict]) -> int:
+    return min(len(i["scores"]) for items in files for i in items.values())
+
+
+def _common(a: dict[str, dict], b: dict[str, dict]) -> list[str]:
+    common = [item for item in a if item in b]
+    if not common:
+        raise ValueError("the two files have no item in common (compare matches rows by id)")
+    return common
+
+
+def summarize(items: dict[str, dict], ks: list[int], threshold: float, resamples: int, confidence: float, seed: int,
+              done: Callable[[], None] | None = None) -> dict:  # fmt: skip
+    """The report of one file. `done` is called after each interval."""
+    done = done or (lambda: None)
     rows = list(items.values())
     counts = [len(i["scores"]) for i in rows]
     clusters = _clusters(rows)
@@ -114,16 +141,18 @@ def summarize(items: dict[str, dict], ks: list[int], threshold: float, resamples
         "clusters": len(set(clusters)) if clusters else len(rows),
         "mean_score": bootstrap_ci(_per_item(rows, None, threshold), resamples, confidence, seed, clusters),
     }
+    done()
     for k in _ks(ks, min(counts)):
         out[f"pass@{k}"] = bootstrap_ci(_per_item(rows, k, threshold), resamples, confidence, seed, clusters)
+        done()
     return out
 
 
 def compare(a: dict[str, dict], b: dict[str, dict], ks: list[int], threshold: float, resamples: int,
-            confidence: float, seed: int) -> dict:  # fmt: skip
-    common = [item for item in a if item in b]
-    if not common:
-        raise ValueError("the two files have no item in common (compare matches rows by id)")
+            confidence: float, seed: int, done: Callable[[], None] | None = None) -> dict:  # fmt: skip
+    """The paired tests of B - A. `done` is called after each bootstrap and each permutation test."""
+    done = done or (lambda: None)
+    common = _common(a, b)
     rows_a, rows_b = [a[i] for i in common], [b[i] for i in common]
     # an item's cluster as either file names it (the baseline's first): results written by another tool may lack it
     clusters = _clusters([x if x["cluster"] is not None else {"cluster": y["cluster"]} for x, y in zip(rows_a, rows_b)])
@@ -133,7 +162,9 @@ def compare(a: dict[str, dict], b: dict[str, dict], ks: list[int], threshold: fl
     for name, k in metrics:
         va, vb = _per_item(rows_a, k, threshold), _per_item(rows_b, k, threshold)
         boot = paired_bootstrap(va, vb, resamples, confidence, seed, clusters)
+        done()
         perm = paired_permutation(va, vb, resamples, seed, clusters)
+        done()
         out[name] = {
             "a": sum(va) / len(va),
             "b": sum(vb) / len(vb),
@@ -150,45 +181,125 @@ def compare(a: dict[str, dict], b: dict[str, dict], ks: list[int], threshold: fl
     return out
 
 
-def print_report(report: dict, confidence: float, console: Console | None = None) -> None:
-    console = console or terminal.make_console()
-    interval = f"{confidence:.0%} interval"
-    for name in ("a", "b"):
-        s = report.get(name)
-        if s is None:
-            continue
-        terminal.heading(console, f"{name.upper()}  {report['files'][name]}")
-        samples = f"{s['samples_min']}-{s['samples_max']} samples per item"
-        terminal.paragraph(console, f"{s['items']:,} items, {s['clusters']:,} clusters, {samples}")
-        rows = [
-            (key, f"{v['estimate']:.4f}", f"[{v['lo']:.4f}, {v['hi']:.4f}]")
-            for key, v in s.items() if isinstance(v, dict)
-        ]  # fmt: skip
-        terminal.table(console, [("metric", "left"), ("score", "right"), (interval, "left")], rows)
+def _steps(a: dict[str, dict], b: dict[str, dict] | None, ks: list[int]) -> int:
+    """How often summarize and compare call `done`."""
+    steps = 1 + len(_ks(ks, _fewest_samples(a)))
+    if b is not None:
+        paired = [{item: x[item] for item in _common(a, b)} for x in (a, b)]
+        steps += 1 + len(_ks(ks, _fewest_samples(b))) + 2 * (1 + len(_ks(ks, _fewest_samples(*paired))))
+    return steps
+
+
+def _size(items: dict[str, dict]) -> str:
+    rows = list(items.values())
+    counts = [len(i["scores"]) for i in rows]
+    clusters = len(set(_clusters(rows) or range(len(rows))))
+    grouped = f", {clusters:,} clusters" if clusters < len(rows) else " (each its own cluster)"
+    samples = f"{min(counts)}" if min(counts) == max(counts) else f"{min(counts)}-{max(counts)}"
+    return f"{len(rows):,} items{grouped}, {samples} sample{'' if samples == '1' else 's'} per item"
+
+
+def _sample_facts(samples: dict[str, list]) -> str:
+    """How the samples of a `pgs eval` file ended; empty for a file that does not say."""
+    finish, tokens, loop = (samples[key] for key in SAMPLE_KEYS)
+    tokens = [t for t in tokens if isinstance(t, (int, float))]
+    parts = []
+    if finish:
+        parts.append(f"{finish.count('length') / len(finish):.1%} cut by the token limit")
+    if loop:
+        parts.append(f"{sum(map(bool, loop)) / len(loop):.1%} with loops")
+    if tokens:
+        parts.append(f"{sum(tokens) / len(tokens):,.0f} tokens on average")
+    return f"samples: {', '.join(parts)}" if parts else ""
+
+
+def print_inputs(
+    files: dict[str, tuple[str, dict[str, dict], dict[str, list]]], args: argparse.Namespace, console: Console
+) -> None:
+    """What is compared and how: files is {"A": (path, items, samples), ...}."""
+    rows = terminal.log_facts(console)
+    clustered = False
+    for name, (path, items, samples) in files.items():
+        rows += [(name, path), ("", _size(items))]
+        if ends := _sample_facts(samples):
+            rows.append(("", ends))
+        clustered |= _clusters(list(items.values())) is not None
+    unit = "clusters" if clustered else "items"
+    method = (
+        f"{args.resamples:,} resamples of the {unit}, seed {args.seed}; a sample passes at score >= {args.threshold}"
+    )
+    terminal.facts(console, [*rows, ("Method", method)])
+
+
+def _print_scores(report: dict, interval: str, console: Console) -> None:
+    """Each file's own metrics, two files side by side."""
+    files = [(name.upper(), report[name]) for name in ("a", "b") if name in report]
+    metrics = dict.fromkeys(key for _, s in files for key, v in s.items() if isinstance(v, dict))
+    rows = []
+    for key in metrics:
+        row = [key]
+        for _, s in files:
+            v = s.get(key)  # a file with fewer samples has fewer pass@k
+            row += [f"{v['estimate']:.4f}", f"[{v['lo']:.4f}, {v['hi']:.4f}]"] if v else ["-", "-"]
+        rows.append(row)
+    columns = [("metric", "left")]
+    for name, _ in files:
+        columns += [(name if len(files) > 1 else "score", "right"), (interval, "left")]
+    terminal.table(console, columns, rows)
+
+
+def _print_comparison(c: dict, interval: str, resamples: int, console: Console) -> None:
+    metrics = {key: v for key, v in c.items() if isinstance(v, dict) and "diff" in v}
+    terminal.heading(console, f"B - A over {c['paired_items']:,} paired items")
+    higher = [key for key, v in metrics.items() if v["lo"] > 0]
+    lower = [key for key, v in metrics.items() if v["hi"] < 0]
+    unclear = [key for key in metrics if key not in higher and key not in lower]
+    if higher:
+        terminal.paragraph(console, Text.assemble(("B scores higher than A", terminal.GOOD), f": {', '.join(higher)}"))
+    if lower:
+        terminal.paragraph(console, Text.assemble(("B scores lower than A", terminal.BAD), f": {', '.join(lower)}"))
+    if unclear:
+        why = "the interval contains 0, which does not show that they are equal"
+        terminal.paragraph(console, f"No clear difference: {', '.join(unclear)} ({why})")
+    terminal.paragraph(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
+    rows = [
+        (key, f"{v['a']:.4f}", f"{v['b']:.4f}", f"{v['diff']:+.4f}", f"[{v['lo']:+.4f}, {v['hi']:+.4f}]",
+         f"{v['p_bootstrap']:.4g}", f"{v['p_permutation']:.4g}")
+        for key, v in metrics.items()
+    ]  # fmt: skip
+    columns = [("metric", "left"), ("A", "right"), ("B", "right"), ("diff", "right"), (interval, "left"),
+               ("p_boot", "right"), ("p_perm", "right")]  # fmt: skip
+    terminal.table(console, columns, rows)
+    floors = [("p_boot", "p_bootstrap", 2 / resamples), ("p_perm", "p_permutation", 1 / (resamples + 1))]
+    reached = [f"{name} {p:.4g}" for name, key, p in floors if p < 1 and any(v[key] == p for v in metrics.values())]
+    if reached:
+        terminal.paragraph(console, f"smallest value {resamples:,} resamples can give: {', '.join(reached)}")
+    if "mcnemar" in c:
+        m = c["mcnemar"]
+        only = f"solved only by B {m['b_only']:.0f}, only by A {m['a_only']:.0f}, p {m['p']:.4g}"
+        terminal.paragraph(console, f"McNemar: {only}")
+
+
+def print_report(report: dict, args: argparse.Namespace, console: Console) -> None:
+    interval = f"{100 * args.confidence:g}% interval"
     c = report.get("comparison")
     if c:
-        terminal.heading(console, f"B - A over {c['paired_items']:,} paired items")
-        terminal.paragraph(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
-        rows = []
-        for key, v in c.items():
-            if isinstance(v, dict) and "diff" in v:
-                # what the interval says: a difference only when 0 is outside it
-                says = Text("B better", terminal.GOOD) if v["lo"] > 0 else Text("B worse", terminal.BAD)
-                says = says if v["lo"] > 0 or v["hi"] < 0 else Text("no clear difference", terminal.QUIET)
-                rows.append((key, f"{v['a']:.4f}", f"{v['b']:.4f}", f"{v['diff']:+.4f}", f"[{v['lo']:+.4f}, {v['hi']:+.4f}]",
-                             f"{v['p_bootstrap']:.4g}", f"{v['p_permutation']:.4g}", says))  # fmt: skip
-        columns = [("metric", "left"), ("A", "right"), ("B", "right"), ("diff", "right"), (interval, "left"),
-                   ("p_boot", "right"), ("p_perm", "right"), ("", "left")]  # fmt: skip
-        terminal.table(console, columns, rows)
-        if "mcnemar" in c:
-            m = c["mcnemar"]
-            only = f"solved only by B {m['b_only']:.0f}, only by A {m['a_only']:.0f}, p {m['p']:.4g}"
-            terminal.paragraph(console, f"McNemar: {only}")
-    if "requirement" in report:
-        r = report["requirement"]
+        _print_comparison(c, interval, args.resamples, console)
+        terminal.heading(console, "Each file on all its items")
+    else:
         console.print()
-        level, word = ("OK", "met") if r["met"] else ("CRITICAL", "NOT met")
-        terminal.issues(console, [f"{level}: --require {r['require']}: {word} ({r['reason']})"])
+    _print_scores(report, interval, console)
+    if "requirement" in report:
+        met, diff = report["requirement"]["met"], c["mean_score"]
+        limit = 0 if args.require == "better" else -args.margin or 0
+        reason = f"lower end {diff['lo']:+.4f}, must be above {limit}"
+        if not met and diff["hi"] > limit:
+            reason += (
+                f"; inconclusive, the upper end {diff['hi']:+.4f} is above it: more items would narrow the interval"
+            )
+        level, word = ("OK", "met") if met else ("CRITICAL", "NOT met")
+        console.print()
+        terminal.issues(console, [f"{level}: --require {args.require}: {word} ({reason})"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -221,19 +332,35 @@ def main(argv: list[str] | None = None) -> int:
         if args.margin < 0:
             raise ValueError("--margin must be >= 0")
         options = (ks, args.threshold, args.resamples, args.confidence, args.seed)
-        a = load_results(args.a, args.id_field, args.cluster_field)
-        report: dict = {"files": {"a": args.a}, "a": summarize(a, *options)}
+        a, samples = _read(args.a, args.id_field, args.cluster_field)
+        files = {"A": (args.a, a, samples)}
+        b = None
         if args.b:
-            b = load_results(args.b, args.id_field, args.cluster_field)
-            report["files"]["b"] = args.b
-            report["b"] = summarize(b, *options)
-            report["comparison"] = compare(a, b, *options)
-            c = report["comparison"]
-            if args.strict and (c["only_a"] or c["only_b"]):
-                raise ValueError(f"--strict: {c['only_a']} item(s) only in A, {c['only_b']} only in B")
+            b, samples = _read(args.b, args.id_field, args.cluster_field)
+            files["B"] = (args.b, b, samples)
+            common = len(_common(a, b))
+            if args.strict and (len(a) > common or len(b) > common):
+                raise ValueError(f"--strict: {len(a) - common} item(s) only in A, {len(b) - common} only in B")
     except (OSError, ValueError) as e:
         print(f"pgs compare: {e}", file=sys.stderr)
         return 1
+    console = terminal.make_console(sys.stderr if args.json else None)
+    if not args.json:
+        terminal.title(console, "pgs compare")
+        print_inputs(files, args, console)
+    what = "intervals" if b is None else "intervals and p-values"
+    with terminal.progress(console, what, _steps(a, b, ks), "steps") as update:
+        count = itertools.count(1)
+        update(0)
+
+        def done() -> None:
+            update(next(count))
+
+        report: dict = {"files": {"a": args.a}, "a": summarize(a, *options, done)}
+        if b is not None:
+            report["files"]["b"] = args.b
+            report["b"] = summarize(b, *options, done)
+            report["comparison"] = compare(a, b, *options, done)
     code = 0
     if args.require:
         diff = report["comparison"]["mean_score"]
@@ -246,9 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        console = terminal.make_console()
-        terminal.title(console, "pgs compare")
-        print_report(report, args.confidence, console)
+        print_report(report, args, console)
     return code
 
 

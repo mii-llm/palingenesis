@@ -578,6 +578,8 @@ class Evaluator:
         judge = None
         if task.judge_validation or any(is_judge(r) for r in rewards):
             if task.name not in self._judges:  # once per task, whatever the mode
+                if task.judge_validation.get("file"):
+                    logger.info("eval %s: checking the judge on %s", task.name, task.judge_validation["file"])
                 self._judges[task.name] = validate_judge(rewards[0], task.judge_validation, task.name)
             judge = self._judges[task.name]
         config = rl_config(self.model, task, kwargs, resolved, self.engine_options, self.stop_tokens, self.seed)
@@ -819,4 +821,5 @@ def format_summary(summary: dict) -> str:
         f"{summary['task']:<16} {summary['mode']:<8} items {summary['items']:<6} score {score}{passk}  "
         f"tokens {summary['completion_tokens']['mean']:.0f}  truncated {summary['truncated_share']:.1%}  "
         f"loops {summary['loop_share']:.1%}  {summary['seconds']:.0f}s"
+        + (f"  unscored {summary['unscored_samples']}/{summary['samples']}" if summary["unscored_samples"] else "")
     )

@@ -13,12 +13,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
 
 COLUMNS = ("task", "mode", "items", "score", "95% CI", "pass@k", "tokens", "trunc", "loops", "items/s", "tok/s", "time")
+MANY_TRUNCATED, MANY_LOOPS = 0.2, 0.1  # shares worth a warning, those of `pgs rollouts`
 
 
 def _cells(summary: dict) -> list[str]:
@@ -67,30 +69,169 @@ def overall(results: list[dict]) -> dict[str, Any]:
     return out
 
 
-def table(results: list[dict], categories: bool = False) -> str:
-    """The results as an aligned text table, with a line of means per mode and the run's totals."""
-    return terminal.rendered(lambda console: print_results(console, results, categories))
+def table(results: list[dict], categories: bool = False, confidence: float = 0.95) -> str:
+    """The results as aligned text: the scores, with a line of means per mode, the samples, the run's totals."""
+    return terminal.rendered(lambda console: print_results(console, results, categories, confidence))
 
 
-def print_results(console: Console, results: list[dict], categories: bool = False) -> None:
-    """One line per task and mode (and per category), the mean of the tasks per mode, the run's totals."""
-    rows: list[list[str | Text]] = []
+def print_results(
+    console: Console, results: list[dict], categories: bool = False, confidence: float = 0.95
+) -> None:
+    """Two tables, each narrow enough for 80 columns: the scores (a line per task and mode, and per category; the mean
+    of the tasks per mode), then how the samples ended and how fast they came. Last, the run's totals."""
+    scores: list[list[str | Text]] = []
+    samples = []
     for r in results:
-        rows.append(list(_cells(r)))
+        task, mode, items, score, interval, passk, tokens, truncated, loops, *speed = _cells(r)
+        if r.get("mean_score") and r.get("k", 1) > 1 and not passk:
+            passk = f"n/a (k={r['k']})"
+        scores.append([task, mode, items, score, interval, passk])
+        unscored = r.get("unscored_samples", 0)
+        samples.append([task, mode, f"{unscored}/{r['samples']}" if unscored else "0", truncated, loops, tokens, *speed])
         for name, c in (r.get("categories") or {}).items() if categories else ():
-            rows.append(["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", *[""] * 8])
+            scores.append(["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", "", ""])
     total = overall(results)
     for mode, value in total["macro_mean"].items():
-        rows.append([Text("mean of tasks", terminal.NAME), mode, "", Text(f"{value:.4f}", terminal.NAME), *[""] * 8])
-    terminal.table(console, [(name, "left" if i < 2 else "right") for i, name in enumerate(COLUMNS)], rows)
-    speed = f"{total['items']} items in {total['seconds']:.1f}s"
+        scores.append([Text("mean of tasks", terminal.NAME), mode, "", Text(f"{value:.4f}", terminal.NAME), "", ""])
+    names = ("task", "mode", "items", "score", f"{100 * confidence:g}% CI", "pass@k")
+    terminal.table(console, _columns(names), scores)
+    console.print()
+    if results:
+        width = max(cell_len(str(row[0])) for row in scores)  # both tables' columns start at the same place
+        names = ("task".ljust(width), "mode", "unscored", "trunc", "loops", "tokens", "items/s", "tok/s", "time")
+        terminal.table(console, _columns(names), samples)
+    several = f"{len(results)} results, " if len(results) > 1 else ""
+    speed = f"{total['items']} items in {several}{total['seconds']:.1f}s"
     if total["generated_tokens"]:
         speed += f", {total['tokens_per_second']:.0f} generated tokens/s"
     if "time_to_first_result" in total:
         speed += f", first result after {total['time_to_first_result']:.2f}s"
     if "gpu_util_mean" in total:
         speed += f", GPU {total['gpu_util_mean']:.0f}% busy"
+    if reused := sum(_reused_items(r) for r in results):
+        speed += f"; {reused} items kept from an earlier run, not in the time"
     terminal.paragraph(console, speed, style=terminal.QUIET)
+
+
+def _columns(names: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [(name, "left" if i < 2 else "right") for i, name in enumerate(names)]
+
+
+def _reused_items(r: dict) -> int:
+    """The items --resume found in the result file: those the task's own time does not cover."""
+    evaluated = round(r.get("items_per_second", 0.0) * (r.get("seconds") or 0.0))
+    return max(0, r["items"] + r.get("unscored_items", 0) - evaluated)
+
+
+def run_facts(report: dict) -> list[tuple[str, str]]:
+    """How the results were made: the engine, the sampling, where the time went."""
+    results, engine = report["results"], report["engine"]
+    count = engine["engines"]
+    backend = f"{engine['backend']}, {count} engine{'s' if count > 1 else ''}"
+    memory = [r["gpu_memory_max_gb"] for r in results if "gpu_memory_max_gb" in r]
+    if memory:
+        backend += f", at most {max(memory):.1f} GB of GPU memory in use"
+    facts = [("Engine", backend)]
+    used: dict[str, list[str]] = {}
+    for r in results:
+        used.setdefault(_sampling(r), []).append(f"{r['task']} [{r['mode']}]")
+    for sampling, names in used.items():
+        facts.append(("Sampling", sampling + (f": {', '.join(names)}" if len(used) > 1 else "")))
+    seconds = (report["wall_seconds"], report["prepare_seconds"], engine["start_seconds"], report["overall"]["seconds"])
+    whole, data, start, evaluation = map(terminal.duration, seconds)
+    facts.append(("Time", f"{whole} in all: data {data}, engine start {start}, evaluation {evaluation}"))
+    return facts
+
+
+def _sampling(r: dict) -> str:
+    if r["output"] == "choices":
+        return f"loglikelihood of the choices, {r['template']} prompts"
+    s = r["sampling"]
+    penalty = f", presence_penalty {s['presence_penalty']}" if s["presence_penalty"] else ""
+    return (
+        f"k={r['k']}, temperature {s['temperature']} ({s['temperature_source']}), top_p {s['top_p']}, "
+        f"top_k {s['top_k']}{penalty}, max_tokens {s['max_tokens']}, {r['template']} prompts"
+    )
+
+
+def print_details(console: Console, results: list[dict]) -> None:
+    """What only some runs have: the parts of a score, the check of a judge, the overlap with the training data, and
+    what to know before the scores are used."""
+    parts = [
+        [r["task"], r["mode"], name, str(m["items"]), f"{m['mean']:.4f} ± {m['stderr']:.4f}"]
+        for r in results
+        for name, m in (r.get("metrics") or {}).items()
+    ]
+    if parts:
+        terminal.heading(console, "Metrics")
+        columns = [("task", "left"), ("mode", "left"), ("metric", "left"), ("items", "right"), ("mean", "right")]
+        terminal.table(console, columns, parts)
+    judges = {r["task"]: r["judge_validation"] for r in results if r.get("judge_validation")}
+    if judges:
+        terminal.heading(console, "Judge against human labels")
+        terminal.facts(console, [(task, _judge(j)) for task, j in judges.items()])
+    checked = [(r, r["contamination"]) for r in results if r.get("contamination")]
+    if checked:
+        c = checked[0][1]
+        files = f"{c['files']} file{'s' if c['files'] != 1 else ''}"
+        terminal.heading(console, f"Prompts that share {c['ngram']} words in a row with the training data ({files})")
+        rows = [
+            [r["task"], r["mode"], f"{c['flagged']}/{c['items']}", _score(c["flagged_score"]), _score(c["clean_score"]),
+             str(c["too_short"])]
+            for r, c in checked
+        ]  # fmt: skip
+        terminal.table(
+            console, _columns(("task", "mode", "shared", "their score", "score of the others", "too short to check")), rows
+        )
+    if found := warnings(results):
+        console.print()
+        terminal.issues(console, [f"WARNING: {w}" for w in found])
+
+
+def _score(value: float | None) -> str:
+    return "none" if value is None else f"{value:.4f}"
+
+
+def _judge(j: dict) -> str:
+    if not j["validated"]:
+        return "not checked (judge_validation.skip)"
+    return (
+        f"agrees on {j['agreement']:.1%} of {j['examples']} examples (at least {j['min_agreement']:.0%} asked), "
+        f"kappa {j['kappa']:.2f}, mean absolute error {j['mean_absolute_error']:.3f}"
+    )
+
+
+def warnings(results: list[dict]) -> list[str]:
+    """What makes a score, or the comparison of two, less than it seems."""
+    out = []
+    for r in results:
+        name, k = f"{r['task']} [{r['mode']}]", r["k"]
+        if r["unscored_samples"]:
+            text = f"{name}: {r['unscored_samples']} of {r['samples']} samples could not be scored"
+            text += f" (items without any score: {r['unscored_items']})"
+            if r.get("mean_score") and f"pass@{k}" not in r:
+                text += f"; no pass@{k}: some item has only {r['samples_min']} scored of {k}"
+            if r.get("samples_file"):
+                text += f". See `error` and `rewards` in {r['samples_file']}"
+            out.append(text)
+        if r["error_share"]:
+            out.append(f"{name}: {r['error_share']:.1%} of the samples ended in an error")
+        if r["turn_limit_share"]:
+            out.append(f"{name}: {r['turn_limit_share']:.1%} of the samples ended at the turn limit (env.max_turns)")
+        if r["truncated_share"] > MANY_TRUNCATED:
+            limit = f"max_tokens {r['sampling']['max_tokens']}, or the engine's context"
+            out.append(f"{name}: {r['truncated_share']:.1%} of the samples were cut at the token limit ({limit})")
+        if r["loop_share"] > MANY_LOOPS:
+            out.append(f"{name}: {r['loop_share']:.1%} of the samples repeat themselves in a loop")
+    tasks = list(dict.fromkeys(r["task"] for r in results))
+    for mode in dict.fromkeys(r["mode"] for r in results if r.get("mean_score")):
+        scored = {r["task"] for r in results if r["mode"] == mode and r.get("mean_score")}
+        if without := [t for t in tasks if t not in scored]:
+            out.append(
+                f"mean of tasks [{mode}] is over {len(scored)} of {len(tasks)} tasks: no score in this mode for "
+                f"{', '.join(without)}"
+            )
+    return out
 
 
 def markdown(report: dict) -> str:

@@ -431,15 +431,21 @@ _SHARD = re.compile(r"steps_(\d+)-(\d+)(?:\.rank\d+)?\.jsonl\.gz$")
 _LEGACY = re.compile(r"step_(\d+)\.jsonl$")  # one plain file per step, written before the schema was versioned
 
 
-def dump_files(directory: str | Path) -> list[tuple[int, int, Path]]:
-    """(first step, last step, file) of every dump file in `directory`, in step order."""
+def dump_files(
+    directory: str | Path, steps: Iterable[int] | None = None, since: int | None = None
+) -> list[tuple[int, int, Path]]:
+    """(first step, last step, file) of every dump file in `directory`, in step order; with `steps` or `since`, only
+    the files that can hold one of these steps, or a step from `since` on."""
     found = []
     for path in Path(directory).glob("step*.jsonl*"):
         if m := _SHARD.match(path.name):
             found.append((int(m.group(1)), int(m.group(2)), path))
         elif m := _LEGACY.match(path.name):
             found.append((int(m.group(1)), int(m.group(1)), path))
-    return sorted(found)
+    if steps is not None:
+        wanted = set(steps)
+        found = [f for f in found if any(f[0] <= s <= f[1] for s in wanted)]
+    return sorted(f for f in found if since is None or f[1] >= since)
 
 
 def _lines(path: Path) -> Iterator[str]:
@@ -452,16 +458,18 @@ def _lines(path: Path) -> Iterator[str]:
 
 
 def read_records(
-    directory: str | Path, steps: Iterable[int] | None = None, kind: str | None = "trajectory"
+    directory: str | Path,
+    steps: Iterable[int] | None = None,
+    kind: str | None = "trajectory",
+    since: int | None = None,
+    on_file: Callable[[int], None] | None = None,
 ) -> Iterator[dict]:
-    """The records of a dump directory, in file order (`steps`: only those; `kind`: only records of
-    that kind, None for all). Lines that do not parse are skipped. A step written twice to a file (a
-    resumed run redid it) keeps its newest copy; records of the unversioned format get "step" from
-    their file's name and kind "trajectory"."""
+    """The records of a dump directory, in file order (`steps`: only those; `since`: only steps from this one on;
+    `kind`: only records of that kind, None for all; `on_file`: called with the number of files read). Lines that do
+    not parse are skipped. A step written twice to a file (a resumed run redid it) keeps its newest copy; records of
+    the unversioned format get "step" from their file's name and kind "trajectory"."""
     wanted = None if steps is None else set(steps)
-    for first, last, path in dump_files(directory):
-        if wanted is not None and not any(first <= s <= last for s in wanted):
-            continue
+    for n, (first, _, path) in enumerate(dump_files(directory, wanted, since), 1):
         batches: dict[tuple, list[dict]] = {}  # (step, rank) -> its newest batch
         current = None
         for line in _lines(path):
@@ -479,8 +487,10 @@ def read_records(
                 current = key
             batches[key].append(record)
         for (step, _), records in batches.items():
-            if wanted is not None and step not in wanted:
+            if (wanted is not None and step not in wanted) or (since is not None and step < since):
                 continue
             for record in records:
                 if kind is None or record["kind"] == kind:
                     yield record
+        if on_file is not None:
+            on_file(n)

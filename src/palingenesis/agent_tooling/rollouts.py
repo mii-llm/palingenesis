@@ -7,17 +7,21 @@ Reports what the policy does, not what the loss says:
     - tool calls: error rate and latency per tool
     - repetition loops (the text repeats itself, or one call is made 3+ times)
     - the slowest turns and tool calls, the worst trajectories (lowest reward, longest, highest KL)
+    - the course of these over the dumped steps, and why rollouts failed
     - alarms when a share crosses its threshold (exit code 1)
 
 Usage:
     pgs rollouts --dir outputs/rl                     # the run's output_dir or its rollouts/ directory
     pgs rollouts --dir outputs/rl --since 200 --json  # dumped steps >= 200, as JSON
     pgs rollouts --dir outputs/rl --threshold loop_share=0.05
+    pgs rollouts --dir outputs/rl --show 20-0-3       # one trajectory: prompt, turns, calls and their results
 """
 
 import heapq
 import json
 import math
+import re
+import shlex
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -45,6 +49,13 @@ EXPLAIN = {
     "zero_variance_share": "most groups carry no signal: tasks too easy or too hard for the policy",
 }
 
+# Printed under an alarm whose text points to a file that an installed package does not have
+LOOP_SETTINGS = (
+    "settings against loops: data.loop_recovery, data.reasoning_loop_recovery (SFT); onset_branches, error_patterns "
+    "of an agent_traces source (distillation)"
+)
+STEP_ROWS = 8  # rows of the by-step table: more dumped steps are merged into ranges
+
 
 def _percentile(values: list[float], q: float) -> float:
     ordered = sorted(values)
@@ -63,12 +74,23 @@ def _summary(values: list[float]) -> dict:
     }
 
 
+def _ends(text: str) -> str:
+    text = text.strip()
+    return text if len(text) <= 300 else text[:150] + " ... " + text[-150:]
+
+
 def _last_text(record: dict) -> str | None:
     for turn in reversed(record.get("turns") or []):
         if isinstance(turn.get("content"), str) and turn["content"]:
-            text = turn["content"].strip()
-            return text if len(text) <= 300 else text[:150] + " ... " + text[-150:]
+            return _ends(turn["content"])
     return None
+
+
+def _last_reasoning(record: dict) -> str | None:
+    """The reasoning of a last turn that has no answer: _last_text is then an earlier turn's, or nothing."""
+    last = (record.get("turns") or [{}])[-1]
+    reasoning = last.get("reasoning_content")
+    return _ends(reasoning) if isinstance(reasoning, str) and not last.get("content") else None
 
 
 class _Top:
@@ -89,9 +111,69 @@ class _Top:
         return [item for _, _, item in sorted(self.heap, key=lambda e: (-e[0], e[1]))]
 
 
-def analyze(records, top: int = 5, thresholds: dict | None = None) -> dict:
+def _is_reward(record: dict, finish: str) -> bool:
+    return isinstance(record.get("reward"), int | float) and record.get("scored", True) and finish != "error"
+
+
+class Details:
+    """What only the printed report shows, collected by `analyze`: the JSON report keeps its keys."""
+
+    def __init__(self):
+        self.limits: dict[str, float] = {}
+        self.steps: dict[int, dict] = {}
+        self.errors: dict[str, list] = {}  # why rollouts failed -> [count, the last one's trajectory_id]
+        self.reasoning: dict[str, str] = {}  # trajectory_id -> its last turn's reasoning, when that turn has no answer
+        self.examples: dict[tuple[str, str], str] = {}  # (role or "", alarm) -> the last trajectory that counts for it
+
+    def add(self, r: dict, finish: str, tokens: int) -> None:
+        ident, info = r.get("trajectory_id"), r.get("info")
+        if finish == "error":
+            why = str((info.get("error") if isinstance(info, dict) else None) or "(no reason in the dump)")
+            error = self.errors.setdefault(terminal.shorten(why, 300), [0, None])
+            error[0], error[1] = error[0] + 1, ident
+        if ident and (reasoning := _last_reasoning(r)):
+            self.reasoning[ident] = reasoning
+        counts_for = {
+            "length_share": finish == "length",
+            "turns_share": finish == "turns",
+            "error_share": finish == "error",
+            "loop_share": r.get("loop"),
+            "tool_error_rate": r.get("tool_errors"),
+            "zero_variance_share": r.get("kept") is False,
+        }
+        for name, counts in counts_for.items():
+            if counts and ident:
+                self.examples["", name] = self.examples[r.get("role") or "", name] = ident
+        if r.get("step") is None:
+            return
+        step = self.steps.setdefault(
+            r["step"], {"n": 0, "finish": Counter(), "sums": Counter(), "rewards": [], "k1": []}
+        )
+        step["n"] += 1
+        step["finish"][finish] += 1
+        for key, value in (("loops", bool(r.get("loop"))), ("calls", r.get("tool_calls") or 0),
+                           ("errors", r.get("tool_errors") or 0), ("tokens", tokens)):  # fmt: skip
+            step["sums"][key] += value
+        if _is_reward(r, finish):
+            step["rewards"].append(r["reward"])
+        if isinstance(r.get("k1_mean"), int | float):
+            step["k1"].append(r["k1_mean"])
+
+    def example(self, alarms: list[str]) -> tuple[str, str] | None:
+        """(alarm, trajectory_id) of the first alarm that has a trajectory to read."""
+        for alarm in alarms:
+            for (role, name), ident in self.examples.items():
+                label = f"role {role}: {name}" if role else name
+                if alarm.startswith(f"{label} "):
+                    return label, ident
+        return None
+
+
+def analyze(records, top: int = 5, thresholds: dict | None = None, details: Details | None = None) -> dict:
     """The report of an iterable of trajectory records (palingenesis.rollouts.read_records)."""
     limits = {**THRESHOLDS, **(thresholds or {})}
+    if details is not None:
+        details.limits = limits
     n = 0
     steps, trainers = set(), Counter()
     finishes: Counter = Counter()
@@ -118,6 +200,8 @@ def analyze(records, top: int = 5, thresholds: dict | None = None) -> dict:
         ident = {"step": step, "trajectory_id": r.get("trajectory_id"), "finish": finish}
         tokens = r.get("gen_ai.usage.output_tokens") or 0
         output_tokens.append(tokens)
+        if details is not None:
+            details.add(r, finish, tokens)
         if "group" in r and "kept" in r:
             groups[(step, r.get("rank", 0), r["group"])] = bool(r["kept"])
         if r.get("loop"):
@@ -128,10 +212,10 @@ def analyze(records, top: int = 5, thresholds: dict | None = None) -> dict:
             role["finish"][finish] += 1
             role["loops"] += bool(r.get("loop"))
             role["tokens"] += tokens
-            if isinstance(r.get("reward"), int | float) and r.get("scored", True) and finish != "error":
+            if _is_reward(r, finish):
                 role["rewards"].append(r["reward"])
         reward = r.get("reward")
-        if isinstance(reward, int | float) and r.get("scored", True) and finish != "error":
+        if _is_reward(r, finish):
             rewards.append(reward)
             lowest.add(-reward, {**ident, "reward": reward, "tokens": tokens, "text": _last_text(r)})
         for name, value in (r.get("rewards") or {}).items():
@@ -245,78 +329,92 @@ def _spread(name: str, summary: dict, unit: str = "") -> list[str]:
     return [name, *(f"{summary[k]:.4g}{unit}" for k in ("mean", "p50", "p95", "max")), f"{summary['n']:,}"]
 
 
-def _shares(finish: dict) -> str:
-    return ", ".join(f"{k} {v:.1%}" for k, v in finish.items())
+def _shares(finish: dict, limits: dict | None = None) -> str:
+    return ", ".join(f"{k} {v:.1%}{_limit(limits or {}, f'{k}_share')}" for k, v in finish.items())
 
 
-def print_report(report: dict, console: Console | None = None) -> None:
-    console = console or terminal.make_console()
-    if report["status"] == "NO_DATA":
-        terminal.issues(console, [f"WARNING: {report['alarms'][0]}"])
+def _limit(limits: dict, name: str) -> str:
+    return f" (limit {limits[name] * 100:g}%)" if name in limits else ""
+
+
+def _alarm_name(alarm: str) -> str:
+    """loop_share, or role solver: loop_share."""
+    return alarm.partition(" > ")[0].rpartition(" ")[0]
+
+
+def _verdict(alarms: list[str]) -> Text:
+    if not alarms:
+        return Text.assemble(("HEALTHY", terminal.GOOD), ", no alarms")
+    count = f"{len(alarms)} alarm{'s' if len(alarms) > 1 else ''}"
+    names = ", ".join(map(_alarm_name, alarms))
+    return Text.assemble(("ISSUES", terminal.WARN), f", {count}: {names} (explained at the end)")
+
+
+def _print_steps(console: Console, steps: dict[int, dict]) -> None:
+    """One row per dumped step, or per range of steps when there are many."""
+    numbers = sorted(steps)
+    if len(numbers) < 2:
         return
-    steps = report.get("steps")
-    span = f"steps {steps[0]:,} to {steps[1]:,}, {report['dumped_steps']} dumped" if steps else "no step numbers"
-    facts: list[tuple[str, str | Text]] = [
-        ("Episodes", f"{report['trajectories']:,} trajectories, {span}"),
-        ("Finish", _shares(report["finish"])),
-        ("Loops", f"{report['loop_share']:.1%}"),
-    ]
-    if "zero_variance_share" in report:
-        share = f"{report['zero_variance_share']:.1%} of {report['groups']:,} groups"
-        facts.append(("Same reward", f"{share} (zero variance: no signal)"))
-    terminal.facts(console, facts)
-    if report.get("roles"):
-        terminal.heading(console, "Roles")
-        rows = [
-            [name, f"{r['trajectories']:,}", f"{r['loop_share']:.1%}",
-             f"{r['reward_mean']:.3g}" if "reward_mean" in r else "-", _shares(r["finish"])]
-            for name, r in report["roles"].items()
-        ]  # fmt: skip
-        columns = [("role", "left"), ("sessions", "right"), ("loops", "right"), ("reward", "right"), ("finish", "left")]
-        terminal.table(console, columns, rows)
-    terminal.heading(console, "Distributions")
-    spreads = [
-        ("output tokens", report["output_tokens"], ""),
-        ("reward", report.get("reward"), ""),
-        ("KL to the teacher, per token", report.get("k1_mean"), ""),
-        ("generation per turn", report.get("turn_seconds"), "s"),
-    ]
-    terminal.table(console, DISTRIBUTION, [_spread(name, s, unit) for name, s, unit in spreads if s])
-    if report.get("reward_components"):
-        terminal.heading(console, "Reward components (mean)")
-        terminal.facts(console, [(name, f"{mean:.4g}") for name, mean in report["reward_components"].items()])
-    if "tools" in report:
-        errors = f"{report['tool_calls']:,} calls, {report['tool_error_rate']:.1%} errors"
-        terminal.heading(console, f"Tools: {errors}")
-        rows = []
-        for name, t in list(report["tools"].items())[:15]:
-            seconds = t.get("seconds")
-            timing = [f"{seconds[k]:.3g}s" for k in ("p50", "p95", "max")] if seconds else ["-"] * 3
-            rows.append([name, f"{t['calls']:,}", f"{t['error_rate']:.1%}", *timing])
-        columns = [("tool", "left"), *((h, "right") for h in ("calls", "errors", "p50", "p95", "max"))]
-        terminal.table(console, columns, rows)
-        if len(report["tools"]) > 15:
-            terminal.paragraph(console, f"... {len(report['tools']) - 15} more tools (--json has all)", style="dim")
-    if report["slowest_turns"]:
-        terminal.heading(console, "Slowest turns")
-        rows = [
-            (f"{t['seconds']:.2f}s", f"{t['tokens']:,}", str(t["turn"]), str(t["trajectory_id"]))
-            for t in report["slowest_turns"]
-        ]
-        columns = [("time", "right"), ("tokens", "right"), ("turn", "right"), ("trajectory", "left")]
-        terminal.table(console, columns, rows)
-    if report["slowest_tool_calls"]:
-        terminal.heading(console, "Slowest tool calls")
-        rows = [
-            (f"{t['seconds']:.2f}s", str(t["tool"]), str(t["turn"]), str(t["trajectory_id"]))
-            for t in report["slowest_tool_calls"]
-        ]
-        columns = [("time", "right"), ("tool", "left"), ("turn", "right"), ("trajectory", "left")]
-        terminal.table(console, columns, rows)
+    rows = min(len(numbers), STEP_ROWS)
+    ranges = [numbers[i * len(numbers) // rows : (i + 1) * len(numbers) // rows] for i in range(rows)]
+    finishes = [k for k, _ in sum((s["finish"] for s in steps.values()), Counter()).most_common()]
+    has = {key: any(s[key] for s in steps.values()) for key in ("rewards", "k1")}
+    has["calls"] = any(s["sums"]["calls"] for s in steps.values())
+    table = []
+    for part in ranges:
+        parts = [steps[number] for number in part]
+        n = sum(s["n"] for s in parts)
+        finish = sum((s["finish"] for s in parts), Counter())
+        sums = sum((s["sums"] for s in parts), Counter())
+        row = [str(part[0]) if len(part) == 1 else f"{part[0]}-{part[-1]}", f"{n:,}"]
+        for key in ("rewards", "k1"):
+            values = [v for s in parts for v in s[key]]
+            if has[key]:
+                row.append(f"{sum(values) / len(values):.3g}" if values else "-")
+        row += [f"{finish[k] / n:.1%}" for k in finishes]
+        row.append(f"{sums['loops'] / n:.1%}")
+        if has["calls"]:
+            row.append(f"{sums['errors'] / sums['calls']:.1%}" if sums["calls"] else "-")
+        table.append([*row, f"{sums['tokens'] / n:,.0f}"])
+    names = ["steps", "n", *(["reward"] if has["rewards"] else []), *(["KL"] if has["k1"] else []), *finishes, "loops"]
+    names += [*(["tool errors"] if has["calls"] else []), "tokens"]
+    terminal.heading(console, "By step (shares of episodes, means)")
+    terminal.table(console, [(name, "right") for name in names], table)
+
+
+def _print_errors(console: Console, errors: dict[str, list]) -> None:
+    if not errors:
+        return
+    terminal.heading(console, f"Failed rollouts: {sum(count for count, _ in errors.values()):,}")
+    ranked = sorted(errors.items(), key=lambda e: -e[1][0])
+    rows = [(f"{count:,}", str(ident), terminal.visible(why)) for why, (count, ident) in ranked[:5]]
+    terminal.table(console, [("count", "right"), ("last one", "left"), ("error", "left")], rows)
+    if len(ranked) > 5:
+        terminal.paragraph(
+            console, f"... {len(ranked) - 5:,} more errors (info.error in the dump)", style=terminal.QUIET
+        )
+
+
+def _print_worst(console: Console, report: dict, details: Details) -> None:
+    printed: dict[str, str] = {}  # text -> the trajectory it stands under
+
+    def text_line(ident: str, text: str, label: str = "") -> None:
+        shown = label + terminal.visible(text)
+        again = f"{label}same text as {printed.get(text)} above"
+        if text in printed and len(again) < len(shown):
+            shown = again
+        printed.setdefault(text, ident)
+        terminal.paragraph(console, shown, indent=4, style=terminal.QUIET)
+
+    rewards = [reward for s in details.steps.values() for reward in s["rewards"]]
+    below = ""
+    if rewards:
+        highest = max(rewards)
+        below = f" ({sum(r < highest for r in rewards):,} of {len(rewards):,} below the maximum, {highest:.4g})"
     for name, key, field in (
-        ("Lowest reward", "lowest_reward", "reward"),
+        (f"Lowest reward{below}", "lowest_reward", "reward"),
         ("Longest", "longest", "tokens"),
-        ("Highest KL to the teacher", "highest_k1", "k1_mean"),
+        ("Highest sampled KL to the teacher, per token", "highest_k1", "k1_mean"),
     ):
         worst = report["worst"].get(key)
         if not worst:
@@ -329,15 +427,148 @@ def print_report(report: dict, console: Console | None = None) -> None:
             label = {"tokens": "tokens", "k1_mean": "KL"}.get(field, field)
             terminal.paragraph(console, f"{label} {shown}  {t['trajectory_id']} ({t['finish']}{tokens})")
             if t.get("text"):
-                terminal.paragraph(console, terminal.visible(t["text"]), indent=4, style=terminal.QUIET)
+                text_line(t["trajectory_id"], t["text"])
+            if reasoning := details.reasoning.get(t["trajectory_id"]):
+                text_line(t["trajectory_id"], reasoning, "last turn, reasoning without an answer: ")
+
+
+def print_report(report: dict, console: Console | None = None, details: Details | None = None) -> None:
+    console = console or terminal.make_console()
+    details = details or Details()
+    if report["status"] == "NO_DATA":
+        terminal.issues(console, [f"WARNING: {report['alarms'][0]}"])
+        return
+    limits, steps = details.limits, report.get("steps")
+    span = f"steps {steps[0]:,} to {steps[1]:,}" if steps else "no step numbers"
+    facts: list[tuple[str, str | Text]] = [
+        ("Verdict", _verdict(report["alarms"])),
+        ("Episodes", f"{report['trajectories']:,} trajectories, {span}, {report['dumped_steps']:,} dumped"),
+        ("Finish", _shares(report["finish"], limits)),
+        ("Loops", f"{report['loop_share']:.1%}{_limit(limits, 'loop_share')}"),
+    ]
+    if "zero_variance_share" in report:
+        share = f"{report['zero_variance_share']:.1%} of {report['groups']:,}{_limit(limits, 'zero_variance_share')}"
+        facts.append(("Zero-variance groups", f"{share}: no training signal"))
+    terminal.facts(console, facts)
+    if report.get("roles"):
+        terminal.heading(console, "Roles")
+        rows = [
+            [name, f"{r['trajectories']:,}", f"{r['loop_share']:.1%}",
+             f"{r['reward_mean']:.3g}" if "reward_mean" in r else "-", _shares(r["finish"])]
+            for name, r in report["roles"].items()
+        ]  # fmt: skip
+        columns = [("role", "left"), ("sessions", "right"), ("loops", "right"), ("reward", "right"), ("finish", "left")]
+        terminal.table(console, columns, rows)
+    _print_steps(console, details.steps)
+    _print_errors(console, details.errors)
+    terminal.heading(console, "Distributions")
+    spreads = [
+        ("output tokens", report["output_tokens"], ""),
+        ("reward", report.get("reward"), ""),
+        ("sampled KL to the teacher, per token", report.get("k1_mean"), ""),
+        ("generation per turn", report.get("turn_seconds"), "s"),
+    ]
+    terminal.table(console, DISTRIBUTION, [_spread(name, s, unit) for name, s, unit in spreads if s])
+    if report.get("reward_components"):
+        terminal.heading(console, "Reward components (mean)")
+        terminal.facts(console, [(name, f"{mean:.4g}") for name, mean in report["reward_components"].items()])
+    if "tools" in report:
+        errors = f"{report['tool_error_rate']:.1%} errors{_limit(limits, 'tool_error_rate')}"
+        terminal.heading(console, f"Tools: {report['tool_calls']:,} calls, {errors}")
+        rows = []
+        for name, t in list(report["tools"].items())[:15]:
+            seconds = t.get("seconds")
+            timing = [f"{seconds[k]:.3g}s" for k in ("p50", "p95", "max")] if seconds else ["-"] * 3
+            rows.append([name, f"{t['calls']:,}", f"{t['error_rate']:.1%}", *timing])
+        columns = [("tool", "left"), *((h, "right") for h in ("calls", "errors", "p50", "p95", "max"))]
+        terminal.table(console, columns, rows)
+        if len(report["tools"]) > 15:
+            terminal.paragraph(console, f"... {len(report['tools']) - 15} more tools (--json has all)", style="dim")
+    if report["slowest_turns"]:
+        terminal.heading(console, "Slowest turns (generation, without the tools' time)")
+        rows = [
+            (f"{t['seconds']:.2f}s", "-" if t["tokens"] is None else f"{t['tokens']:,}", str(t["turn"]),
+             str(t["trajectory_id"]))
+            for t in report["slowest_turns"]
+        ]  # fmt: skip
+        columns = [("generation", "right"), ("tokens", "right"), ("turn", "right"), ("trajectory", "left")]
+        terminal.table(console, columns, rows)
+    if report["slowest_tool_calls"]:
+        terminal.heading(console, "Slowest tool calls")
+        rows = [
+            (f"{t['seconds']:.2f}s", str(t["tool"]), str(t["turn"]), str(t["trajectory_id"]))
+            for t in report["slowest_tool_calls"]
+        ]
+        columns = [("time", "right"), ("tool", "left"), ("turn", "right"), ("trajectory", "left")]
+        terminal.table(console, columns, rows)
+    _print_worst(console, report, details)
     console.print()
     terminal.issues(console, [f"WARNING: {alarm}" for alarm in report["alarms"]] or ["OK: No alarms."])
+    if any(_alarm_name(alarm).endswith("loop_share") for alarm in report["alarms"]):
+        terminal.paragraph(console, LOOP_SETTINGS, indent=4)
+
+
+def _print_next(console: Console, report: dict, details: Details, directory: Path) -> None:
+    """The commands to go on with: one trajectory to read, and the audit of the run."""
+    worst = [t for rows in report["worst"].values() for t in rows if t["trajectory_id"]]
+    found = details.example(report["alarms"]) or (("", worst[0]["trajectory_id"]) if worst else None)
+    console.print()
+    if found:
+        terminal.paragraph(console, "Read one trajectory" + (f" ({found[0]}):" if found[0] else ":"))
+        terminal.command_line(console, f"pgs rollouts --dir {shlex.quote(str(directory))} --show {found[1]}")
+    run = directory.parent if directory.name == "rollouts" else directory
+    terminal.paragraph(console, "What changed over the steps, and which trajectories to read:")
+    out = shlex.quote(str(run / "audit"))
+    terminal.command_line(console, f"pgs audit {shlex.quote(str(directory))} --out {out}")
+
+
+def _why_empty(directory: Path, filters: str) -> str:
+    from palingenesis.rollouts import dump_files
+
+    if not directory.is_dir():
+        return f"no such directory: {directory}"
+    files = dump_files(directory)
+    if not files:
+        return (
+            "no dump files (steps_*.jsonl.gz) here: a run writes them with logging.dump_trajectories: N, every N steps"
+        )
+    count = f"{len(files):,} dump file{'s' if len(files) > 1 else ''}"
+    held = f"{count} for steps {files[0][0]:,} to {max(last for _, last, _ in files):,}"
+    return f"{held}, no trajectory with {filters}" if filters else f"{held}, without a trajectory in them"
+
+
+def _show(directory: Path, ident: str, as_json: bool) -> int:
+    """Print one trajectory: Markdown with long texts cut, or its whole record as JSON."""
+    from palingenesis.audit.render import render_trajectory
+    from palingenesis.audit.view import from_dump
+    from palingenesis.rollouts import read_records
+
+    step, rank, _ = map(int, ident.split("-"))
+    records = [r for r in read_records(directory, [step]) if r.get("rank", 0) == rank]
+    # records of the unversioned format have no id: their place in the step, as pgs audit names them
+    named = {r.get("trajectory_id") or f"{step}-{rank}-{n}": r for n, r in enumerate(records)}
+    if ident not in named:
+        there = f"it has {len(named):,}, {next(iter(named))} to {list(named)[-1]}" if named else "nothing dumped there"
+        print(
+            f"pgs rollouts: no trajectory {ident} in {directory} (step {step}, rank {rank}: {there})", file=sys.stderr
+        )
+        return 1
+    if as_json:
+        print(json.dumps(named[ident], indent=2, ensure_ascii=False, default=str))
+        return 0
+    console = terminal.make_console()
+    for line in render_trajectory(from_dump(named[ident])).split("\n"):
+        console.print(Text(terminal.visible(line.expandtabs(4))), soft_wrap=True)
+    terminal.paragraph(console, "The whole record, no text cut:", indent=0)
+    command = f"pgs rollouts --dir {shlex.quote(str(directory))} --show {ident} --json"
+    terminal.command_line(console, command, indent=2)
+    return 0
 
 
 def main(argv: list[str] | None = None):
     import argparse
 
-    from palingenesis.rollouts import read_records
+    from palingenesis.rollouts import dump_files, read_records
 
     parser = argparse.ArgumentParser(prog="pgs rollouts", description="Read RL / on-policy distillation rollout dumps")
     parser.add_argument("--dir", required=True, help="The run's output_dir, or its rollouts/ directory")
@@ -347,6 +578,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--threshold", action="append", default=[], help=f"name=value, overrides an alarm ({', '.join(THRESHOLDS)})"
     )
+    parser.add_argument("--show", metavar="ID", help="Print one trajectory, by the id the report gives (20-0-3)")
     parser.add_argument("--json", action="store_true", help="Output as JSON (for agent consumption)")
     args = parser.parse_args(argv)
 
@@ -359,15 +591,33 @@ def main(argv: list[str] | None = None):
     directory = Path(args.dir)
     if (directory / "rollouts").is_dir():
         directory = directory / "rollouts"
-    records = (r for r in read_records(directory, args.step) if r.get("step", 0) >= args.since)
-    report = analyze(records, args.top, thresholds)
+    if args.show:
+        ident = args.show.rpartition(":")[2]  # pgs audit writes rl:20-0-3
+        if not re.fullmatch(r"\d+-\d+-\d+", ident):
+            parser.error(f"--show takes a trajectory id, <step>-<rank>-<number> (20-0-3), got {args.show!r}")
+        sys.exit(_show(directory, ident, args.json))
+    console = terminal.make_console(sys.stderr if args.json else None)
+    if not args.json:
+        terminal.title(console, "pgs rollouts", str(directory))
+    details = Details()
+    files = dump_files(directory, args.step, args.since)
+    megabytes = sum(path.stat().st_size for _, _, path in files) / 1e6
+    what = "reading the dumps" + (f" ({megabytes:,.0f} MB)" if megabytes >= 1 else "")
+    with terminal.progress(console, what, len(files), "files" if len(files) != 1 else "file") as on_file:
+        on_file(0)
+        report = analyze(
+            read_records(directory, args.step, since=args.since, on_file=on_file), args.top, thresholds, details
+        )
     report["directory"] = str(directory)
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        console = terminal.make_console()
-        terminal.title(console, "pgs rollouts", str(directory))
-        print_report(report, console)
+        print_report(report, console, details)
+        if report["status"] == "NO_DATA":
+            filters = [f"--step {step}" for step in args.step or []] + [f"--since {args.since}"] * bool(args.since)
+            terminal.paragraph(console, _why_empty(directory, " ".join(filters)))
+        else:
+            _print_next(console, report, details, directory)
     sys.exit(0 if report["status"] == "HEALTHY" else 1)
 
 

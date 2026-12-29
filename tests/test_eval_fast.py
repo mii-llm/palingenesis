@@ -193,6 +193,83 @@ def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
     assert report.table([]).splitlines()[-1].startswith("  0 items")
 
 
+def _summary(task, mode, rows, **more):
+    from palingenesis.eval.runner import summarize
+
+    sampling = {"temperature": 0.7, "temperature_source": "config", "top_p": 1.0, "top_k": 0, "presence_penalty": 0.0,
+                "max_tokens": 64}  # fmt: skip
+    return {"task": task, "mode": mode, "k": 2, "output": "generate", "template": "chat", "sampling": sampling,
+            **summarize(rows, resamples=50), "seconds": 2.0, "items_per_second": len(rows) / 2, **more}  # fmt: skip
+
+
+def _row(i, scores, finish=("stop", "stop"), loop=(False, False)):
+    return {"id": f"t/{i}", "scores": scores, "finish": list(finish), "tokens": [5, 9], "loop": list(loop)}
+
+
+def _details(results):
+    from palingenesis import terminal
+    from palingenesis.eval import report
+
+    return terminal.rendered(lambda console: report.print_details(console, results))
+
+
+def test_report_says_what_a_score_leaves_out():
+    from palingenesis.eval import report
+
+    fine = _summary("sums", "plain", [_row(0, [1.0, 0.0]), _row(1, [1.0, 1.0])])
+    assert _details([fine]) == ""
+    partial = _summary(
+        "sums", "think",
+        [_row(0, [1.0], ("stop", "error")), _row(1, [1.0, 1.0], ("length", "length"), (True, True)), _row(2, [], ("turns", "turns"))],
+        samples_file="out/sums.think.samples.jsonl",
+    )  # fmt: skip
+    text = report.table([partial], confidence=0.9)
+    assert "n/a (k=2)" in text and "90% CI" in text and "3/6" in text
+    details = _details([fine, partial])
+    assert "3 of 6 samples could not be scored (items without any score: 1); no pass@2" in details
+    assert "only 1 scored of 2" in details and "out/sums.think.samples.jsonl" in details
+    for reason in ("ended in an error", "turn limit", "33.3% of the samples were cut at the token limit", "in a loop"):
+        assert "WARNING: sums [think]: " in details and reason in details
+    nothing = _summary("essay", "plain", [_row(0, [])])
+    assert "unscored" in report.table([nothing])
+    assert "mean of tasks [plain] is over 1 of 2 tasks: no score in this mode for essay" in _details([fine, nothing])
+
+
+def test_report_counts_the_items_of_an_earlier_run():
+    from palingenesis.eval import report
+
+    rows = [_row(i, [1.0, 0.0]) for i in range(4)]
+    assert "earlier run" not in report.table([_summary("sums", "plain", rows)])
+    assert "3 items kept from an earlier run" in report.table([_summary("sums", "plain", rows, items_per_second=0.5)])
+    assert "4 items kept" in report.table([_summary("sums", "plain", rows, items_per_second=0.0, seconds=0.0)])
+
+
+def test_report_details_judge_contamination_and_metrics():
+    judge = {"validated": True, "examples": 50, "agreement": 0.9, "kappa": 0.8, "mean_absolute_error": 0.1, "min_agreement": 0.8}
+    leak = {"ngram": 13, "files": 1, "items": 2, "too_short": 1, "flagged": 1, "flagged_score": 1.0, "clean_score": None}
+    r = _summary("essay", "plain", [_row(0, [1.0, 1.0]), _row(1, [1.0, 1.0])], judge_validation=judge, contamination=leak,
+                 metrics={"style": {"mean": 0.25, "stderr": 0.01, "items": 2}})  # fmt: skip
+    text = _details([r])
+    assert "agrees on 90.0% of 50 examples" in text and "kappa 0.80" in text and "0.2500 ± 0.0100" in text
+    assert "share 13 words in a row with the training data (1 file)" in text and "1/2" in text and "none" in text
+    assert "not checked" in _details([{**r, "judge_validation": {"validated": False, "skipped": True}}])
+
+
+def test_progress_lines(caplog):
+    from palingenesis.eval.direct import ResultWriter
+
+    caplog.set_level("INFO")
+    writer = ResultWriter(None, None, 4, "sums [plain]")
+    writer.progress.started -= 30
+    writer._log(writer.progress.started + 30)
+    assert caplog.messages[-1].startswith("eval sums [plain]: 0 / 4 items (0.0 items/s), 0%, 30s elapsed; of 0 samples")
+    writer._logged -= 20
+    writer.write(_row(0, [1.0], ("stop", "length")), [])
+    writer.close()
+    assert "eval sums [plain]: 1 / 4 items (0.0 items/s), 25%, 30s elapsed, about 1m 30s left" in caplog.messages[-1]
+    assert caplog.messages[-1].endswith("of 2 samples 1 truncated, 1 unscored")
+
+
 def test_contamination(tmp_path):
     from palingenesis.eval import contamination
 
@@ -300,6 +377,8 @@ def test_cli_suite_glob_and_report_files(tmp_path, qwen, monkeypatch, capsys):  
     assert cli.main(argv) == 0
     printed = capsys.readouterr().out
     assert "mean of tasks" in printed and "report.md" in printed
+    assert "share 5 words in a row" in printed and "1/4" in printed and "Engine" in printed and "engine start" in printed
+    assert f"pgs compare OTHER_RUN/one.plain.jsonl {out / 'one.plain.jsonl'}" in printed
     report = json.loads((out / "summary.json").read_text())
     assert [(r["task"], r["items"]) for r in report["results"]] == [("one", 4), ("two", 2)]
     assert report["overall"]["items"] == 6 and report["engine"]["engines"] == 1 and report["wall_seconds"] > 0

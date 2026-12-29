@@ -31,11 +31,13 @@ import json
 import logging
 import multiprocessing
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from palingenesis import terminal
 from palingenesis.eval.config import TaskConfig
 from palingenesis.eval.tasks import EvalItem, prompt_field, prompt_text
 
@@ -290,6 +292,9 @@ class Progress:
     started: float = field(default_factory=time.perf_counter)
     first_result: float | None = None
     done: int = 0
+    samples: int = 0
+    truncated: int = 0
+    unscored: int = 0
     generated_tokens: int = 0
     prompt_tokens: int = 0
     engine_requests: int = 0
@@ -297,7 +302,8 @@ class Progress:
 
 
 class ResultWriter:
-    """Appends finished items to the result and sample files as they arrive; flushes about once a second."""
+    """Appends finished items to the result and sample files as they arrive; flushes about once a second. Logs the
+    progress every 15 seconds while items finish, and once a minute while none does."""
 
     def __init__(self, results: Path | None, samples: Path | None, total: int, label: str):
         self.results = results.open("ab", buffering=1 << 20) if results else None
@@ -305,6 +311,9 @@ class ResultWriter:
         self.total, self.label = total, label
         self.progress = Progress()
         self._flushed = self._logged = time.perf_counter()
+        self._closed = threading.Event()
+        if total:
+            threading.Thread(target=self._log_waiting, name="pgs-eval-progress", daemon=True).start()
 
     def write(self, row: dict, samples: list[dict]) -> None:
         now = time.perf_counter()
@@ -312,6 +321,9 @@ class ResultWriter:
         if progress.first_result is None:
             progress.first_result = now - progress.started
         progress.done += 1
+        progress.samples += len(row["finish"])
+        progress.truncated += row["finish"].count("length")
+        progress.unscored += len(row["finish"]) - len(row["scores"])
         if self.results is not None and row["scores"]:  # `pgs compare` needs a score in every row
             self.results.write(dumps(row))
         if self.samples is not None:
@@ -324,9 +336,24 @@ class ResultWriter:
             self.flush()
             self._flushed = now
         if now - self._logged > 15.0 and progress.done < self.total:
-            self._logged = now
-            rate = progress.done / (now - progress.started)
-            logger.info("eval %s: %d / %d items (%.1f items/s)", self.label, progress.done, self.total, rate)
+            self._log(now)
+
+    def _log(self, now: float) -> None:
+        self._logged = now
+        p = self.progress
+        spent = now - p.started
+        left = f", about {terminal.duration(spent / p.done * (self.total - p.done))} left" if p.done else ""
+        logger.info(
+            "eval %s: %d / %d items (%.1f items/s), %.0f%%, %s elapsed%s; of %d samples %d truncated, %d unscored",
+            self.label, p.done, self.total, p.done / spent, 100 * p.done / self.total, terminal.duration(spent), left,
+            p.samples, p.truncated, p.unscored,
+        )  # fmt: skip
+
+    def _log_waiting(self) -> None:
+        while not self._closed.wait(5.0):
+            now = time.perf_counter()
+            if now - self._logged > 60.0 and self.progress.done < self.total:
+                self._log(now)
 
     def flush(self) -> None:
         for handle in (self.results, self.samples):
@@ -334,6 +361,7 @@ class ResultWriter:
                 handle.flush()
 
     def close(self) -> None:
+        self._closed.set()
         for handle in (self.results, self.samples):
             if handle is not None:
                 handle.close()
