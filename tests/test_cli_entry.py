@@ -112,6 +112,19 @@ def test_ctrl_c_is_one_line_on_a_terminal_and_a_traceback_in_a_log(monkeypatch, 
     assert ended.value.code == 130 and capsys.readouterr().err == "\npgs train: interrupted\n"
 
 
+def test_a_dataset_that_cannot_be_loaded_is_said_in_words_on_a_terminal(monkeypatch, capsys):
+    from datasets import load_dataset
+
+    monkeypatch.delenv("PGS_TRACEBACK", raising=False)
+    monkeypatch.setattr("datasets.config.HF_HUB_OFFLINE", True)
+    for terminal, ends in ((True, SystemExit), (False, OSError)):
+        monkeypatch.setattr(sys.stderr, "isatty", lambda terminal=terminal: terminal)
+        with pytest.raises(ends), _entry.ending("pgs validate", ["sft.yaml"]):
+            load_dataset("nobody/no-such-dataset")
+    said = capsys.readouterr().err
+    assert said.startswith("pgs validate: error: ") and "nobody/no-such-dataset" in said and said.count("\n") == 2
+
+
 def test_a_reader_that_leaves_is_no_error():
     code = 'pgs() { "$0" -m palingenesis.cli "$@"; }; set -o pipefail; pgs help train. | head -1'
     run = subprocess.run(["bash", "-c", code, sys.executable], capture_output=True, text=True)

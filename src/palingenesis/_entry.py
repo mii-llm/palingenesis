@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
+HUB = {"transformers", "datasets", "huggingface_hub"}  # what loads models and datasets by name
 
 
 def no_such_file(path: str) -> str:
@@ -71,20 +72,18 @@ def _mistake(error: Exception, argv: Sequence[str]) -> tuple[str, int]:
         return " ".join(str(error).split()), 2
     if "NoGPUError" in kinds:
         return str(error), 1
-    if sys.stderr.isatty() and isinstance(error, OSError) and error.errno is None and _raised_by(error, "transformers"):
-        return (
-            f"{str(error).strip()}\nPGS_TRACEBACK=1 shows the traceback.",
-            1,
-        )  # no such model, a gated one, no network
+    if sys.stderr.isatty() and isinstance(error, OSError) and error.errno is None and _raised_by(error, HUB):
+        # no such model or dataset, a gated one, no network
+        return f"{str(error).strip()}\nPGS_TRACEBACK=1 shows the traceback.", 1
     typed = {value for arg in argv for value in (arg, arg.partition("=")[2])}
     if isinstance(error, OSError) and error.filename is not None and str(error.filename) in typed:
         return describe(error), 2
     return "", 1
 
 
-def _raised_by(error: BaseException, package: str) -> bool:
+def _raised_by(error: BaseException, packages: set[str]) -> bool:
     frames = traceback.extract_tb(error.__traceback__)
-    return bool(frames) and package in Path(frames[-1].filename).parts
+    return bool(frames) and not packages.isdisjoint(Path(frames[-1].filename).parts)
 
 
 def _where(error: BaseException) -> str:
