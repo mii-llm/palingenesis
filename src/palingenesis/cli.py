@@ -154,6 +154,9 @@ def main():
             print(f"{value}\t{text}" if text else value)
         return
     sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
+    for stream in (sys.stdout, sys.stderr):  # with LC_ALL=C: an escape for what cannot be written, not an error
+        if hasattr(stream, "reconfigure") and stream.errors == "strict":
+            stream.reconfigure(errors="backslashreplace")
     if sys.argv[1:2] == ["help"] and len(sys.argv) > 2 and sys.argv[2] not in _names():
         _print_topic(" ".join(sys.argv[2:]))
         sys.exit(0)
@@ -172,6 +175,10 @@ def main():
         sys.exit(0)
     # Remove the command from argv for downstream parsers
     typed = sys.argv[2:]
+    if cmd not in CONFIG_COMMANDS:  # the log of a trainer has its own format
+        from palingenesis import _foreign
+
+        _foreign.adopt()
     sys.argv = [f"pgs {cmd}", *_name_first_argument(cmd, typed)]  # argparse shows argv[0] in a usage line
     with ending(f"pgs {cmd}", typed):
         _check_config(cmd, sys.argv[1:])

@@ -18,6 +18,7 @@ a tracker that is not installed) or a failed wandb / trackio export (the report 
 
 import argparse
 import json
+import shlex
 import sys
 from itertools import groupby
 from pathlib import Path
@@ -111,15 +112,17 @@ def main(argv=None):
         try:
             registry.load_plugin(plugin)
         except Exception as e:  # noqa: BLE001 — a plugin that cannot load is a usage error (exit 2), not a finding
-            print(f"pgs audit: plugin {plugin}: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"pgs audit: error: plugin {plugin}: {type(e).__name__}: {e}", file=sys.stderr)
             return 2
     if args.list:
-        for title, table in (("signals", registry.SIGNALS), ("selectors", registry.SELECTORS)):
-            print(f"{title}:")
-            for name, part in table.items():
-                print(f"  {name:<22} {getattr(part, 'description', '')}")
-        print("hypothesis rules: " + ", ".join(registry.HYPOTHESES))
-        print("sources: " + ", ".join(registry.SOURCES))
+        console = terminal.make_console()
+        terminal.title(console, "pgs audit --list")
+        for title, table in (("Signals", registry.SIGNALS), ("Selectors", registry.SELECTORS)):
+            terminal.heading(console, title)
+            terminal.facts(console, [(name, getattr(part, "description", "")) for name, part in table.items()])
+        console.print()
+        rules, readers = ", ".join(registry.HYPOTHESES), ", ".join(registry.SOURCES)
+        terminal.facts(console, [("Hypothesis rules", rules), ("Sources", readers)])
         return 0
     if not args.paths:
         parser.error("give a run's output_dir, a rollouts/ directory or a `pgs eval` output (or --list)")
@@ -130,21 +133,26 @@ def main(argv=None):
     try:
         configure(_settings(args.set))
     except ValueError as e:
-        print(f"pgs audit: {e}", file=sys.stderr)
+        print(f"pgs audit: error: {e}", file=sys.stderr)
         return 2
 
     for tracker in ("wandb", "trackio"):  # checked before the audit runs: a missing tracker is a usage error
         if getattr(args, tracker) and not _installed(tracker):
-            print(f"pgs audit: --{tracker} needs {tracker}: pip install {tracker}", file=sys.stderr)
+            print(f"pgs audit: error: --{tracker} needs {tracker}: pip install {tracker}", file=sys.stderr)
             return 2
     try:
         sources = discover(args.paths)
     except (OSError, ValueError) as e:
-        print(f"pgs audit: {e}", file=sys.stderr)
+        print(f"pgs audit: error: {e}", file=sys.stderr)
         return 2
     options = Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until,
                       success_reward=args.success_reward, failure_reward=args.failure_reward)  # fmt: skip
     console = terminal.make_console(sys.stderr if args.json else None)
+    if not args.json:
+        terminal.title(console, "pgs audit", ", ".join(args.paths))
+        if started := terminal.log_facts(console):
+            terminal.facts(console, started)
+        console.print()
     result = run_audit(sources, options, _reading(console))
     packet = None
     try:
@@ -152,7 +160,7 @@ def main(argv=None):
             with terminal.activity(console, "", f"write the packet, {len(result.cases)} cases"):
                 packet = write_packet(result, args.out)
     except OSError as e:  # a folder that cannot be written is a usage error, not a finding
-        print(f"pgs audit: cannot write the packet to {args.out}: {e}", file=sys.stderr)
+        print(f"pgs audit: error: cannot write the packet to {args.out}: {e}", file=sys.stderr)
         return 2
     report = to_dict(result)
     if packet is not None:
@@ -194,10 +202,11 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        print_report(report, str(packet) if packet else None, result=result, subject=", ".join(args.paths))
+        print_report(report, str(packet) if packet else None, console, result=result,
+                     subject=shlex.join(args.paths), titled=True)  # fmt: skip
     failed = [tracker for tracker in exports if report.get(f"{tracker}_error")]
     for tracker in failed:
-        print(f"pgs audit: the {tracker} export failed: {report[f'{tracker}_error']}", file=sys.stderr)
+        print(f"pgs audit: error: the {tracker} export failed: {report[f'{tracker}_error']}", file=sys.stderr)
     if failed:
         return 2
     return 0 if report["status"] == "HEALTHY" else 1

@@ -139,7 +139,8 @@ def test_report_says_who_scores_higher(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "B scores higher than A: mean_score, pass@1" in out and "scores lower" not in out
     assert "left out: 0 items only in A, 1 only in B" in out and "each its own cluster" in out
-    assert "smallest value 300 resamples can give: p_boot 0.006667, p_perm 0.003322" in out
+    assert "smallest value 300 resamples can give: p_boot 0.0067, p_perm 0.0033" in out
+    assert "OK: B scores higher than A: mean score 0.5000 -> 0.9000" in out
     assert "running: intervals and p-values  8 steps" in out and "\x1b" not in out
     assert main([high, low, "--resamples", "300", "--require", "better"]) == 1
     out = capsys.readouterr().out

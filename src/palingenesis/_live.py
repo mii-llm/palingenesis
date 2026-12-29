@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import IO
@@ -27,6 +28,7 @@ except ImportError:  # Windows
     termios = None
 
 INTERVAL_S = 0.1
+DELAY_S = 0.3  # work that is done before leaves no trace: a line that flashes says nothing
 ERASE = "\r\x1b[2K"
 
 
@@ -61,6 +63,8 @@ class _Screen:
         self.fresh = True  # the last write ended a line
         self.asking = False  # input() waits for an answer
         self.stop = threading.Event()
+        self.since = 0.0  # when the first of the lines was asked for
+        self.seen = 0.0  # when a line was last on the screen
 
     def write(self, file: IO[str], text: str) -> int:
         if not text:  # rich writes nothing at the end of a capture
@@ -79,6 +83,9 @@ class _Screen:
             return written
 
     def tick(self) -> None:
+        now = time.monotonic()
+        if now - self.since < DELAY_S and now - self.seen > DELAY_S:  # between two lines there is no gap
+            return
         # rendered outside the lock: rich takes a lock of its own there, and holds it when it writes to a _Stream
         renders = self.renders[-1:]
         line = renders[0]() if renders else ""
@@ -98,6 +105,7 @@ class _Screen:
     def _draw(self) -> None:
         if self.fresh and self.renders and self.line and self._is_free():
             self.drawn = self._put(f"{self.line}\r")
+            self.seen = time.monotonic()
 
     def _put(self, text: str) -> bool:
         """Never an error: the terminal of a run that goes on without it (disown) may be closed."""
@@ -132,6 +140,7 @@ class _Screen:
             first = not self.renders
             self.renders.append(render)
             if first:
+                self.since = time.monotonic()
                 self.file, self.fresh, self.asking, self.stop = file, True, False, threading.Event()
         if first:
             _watch_input()
@@ -143,6 +152,8 @@ class _Screen:
             if render not in self.renders:  # in a forked worker
                 return
             self.renders.remove(render)
+            if self.drawn:
+                self.seen = time.monotonic()
             self._erase()
             self.line = ""
             if not self.renders:

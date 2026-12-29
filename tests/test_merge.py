@@ -344,7 +344,7 @@ def test_selective_transplant_and_module_geometry(tmp_path, capsys):
     cli_geo = json.loads(capsys.readouterr().out)
     assert cli_geo["by_module"]["embed_head"]["deltas"][0]["energy_share"] > 0.95
     assert M.main(["geometry", f"rl={base_dir}:{rl_dir}", "--by-module"]) == 0
-    assert "by_module:" in capsys.readouterr().out
+    assert "  By module\n" in capsys.readouterr().out
 
     # Selective transplant excluding embed_head leaves embed_tokens & lm_head at base while grafting trunk
     M.transplant(base_dir, [(base_dir, rl_dir, 1.0)], tmp_path / "no_embed", exclude=["embed_head"], dtype="fp32")
@@ -422,7 +422,7 @@ def test_delta_geometry_norms_cosines_signs_and_cli(tmp_path, capsys):
     parsed = json.loads(capsys.readouterr().out)
     assert [d["label"] for d in parsed["deltas"]] == ["a", "b"] and parsed["cosine"][0][1] == 0.0
     assert M.main(["geometry", f"a={base}:{m0}", f"b={base}:{m1}"]) == 0
-    assert "cosine:" in capsys.readouterr().out
+    assert "  Cosine\n" in capsys.readouterr().out
     assert M.main(["geometry", "badspec"]) == 1
     assert "START:END" in capsys.readouterr().err
 
@@ -516,8 +516,8 @@ def test_geometry_of_an_unchanged_model_and_of_differing_tensor_sets(tmp_path, c
     pairs = [f"same={base}:{base}", f"a={base}:{a}"]
     assert M.main(["geometry", *pairs, "--by-module"]) == 0
     text = capsys.readouterr().out
-    assert "4 of 4 tensors changed" in text and "sign agreement" in text and "cosine by module:" in text
-    cosine = text.split("  cosine:\n")[1].splitlines()
+    assert "4 of 4 tensors changed" in text and "Sign agreement" in text and "Cosine by module" in text
+    cosine = text.split("  Cosine\n")[1].splitlines()
     assert cosine[1].split() == ["same", "-", "-"] and cosine[2].split() == ["a", "-", "1.0000"]
     assert M.main(["geometry", f"{base}:{part}"]) == 1
     assert "--missing intersect" in capsys.readouterr().err
@@ -555,7 +555,7 @@ def test_search_report(monkeypatch, tmp_path, capsys):
     out = tmp_path / "best"
     assert _search(monkeypatch, tmp_path, scores, "-o", str(out)) == 0
     text = capsys.readouterr().out
-    assert "winner: model_1:b (score=1.0000)" in text and "no merge scored higher" in text
+    assert "winner: model_1:b, score 1.0000" in text and "no merge scored higher" in text
     assert f"Written to {out}" in text and "+0.7500 [" in text and "tokens" in text
     assert "Pareto" not in text  # one metric: its front is the best score
 

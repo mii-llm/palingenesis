@@ -15,6 +15,7 @@ not only in colour, so it reads the same in a log. "x0.42" is the weight of each
 with a loss of its own (data.include_observations). Exit code 1 when nothing is trained on.
 """
 
+import shlex
 import sys
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -143,9 +144,8 @@ def inspect(config: Config, num_samples: int = 3, console: Console | None = None
         issues.append("WARNING: ALL tokens are trained on — assistant masking may not be working.")
     if share < 0.05:
         issues.append(f"WARNING: Only {share:.1%} of tokens trained — very low ratio.")
-    console.print()
     healthy = f"OK: Masking looks healthy in these samples ({share:.1%} of the tokens trained, the others masked)."
-    terminal.issues(console, issues or [healthy])
+    terminal.result(console, issues or [healthy])
     return issues
 
 
@@ -249,7 +249,11 @@ def main(argv: list[str] | None = None):
         [*terminal.log_facts(console), ("Data", _args.data_name(config)),
          ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)")],
     )  # fmt: skip
+    console.print()
     issues = inspect(config, args.num_samples, console, args.full)
+    if args.num_samples > 0:
+        why = "the same check on more samples, with what was dropped and why:"
+        terminal.next_steps(console, [(why, shlex.join(["pgs", "validate", args.config]))])
     sys.exit(1 if any("CRITICAL" in issue for issue in issues) else 0)
 
 

@@ -239,7 +239,7 @@ def test_the_line_yields_to_a_prompt_and_other_output():
         "import sys, time, logging\nfrom palingenesis import terminal\n"
         "logging.basicConfig(format='%(message)s')\nc = terminal.make_console()\n"
         "with terminal.activity(c, '', 'working'):\n"
-        "    time.sleep(.3); logging.warning('a log line'); print('no line break yet', end=''); time.sleep(.3)\n"
+        "    time.sleep(.6); logging.warning('a log line'); print('no line break yet', end=''); time.sleep(.3)\n"
         "    print(', now'); x = input('name? '); time.sleep(.3); print('got', x)\n"
     )
     pid, fd = pty.fork()

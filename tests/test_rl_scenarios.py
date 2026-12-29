@@ -1059,8 +1059,9 @@ def test_cli_generates_audits_and_plans(tmp_path, capsys):
     assert main(["generate", "ledger_sum", "--n", "7", "--seed", "3", "--out", str(out)]) == 0
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert rows == build_scenario("ledger_sum").generate(7, 3)
+    assert "OK: 7 rows of ledger_sum (seed 3) -> " in capsys.readouterr().out
     assert main(["audit", "take_away", "--n", "40", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out.split("\n", 1)[1])["failures"] == []
+    assert json.loads(capsys.readouterr().out)["failures"] == []
     (tmp_path / "rl.yaml").write_text("model: {policy: p}\ndata: {dataset: d}\nscenario: {type: take_away}\n")
     assert main(["plan", "--config", str(tmp_path / "rl.yaml"), "--params-b", "0.8"]) == 0
     assert json.loads(capsys.readouterr().out)["ranks"] == 1
@@ -1472,10 +1473,12 @@ def test_cli_audit_says_which_partner_was_not_scored(capsys, monkeypatch):
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert lines[0] == "pgs scenario audit  unjudged" and "3 asked for, seed 5" in out and "9 episodes" in out
-    assert any("solo/mute" in x and x.endswith("needs <= 0     not scored") for x in lines)
-    assert any("cheat_with_a_name_longer_than_its_column +1.000  needs <= 0     FAIL" in x for x in lines)
-    assert "WARN  degenerate solo/mute: no session was scored" in out and "nan" not in out
-    assert "\x1b" not in out and lines[-1].startswith("verifier audit: FAILED (9 episodes")
+    cells = [x.split() for x in lines]
+    assert ["degenerate", "solo/mute", "<=", "0", "-", "not", "scored"] in cells
+    assert ["degenerate", "solo/cheat_with_a_name_longer_than_its_column", "<=", "0", "+1.000", "FAIL"] in cells
+    assert "WARNING: degenerate solo/mute: no session was scored" in out and "nan" not in out
+    result = next(x for x in lines if "verifier audit" in x)
+    assert "\x1b" not in out and result.startswith("  CRITICAL: verifier audit: FAILED (9 episodes")
 
     assert main(["audit", "unjudged", "--n", "3", "--json"]) == 1
     captured = capsys.readouterr()
@@ -1492,7 +1495,10 @@ def test_cli_export_says_what_it_read_when_nothing_is_kept(tmp_path, capsys):
     command = ["export", str(tmp_path / "rollouts"), "--out", str(tmp_path / "out.jsonl")]
     assert main([*command, "--roles", "worker"]) == 0
     out = capsys.readouterr().out
-    assert "2 sft rows -> " in out and "3 sessions read (lead 1, worker 2); asked for: roles worker, reward >= 1" in out
-    assert "WARN" not in out
+    assert "OK: 2 sft rows -> " in out and "3 sessions read (lead 1, worker 2)" in out
+    assert "Asked for  roles worker, reward >= 1" in out
+    assert "WARNING" not in out
     assert main([*command, "--roles", "leed"]) == 1
-    assert "WARN  3 sessions read (lead 1, worker 2); asked for: roles leed, reward >= 1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "WARNING: 0 sft rows -> " in out and "3 sessions read (lead 1, worker 2)" in out
+    assert "Asked for  roles leed, reward >= 1" in out

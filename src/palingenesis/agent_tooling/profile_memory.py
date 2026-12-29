@@ -441,12 +441,16 @@ def _gib(value: float) -> str:
     return f"{value:.1f}"
 
 
-def _table(console: Console, parts: list[tuple[str, float, str, str]], total: float, style: str = "") -> None:
-    """The parts (name, GiB, basis, note) with their shares of `total`, which has the 10% overhead in it."""
+def _table(console: Console, parts: list[tuple[str, float, str, str]], total: float, have: float, style: str) -> None:
+    """The parts (name, GiB, basis, note) with their shares of `total`, which has the 10% overhead in it; have: the GiB
+    of the GPU."""
     parts = [*parts, ("overhead", total - total / 1.10, "", "10% of the parts")]
-    rows = [(name, _gib(gb), f"{gb / total:.0%}", basis, note) for name, gb, basis, note in parts]
-    rows.append((Text("total", terminal.NAME), Text(_gib(total), style), "", "", ""))
-    columns = [("part", "left"), ("GiB", "right"), ("share", "right"), ("basis", "left"), ("", "left")]
+    rows = [
+        (name, _gib(gb), f"{gb / total:.0%}", terminal.meter(gb / total), basis, note) for name, gb, basis, note in parts
+    ]
+    against = f"of {have:.0f} GiB on the GPU: {total / have:.0%}"
+    rows.append((Text("total", terminal.NAME), Text(_gib(total), style), "", "", "", against))
+    columns = [("part", "left"), ("GiB", "right"), ("share", "right"), ("", "left"), ("basis", "left"), ("", "left")]
     terminal.table(console, columns, rows)
 
 
@@ -488,7 +492,7 @@ def print_report(est: dict, console: Console | None = None, run_facts: list[tupl
     always = ("weights", "optimizer", "gradients", "logits", "activations")
     terminal.heading(console, "Memory on one GPU, before any FSDP sharding")
     style = terminal.GOOD if est["fits"] else terminal.BAD
-    _table(console, [p for p in parts if p[1] or p[0] in always], est["total_estimated_gb"], style)
+    _table(console, [p for p in parts if p[1] or p[0] in always], est["total_estimated_gb"], est["gpu_memory_gb"], style)
     if est.get("activation_offload_host_gb"):
         host = f"Host memory, pinned: {est['activation_offload_host_gb']:.1f} GiB (memory.activation_offload)"
         terminal.paragraph(console, host)
@@ -501,11 +505,12 @@ def print_report(est: dict, console: Console | None = None, run_facts: list[tupl
             ("activations", rank["activations_gb"], "rough", ""),
             ("logits", rank["logits_gb"], "estimate", "one chunk"),
         ]
-        _table(console, rank_parts, rank["total_gb"], terminal.GOOD if rank["fits"] else terminal.BAD)
-    console.print()
+        style = terminal.GOOD if rank["fits"] else terminal.BAD
+        _table(console, rank_parts, rank["total_gb"], rank["gpu_memory_gb"], style)
     verdict = _verdict("One GPU", est["total_estimated_gb"], est["gpu_memory_gb"], est["fits"])
     if not rank:
-        return terminal.issues(console, [verdict])
+        terminal.result(console, [verdict])
+        return
     # the run is sharded: its ranks decide (and the exit code)
     verdicts = [verdict.replace("CRITICAL: ", "INFO: ")]
     if "error" in rank:
@@ -516,7 +521,7 @@ def print_report(est: dict, console: Console | None = None, run_facts: list[tupl
         missing = [f"{name} {_gib(gb)} GiB" for name, gb, _, _ in parts if gb and name in apart]
         if missing:
             verdicts.append(f"WARNING: Not in the total per rank (sizes on one GPU): {', '.join(missing)}.")
-    terminal.issues(console, verdicts)
+    terminal.result(console, verdicts)
 
 
 def _verdict(what: str, need: float, have: float, fits: bool) -> str:
@@ -540,14 +545,17 @@ def _gpu_fact(asked: float | None, gpu_gb: float) -> tuple[str, str]:
 
 
 def _fit_command(console: Console, config_path: str, gpu_gb: float | None) -> None:
-    terminal.paragraph(console, "To measure which memory settings fit:", style=terminal.QUIET)
+    terminal.next_steps(console, [_fit_step(config_path, gpu_gb)])
+
+
+def _fit_step(config_path: str, gpu_gb: float | None) -> tuple[str, str]:
     budget = ["--gpu", f"{gpu_gb:g}"] if gpu_gb is not None else []
-    terminal.command_line(console, shlex.join(["pgs", "fit", config_path, *budget]))
+    return "measure which memory settings fit:", shlex.join(["pgs", "fit", config_path, *budget])
 
 
 def _next_steps(console: Console, est: dict, config_path: str) -> None:
     """The commands that measure what this report estimates."""
-    rank, gpu_gb = est.get("per_rank"), est["gpu_memory_gb"]
+    rank, gpu_gb, steps = est.get("per_rank"), est["gpu_memory_gb"], []
     if not est["fits"] and not rank:
         names = (
             "params_memory_gb",
@@ -563,11 +571,11 @@ def _next_steps(console: Console, est: dict, config_path: str) -> None:
                 "sequences and smaller batches do not lower them."
             )
             terminal.paragraph(console, text)
-        _fit_command(console, config_path, gpu_gb)
+        steps.append(_fit_step(config_path, gpu_gb))
     where = "in one process, without sharding" if rank else "on this GPU"
-    text = f"Activations are approximate. Two real optimizer steps give the exact peak {where}:"
-    terminal.paragraph(console, text, style=terminal.QUIET)
-    terminal.command_line(console, shlex.join(["pgs", "profile", config_path, "--measure"]))
+    why = f"activations are approximate; two real optimizer steps give the exact peak {where}:"
+    steps.append((why, shlex.join(["pgs", "profile", config_path, "--measure"])))
+    terminal.next_steps(console, steps)
 
 
 def _measured_verdicts(peak: float, this_gpu: float, asked: float | None) -> list[str]:
@@ -641,17 +649,18 @@ def main(argv: list[str] | None = None):
     if gpu_gb is None:
         gpu_gb = memory_budget_bytes(0) / 2**30 if torch.cuda.is_available() else 80.0
 
+    mode = "estimate, then two real optimizer steps" if args.measure else "estimate, nothing is loaded"
     console = terminal.make_console()
     terminal.title(console, "pgs profile", config.model.name_or_path)
-    run_facts = [*terminal.log_facts(console), _gpu_fact(args.gpu_memory_gb, gpu_gb)]
+    terminal.facts(console, [*terminal.log_facts(console), _gpu_fact(args.gpu_memory_gb, gpu_gb), ("Mode", mode)])
+    console.print()
     with terminal.activity(console, "", "read the model config and count its parameters"):
         est = estimate_memory(config, gpu_gb, world_size=args.world_size)
-    if args.measure:
-        run_facts.append(("Mode", "estimate, then two real optimizer steps"))
-    print_report(est, console, run_facts)
+    if not terminal.is_live(console):
+        console.print()
+    print_report(est, console)
     if args.measure:
         sys.exit(_measure(console, config, est, args.config, args.gpu_memory_gb))
-    console.print()
     _next_steps(console, est, args.config)
     fits = est["per_rank"]["fits"] if est.get("per_rank") and "fits" in est["per_rank"] else est["fits"]
     sys.exit(0 if fits else 1)

@@ -1058,7 +1058,7 @@ def _fail(a, error: MergeError) -> int:
     for argument, (attribute, option) in OPTIONS.items():
         if hasattr(a, attribute):
             text = text.replace(argument, option)
-    print(f"pgs merge: {text}", file=sys.stderr)
+    print(f"pgs merge: error: {text}", file=sys.stderr)
     return 1
 
 
@@ -1084,6 +1084,7 @@ def _merge(a, run: Callable[[OnTensor], MergeReport]) -> int:
     terminal.title(console, f"pgs merge {a.cmd}", a.out)
     if facts := terminal.log_facts(console):
         terminal.facts(console, facts)
+    console.print()
     started, writing = time.monotonic(), False
     try:
         with _progress(console) as show:
@@ -1100,7 +1101,8 @@ def _merge(a, run: Callable[[OnTensor], MergeReport]) -> int:
         if isinstance(e, MergeError):
             return _fail(a, e)
         raise
-    print(report)
+    if not terminal.is_live(console):
+        console.print()
     _print_merge(console, a, report, time.monotonic() - started)
     return 0
 
@@ -1112,10 +1114,11 @@ def _print_merge(console: terminal.Console, a, report: MergeReport, seconds: flo
     size = sum(f.stat().st_size for f in files) / 1e9
     rounding = f"{report.rounding} rounding" + (f" (seed {report.seed})" if report.rounding == "stochastic" else "")
     written = (
-        f"{len(files)} weight file{'s' * (len(files) != 1)}, {size:.2f} GB, {report.dtype or 'dtype of the template'}"
+        f"{terminal.count(report.tensors, 'tensor')} in {terminal.count(len(files), 'weight file')}, "
+        f"{size:.2f} GB on disk, {report.dtype or 'dtype of the template'}"
     )
     rows = [*_source_facts(config), ("Template", report.template)]
-    rows.append(("Written", f"{written}, {rounding}, {terminal.duration(seconds)}"))
+    rows.append(("Written", f"{written}, {rounding}, {terminal.took(seconds)}"))
     rows += _method_facts(config)
     survival = {k: v for k, v in (report.edit_survival or {}).items() if v is not None}
     if "projection" in survival:
@@ -1127,14 +1130,16 @@ def _print_merge(console: terminal.Console, a, report: MergeReport, seconds: flo
     if survival.get("projection", 1) < 0.5 and getattr(a, "rounding", None) == "nearest":
         terminal.paragraph(console, "Less than half of the edit is in the saved weights. If the cast to 16 bits lost it, "
                            "--rounding stochastic keeps it in expectation.")  # fmt: skip
+    terminal.result(console, [f"OK: {report}"])
     if a.cmd == "materialize":  # the same weights as its source, which may not load without the template's
         return
-    console.print()
-    terminal.paragraph(console, "To compare it with its first source (use your own tasks):")
     evaluate = "pgs eval --model {} --tasks gsm8k --k 4 --modes plain --out {}"
-    terminal.command_line(console, evaluate.format(shlex.quote(report.sources[0]["model"]), "eval/source"))
-    terminal.command_line(console, evaluate.format(shlex.quote(report.out), "eval/merged"))
-    terminal.command_line(console, "pgs compare eval/source/gsm8k.plain.jsonl eval/merged/gsm8k.plain.jsonl")
+    commands = [
+        evaluate.format(shlex.quote(report.sources[0]["model"]), "eval/source"),
+        evaluate.format(shlex.quote(report.out), "eval/merged"),
+        "pgs compare eval/source/gsm8k.plain.jsonl eval/merged/gsm8k.plain.jsonl",
+    ]
+    terminal.next_steps(console, [("compare it with its first source (use your own tasks):", commands)])
 
 
 def _source_facts(config: dict) -> list[tuple[str, str]]:
@@ -1179,7 +1184,10 @@ def _geometry_main(a) -> int:
     console = terminal.make_console(sys.stderr if a.json else None)
     try:
         pairs, labels = _pair_specs(a.pairs)
-        terminal.title(console, "pgs merge geometry", f"{len(pairs)} delta{'s' * (len(pairs) != 1)}")
+        terminal.title(console, "pgs merge geometry", terminal.count(len(pairs), "delta"))
+        if started := terminal.log_facts(console):
+            terminal.facts(console, started)
+        console.print()
         with _progress(console) as on_tensor:
             res = delta_geometry(
                 pairs, eps=a.eps, labels=labels, by_module=a.by_module, missing=a.missing, on_tensor=on_tensor
@@ -1195,11 +1203,10 @@ def _geometry_main(a) -> int:
 
 def _print_geometry(res: dict) -> None:
     console = terminal.make_console()
-    terminal.paragraph(
-        console,
-        f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})",
-        style=terminal.NAME,
-    )
+    if not terminal.is_live(console):
+        console.print()
+    changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})"
+    terminal.paragraph(console, changed, style=terminal.NAME)
     columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right"), ("from -> to", "left")]
     rows = [
         (
@@ -1214,14 +1221,14 @@ def _print_geometry(res: dict) -> None:
     terminal.table(console, columns, rows)
     labels = [d["label"] for d in res["deltas"]]
     square = [("", "left"), *((label, "right") for label in labels)]
-    terminal.heading(console, "cosine:")
+    terminal.heading(console, "Cosine")
     terminal.table(console, square, [[label, *row] for label, row in zip(labels, _cosines(res["cosine"]))])
     if len(labels) > 1 and "sign_agreement" in res:
-        terminal.heading(console, "sign agreement, on elements active in both:")
+        terminal.heading(console, "Sign agreement, on elements active in both")
         rows = [["-" if x is None else f"{x:.4f}" for x in row] for row in res["sign_agreement"]]
         terminal.table(console, square, [[label, *row] for label, row in zip(labels, rows)])
     if "by_module" in res:
-        terminal.heading(console, "by_module:")
+        terminal.heading(console, "By module")
         rows = [
             (kind, f"{info['elements']:,}", d["label"], f"{d['l2_norm']:.4f}", f"{d['energy_share']:.1%}",
              f"{d['rms']:.6f}", f"{d['active_share']:.2%}")
@@ -1236,7 +1243,7 @@ def _print_geometry(res: dict) -> None:
             for label, row in zip(labels, _cosines(info.get("cosine", [])))
         ]
         if len(labels) > 1 and rows:
-            terminal.heading(console, "cosine by module:")
+            terminal.heading(console, "Cosine by module")
             terminal.table(console, [("module", "left"), ("delta", "left"), *square[1:]], rows)
 
 
@@ -1254,8 +1261,10 @@ def _search_main(a) -> int:
     if facts := terminal.log_facts(console):
         terminal.facts(console, facts)
     columns = [("#", 5, "left"), (a.metric, max(len(a.metric), 8), "right"), ("time", 7, "right")]
-    table = terminal.Rows(console, [*columns, ("candidate", None, "left")])
-    table.header()
+    table, log = terminal.Rows(console, [*columns, ("candidate", None, "left")]), not terminal.is_live(console)
+    console.print()
+    if not log:
+        table.header()
     last = time.monotonic()
 
     def on_result(position: str, candidate: dict[str, Any]) -> None:
@@ -1263,7 +1272,11 @@ def _search_main(a) -> int:
         now = time.monotonic()
         others = "".join(f"  {k}={v:g}" for k, v in candidate["metrics"].items() if k != a.metric)
         score = f"{candidate['primary_score']:.4f}"
-        table.row(position, score, terminal.duration(now - last), candidate["name"] + others)
+        if log:  # the table with all of them comes at the end
+            said = f"{candidate['name']}: {a.metric} {score}{others}, after {terminal.took(now - last)}"
+            terminal.timed(console, position, said)
+        else:
+            table.row(position, score, terminal.took(now - last), candidate["name"] + others)
         last = now
 
     try:
@@ -1294,17 +1307,7 @@ def _search_main(a) -> int:
 
 def _print_search(res: dict[str, Any], out: str | None) -> None:
     console, metric = terminal.make_console(), res["primary_metric"]
-    terminal.heading(console, f"winner: {res['winner']} ({metric}={res['winner_score']:.4f})")
-    if res["candidates"][0]["spec"]["op"] in ("baseline", "endpoint"):
-        terminal.paragraph(console, "It is one of the input models: no merge scored higher.")
-    if res["best_out"]:
-        terminal.paragraph(console, f"Written to {res['best_out']}")
-    elif out:
-        terminal.paragraph(console, f"Nothing was written to {out}: no candidate has a valid score.")
-    else:
-        terminal.paragraph(console, "Not written: -o OUT writes the winner.")
-    console.print()
-
+    terminal.heading(console, "Candidates, best first")
     candidates = res["candidates"]
     others = list(dict.fromkeys(k for c in candidates for k in c["metrics"] if k != metric))
     paired = any(c["paired_vs_base"] for c in candidates)
@@ -1324,7 +1327,17 @@ def _print_search(res: dict[str, Any], out: str | None) -> None:
         rows.append(row + ["on the Pareto front" if c["pareto"] else ""] * front)
     terminal.table(console, columns, rows)
     if front:
-        terminal.paragraph(console, f"Pareto front over {', '.join(res['pareto_metrics'])} (higher is better).")
+        terminal.note(console, f"Pareto front over {', '.join(res['pareto_metrics'])} (higher is better)")
+    best = f"winner: {res['winner']}, {metric} {res['winner_score']:.4f}"
+    if candidates[0]["spec"]["op"] in ("baseline", "endpoint"):
+        best += ". It is one of the input models: no merge scored higher"
+    if res["best_out"]:
+        found = [f"OK: {best}. Written to {res['best_out']}"]
+    elif out:
+        found = [f"WARNING: {best}. Nothing was written to {out}: no candidate has a valid score."]
+    else:
+        found = [f"OK: {best}. Not written: -o OUT writes the winner."]
+    terminal.result(console, found)
 
 
 def _ternary_main(a) -> int:

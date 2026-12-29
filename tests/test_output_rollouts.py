@@ -52,7 +52,8 @@ def test_the_verdict_is_first_and_names_the_alarms_which_end_the_report(tmp_path
     assert out.index("Verdict") < out.index("Finish") < out.index("WARNING: length_share 0.500 > 0.2: ")
     assert "--show 5-0-0" in out and "pgs audit" in out and "data.loop_recovery" in out
     code, out, _ = run(capsys, "--dir", tmp_path, "--threshold", "length_share=1", "--threshold", "loop_share=1")
-    assert code == 0 and "HEALTHY, no alarms" in out and "OK: No alarms." in out
+    assert code == 0 and "HEALTHY, no alarms" in out and "OK: No alarms in 2 trajectories." in out
+    assert "Lowest reward: none below the maximum, 1; some of them" in out
 
 
 def test_the_json_report_has_nothing_of_the_details(tmp_path, capsys):
@@ -69,7 +70,7 @@ def test_many_steps_become_ranges_that_hold_every_episode():
     table = out.split("By step")[1].split("\n\n")[0].splitlines()[2:]
     assert len(table) == rollouts.STEP_ROWS and sum(int(row.split()[1]) for row in table) == 20
     assert table[0].split()[0].startswith("0-") and table[-1].split()[0].endswith("-190")
-    assert table[0].split()[2] == "0" and table[-1].split()[2] == "1"
+    assert table[0].split()[2] == "0.000" and table[-1].split()[2] == "1.000"
     assert "By step" not in shown(records[:1])
 
 
@@ -86,7 +87,7 @@ def test_failed_rollouts_say_why():
 def test_a_long_text_is_printed_once_and_named_after_that():
     turn = {"gen_ai.usage.output_tokens": 10, "content": LONG}
     out = shown([record(turns=[turn], trajectory_id="1-0-0"), record(turns=[turn], trajectory_id="1-0-1")])
-    assert out.count(LONG.strip()) == 1 and out.count("same text as 1-0-0 above") == 3
+    assert out.count(LONG.strip()) == 1 and out.count("all 2: same text as 1-0-1 above") == 1
     assert "same text" not in shown([record(trajectory_id="1-0-0")])  # a short text is shorter than the note
 
 

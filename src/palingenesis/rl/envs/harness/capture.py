@@ -299,6 +299,8 @@ def _print_profiles(console: Console) -> None:
     columns = [("profile", "left"), ("tools", "right")]
     columns += [(name, "left") for name in ("protocol", "mcp", "skills", "resume")]
     rows = [(p.id, str(len(p.tools)), p.protocol.name, p.mcp, p.skills, "yes" if p.resume else "no") for p in profiles]
+    terminal.title(console, "pgs harness profiles", terminal.count(len(rows), "profile"))
+    console.print()
     terminal.table(console, columns, rows)
     console.print()
     names = [p.name for p in profiles]

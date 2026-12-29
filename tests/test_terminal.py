@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from palingenesis import terminal
+from palingenesis import _live, terminal
 from palingenesis.agent_tooling import _args, fit_memory, validate_masking
 from palingenesis.agent_tooling.fit_memory import Candidate, Report, balanced, describe, smallest
 from palingenesis.config import Config
@@ -25,6 +25,7 @@ def _environment(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setattr(_live, "DELAY_S", 0.0)  # the tests do not wait for the line
 
 
 def _result(peak, speed):
@@ -251,8 +252,8 @@ def test_fit_gives_a_command_that_keeps_the_overrides_and_config_lines_that_load
     assert command[4:] == ["--train.learning_rate", "1e-5", "--train.gradient_checkpointing", "none"]
     trained = Config.from_cli(command[2:])
     assert trained.train.gradient_checkpointing == "none" and trained.train.learning_rate == 1e-5
-    lines = out.split("or in the config:\n")[1].split("\n\n")[0]
-    (tmp_path / "pasted.yaml").write_text("\n".join(line[4:] for line in lines.splitlines()))
+    lines = out.split("or put it in the config:\n")[1].split("\n\n")[0]
+    (tmp_path / "pasted.yaml").write_text("\n".join(line[6:] for line in lines.splitlines()))
     assert Config.from_yaml(tmp_path / "pasted.yaml").train.gradient_checkpointing == "none"
 
 
@@ -261,9 +262,9 @@ def test_fit_names_the_balanced_setting(fit):
         return _result(4.0, 4800.0) if label == "full checkpointing" else _result(8.0, 5000.0)
 
     code, out, _ = fit(measure)
-    assert code == 0 and "Keep the config as it is" in out
+    assert code == 0 and "keep the config as it is, and train:" in out
     assert "4.0 GiB, 4,800 tok/s: 50% less memory, 4% slower" in out
-    assert "use the balanced setting:\n    --train.gradient_checkpointing full\n" in out
+    assert "the balanced setting:\n      --train.gradient_checkpointing full\n" in out
 
 
 def test_fit_says_how_far_the_closest_setting_is(fit):
@@ -491,7 +492,7 @@ def test_monitor_knows_the_last_step_and_the_state_of_the_log(tmp_path, capsys):
     log.write_text(head + steps + "[rank 0] 10:00:00 | WARNING | disk almost full\n")
     code, text = _run(monitor_run, capsys, "--log_file", log)
     assert code == 0
-    assert "40 of 80 (50%), 40 remaining" in text and "1.3m, without evaluations" in text
+    assert "40 of 80 (50%), 40 remaining" in text and "1m 20s, without evaluations" in text
     assert "1, last: disk almost full" in text
     _, brief = _run(monitor_run, capsys, "--log_file", log, "--brief")
     assert brief.endswith("eta=unknown\n")  # agents parse this line: as it was

@@ -206,8 +206,11 @@ def _sample(results: dict, index: int) -> str:
     return f"{results.get('unit', 'sample')} {index + 1}{side}"
 
 
-def print_report(results: dict, console: Console | None = None, num_samples: int | None = None):
-    """The statistics, then the verdict. num_samples: how many samples were asked for."""
+def print_report(
+    results: dict, console: Console | None = None, num_samples: int | None = None, verdict=terminal.result
+):
+    """The statistics, then the verdict. num_samples: how many samples were asked for; verdict: what prints the issues
+    at the end."""
     console = console or terminal.make_console()
     total, unit = results["total_samples"], results.get("unit", "sample")
     lengths, ratios = results["seq_lengths"], results["train_ratios"]
@@ -234,24 +237,29 @@ def print_report(results: dict, console: Console | None = None, num_samples: int
     rows.append(("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"))
     if ratios:
         spread = f"min {min(ratios):.1%}, median {sorted(ratios)[len(ratios) // 2]:.1%}, max {max(ratios):.1%}"
-        if not console.options.ascii_only:
-            spread += f"   0% {terminal.histogram(ratios)} 100%"
+        spread += f"   0% {terminal.histogram(ratios)} 100%"
         rows.append(("Per sample" if unit == "sample" else f"Per {unit}", spread))
         if min(ratios) < max(ratios):
             i = ratios.index(min(ratios))
             trained = f"{round(ratios[i] * lengths[i]):,} of {lengths[i]:,} tokens"
             rows.append(("Least trained", f"{_sample(results, i)}: {trained}"))
-    rows += [
-        ("Nothing trained", _count(results["samples_all_masked"], unit)),
-        ("Everything trained", _count(results["samples_all_trained"], unit)),
-        ("Padding trained", _count(results["pad_tokens_trained"], "token")),
-    ]
+    nothing, everything, padding = (
+        results[key] for key in ("samples_all_masked", "samples_all_trained", "pad_tokens_trained")
+    )
+    if nothing or everything or padding:
+        rows += [
+            ("Nothing trained", _count(nothing, unit)),
+            ("Everything trained", _count(everything, unit)),
+            ("Padding trained", _count(padding, "token")),
+        ]
+    elif total:
+        rows.append(("Anomalies", f"none: 0 {unit}s with nothing trained, 0 with everything trained, 0 padding tokens trained"))
     terminal.facts(console, rows)
-    console.print()
-    terminal.issues(console, results["issues"])
+    found = list(results["issues"])
     read = lost + results.get("rows", {}).get("pairs" if results.get("pairs") else "kept", 0)
     if total and lost > read * 0.1:  # not one of the issues: those are also in the JSON of pgs diagnose
-        terminal.issues(console, [f"WARNING: {lost:,} of {read:,} rows read were dropped: training will not see them."])
+        found.append(f"WARNING: {lost:,} of {read:,} rows read were dropped: training will not see them.")
+    verdict(console, found)
 
 
 def _no_samples_hint(config: Config, results: dict) -> str:
@@ -268,7 +276,7 @@ def _no_samples_hint(config: Config, results: dict) -> str:
         what += f", and data.max_seq_length ({data.max_seq_length:,}): rows were dropped as too long"
     elif not results.get("skipped_samples") and not data.sources:
         what = f"data.dataset and data.dataset_split ({data.dataset_split}): no row was read"
-    return f"Next, check {what}."
+    return f"check {what}"
 
 
 def _count(n: int, what: str) -> Text:
@@ -288,8 +296,7 @@ def main(argv: list[str] | None = None):
         [*terminal.log_facts(console), ("Data", _args.data_name(config)),
          ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)")],
     )  # fmt: skip
-    if not terminal.is_live(console):  # above the lines of the work, which a terminal does not keep
-        console.print()
+    console.print()
 
     with terminal.stages(console) as stage, ExitStack() as work:
         bar: list[Callable[[int], None]] = []
@@ -303,21 +310,19 @@ def main(argv: list[str] | None = None):
             bar[0](done)
 
         results = validate(config, args.num_samples, on_sample, stage)
-    console.print()
+    if not terminal.is_live(console):
+        console.print()
     print_report(results, console, args.num_samples)
     # Exit 1 if critical issues
     failed = any(i.startswith(("CRITICAL", "BUG")) for i in results["issues"])
+    steps: list[tuple[str, str | list[str]]] = []
     if not results["total_samples"]:
-        console.print()
-        terminal.paragraph(console, _no_samples_hint(config, results), style=terminal.QUIET)
-    elif not all(i.startswith("OK") for i in results["issues"]):
-        console.print()
-        terminal.paragraph(console, "Next, see which tokens are trained, sample by sample:", style=terminal.QUIET)
-        terminal.command_line(console, shlex.join(["pgs", "inspect", args.config]))
+        steps.append((_no_samples_hint(config, results), []))
+    if results["total_samples"] and not all(i.startswith("OK") for i in results["issues"]):
+        steps.append(("which tokens are trained, sample by sample:", shlex.join(["pgs", "inspect", args.config])))
     if not failed:
-        console.print()
-        terminal.paragraph(console, "Next, the fastest memory settings for this GPU:", style=terminal.QUIET)
-        terminal.command_line(console, shlex.join(["pgs", "fit", args.config]))
+        steps.append(("the fastest memory settings for this GPU:", shlex.join(["pgs", "fit", args.config])))
+    terminal.next_steps(console, steps)
     sys.exit(1 if failed else 0)
 
 

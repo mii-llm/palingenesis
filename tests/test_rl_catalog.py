@@ -523,7 +523,7 @@ def test_cli_list_and_info(capsys):
     assert main(["list", "--family", "tool-calling"]) == 0
     out = capsys.readouterr().out
     assert "tools-shop" in out and "wordle" not in out and "4 environments" in out
-    assert main(["list", "--eval-only"]) == 0 and "[eval-only]" in capsys.readouterr().out
+    assert main(["list", "--eval-only"]) == 0 and "  eval-only  " in capsys.readouterr().out
     assert main(["info", "tools-calendar", "--json"]) == 0
     info = json.loads(capsys.readouterr().out)
     assert [t["function"]["name"] for t in info["tools"]] == [
@@ -542,7 +542,7 @@ def test_cli_list_and_info(capsys):
     for name in registry.names():
         assert main(["info", name]) == 0
         out = capsys.readouterr().out
-        assert "verifier" in out and "licence" in out and "datasets" in out, name
+        assert "Verifier" in out and "Licence" in out and "Datasets" in out, name
     with pytest.raises(SystemExit, match="Did you mean"):
         main(["info", "text-to-sq"])
 
@@ -565,7 +565,7 @@ def test_cli_test_exit_codes_and_json(tmp_path, capsys):
     )
     assert main(["test", f"{weak}:SPEC", "--n", "5"]) == 1
     out = capsys.readouterr().out
-    assert "FAIL  degenerate echo_prompt: passes 5 of 5 rows" in out and "audit: FAILED" in out
+    assert "CRITICAL: degenerate echo_prompt: passes 5 of 5 rows" in out and "CRITICAL: audit: FAILED" in out
     with pytest.raises(SystemExit):
         main(["test"])
 

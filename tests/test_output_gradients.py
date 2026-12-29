@@ -124,7 +124,9 @@ def test_a_deep_stack_is_shown_as_ranges(run):
     }
     text = _report(result)
     rows = [line.split() for line in text.splitlines()]
-    assert ["0-6", "1.00e+00", "7.00e+00"] in rows and ["77-79", "7.80e+01", "8.00e+01"] in rows
+    low, high = (next(row for row in rows if row[:1] == [layers]) for layers in ("0-6", "77-79"))
+    assert low[:3] == ["0-6", "1.00e+00", "7.00e+00"] and high[:3] == ["77-79", "7.80e+01", "8.00e+01"]
+    assert len(low[3]) < len(high[3]) and "bars: log scale, 1e+00 to 1e+02, of the highest" in text
     assert "Gradient norm by depth, visual.blocks" in text
 
 

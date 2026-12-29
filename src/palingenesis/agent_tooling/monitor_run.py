@@ -21,6 +21,7 @@ Usage:
 import math
 import os
 import re
+import shlex
 import statistics
 import sys
 import time
@@ -194,6 +195,10 @@ PARTS = {"rollout": "time/rollout", "train": "time/train", "waiting": "time/wait
 _TOTAL = re.compile(r"total_steps=(\d+)")
 _END = re.compile(r"\| end: (finished|stopped|failed|interrupted|terminated) +(.*)$")
 _RUNNING = re.compile(r"\| run: |(?:^|[\s|])step(?:=| )\d+ (?:loss=|\| )")  # a run starts, or a step is logged
+# `end: failed  <when>, <where>: <cause> (<the last checkpoint>)`, see palingenesis.runlog
+_FAILURE = re.compile(r"(\d{4}-\d\d-\d\d [\d:]+, .*?): (.*) \((last complete checkpoint: (.*)|no checkpoint .*)\)$")
+_COMMAND = re.compile(r"\| run: command +(pgs .*)$", re.MULTILINE)
+_NEXT = re.compile(r"\| end: next +(pgs .*)$", re.MULTILINE)
 _PROBLEM = re.compile(r"\| (?:WARNING|ERROR|CRITICAL) \| ?(.*)$|\bstep=\d+ (SPIKE SKIPPED.*)$")
 
 
@@ -220,6 +225,8 @@ def log_state(path: str, text: str) -> dict:
         "total_steps": int(totals[-1]) if totals else None,
         "done": bool(ended) or old and any(re.search(r"\bDone\. \d+ steps in ", line) for line in lines[-20:]),
         "ended": ended,
+        "command": commands[-1].strip() if (commands := _COMMAND.findall(text)) else "",
+        "next": [command.strip() for command in _NEXT.findall(text[text.rfind("| run: ") :])],
     }
 
 
@@ -228,8 +235,39 @@ def _log_rows(state: dict | None) -> list[tuple[str, str | Text]]:
         return []
     age = max(time.time() - state["written"], 0)
     written = f"{datetime.fromtimestamp(state['written']):%Y-%m-%d %H:%M:%S}, {terminal.duration(age)} ago"
-    ended = [("Run ended", f"{state['ended'][0]}, {terminal.visible(state['ended'][1])}")] if state.get("ended") else []
-    return [*ended, ("Last write", written)]
+    rows = []
+    if state.get("ended"):
+        how, what = state["ended"][0], terminal.visible(state["ended"][1])
+        if parts := _FAILURE.match(what):
+            rows = [("Run ended", f"{how}, {parts[1]}"), ("Cause", parts[2])]
+            rows.append(("Checkpoint", f"{parts[4]} (the last complete one)" if parts[4] else parts[3]))
+        else:
+            rows = [("Run ended", f"{how}, {what}")]
+    return [*rows, ("Last write", written)]
+
+
+def _status(result: dict, state: dict, last_step: int | None) -> Text:
+    """The answer in one line: the word, and where the run is."""
+    step = f"step {result['current_step']:,}" + (f" of {last_step:,}" if last_step else "")
+    ended = (state.get("ended") or [""])[0]
+    where = f"{ended} at {step}" if ended else f"done at {step}" if state.get("done") else step
+    return Text.assemble((result["status"], STATUS_STYLES[result["status"]]), f", {where}")
+
+
+def _next_steps(result: dict, state: dict, path: str) -> list[tuple[str, str | list[str]]]:
+    """What to run after reading the report."""
+    steps: list[tuple[str, str | list[str]]] = []
+    how, what = state.get("ended") or ("", "")
+    bad = result["status"] in ("CRASHED", "WARNING")
+    if bad:
+        steps.append(("the whole loss curve, with the steps that stand out:", shlex.join(["pgs", "loss", path])))
+    kept = _FAILURE.match(what)
+    if how in ("failed", "interrupted", "terminated") and state["command"] and kept and kept[4]:
+        again = "" if "--train.resume_from" in state["command"] else f" --train.resume_from {shlex.quote(kept[4])}"
+        steps.append(("go on from the last complete checkpoint:", state["command"] + again))
+    if not bad and state.get("next"):
+        steps.append(("what the run suggests:", state["next"]))
+    return steps
 
 
 def _time_left(result: dict, last_step: int | None, done: bool) -> str:
@@ -242,7 +280,7 @@ def _time_left(result: dict, last_step: int | None, done: bool) -> str:
     if not result["step_time_s"]:
         return "unknown: the log has no step times"
     seconds = (last_step - result["current_step"]) * result["step_time_s"]
-    return f"{_format_time(seconds)}, without evaluations and checkpoints"
+    return f"{terminal.duration(seconds)}, without evaluations and checkpoints"
 
 
 def print_full(
@@ -252,22 +290,25 @@ def print_full(
     evals: list[dict] | None = None,
     state: dict | None = None,
     max_steps: int | None = None,
+    path: str = "",
 ):
-    """records: the logged metrics of the steps in `result`; evals: of the evaluations; state: see log_state."""
+    """records: the logged metrics of the steps in `result`; evals: of the evaluations; state: see log_state; path: of
+    the log, for the commands to run next."""
     console = console or terminal.make_console()
-    status = Text(result["status"], STATUS_STYLES[result["status"]])
     state = state or {}
     if result["status"] == "NO_DATA":
         last = [("Last line", terminal.visible(state["last_line"]) or "(the log is empty)")] if state else []
+        status = Text(result["status"], STATUS_STYLES[result["status"]])
         terminal.facts(console, [("Status", status), *_log_rows(state), *last])
-        console.print()
-        terminal.issues(console, [f"WARNING: {result['issues'][0]}"])
+        terminal.result(console, [f"WARNING: {result['issues'][0]}"])
         return
     records, evals = records or [], evals or []
     latest = records[-1] if records else {}
     n, step = result["total_steps_logged"], result["current_step"]
     last_step = max_steps or state.get("total_steps")
-    of = f" of {last_step:,} ({step / last_step:.0%}), {max(last_step - step, 0):,} remaining" if last_step else ""
+    of = f" of {last_step:,} ({step / last_step:.0%})" if last_step else ""
+    if last_step and not (state.get("done") and step >= last_step):
+        of += f", {max(last_step - step, 0):,} {'not run' if state.get('done') else 'remaining'}"
     earlier = "the 10 before" if n >= 20 else "the first half of them"
     trend = f"last {min(n, 10)} logged steps against {earlier}" if n > 1 else "one logged step"
     norms = [r["grad_norm"] for r in records[-50:] if math.isfinite(r.get("grad_norm", math.nan))]
@@ -275,7 +316,7 @@ def print_full(
     parts = ", ".join(f"{name} {latest[key]:.1f}s" for name, key in PARTS.items() if key in latest)
     sampled = "rollout_tok_s" in latest and "tok/s" not in latest
     rows = [
-        ("Status", status),
+        ("Status", _status(result, state, last_step)),
         *_log_rows(state),
         ("Step", f"{step:,}{of}"),
         ("Time left", _time_left(result, last_step, state.get("done", False))),
@@ -284,7 +325,7 @@ def print_full(
             f"{result['current_loss']} (first {result['initial_loss']}, improvement {result['improvement_pct']:.1f}%)",
         ),
         ("Loss trend", f"{result['loss_trend_pct']:+.2f}% ({trend})"),
-        *_curves(records, console),
+        *_curves(records),
         *_more(latest),
         ("Learning rate", f"{result['current_lr']:.2e}"),
         ("Gradient norm", f"{result['current_grad_norm']}{usual}"),
@@ -297,34 +338,35 @@ def print_full(
     if "latest_eval" in result:
         shown = ", ".join(f"{k} {v:.4g}" for k, v in sorted(result["latest_eval"].items()) if k != "step")
         rows.append(("Latest eval", f"step {result['latest_eval']['step']:,}: {shown}{_best(evals)}"))
-    if state.get("problems"):
-        rows.append(("Log warnings", f"{len(state['problems'])}, last: {terminal.visible(state['problems'][-1])}"))
+    problems = [p for p in state.get("problems", []) if not p.startswith("end: ")]  # that one is above
+    if problems:
+        rows.append(("Log warnings", f"{len(problems):,}, last: {terminal.visible(problems[-1])}"))
     if (
         state
         and not (state["problems"] and state["last_line"].endswith(state["problems"][-1]))
-        and not re.search(r"\bstep[= ]\d+", state["last_line"])
+        and not re.search(r"\bstep[= ]\d+|\| end: ", state["last_line"])
     ):
         rows.append(("Last line", terminal.visible(state["last_line"])))
     terminal.facts(console, rows)
-    console.print()
-    terminal.issues(console, [f"OK: {i}" if "normally" in i else i for i in result["issues"]])
+    fine = "OK: Training is progressing normally."
+    if state.get("done"):
+        fine = f"OK: The run is over, and its steps look normal: {step:,}{f' of {last_step:,}' if last_step else ''}."
+    found = [fine if "normally" in i else i for i in result["issues"]]
     if state.get("ended") and state["ended"][0] in ("interrupted", "terminated"):
-        terminal.issues(
-            console, [f"WARNING: the run {state['ended'][0]} before its end; the lines above judge its steps."]
-        )
+        found.append(f"WARNING: the run was {state['ended'][0]} before its end; the lines above judge its steps.")
     quiet = max(300, 10 * result["step_time_s"])
     if state and not state["done"] and (last_step is None or step < last_step):
         age = time.time() - state["written"]
         if age > quiet:
-            message = (
+            found.append(
                 f"INFO: nothing was written to the log for {terminal.duration(age)}: the run may be over or stuck."
             )
-            terminal.issues(console, [message])
+    terminal.result(console, found)
+    if path:
+        terminal.next_steps(console, _next_steps(result, state, path))
 
 
-def _curves(records: list[dict], console: Console) -> list[tuple[str, str]]:
-    if console.options.ascii_only:
-        return []
+def _curves(records: list[dict]) -> list[tuple[str, str]]:
     rows = []
     for key in ("loss", "reward"):
         values = [r[key] for r in records if key in r]
@@ -399,7 +441,7 @@ def main(argv: list[str] | None = None):
         console = terminal.make_console()
         terminal.title(console, "pgs monitor", args.log_file)
         shown = parse_steps(text)[-len(steps) :] if steps else []
-        print_full(result, console, shown, evals, state, args.max_steps)
+        print_full(result, console, shown, evals, state, args.max_steps, args.log_file)
 
     sys.exit(0 if result["status"] == "HEALTHY" else 1)
 

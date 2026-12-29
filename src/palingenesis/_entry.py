@@ -1,6 +1,6 @@
 """How a `pgs` command ends when it cannot go on: a mistake in what the user typed is one line that says how to fix it,
 Ctrl-C in a terminal is one line that says what it interrupted. Any other error keeps its traceback, and so does every
-error with PGS_TRACEBACK=1."""
+error with PGS_TRACEBACK=1. Whatever happened, the last line is `pgs <command>: error: <what>`."""
 
 import difflib
 import os
@@ -52,10 +52,23 @@ def ending(command: str, argv: Sequence[str]) -> Iterator[None]:
     except Exception as error:
         message, code = _mistake(error, argv)
         if not message or _wants_traceback():
+            _name_after_the_traceback(command)
             raise
         if "\n" in message or not getattr(error, "in_log", False):  # the log has the first line
             print(f"{command}: error: {message}", file=sys.stderr)
         sys.exit(code)
+
+
+def _name_after_the_traceback(command: str) -> None:
+    """The end of a log says what went wrong: `tail -1` and `grep error:` find it, not only who reads the frames."""
+    before = sys.excepthook
+
+    def hook(kind, error, trace) -> None:
+        before(kind, error, trace)
+        said = " ".join(str(error).split())
+        print(f"{command}: error: {kind.__name__}{': ' if said else ''}{said}", file=sys.stderr)
+
+    sys.excepthook = hook
 
 
 def _wants_traceback() -> bool:

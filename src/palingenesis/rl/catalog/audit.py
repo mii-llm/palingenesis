@@ -103,6 +103,11 @@ def _summary(episodes: list[Episode], threshold: float, seconds: float) -> dict[
     }
 
 
+def allowed_passes(chance: float, rows: int) -> float:
+    """The rows a degenerate policy may pass by luck."""
+    return max(chance * rows, 1.0 if chance > 0 else 0.0) + 1e-9
+
+
 def _row_id(episode: Episode) -> str:
     return str(episode.row.get("id", "?"))
 
@@ -198,7 +203,7 @@ async def audit_async(
                 f"oracle: {len(unsolved)} of {len(episodes)} rows are not solved; row {_row_id(first)}: {why}"
             )
         # with a chance level, one lucky row is not a hole however few rows are audited
-        allowed = max(spec.chance * len(rows), 1.0 if spec.chance > 0 else 0.0) + 1e-9
+        allowed = allowed_passes(spec.chance, len(rows))
         for name, policy in policies.items():
             episodes, summary = await run(policy)
             report["degenerate"][name] = summary
@@ -269,26 +274,58 @@ class Table:
 
     def __init__(self, console: Console):
         self.console = console
+        self.chance = 0.0
         self.rows: terminal.Rows | None = None  # None until something is printed
+        self.titled = False
+
+    def title(self, env: str) -> None:
+        """env: its name and version."""
+        terminal.title(self.console, "pgs env test", env)
+        if started := terminal.log_facts(self.console):
+            terminal.facts(self.console, started)
+        self.titled = True
 
     def start(self, report: dict[str, Any], names: list[str]) -> None:
-        limits = f"pass at reward >= {report['threshold']:g}  chance {100 * report['chance']:g}%"
-        terminal.title(
-            self.console,
-            f"{report['env']} {report['version']}",
-            f"dataset {report['dataset']}  rows {report.get('rows', '-')}  {limits}",
-        )
+        self.chance = report["chance"]
+        if not self.titled:
+            self.title(f"{report['env']} {report['version']}")
+        rows = f", {terminal.count(report['rows'], 'row')}" if "rows" in report else ""
+        facts = [
+            ("Dataset", f"{report['dataset']}{rows}"),
+            ("Pass", f"reward >= {report['threshold']:g}; chance {100 * report['chance']:g}%"),
+        ]
+        terminal.facts(self.console, facts)
+        self.console.print()
         width = max(len(label) for label in ["reuse      oracle again", *(f"degenerate {name}" for name in names)])
         counts = max(2 * len(str(report.get("rows", ""))) + 1, 7)
-        columns = [("policy", width, "left"), ("pass", counts, "right"), ("mean reward", 11, "right")]
-        self.rows = terminal.Rows(self.console, [*columns, ("episodes/s", 10, "right"), ("steps/s", 9, "right")])
+        must = max(len(self._must("degenerate")), 4)
+        columns = [("policy", width, "left"), ("must", must, "left"), ("pass", counts, "right"), ("result", 6, "left")]
+        columns += [("mean reward", 11, "right"), ("episodes/s", 10, "right"), ("steps/s", 7, "right")]
+        self.rows = terminal.Rows(self.console, columns)
         if names:
             self.rows.header()
 
+    def _must(self, kind: str) -> str:
+        if kind != "degenerate":
+            return "pass"
+        return f"fail, or chance {self.chance:.0%}" if self.chance else "fail"
+
+    def _result(self, kind: str, s: dict[str, Any]) -> Text:
+        """What the audit says of one policy, in a word."""
+        passed, episodes = s["passed"], s["episodes"]
+        if s.get("errors"):
+            return Text("ERROR", terminal.BAD)
+        if kind != "degenerate":
+            return Text("ok", terminal.GOOD) if passed == episodes else Text("FAIL", terminal.BAD)
+        if passed > allowed_passes(self.chance, episodes):
+            return Text("HOLE", terminal.BAD)
+        return Text("ok", terminal.GOOD) if s.get("scored", episodes) else Text("-", terminal.WARN)
+
     def policy(self, kind: str, name: str, s: dict[str, Any]) -> None:
         mean = "-" if s.get("mean_reward") is None else f"{s['mean_reward']:.3f}"
-        speeds = f"{s['episodes_per_s']:.1f}", f"{s['steps_per_s']:.1f}"
-        self.rows.row(f"{kind:<10} {name}", f"{s['passed']}/{s['episodes']}", mean, *speeds)
+        speeds = terminal.rate(s["episodes_per_s"]), terminal.rate(s["steps_per_s"])
+        passed = f"{s['passed']}/{s['episodes']}"
+        self.rows.row(f"{kind:<10} {name}".rstrip(), self._must(kind), passed, self._result(kind, s), mean, *speeds)
 
     def finish(self, report: dict[str, Any]) -> None:
         """What the audit found, after the policies (printed here when they were not)."""
@@ -300,29 +337,37 @@ class Table:
             self.start(report, list(degenerate))
             for row in done:
                 self.policy(*row)
+        for task in report.get("tasks") or []:
+            terminal.paragraph(self.console, f"task       {terminal.visible(task)}")
+        warnings, infos = [], []
         for kind, name, s in done:
             label = f"{kind} {name}".strip()
             unscored = s["episodes"] - s.get("scored", s["episodes"]) - s.get("errors", 0)
             if unscored:
-                self._say(f"WARN  {label}: {unscored} of {s['episodes']} episodes could not be scored")
+                warnings.append(f"WARNING: {label}: {unscored} of {s['episodes']} episodes could not be scored")
             if s.get("tool_errors") and kind == "oracle":
-                self._say(f"oracle: {s['tool_errors']} of {s['tool_calls']} tool calls returned an error")
-        for task in report.get("tasks") or []:
-            self._say(f"task       {task}")
-        for warning in report.get("warnings") or []:
-            self._say(f"WARN  {warning}")
+                infos.append(f"INFO: oracle: {s['tool_errors']} of {s['tool_calls']} tool calls returned an error")
+        warnings += [f"WARNING: {warning}" for warning in report.get("warnings") or []]
+        failures = []
         holes = [hole for hole in report.get("holes") or [] if isinstance(hole, dict)]  # a self-audit's are sentences
         for failure in report.get("failures") or []:
-            self._say(f"FAIL  {failure}")
             for hole in holes:
                 if failure.startswith(f"degenerate {hole['policy']}: passes "):
-                    self._say(f"      reply that passed: {terminal.visible(hole['reply']) or '(empty)'}")
-        ok = report.get("ok")
-        verdict = ("passed", terminal.GOOD) if ok else ("FAILED", terminal.BAD)
-        self.console.print(Text.assemble("  audit: ", verdict))
+                    failure += f"; reply that passed: {terminal.visible(hole['reply']) or '(empty)'}"
+            failures.append(f"CRITICAL: {failure}")
+        terminal.result(self.console, [self._verdict(report, done), *failures, *warnings, *infos])
 
-    def _say(self, line: str) -> None:
-        terminal.echo(self.console, f"  {line}")
+    def _verdict(self, report: dict[str, Any], done: list[tuple]) -> str:
+        if not report.get("ok"):
+            return f"CRITICAL: audit: FAILED, {terminal.count(len(report.get('failures') or []), 'finding')}"
+        shown = [f"the oracle passes {s['passed']} of {s['episodes']} rows" for kind, _, s in done if kind == "oracle"]
+        if tried := sum(kind == "degenerate" for kind, *_ in done):
+            most = f"more than chance ({self.chance:.0%})" if self.chance else "any row"
+            many = "ies" if tried > 1 else "y"
+            shown.append(f"none of {tried} degenerate polic{many} passes {most}")
+        if any(kind == "reuse" for kind, *_ in done):
+            shown.append("a used environment starts clean")
+        return "OK: audit: passed" + (f": {', '.join(shown)}" if shown else "")
 
 
 def render(report: dict[str, Any]) -> str:

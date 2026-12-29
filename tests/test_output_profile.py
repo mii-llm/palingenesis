@@ -55,14 +55,16 @@ def _report(est: dict) -> str:
 def test_the_parts_and_the_overhead_add_up_to_the_total():
     text = _report(_est())
     rows = [line.split() for line in text.splitlines() if "%" in line and "trainable" not in line]
-    assert [r[0] for r in rows] == ["weights", "optimizer", "gradients", "logits", "activations", "overhead"]
+    assert [r[0] for r in rows] == ["weights", "optimizer", "gradients", "logits", "activations", "overhead", "total"]
+    total = rows.pop()
+    assert total == ["total", "7.4", *"of 12 GiB on the GPU: 61%".split()]
     assert sum(float(r[1]) for r in rows) == pytest.approx(7.4, abs=0.11)
     assert "OK: One GPU should fit: 7.4 GiB of 12 GiB (+4.6 GiB)." in text
 
 
-def test_a_world_size_that_does_not_divide_is_the_last_and_critical_line():
+def test_a_world_size_that_does_not_divide_is_the_critical_line_that_comes_first():
     text = _report(_est(per_rank={"error": "3 processes cannot split", "gpu_memory_gb": 12.0, "fits": False}))
-    assert text.splitlines()[-1] == "  CRITICAL: No estimate per rank: 3 processes cannot split"
+    assert text.split("\n\n")[-1].startswith("  CRITICAL: No estimate per rank: 3 processes cannot split\n  OK: ")
 
 
 def test_what_the_rank_total_leaves_out_is_named():

@@ -22,6 +22,7 @@ Usage:
 
 import math
 import re
+import shlex
 import statistics
 import sys
 from dataclasses import dataclass, field
@@ -234,24 +235,24 @@ EDGE = 20  # losses whose median is the start, and the end, of the curve
 JUDGED = 5  # finite losses analyze_losses needs to look for spikes, plateaus and divergence
 
 
-def print_report(analysis: LossAnalysis, console: Console | None = None, text: str = ""):
-    """text: the log the losses come from, for the evaluations and the other metrics of a step."""
+def print_report(analysis: LossAnalysis, console: Console | None = None, text: str = "", verdict=terminal.result):
+    """text: the log the losses come from, for the evaluations and the other metrics of a step. verdict: what prints
+    the issues at the end."""
     console = console or terminal.make_console()
     healthy = Text("HEALTHY", terminal.GOOD) if analysis.healthy else Text("UNHEALTHY", terminal.BAD)
     if analysis.total_steps:
-        terminal.facts(console, [("Status", healthy), *_curve_facts(analysis, console), *_eval_facts(text)])
+        terminal.facts(console, [("Status", healthy), *_curve_facts(analysis), *_eval_facts(text)])
         _print_where(console, analysis, text)
-        console.print()
     else:
         terminal.facts(console, [("Status", healthy)])
-        console.print()
-    terminal.issues(console, analysis.issues)
+    found = list(analysis.issues)
     finite = sum(math.isfinite(value) for value in analysis.losses)
     if analysis.total_steps and finite < JUDGED:
-        terminal.issues(console, [f"INFO: too few finite losses to look for trends ({finite}, it takes {JUDGED})."])
+        found.append(f"INFO: too few finite losses to look for trends ({finite}, it takes {JUDGED}).")
+    verdict(console, found)
 
 
-def _curve_facts(analysis: LossAnalysis, console: Console) -> list[tuple[str, str | Text]]:
+def _curve_facts(analysis: LossAnalysis) -> list[tuple[str, str | Text]]:
     first, last = analysis.initial_loss, analysis.final_loss
     curve = [value for value in analysis.losses if math.isfinite(value)]
     rows: list[tuple[str, str | Text]] = [
@@ -275,13 +276,15 @@ def _curve_facts(analysis: LossAnalysis, console: Console) -> list[tuple[str, st
                 f"min {analysis.min_loss:.4f} (step {at['min']:,}), max {analysis.max_loss:.4f} (step {at['max']:,})",
             )
         )
-    if len(curve) >= 2 and not console.options.ascii_only:
+    if len(curve) >= 2:
         spikes = {i for i, step in enumerate(analysis.steps) if step in set(analysis.spike_steps)}
         marks = [
             m for m, shown in (("! a spike", spikes), ("x NaN or Inf", len(curve) < analysis.total_steps)) if shown
         ]
         rows.append(("Curve", terminal.sparkline(analysis.losses, spikes=spikes) + "".join(f"  {m}" for m in marks)))
     ranges = ", ".join(f"steps {a:,} to {b:,}" for a, b in analysis.plateau_ranges)
+    if analysis.healthy and not (analysis.spike_steps or ranges or analysis.is_diverging):
+        return [*rows, ("Anomalies", "none: 0 NaN, 0 Inf, 0 spikes, 0 plateaus, not diverging")]
     return [
         *rows,
         ("NaN", _count(len(analysis.nan_steps), terminal.BAD)),
@@ -333,7 +336,7 @@ def _print_where(console: Console, analysis: LossAnalysis, text: str) -> None:
     columns = ["step", "loss", f"to the mean of {EDGE} before", "grad norm", "lr"]
     terminal.table(console, [(name, "right") for name in columns], rows[:WHERE])
     if len(rows) > WHERE:
-        terminal.paragraph(console, f"{len(rows) - WHERE} more of {len(rows)} not shown", style=terminal.QUIET)
+        terminal.note(console, f"{len(rows) - WHERE:,} more of {len(rows):,} not shown")
 
 
 def _count(n: int, style: str) -> Text:
@@ -371,26 +374,38 @@ def main(argv: list[str] | None = None):
             print_report(analysis, console)
             sys.exit(0 if analysis.healthy else 1)
         except Exception as e:
-            print(f"Error fetching wandb run: {e}", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(f"pgs loss: error: cannot read the wandb run {args.wandb_run}: {e}")
     else:
         parser.print_help()
         sys.exit(1)
 
     pairs = parse_losses_from_text(text)
     if not pairs:
-        print(
-            f"ERROR: Could not parse any loss values from input ({args.log_file or 'stdin'}). It takes the step lines of "
-            'pgs train / rl / distill, {"train/loss": ..., "train/global_step": ...} records, or one number per line.',
-            file=sys.stderr,
+        sys.exit(
+            f"pgs loss: error: no loss values in the input ({args.log_file or 'stdin'}). It takes the step lines of "
+            'pgs train / rl / distill, {"train/loss": ..., "train/global_step": ...} records, or one number per line.'
         )
-        sys.exit(1)
 
     pairs = sorted(pairs)
     analysis = analyze_losses([value for _, value in pairs], steps=[step for step, _ in pairs])
     terminal.title(console, "pgs loss", args.log_file or "stdin")
     print_report(analysis, console, text)
+    terminal.next_steps(console, _next_steps(analysis, text, args.log_file))
     sys.exit(0 if analysis.healthy else 1)
+
+
+def _next_steps(analysis: LossAnalysis, text: str, path: str | None) -> list[tuple[str, str]]:
+    """What to look at when something is wrong; the config is the one the log names."""
+    if analysis.healthy:
+        return []
+    command = re.findall(r"\| run: command +pgs train (?:--config )?(\S+\.ya?ml)", text)
+    config = command[-1] if command else "CONFIG.yaml"
+    if analysis.nan_steps or analysis.inf_steps:
+        return [("the gradients of one step (it needs a GPU):", f"pgs gradients {config}")]
+    steps = [("what the loss is computed on:", f"pgs validate {config}")]
+    if path:
+        steps.append(("speed, learning rate and evaluations of the run:", shlex.join(["pgs", "monitor", path])))
+    return steps
 
 
 if __name__ == "__main__":

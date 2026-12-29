@@ -51,7 +51,7 @@ def _add_check(report: dict, on_check: OnCheck | None, name: str, check: dict, r
 def _validate_masking(config: Config, console: Console) -> dict:
     from palingenesis.agent_tooling.validate_masking import validate
 
-    with terminal.stages(console) as stage, ExitStack() as work:
+    with terminal.stages(console, "2/3") as stage, ExitStack() as work:
         bar: list[Callable[[int], None]] = []
 
         def on_sample(done: int) -> None:
@@ -59,7 +59,7 @@ def _validate_masking(config: Config, console: Console) -> dict:
                 stage("")
                 bar.append(
                     work.enter_context(
-                        terminal.progress(console, "masking validation", MASKING_SAMPLES, "samples at most")
+                        terminal.progress(console, "masking validation", MASKING_SAMPLES, "samples at most", position="2/3")
                     )
                 )
             bar[0](done)
@@ -85,7 +85,8 @@ def diagnose_pre(
     report = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": "pre", "checks": {}}
 
     # 1. Memory estimate
-    with terminal.activity(console, "", "memory estimate (model config, parameter count)"):
+    console.print()
+    with terminal.activity(console, "1/3", "memory estimate (model config, parameter count)"):
         from palingenesis.agent_tooling.profile_memory import estimate_memory
 
         mem = estimate_memory(config, gpu_memory_gb)
@@ -98,6 +99,7 @@ def diagnose_pre(
     _add_check(report, on_check, "memory", check, mem)
 
     # 2. Masking validation
+    console.print()
     masking = _validate_masking(config, console)
     has_critical = any("CRITICAL" in i or "BUG" in i for i in masking["issues"])
     check = {
@@ -137,6 +139,7 @@ def diagnose_post(
     report = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": "post", "checks": {}}
 
     # 1. Loss analysis
+    console.print()
     terminal.timed(console, f"running: analysis of the loss in {log_file}")
     from palingenesis.agent_tooling.check_loss import analyze_losses, parse_losses_from_text
 
@@ -179,6 +182,7 @@ def diagnose_full(
     import torch
 
     if torch.cuda.is_available():
+        console.print()
         terminal.timed(console, "running: gradient health check (1 forward-backward pass)")
         from palingenesis.agent_tooling.check_gradients import check_gradients
 
@@ -344,17 +348,17 @@ def _print_body(
     elif name == "masking":
         from palingenesis.agent_tooling import validate_masking
 
-        validate_masking.print_report(raw, console, MASKING_SAMPLES)
+        validate_masking.print_report(raw, console, MASKING_SAMPLES, terminal.issues)
     elif name == "config":
         terminal.issues(console, _config_issues(check["issues"], raw["error"]))
     elif name == "loss":
         from palingenesis.agent_tooling import check_loss
 
-        check_loss.print_report(raw["analysis"], console, raw["text"])
+        check_loss.print_report(raw["analysis"], console, raw["text"], terminal.issues)
     else:
         from palingenesis.agent_tooling import check_gradients
 
-        check_gradients.print_report(raw, console)
+        check_gradients.print_report(raw, console, terminal.issues)
 
 
 def _print_check(
@@ -374,11 +378,38 @@ def _print_check(
     word = STATUS[check["status"]]
     if word == "OK" and re.search(r"^  WARNING: ", terminal.rendered(body), re.MULTILINE):
         word = "WARNING"
-    style = terminal.LEVELS.get(word, terminal.QUIET)
-    console.print()
-    terminal.paragraph(console, Text.assemble((name.capitalize(), terminal.NAME), "  ", (word, style)))
+    terminal.heading(console, name.capitalize())
     body(console)
     return word
+
+
+def _in_short(name: str, check: dict, raw: dict | None) -> str:
+    """What the table of the checks says beside the word."""
+    if raw is None:
+        issues = check.get("issues") or (check.get("reason", "no error or warning"),)
+        return issues[0].partition(": ")[2] or issues[0]
+    if name == "memory":
+        return f"{raw['total_estimated_gb']:.1f} of {raw['gpu_memory_gb']:.0f} GiB on one GPU"
+    if name == "masking":
+        trained = terminal.share(raw["total_trained"], raw["total_tokens"])
+        return f"{trained} of {raw['total_tokens']:,} tokens trained, {terminal.count(raw['total_samples'], 'sample')}"
+    if name == "config":
+        return terminal.count(len(check["issues"]), "issue") if check["issues"] else "no error or warning"
+    if name == "loss":
+        found = raw["analysis"]
+        return f"{found.initial_loss:.4f} -> {found.final_loss:.4f}, {found.total_steps:,} logged steps"
+    return f"total norm {raw['total_grad_norm']:.2e}, {len(raw['zero_tensors']):,} of {raw['num_layers']:,} tensors zero"
+
+
+def _print_checks(console: Console, report: dict, words: dict[str, str], raws: dict[str, dict | None]) -> None:
+    """Every check on one line, for the eye that starts at the end."""
+    terminal.heading(console, "Checks")
+    rows = [
+        (name, Text(word, terminal.LEVELS.get(word, terminal.QUIET)),
+         _in_short(name, report["checks"][name], raws.get(name)))
+        for name, word in words.items()
+    ]  # fmt: skip
+    terminal.table(console, [("check", "left"), ("result", "left"), ("in short", "left")], rows)
 
 
 def _print_verdict(console: Console, report: dict, words: dict[str, str]) -> None:
@@ -393,14 +424,14 @@ def _print_verdict(console: Console, report: dict, words: dict[str, str]) -> Non
         verdict += f"; warnings in: {', '.join(warned)}"
     if skipped:
         verdict += f"; not run: {', '.join(skipped)}"
-    console.print()
-    terminal.issues(console, [verdict + "."])
+    terminal.result(console, [verdict + "."])
 
 
 def print_report(report: dict, console: Console | None = None):
     """A finished report: one section per check, then the overall verdict."""
     console = console or terminal.make_console()
     words = {name: _print_check(console, name, check) for name, check in report["checks"].items()}
+    _print_checks(console, report, words, {})
     _print_verdict(console, report, words)
 
 
@@ -410,25 +441,25 @@ def _next_step(name: str, word: str, raw: dict | None, config: Config, args) -> 
     gpu = ["--gpu", f"{args.gpu_memory_gb:g}"] if args.gpu_memory_gb is not None else []
     if name == "memory":
         if raw["per_rank"]:
-            return "The parts of each rank's memory:", ["pgs", "profile", path, *gpu]
-        return "To measure which memory settings fit:", ["pgs", "fit", path, *gpu]
+            return "the parts of each rank's memory:", ["pgs", "profile", path, *gpu]
+        return "measure which memory settings fit:", ["pgs", "fit", path, *gpu]
     if name == "masking":
         if not raw["total_samples"]:
             from palingenesis.agent_tooling.validate_masking import _no_samples_hint
 
             return _no_samples_hint(config, raw), []
-        return "To see which tokens are trained, sample by sample:", ["pgs", "inspect", path]
+        return "which tokens are trained, sample by sample:", ["pgs", "inspect", path]
     if name == "config":
-        return "After changing the config:", ["pgs", "diagnose", path, "--mode", args.mode, *gpu]
+        return "after changing the config:", ["pgs", "diagnose", path, "--mode", args.mode, *gpu]
     if name == "loss":
         if raw is None:
-            return "The log must hold the step lines of pgs train / rl / distill (step=... loss=...).", []
+            return "the log must hold the step lines of pgs train / rl / distill (step=... loss=...).", []
         if raw["analysis"].nan_steps or raw["analysis"].inf_steps:
-            return "To check the gradients of one step (it needs a GPU):", ["pgs", "gradients", path]
-        return "To check what the loss is computed on:", ["pgs", "validate", path]
+            return "the gradients of one step (it needs a GPU):", ["pgs", "gradients", path]
+        return "what the loss is computed on:", ["pgs", "validate", path]
     if word == "SKIPPED":
-        return "To check the gradients, on a machine with a GPU:", ["pgs", "gradients", path]
-    return "To see the rows the gradients were computed on:", ["pgs", "inspect", path, "--num_samples", "2"]
+        return "the gradients, on a machine with a GPU:", ["pgs", "gradients", path]
+    return "the rows the gradients were computed on:", ["pgs", "inspect", path, "--num_samples", "2"]
 
 
 def main(argv: list[str] | None = None):
@@ -447,7 +478,7 @@ def main(argv: list[str] | None = None):
     args, config = _args.config_command(parser, argv)
     if args.mode == "post":
         if not args.log_file:
-            print("ERROR: --log_file required for post mode", file=sys.stderr)
+            print("pgs diagnose: error: --log_file required for post mode", file=sys.stderr)
             sys.exit(1)
         _args.read_text(parser, args.log_file)  # a path that cannot be read is a usage error, not a finding
 
@@ -475,14 +506,16 @@ def main(argv: list[str] | None = None):
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
+        _print_checks(console, report, words, raws)
         _print_verdict(console, report, words)
+        steps = []
         for name, word in words.items():
             if word != "OK":
                 text, command = _next_step(name, word, raws[name], config, args)
-                console.print()
-                terminal.paragraph(console, text, style=terminal.QUIET)
-                if command:
-                    terminal.command_line(console, shlex.join(command))
+                steps.append((text, shlex.join(command) if command else []))
+        if not steps and args.mode != "post":
+            steps.append(("the fastest memory settings for this GPU:", shlex.join(["pgs", "fit", args.config])))
+        terminal.next_steps(console, steps)
 
     sys.exit(0 if report["overall"] == "HEALTHY" else 1)
 

@@ -55,20 +55,25 @@ def run(tmp_path, monkeypatch, capsys):
     return go
 
 
+def _word(out: str, check: str) -> str:
+    """What the table of the checks says of one."""
+    return next(line.split()[1] for line in out.split("\n  Checks\n")[1].splitlines() if line.split()[0] == check)
+
+
 def test_the_estimate_is_checked_against_this_gpu(run):
     code, out, _ = run()
     assert code == 0 and "80 GiB (assumed: no GPU here" in out
     gpu = (11.6289, "RTX 3060")
     code, out, _ = run(this_gpu=gpu)
     assert code == 1 and "11.6 GiB (RTX 3060)" in out and "assumed" not in out
-    assert "Memory  CRITICAL" in out and "pgs fit" in out and "--gpu 11" not in out
+    assert _word(out, "memory") == "CRITICAL" and "pgs fit" in out and "--gpu 11" not in out
     code, out, _ = run("--json", this_gpu=gpu)
     memory = json.loads(out)["checks"]["memory"]
     assert code == 1 and memory["status"] == "fail" and memory["available_gb"] == 11.63
     code, out, _ = run("--gpu", "24", this_gpu=gpu)
     assert code == 0 and "24 GiB (--gpu); this GPU has 11.6 GiB (RTX 3060)" in out
     code, out, _ = run("--gpu", "4")
-    assert code == 1 and "Memory  CRITICAL" in out and "4 GiB (--gpu)" in out and "--gpu 4" in out
+    assert code == 1 and _word(out, "memory") == "CRITICAL" and "4 GiB (--gpu)" in out and "--gpu 4" in out
 
 
 def test_a_sharded_run_shows_its_ranks_and_keeps_the_exit_code(run):
@@ -88,7 +93,7 @@ def test_config_issues_have_a_level_each(run):
 def test_a_check_that_passes_with_warnings_says_so(run):
     warning = "WARNING: 2/4 samples have NO trained tokens."
     code, out, _ = run(masking=_masking(samples_all_masked=2, issues=[warning]))
-    assert code == 0 and "Masking  WARNING" in out and warning in out
+    assert code == 0 and _word(out, "masking") == "WARNING" and warning in out
     assert "overall HEALTHY" in out and "warnings in: masking" in out and "pgs inspect" in out
 
 
@@ -105,13 +110,13 @@ def test_finished_checks_are_printed_when_a_later_one_crashes(tmp_path, monkeypa
     with pytest.raises(RuntimeError):
         diagnose.main([str(path)])
     out = capsys.readouterr().out
-    assert "Memory  OK" in out
+    assert "\n  Memory\n" in out and "  OK: One GPU should fit" in out
 
 
 def test_full_without_a_gpu_names_the_skipped_check(run, monkeypatch):
     monkeypatch.setattr("torch.cuda.is_available", lambda: False)
     code, out, _ = run("--mode", "full")
-    assert code == 0 and "Gradients  SKIPPED" in out and "No GPU available" in out and "not run: gradients" in out
+    assert code == 0 and _word(out, "gradients") == "SKIPPED" and "No GPU available" in out and "not run: gradients" in out
 
 
 def test_json_keeps_its_keys_and_the_printed_report_the_full_counts(run, monkeypatch):
@@ -132,14 +137,14 @@ def test_json_keeps_its_keys_and_the_printed_report_the_full_counts(run, monkeyp
     assert report["checks"]["config"]["issues"][0].startswith("Learning rate")
     assert "running: " in err
     _, out, _ = run("--mode", "full")
-    assert "14 tensors" in out and "Gradients  WARNING" in out
+    assert "14 tensors" in out and _word(out, "gradients") == "WARNING"
 
 
 def test_post_without_losses_or_without_a_log(run, tmp_path):
     log = tmp_path / "x.log"
     log.write_bytes(b"nothing here \xff\n")
     code, out, _ = run("--mode", "post", "--log_file", str(log))
-    assert code == 1 and "CRITICAL: Could not parse loss values from log." in out and "Loss  CRITICAL" in out
+    assert code == 1 and "CRITICAL: Could not parse loss values from log." in out and _word(out, "loss") == "CRITICAL"
     code, _, err = run("--mode", "post")
     assert code == 1 and "--log_file required for post mode" in err
 

@@ -60,8 +60,8 @@ def test_the_largest_changes_come_first_and_the_count_says_how_many_there_are(ru
     out = run(before, after).out
     lines = out.splitlines()
     at = lines.index("  Regressions, 5 of 8, largest drop first")
-    assert lines[at + 2].split() == ["worst", "1.0", "0.0", "-1"]
-    assert "Improvements, all 1, largest gain first" in out and _line(out, "up ").split()[-1] == "+1"
+    assert lines[at + 2].split() == ["worst", "1.0000", "0.0000", "-1.0000"]
+    assert "Improvements, all 1, largest gain first" in out and _line(out, "up ").split()[-1] == "+1.0000"
     assert "--show 0" in out and "INFO: the flipped items have scores but no text" in out
     out = run(before, after, "--show", "0").out
     assert "Regressions, all 8" in out and "q6" in out and "--show" not in out
@@ -78,7 +78,7 @@ def test_the_turn_is_counted_from_one_and_shows_the_tools_and_texts(run):
         _episode("b", 0.2, _turn("x")),
     ]
     out = run(before, after).out
-    assert _line(out, "a ").split() == ["a", "1.0", "0.0", "-1", "2", "edit", "->", "rm"]
+    assert _line(out, "a ").split() == ["a", "1.0000", "0.0000", "-1.0000", "2", "edit", "->", "rm"]
     assert _line(out, "b ").endswith("-  same text")
     assert "a, turn 2" in out and "patched\\nit" in out and "removed it" in out and "The same long" not in out
 

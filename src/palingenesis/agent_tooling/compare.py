@@ -252,6 +252,7 @@ def _print_scores(report: dict, interval: str, console: Console) -> None:
 def _print_comparison(c: dict, interval: str, resamples: int, console: Console) -> None:
     metrics = {key: v for key, v in c.items() if isinstance(v, dict) and "diff" in v}
     terminal.heading(console, f"B - A over {c['paired_items']:,} paired items")
+    terminal.note(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
     higher = [key for key, v in metrics.items() if v["lo"] > 0]
     lower = [key for key, v in metrics.items() if v["hi"] < 0]
     unclear = [key for key in metrics if key not in higher and key not in lower]
@@ -262,27 +263,31 @@ def _print_comparison(c: dict, interval: str, resamples: int, console: Console) 
     if unclear:
         why = "the interval contains 0, which does not show that they are equal"
         terminal.paragraph(console, f"No clear difference: {', '.join(unclear)} ({why})")
-    terminal.paragraph(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
+    console.print()
+
+    def diff(key: str, v: dict) -> Text:
+        return Text(f"{v['diff']:+.4f}", terminal.GOOD if key in higher else terminal.BAD if key in lower else "")
+
     rows = [
-        (key, f"{v['a']:.4f}", f"{v['b']:.4f}", f"{v['diff']:+.4f}", f"[{v['lo']:+.4f}, {v['hi']:+.4f}]",
-         f"{v['p_bootstrap']:.4g}", f"{v['p_permutation']:.4g}")
+        (key, f"{v['a']:.4f}", f"{v['b']:.4f}", diff(key, v), f"[{v['lo']:+.4f}, {v['hi']:+.4f}]",
+         terminal.pvalue(v["p_bootstrap"]), terminal.pvalue(v["p_permutation"]))
         for key, v in metrics.items()
     ]  # fmt: skip
     columns = [("metric", "left"), ("A", "right"), ("B", "right"), ("diff", "right"), (interval, "left"),
                ("p_boot", "right"), ("p_perm", "right")]  # fmt: skip
     terminal.table(console, columns, rows)
     floors = [("p_boot", "p_bootstrap", 2 / resamples), ("p_perm", "p_permutation", 1 / (resamples + 1))]
-    reached = [f"{name} {p:.4g}" for name, key, p in floors if p < 1 and any(v[key] == p for v in metrics.values())]
+    reached = [f"{name} {p:.4f}" for name, key, p in floors if p < 1 and any(v[key] == p for v in metrics.values())]
     if reached:
-        terminal.paragraph(console, f"smallest value {resamples:,} resamples can give: {', '.join(reached)}")
+        terminal.note(console, f"smallest value {resamples:,} resamples can give: {', '.join(reached)}")
     if "mcnemar" in c:
         m = c["mcnemar"]
-        only = f"solved only by B {m['b_only']:.0f}, only by A {m['a_only']:.0f}, p {m['p']:.4g}"
+        only = f"solved only by B {m['b_only']:.0f}, only by A {m['a_only']:.0f}, p {terminal.pvalue(m['p'])}"
         terminal.paragraph(console, f"McNemar: {only}")
 
 
 def print_report(report: dict, args: argparse.Namespace, console: Console) -> None:
-    interval = f"{100 * args.confidence:g}% interval"
+    interval = f"{100 * args.confidence:g}% CI"
     c = report.get("comparison")
     if c:
         _print_comparison(c, interval, args.resamples, console)
@@ -299,8 +304,19 @@ def print_report(report: dict, args: argparse.Namespace, console: Console) -> No
                 f"; inconclusive, the upper end {diff['hi']:+.4f} is above it: more items would narrow the interval"
             )
         level, word = ("OK", "met") if met else ("CRITICAL", "NOT met")
-        console.print()
-        terminal.issues(console, [f"{level}: --require {args.require}: {word} ({reason})"])
+        terminal.result(console, [f"{level}: --require {args.require}: {word} ({reason})"])
+    elif c:
+        terminal.result(console, [_answer(c["mean_score"])])
+
+
+def _answer(diff: dict) -> str:
+    """Which file has the higher mean score, where nothing was required."""
+    change = f"mean score {diff['a']:.4f} -> {diff['b']:.4f}, {diff['diff']:+.4f} [{diff['lo']:+.4f}, {diff['hi']:+.4f}]"
+    if diff["lo"] > 0:
+        return f"OK: B scores higher than A: {change}."
+    if diff["hi"] < 0:
+        return f"WARNING: B scores lower than A: {change}."
+    return f"INFO: no clear difference: {change}; the interval contains 0."
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -343,12 +359,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.strict and (len(a) > common or len(b) > common):
                 raise ValueError(f"--strict: {len(a) - common} item(s) only in A, {len(b) - common} only in B")
     except (OSError, ValueError) as e:
-        print(f"pgs compare: {describe(e)}", file=sys.stderr)
+        print(f"pgs compare: error: {describe(e)}", file=sys.stderr)
         return 1
     console = terminal.make_console(sys.stderr if args.json else None)
     if not args.json:
-        terminal.title(console, "pgs compare")
+        terminal.title(console, "pgs compare", args.a + (f" and {args.b}" if args.b else ""))
         print_inputs(files, args, console)
+        console.print()
     what = "intervals" if b is None else "intervals and p-values"
     with terminal.progress(console, what, _steps(a, b, ks), "steps") as update:
         count = itertools.count(1)

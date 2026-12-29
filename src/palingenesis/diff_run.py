@@ -304,7 +304,7 @@ def _show_flips(console: Console, name: str, order: str, flips: list[dict[str, A
     rows = []
     for e in shown:
         before, after, div = e["before_score"], e["after_score"], e["divergence"]
-        row = [terminal.visible(e["id"]), str(before), str(after), f"{after - before:+.4g}"]
+        row = [terminal.visible(e["id"]), f"{before:.4f}", f"{after:.4f}", f"{after - before:+.4f}"]
         if div:
             row += [str(div["turn"] + 1), f"{_tools(div['before_tools'])} -> {_tools(div['after_tools'])}"]
         elif details.with_text:
@@ -325,8 +325,8 @@ def _show(
         rows += [
             (
                 "Score",
-                f"{report['before_mean']:.4f} -> {report['after_mean']:.4f}, delta {report['delta']:+.4f}, "
-                f"95% interval [{test['lo']:+.4f}, {test['hi']:+.4f}] over items, p {test['p']:.4g}",
+                f"{report['before_mean']:.4f} -> {report['after_mean']:.4f}, diff {report['delta']:+.4f}, "
+                f"95% CI [{test['lo']:+.4f}, {test['hi']:+.4f}] over items, p {terminal.pvalue(test['p'])}",
             ),
             (
                 "Pass",
@@ -335,7 +335,7 @@ def _show(
             ),
             (
                 "Flipped",
-                f"{better} better (fail -> pass), {worse} worse (pass -> fail), McNemar p {details.mcnemar_p:.6g}",
+                f"{better} better (fail -> pass), {worse} worse (pass -> fail), McNemar p {terminal.pvalue(details.mcnemar_p)}",
             ),
         ]
     if args.mine_out:
@@ -359,7 +359,7 @@ def _show(
             "turn: the first assistant turn whose text or tool calls differ, counted from 1",
             "of an item with several samples, the best one before is compared with the worst one after",
         ):
-            terminal.paragraph(console, note, style=terminal.QUIET)
+            terminal.note(console, note)
     worst = min(details.regressions, key=lambda e: e["after_score"] - e["before_score"], default=None)
     if worst and (div := worst["divergence"]):
         terminal.heading(console, f"{terminal.visible(worst['id'])}, turn {div['turn'] + 1}")
@@ -367,7 +367,21 @@ def _show(
         terminal.facts(console, [("before", before), ("after", after)])
     if args.show and max(better, worse) > args.show:
         console.print()
-        terminal.paragraph(console, "--show N lists more items, --show 0 all of them", style=terminal.QUIET)
+        terminal.note(console, "--show N lists more items, --show 0 all of them")
+
+
+def _answer(report: dict[str, Any]) -> list[str]:
+    """Whether the run after is better, in one sentence."""
+    if not report["matched_items"]:
+        return []
+    test, better, worse = report["paired_bootstrap"], report["improvements"], report["regressions"]
+    flips = f"{better} better, {worse} worse"
+    change = f"score {report['delta']:+.4f} [{test['lo']:+.4f}, {test['hi']:+.4f}]"
+    if test["lo"] > 0:
+        return [f"OK: after scores higher than before: {change}; {flips}."]
+    if test["hi"] < 0:
+        return [f"WARNING: after scores lower than before: {change}; {flips}."]
+    return [f"INFO: no clear difference: {change}, the interval contains 0; {flips}."]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -396,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         terminal.title(console, "pgs diff-run")
         if started := terminal.log_facts(console):
             terminal.facts(console, started)
+        console.print()
 
     def name(path: str) -> str:
         return terminal.shorten(path, 45) if terminal.is_live(console) else path  # the live line does not wrap
@@ -417,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                     f.write(json.dumps(p, ensure_ascii=False) + "\n")
             report["mine_out"] = str(out_path)
     except (OSError, ValueError) as e:
-        print(f"pgs diff-run: {describe(e)}", file=sys.stderr)
+        print(f"pgs diff-run: error: {describe(e)}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -432,8 +447,14 @@ def main(argv: list[str] | None = None) -> int:
             + (f", {unscored} without a score" if unscored else "")
             for path, files, rows, items, unscored in inputs
         ]
+        if not terminal.is_live(console):
+            console.print()
         _show(console, args, report, details, sources)
-    terminal.issues(console, _warnings(args, [*rows_a, *rows_b], report, pairs, details))
+    found = _warnings(args, [*rows_a, *rows_b], report, pairs, details)
+    if args.json:
+        terminal.issues(console, found)
+    else:
+        terminal.result(console, [*_answer(report), *found])
     return 0
 
 

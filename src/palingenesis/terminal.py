@@ -37,9 +37,21 @@ GOOD, WARN, BAD, QUIET, NAME = "green", "yellow", "bold red", "dim", "bold"
 BARS = "▁▂▃▄▅▆▇█"
 PLAIN = "PGS_PLAIN"  # the environment variable, so that the processes a command starts are plain too
 
+# What an ASCII-only stream (LC_ALL=C on some clusters) gets for the characters a report draws with
+ASCII = str.maketrans({
+    **dict(zip(BARS, "_.:-=+*#")), "▏": " ", "▎": " ", "▍": " ", "▌": "#", "▋": "#", "▊": "#", "▉": "#",
+    "━": "#", "╸": "#", "─": "-", "–": "-", "—": "-", "−": "-", "→": "->", "←": "<-", "×": "x", "·": ".", "…": "...",
+    "±": "+/-", "≥": ">=", "≤": "<=", "≈": "~", "“": '"', "”": '"', "‘": "'", "’": "'", "✗": "x", "✓": "ok",
+})  # fmt: skip
+
 # An issue of a diagnostic starts with its level ("OK: ..."); a report prints that same word, in this colour, so that a
 # search for CRITICAL in a log finds what the tools return
 LEVELS = {"OK": GOOD, "INFO": NAME, "WARNING": WARN, "BUG": BAD, "CRITICAL": BAD}
+# The same words where they are the answer of a report, on a terminal with colours: from the least to the most serious
+BADGES = {
+    "OK": "bold black on green", "INFO": "bold reverse", "WARNING": "bold black on yellow",
+    "BUG": "bold white on red", "CRITICAL": "bold white on red",
+}  # fmt: skip
 
 
 def plain() -> bool:
@@ -66,6 +78,8 @@ def make_console(file: IO[str] | None = None) -> Console:
     """The console of a report on `file` (default: stdout). Strings are printed as they are: a model name or an error
     message with [brackets] is text, not rich markup."""
     file = _live.stream(file or sys.stdout)
+    if not (getattr(file, "encoding", None) or "utf-8").lower().startswith("utf") and not isinstance(file, _Encoded):
+        file = _Encoded(file)
     if plain():  # whatever FORCE_COLOR says
         return Console(
             file=file, width=LOG_WIDTH, color_system=None, force_interactive=False, highlight=False, markup=False,
@@ -73,6 +87,28 @@ def make_console(file: IO[str] | None = None) -> Console:
         )  # fmt: skip
     width = None if file.isatty() else LOG_WIDTH
     return Console(file=file, width=width, highlight=False, markup=False, emoji=False)
+
+
+class _Encoded:
+    """A stream that cannot hold every character: it gets the nearest ones, and an escape (\\u4e2d) for the others,
+    never a UnicodeEncodeError in the middle of a report."""
+
+    def __init__(self, file: IO[str]):
+        self._file = file
+
+    def write(self, text: str) -> int:
+        return self._file.write(self.encodable(text))
+
+    def encodable(self, text: str) -> str:
+        encoding = self._file.encoding
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            text = text.translate(ASCII).encode(encoding, "backslashreplace").decode(encoding)
+        return text
+
+    def __getattr__(self, name: str):
+        return getattr(self._file, name)
 
 
 def is_terminal(console: Console) -> bool:
@@ -93,6 +129,36 @@ def duration(seconds: float) -> str:
     if s < 60:
         return f"{s}s"
     return f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m"
+
+
+def took(seconds: float) -> str:
+    """The time of something measured: 0.4s, 3.6s, then as `duration`."""
+    return f"{seconds:.1f}s" if seconds < 9.95 else duration(seconds)
+
+
+def count(n: int, noun: str, plural: str = "") -> str:
+    """1 task, 2 tasks, 1,200 tasks."""
+    return f"{n:,} {noun if n == 1 else plural or noun + 's'}"
+
+
+def share(part: float, whole: float) -> str:
+    """12.5%; a part that rounds to nothing but is there is <0.1%, and one that rounds to all of it is >99.9%."""
+    of = part / whole if whole else 0.0
+    if 0 < of < 0.0005:
+        return "<0.1%"
+    return ">99.9%" if 0.9995 <= of < 1 else f"{of:.1%}"
+
+
+def rate(value: float) -> str:
+    """A number per second: 51,230, 151, 27.3, 0.45."""
+    return f"{value:,.0f}" if abs(value) >= 99.95 else f"{value:.1f}" if abs(value) >= 9.95 else f"{value:.2f}"
+
+
+def pvalue(p: float, floor: float = 0.0001) -> str:
+    """0.0390, 0.0002, <0.0001; floor: the smallest value the method can give."""
+    if not math.isfinite(p):
+        return "-"
+    return f"<{floor:.4f}" if p < 0.00005 else f"{p:.4f}"
 
 
 def histogram(shares: list[float], bins: int = 10) -> str:
@@ -168,6 +234,56 @@ def issues(console: Console, found: Sequence[str]) -> None:
         paragraph(console, Text.assemble((level, LEVELS[level]), ": ", message))
 
 
+def result(console: Console, found: Sequence[str]) -> str:
+    """The answer of a report, its last block but `next_steps`: "LEVEL: sentence" each, the most serious first, set off
+    from the rest on a terminal. Returns the level of the first."""
+    order = list(BADGES)
+    levels = [(issue if issue.partition(": ")[0] in order else f"INFO: {issue}").split(": ", 1) for issue in found]
+    levels.sort(key=lambda issue: -order.index(issue[0]))
+    console.print()
+    for i, (level, message) in enumerate(levels):
+        if is_terminal(console) and console.color_system:
+            text = Text.assemble((f" {level} ", BADGES[level]), "  ", (message, "" if i else NAME))
+            grid = Table.grid(padding=0)
+            grid.add_row(Text.assemble((f" {level} ", BADGES[level]), "  "), Text(message, "" if i else NAME))
+            console.print(Padding(grid if text.cell_len + 2 > console.width else text, (0, 0, 0, 2), expand=False))
+        else:
+            issues(console, [f"{level}: {message}"])
+    return levels[0][0] if levels else "OK"
+
+
+def next_steps(console: Console, steps: Sequence[tuple[str, str | Sequence[str]]]) -> None:
+    """The last block of a report: what to run now, (why, command or lines to copy) each."""
+    if not steps:
+        return
+    heading(console, "Next")
+    for why, commands in steps:
+        paragraph(console, why, indent=4, style=QUIET)
+        for command in [commands] if isinstance(commands, str) else commands:
+            command_line(console, command, indent=6)
+
+
+def note(console: Console, text: str, source: str = "") -> None:
+    """What helps to read the lines above it, such as the legend of a table; source: the library whose words these are."""
+    paragraph(console, f"note ({source}): {text}" if source else text, style=QUIET)
+
+
+def accounting(
+    console: Console, noun: str, read: int, dropped: Sequence[tuple[str, int]], kept: int, kept_as: str = "written"
+) -> None:
+    """Where the rows of a file went: how many were read, how many each step took away, how many are left."""
+
+    def row(what: str, n: int) -> list[str]:
+        return [what, f"{n:,}", share(n, read) if read else "-"]
+
+    rows = [["read", f"{read:,}", ""], *(row(why, n) for why, n in dropped if n), row(kept_as, kept)]
+    table(console, [("", "left"), (noun, "right"), ("share", "right")], rows)
+    if zero := [why for why, n in dropped if not n]:
+        note(console, f"0 {', 0 '.join(zero)}")
+    if (rest := read - kept - sum(n for _, n in dropped)) and dropped:
+        note(console, f"{abs(rest):,} {noun} {'not accounted for' if rest > 0 else 'more than were read'}")
+
+
 def job_fact() -> tuple[str, str]:
     """When and where a report was made, for a log read later: start time, host and Slurm job."""
     where = f"{datetime.now():%Y-%m-%d %H:%M:%S} on {socket.gethostname()}"
@@ -188,6 +304,53 @@ def paragraph(console: Console, text: str | Text, indent: int = 2, style: str = 
         console.print(Padding(Text(text, style) if isinstance(text, str) else text, (0, 0, 0, indent), expand=False))
     else:
         console.print(Text.assemble(" " * indent, (text, style) if isinstance(text, str) else text), soft_wrap=True)
+
+
+def markdown(console: Console, source: str) -> None:
+    """A Markdown document. In a log and in plain output its source, line by line; on a terminal headings in bold, the
+    text wrapped, tables aligned, and the lines of a fenced block as they are, set apart by a dim bar."""
+    lines = [visible(line.expandtabs(4)) for line in source.split("\n")]
+    if not is_terminal(console):
+        for line in lines:
+            console.print(Text(line), soft_wrap=True)
+        return
+    fence, cells = "", []
+    for line in [*lines, ""]:
+        if not fence and line.startswith("|"):
+            cells.append([cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))])
+            continue
+        if cells:
+            _markdown_table(console, cells)
+            cells = []
+        if match := re.match(r"(`{3,}|~{3,})", line):
+            if not fence:
+                fence = match[1]
+                continue
+            if line.strip() == fence:
+                fence = ""
+                continue
+        if fence:
+            console.print(Padding(Text.assemble(("│ ", QUIET), line), (0, 0, 0, 2)), soft_wrap=True)
+        elif match := re.match(r"#+ +(.*)", line):
+            console.print(Text(match[1], NAME))
+        else:
+            paragraph(console, _spans(line))
+
+
+def _spans(line: str) -> Text:
+    """A line with its **bold** and `code` as styles."""
+    parts = re.split(r"(\*\*[^*]+\*\*|`[^`]+`)", line)
+    return Text.assemble(*((p[2:-2], NAME) if p[:2] == "**" and len(p) > 4 else (p[1:-1], "cyan")
+                           if p[:1] == "`" and len(p) > 2 else p for p in parts))  # fmt: skip
+
+
+def _markdown_table(console: Console, cells: list[list[str]]) -> None:
+    rows = [row for row in cells if not all(re.fullmatch(r":?-+:?", cell) for cell in row)]
+    head, *body = [[cell.replace("\\|", "|") for cell in row] for row in rows]
+    if not any(head) and len(head) == 2:
+        facts(console, [(row[0], _spans(row[1])) for row in body])
+    else:
+        table(console, [(name, "left") for name in head], [[_spans(cell) for cell in row] for row in body])
 
 
 def echo(console: Console, text: str) -> None:
@@ -219,11 +382,20 @@ class Rows:
         self.console = console
         self.headings, self.widths, self.sides = (list(x) for x in zip(*columns))
 
+    @property
+    def stacked(self) -> bool:
+        """Whether the window is too narrow for the columns: each row is a small block then, no number is cut in two."""
+        return is_terminal(self.console) and not _fits(self.console, self.widths)
+
     def header(self) -> None:
-        self.row(*(Text(h, QUIET) for h in self.headings))
+        if not self.stacked:
+            self.row(*(Text(h, QUIET) for h in self.headings))
 
     def row(self, *cells: str | Text) -> None:
-        _grid_line(self.console, list(cells), self.widths, self.sides)
+        if self.stacked:
+            _stack(self.console, self.headings, list(cells))
+        else:
+            _grid_line(self.console, list(cells), self.widths, self.sides)
 
 
 def table(console: Console, columns: list[tuple[str, str]], rows: Sequence[Sequence[str | Text]]) -> None:
@@ -238,12 +410,30 @@ def table(console: Console, columns: list[tuple[str, str]], rows: Sequence[Seque
         out.row(*row)
 
 
+def _fits(console: Console, widths: list) -> bool:
+    return sum(13 if w is None else w + 2 for w in widths) + (2 if None in widths else 0) <= console.width
+
+
+def _stack(console: Console, headings: list[str], cells: list) -> None:
+    """A row as a block: its first cell, then `heading value` pairs, as many on a line as there is room for."""
+    cells = [cell if isinstance(cell, Text) else Text(cell) for cell in cells]
+    first, *rest = [(name, cell) for name, cell in zip(headings, cells) if cell.plain.strip()]
+    console.print(Text.assemble("  ", (first[1].plain, first[1].style or NAME)), soft_wrap=True)  # a name to copy
+    line = Text()
+    for name, cell in rest:
+        pair = Text.assemble((f"{name} " if name else "", QUIET), cell)
+        if line and 4 + line.cell_len + 3 + pair.cell_len > console.width:
+            console.print(Padding(line, (0, 0, 0, 4), expand=False))
+            line = Text()
+        line = Text.assemble(line, "   " if line else "", pair)
+    if line:
+        console.print(Padding(line, (0, 0, 0, 4), expand=False))
+
+
 def _grid_line(console: Console, cells: list, widths: list, sides: list) -> None:
     """One row. A cell longer than its column is folded on a terminal; in a log, and in a window too narrow for the
     columns, the row stays one line."""
-    fixed = sum(w + 2 for w in widths if w is not None) + 2
-    room = 0 if None not in widths else 16
-    if not is_terminal(console) or fixed + room > console.width:
+    if not is_terminal(console) or not _fits(console, widths):
         line = Text("  ")
         for i, (cell, width, side) in enumerate(zip(cells, widths, sides)):
             cell = cell if isinstance(cell, Text) else Text(cell)
@@ -286,7 +476,7 @@ def activity(console: Console, position: str, what: str, note: str = "") -> Iter
 
 
 @contextmanager
-def stages(console: Console) -> Iterator[Callable[[str], None]]:
+def stages(console: Console, position: str = "") -> Iterator[Callable[[str], None]]:
     """Yields `stage(what)`, for work that says from the inside what it does next: each call is an `activity` that ends
     the one before. `stage("")` only ends it."""
     with ExitStack() as running:
@@ -294,14 +484,15 @@ def stages(console: Console) -> Iterator[Callable[[str], None]]:
         def stage(what: str) -> None:
             running.close()
             if what:
-                running.enter_context(activity(console, "", what))
+                running.enter_context(activity(console, position, what))
 
         yield stage
 
 
 @contextmanager
 def progress(
-    console: Console, what: str, total: int, unit: str = "", every: float = 30.0, logged: bool = False
+    console: Console, what: str, total: int, unit: str = "", every: float = 30.0, logged: bool = False,
+    position: str = "",
 ) -> Iterator[Callable[[int], None]]:
     """The progress of work whose size is known; yields the function that takes the number done, which threads may call.
     On a terminal a bar with the time spent and the time left, removed at the end. In a log: a line when the work starts,
@@ -310,7 +501,7 @@ def progress(
         if logged:
             yield lambda done: None
             return
-        timed(console, f"running: {what}", f"{total:,} {unit}".strip())
+        timed(console, position, f"running: {what}", f"{total:,} {unit}".strip())
         start = last = time.monotonic()
         lock = threading.Lock()
 
@@ -324,7 +515,7 @@ def progress(
                 spent = now - start
                 left = f"about {duration(spent / done * (total - done))} left"
                 count = f"{done:,}/{total:,} {unit}".strip()
-                timed(console, what, f"{count} ({done / total:.0%})", f"{duration(spent)} elapsed", left)
+                timed(console, position, what, f"{count} ({done / total:.0%})", f"{duration(spent)} elapsed", left)
 
         yield log
         return
@@ -334,7 +525,7 @@ def progress(
         spent = time.monotonic() - start
         left = f"{duration(spent / done * (total - done))} left" if 0 < done < total else ""
         count = f"{done:,}/{total:,} {unit}".strip()
-        return [(what, "", 0), (bar(done / max(total, 1), console), "", 3), (count, "", 1), (duration(spent), "cyan", 4),
+        return [(position, QUIET, 5), (what, "", 0), (bar(done / max(total, 1), console), "", 3), (count, "", 1), (duration(spent), "cyan", 4),
                 (left, "cyan", 2)]  # fmt: skip
 
     def update(count: int) -> None:
@@ -360,6 +551,14 @@ def status(console: Console, parts: Callable[[], list[Part]]) -> Iterator[None]:
         yield
 
 
+def meter(share: float, width: int = 20) -> Text:
+    """A bar for a cell of a table, on a terminal and in a log: a magnitude to compare with the rows around it."""
+    eighths = round(min(max(share, 0.0), 1.0) * width * 8)
+    if share > 0:
+        eighths = max(eighths, 1)
+    return Text("█" * (eighths // 8) + " ▏▎▍▌▋▊▉"[eighths % 8].strip(), "cyan")
+
+
 def bar(share: float, console: Console, width: int = 20) -> Text:
     full, half, rest = ("#", "", "-") if console.options.ascii_only else ("━", "╸", "─" if console.no_color else "━")
     halves = round(min(max(share, 0.0), 1.0) * width * (2 if half else 1))
@@ -383,6 +582,8 @@ def _bottom_line(console: Console, parts: Callable[[], list[Part]]):
         line.truncate(room, overflow="ellipsis")
         with console.capture() as captured:
             console.print(line, end="", soft_wrap=True)
-        return captured.get()
+        return encodable(captured.get())
 
-    return _live.line(render, console.file)
+    file = console.file
+    encodable = file.encodable if isinstance(file, _Encoded) else str
+    return _live.line(render, file._file if isinstance(file, _Encoded) else file)

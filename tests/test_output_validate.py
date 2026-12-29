@@ -118,7 +118,7 @@ def test_packed_blocks_are_not_called_samples(run):
     stage = lambda rows: PackedDataset(ChatDataset(rows, _Tokenizer(), 100), 100)  # noqa: E731
     code, out = run([GOOD] * 20, "--num_samples", "2", stage=stage, config="  packing: true\n")
     assert _line(out, "Samples") == "2, packed blocks of whole conversations"
-    assert _line(out, "Rows read") == "20: 20 kept, 0 dropped" and _line(out, "Nothing trained") == "0 blocks"
+    assert _line(out, "Rows read") == "20: 20 kept, 0 dropped" and _line(out, "Anomalies").startswith("none: 0 blocks with")
 
 
 def test_preference_pairs(run):

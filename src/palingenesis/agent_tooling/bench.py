@@ -861,6 +861,12 @@ def run_one(
     return result
 
 
+def _has_gpu() -> bool:
+    import torch
+
+    return torch.cuda.is_available()
+
+
 def measure_in_subprocess(config_path: str, rest: list[str], variant: Variant, args) -> dict:
     command = [sys.executable, "-m", "palingenesis.agent_tooling.bench", "--config", config_path, "--run-one",
                "--warmup", str(args.warmup), "--steps", str(args.steps), "--profile", str(args.profile),
@@ -935,11 +941,14 @@ def print_report(summaries: list[dict], console: Console, variants: Sequence[Var
         _print_profiles(console, profiled)
     for s in summaries:
         _print_code(console, s)
+    findings: dict[str, list[str]] = {}  # the same finding of several variants is one line
     for s in summaries:
-        if s.get("findings"):
-            terminal.heading(console, f"{s['name']}: findings")
-            for finding in s["findings"]:
-                terminal.paragraph(console, f"- {finding}")
+        for finding in s.get("findings") or ():
+            findings.setdefault(finding, []).append(s["name"])
+    if findings:
+        terminal.heading(console, "Findings")
+        for finding, names in findings.items():
+            terminal.paragraph(console, f"- {', '.join(names)}: {finding}" if len(summaries) > 1 else f"- {finding}")
     _print_comparison(console, summaries, variants)
 
 
@@ -982,14 +991,18 @@ def _print_comparison(console: Console, summaries: list[dict], variants: Sequenc
     terminal.heading(console, ("Comparison" if compared else "Result") + (f" ({about})" if about else ""))
     terminal.table(console, columns, rows)
     legend = "step ms: median; alloc, process: peak GiB; slow: timed steps over twice the median"
-    terminal.paragraph(console, legend + (", all runs" if several else ""), style=terminal.QUIET)
+    terminal.note(console, legend + (", all runs" if several else ""))
     reserved = [f"{s['name']} {s['peak_reserved_gib']:.1f}" for s in summaries if s.get("peak_reserved_gib")]
     if reserved:
         terminal.paragraph(console, f"peak reserved by torch's allocator, GiB: {', '.join(reserved)}")
-    for note in notes:
-        terminal.paragraph(console, note)
+    failed = sum(s["runs"] - s["ok"] for s in summaries)
+    found = [f"CRITICAL: {note}" if any(note.startswith(f"{s['name']}: ") and s["ok"] < s["runs"] for s in summaries)
+             else f"INFO: {note}" for note in notes]  # fmt: skip
     if compared:
-        terminal.paragraph(console, _fastest(summaries))
+        found.append(f"{'INFO' if failed else 'OK'}: {_fastest(summaries)}")
+    elif not failed:
+        found.append(f"OK: {base['tokens_per_s']:,.0f} tok/s, step {base['step_ms_median']:.0f} ms (median)")
+    terminal.result(console, found)
 
 
 def _change(s: dict, base: dict) -> str:
@@ -1215,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.from_cli(["--config", args.config, *rest])  # fails here on a bad config, not in every child
     for v in variants:
         Config.from_cli(["--config", args.config, *rest, *v.flags()])
+    if not _has_gpu():  # every run would fail
+        sys.exit("pgs bench: error: no GPU available, and it measures on one")
     console = terminal.make_console(sys.stderr if args.json else sys.stdout)
     terminal.title(console, "pgs bench", config.model.name_or_path)
     _print_plan(console, config, variants, args)

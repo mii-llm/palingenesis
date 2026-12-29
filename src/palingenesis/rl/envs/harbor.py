@@ -2601,13 +2601,14 @@ def _print_counts(console: Console, results: list[dict], tasks_dir: str, seconds
     valid, bad = (sum(x["valid"] is v for x in results) for v in (True, False))
     counts = [f"{valid}/{len(results) - skipped} valid", f"{bad} BAD" if bad else "",
               f"{skipped} skipped" if skipped else "", f"in {terminal.duration(seconds)}"]  # fmt: skip
-    if results:
-        console.print()
-    terminal.paragraph(console, ", ".join(c for c in counts if c))
+    text = ", ".join(c for c in counts if c)
     if not results:
-        terminal.paragraph(console, f"Nothing was checked: no folder with a task.toml or instruction.md in {tasks_dir}")
+        found = f"WARNING: Nothing was checked: no folder with a task.toml or instruction.md in {tasks_dir}"
     elif skipped == len(results):
-        terminal.paragraph(console, "Nothing was checked: every task was skipped")
+        found = f"WARNING: Nothing was checked: every task was skipped ({text})"
+    else:
+        found = f"{'CRITICAL' if bad else 'OK'}: {text}"
+    terminal.result(console, [found])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2663,7 +2664,7 @@ def main(argv: list[str] | None = None) -> int:
                            include_restricted=a.purpose == "eval")  # fmt: skip
         with open(a.out, "w") as fh:
             fh.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-        print(f"{len(rows)} rows -> {a.out}")
+        print(f"{terminal.count(len(rows), 'row')} -> {a.out}")
         return 0
     if a.cmd == "inspect":
         print(json.dumps(describe_task(a.task_dir, a.semantics, _options(a)), indent=1, ensure_ascii=False))
@@ -2677,7 +2678,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if a.cleanup_images:
             removed = remove_images(set(created_images))
-            print(f"removed {len(removed)} image(s) this run pulled or built", file=sys.stderr)
+            print(f"removed {terminal.count(len(removed), 'image')} this run pulled or built", file=sys.stderr)
     if a.json:
         print(json.dumps(results, indent=1))
     else:

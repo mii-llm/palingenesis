@@ -18,9 +18,11 @@ import math
 import re
 import sys
 import time
+from collections.abc import Callable
 
 import torch
 from rich.console import Console
+from rich.text import Text
 from transformers import AutoModelForCausalLM
 
 from palingenesis import terminal
@@ -265,9 +267,11 @@ def _print_depth(console: Console, stacks: dict[str, list[tuple[int, float]]]) -
     """The norm of each layer; in a deep stack, the lowest and the highest of each range of layers."""
     for stack, layers in stacks.items():
         terminal.heading(console, f"Gradient norm by depth, {stack.removeprefix('model.')}")
+        bar, scale = _log_bars([norm for _, norm in layers])
         if len(layers) <= MAX_DEPTH_ROWS:
-            rows = [(str(i), f"{norm:.2e}") for i, norm in layers]
-            terminal.table(console, [("layer", "left"), ("norm", "right")], rows)
+            rows = [(str(i), f"{norm:.2e}", bar(norm)) for i, norm in layers]
+            terminal.table(console, [("layer", "left"), ("norm", "right"), ("", "left")], rows)
+            terminal.note(console, scale)
             continue
         size = math.ceil(len(layers) / MAX_DEPTH_ROWS)
         rows = []
@@ -276,8 +280,21 @@ def _print_depth(console: Console, stacks: dict[str, list[tuple[int, float]]]) -
             norms = sorted(norm for _, norm in part if not math.isnan(norm)) or [math.nan]
             highest = math.nan if any(math.isnan(norm) for _, norm in part) else norms[-1]
             first, last = part[0][0], part[-1][0]
-            rows.append((str(first) if first == last else f"{first}-{last}", f"{norms[0]:.2e}", f"{highest:.2e}"))
-        terminal.table(console, [("layers", "left"), ("lowest", "right"), ("highest", "right")], rows)
+            rows.append((str(first) if first == last else f"{first}-{last}", f"{norms[0]:.2e}", f"{highest:.2e}", bar(highest)))
+        terminal.table(console, [("layers", "left"), ("lowest", "right"), ("highest", "right"), ("", "left")], rows)
+        terminal.note(console, f"{scale}, of the highest")
+
+
+def _log_bars(norms: list[float]) -> tuple[Callable[[float], Text], str]:
+    """Bars on a log scale, on which a gradient that vanishes or explodes with the depth is a slope, and that scale."""
+    logs = [math.log10(norm) for norm in norms if 0 < norm < math.inf]
+    low, high = math.floor(min(logs, default=0)), math.ceil(max(logs, default=0))
+    span = max(high - low, 1)
+
+    def bar(norm: float) -> Text:
+        return terminal.meter((math.log10(norm) - low) / span) if 0 < norm < math.inf else Text("")
+
+    return bar, f"bars: log scale, 1e{low:+03d} to 1e{low + span:+03d}"
 
 
 def _printed_issue(issue: str, result: dict) -> str:
@@ -298,12 +315,11 @@ def _printed_issue(issue: str, result: dict) -> str:
     return issue
 
 
-def print_report(result: dict, console: Console | None = None):
+def print_report(result: dict, console: Console | None = None, verdict=terminal.result):
     console = console or terminal.make_console()
     if result["num_layers"]:
         _print_numbers(result, console)
-    console.print()
-    terminal.issues(console, [_printed_issue(issue, result) for issue in result["issues"]])
+    verdict(console, [_printed_issue(issue, result) for issue in result["issues"]])
 
 
 def _print_numbers(result: dict, console: Console) -> None:
@@ -344,7 +360,7 @@ def _print_numbers(result: dict, console: Console) -> None:
     if result["top_layers"]:
         top = result["top_layers"][:10]
         terminal.heading(console, f"Largest gradient norms ({len(top)} of {count})")
-        rows = [(f"{norm:.4e}", name.removeprefix("model.")) for name, norm in top]
+        rows = [(f"{norm:.2e}", name.removeprefix("model.")) for name, norm in top]
         terminal.table(console, [("norm", "right"), ("tensor", "left")], rows)
 
 
@@ -359,7 +375,7 @@ def main(argv: list[str] | None = None):
     terminal.facts(console, facts)
     console.print()
     result = check_gradients(config, console)
-    if result["num_layers"]:
+    if result["num_layers"] and not terminal.is_live(console):
         console.print()
     print_report(result, console)
     sys.exit(0 if all("OK" in i for i in result["issues"]) else 1)

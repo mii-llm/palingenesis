@@ -1324,7 +1324,7 @@ def test_report_says_what_a_share_counts_and_shows_every_case(tmp_path):
         assert any(case.kind in line and case.title in line and all(i in line for i in case.ids) for line in reading)
     for h in result.hypotheses:
         assert h.rule in text and h.statement in text and all(i in text for i in h.evidence)
-    assert text.rstrip().endswith(f"{len(result.cases)} cases to read.") and "WARNING: 3 hypotheses" in text
+    assert f"{len(result.cases)} cases to read.\n\n  Next\n" in text and "WARNING: 3 hypotheses" in text
 
 
 def test_report_on_a_narrow_terminal_keeps_ids_whole(tmp_path, monkeypatch):

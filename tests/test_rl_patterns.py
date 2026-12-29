@@ -6,6 +6,7 @@ Harbor-backed plan_execute on a stand-in environment; `pgs scenario patterns` an
 
 import itertools
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -895,7 +896,7 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
         described["plan_execute"]["scored_by"] == "the environment's tests"
         and "task_dir" in described["plan_execute"]["fields"]
     )
-    assert main(["list"]) == 0 and "solve_check (pattern over your dataset)" in capsys.readouterr().out
+    assert main(["list"]) == 0 and "Patterns over your dataset\n  solve_check  " in capsys.readouterr().out
     assert main(["audit", "solve_check"]) == 1 and "pgs scenario check --config" in capsys.readouterr().out
 
     def config(name, dataset, scenario="{type: solve_check}", rewards="{correct: {fn: math}}"):
@@ -909,10 +910,11 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     good = _write(tmp_path / "good.jsonl", math_rows(12))
     assert main(["check", "--config", config("good.yaml", good), "--n", "8"]) == 0
     out = capsys.readouterr().out
-    assert "8 checked, 8 fit the scenario" in out and "rewards     correct (math, x1)" in out
-    assert "--- prompt of solver (en) ---" in out and "--- prompt of checker (it) ---" in out
-    assert "Controlla tu la risposta" in out and "degenerate  checker/always_accept    +0.000" in out
-    assert "scenario check: passed" in out
+    assert "8 checked, 8 fit the scenario" in out and "Rewards   correct (math, x1)" in out
+    assert "\n  Prompt of solver (en), row " in out and "\n  Prompt of checker (it), row " in out
+    assert "Controlla tu la risposta" in out
+    assert re.search(r"degenerate checker/always_accept +<= 0 +\+0\.000  ok", out)
+    assert "OK: scenario check: passed" in out
     assert main(["check", "--config", config("good.yaml", good), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["failures"] == [] and report["audit"]["oracle"]["checker"] == 1.0 and len(report["prompts"]) == 4
@@ -922,7 +924,7 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     assert main(["check", "--config", config("renamed.yaml", renamed)]) == 1
     out = capsys.readouterr().out
     assert (
-        "FAIL  6 of 6 rows do not fit" in out
+        "CRITICAL: 6 of 6 rows do not fit" in out
         and "scenario.args.prompt_field" in out
         and "scenario check: FAILED" in out
     )
@@ -936,15 +938,15 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     )
     assert main(["check", "--config", config("worked.yaml", worked)]) == 1
     out = capsys.readouterr().out
-    assert "FAIL  oracle solver" in out and "the gold text does not pass your rewards" in out
+    assert "CRITICAL: oracle solver" in out and "the gold text does not pass your rewards" in out
     assert "below 0.90 on 6 of 6 rows; first: row 0, answer = 'It is 26, of course'" in out
-    assert out.index("FAIL  oracle solver") < out.index("WARN  an oracle answers") < out.index("check: FAILED (")
+    assert out.index("check: FAILED (") < out.index("CRITICAL: oracle solver") < out.index("WARNING: an oracle answers")
 
     # text of the data that looks like a finding is indented under its prompt; the JSON has nothing around it
     loud = _write(tmp_path / "loud.jsonl", [{"question": "What is 1 + 1?\nFAIL  not a finding", "answer": "2"}] * 3)
     assert main(["check", "--config", config("loud.yaml", loud)]) == 0
     out = capsys.readouterr().out
-    assert "\n    FAIL  not a finding\n" in out and "\nFAIL" not in out and "solver (en) ---  row 0" in out
+    assert "\n    FAIL  not a finding\n" in out and "CRITICAL" not in out and "solver (en), row 0" in out
     assert main(["check", "--config", config("loud.yaml", loud), "--json"]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["valid"] == 3 and "running: audit" in captured.err
@@ -955,7 +957,7 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     assert main(["check", "--config", config("none.yaml", good, rewards="{}")]) == 1
     assert "Add a rewards: section" in capsys.readouterr().out
     assert main(["check", "--config", config("unknown.yaml", good, rewards="{c: {fn: 'nowhere.module:fn'}}")]) == 1
-    assert "FAIL  rewards: ModuleNotFoundError" in capsys.readouterr().out
+    assert "CRITICAL: rewards: ModuleNotFoundError" in capsys.readouterr().out
 
     assert main(["check", "--config", config("zero.yaml", good), "--n", "0"]) == 1
     assert "no rows to check" in capsys.readouterr().out
@@ -969,4 +971,4 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     )
     assert main(["check", "--config", handoff]) == 0
     out = capsys.readouterr().out
-    assert "WARN  handoff: 4 of 4 materials fit" in out and "--- prompt of writer (en) ---" in out
+    assert "WARNING: handoff: 4 of 4 materials fit" in out and "Prompt of writer (en), row " in out

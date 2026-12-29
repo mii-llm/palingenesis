@@ -48,6 +48,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import sys
 import tarfile
@@ -474,11 +475,14 @@ def _fetch_reported(console: Console, selected: list[dict], a: argparse.Namespac
 
 def run(a: argparse.Namespace) -> int:
     console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
+    terminal.title(console, "pgs harbor fetch", a.dataset)
+    if started := terminal.log_facts(console):
+        terminal.facts(console, started)
     try:
         with terminal.activity(console, "", f"reading the list of tasks of {a.dataset}"):
             rows, inventory, revision, info = resolve_source(a)
     except sources.SourceError as e:
-        print(f"pgs harbor fetch: {e}")
+        print(f"pgs harbor fetch: error: {e}")
         return 1
     keep_restricted = a.include_restricted or a.purpose == "eval"
     selected, excluded = select_rows(
@@ -518,5 +522,17 @@ def run(a: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=1))
         if excluded:
             print("excluded: " + ", ".join(f"{n} {why}" for why, n in excluded.items()))
-    terminal.paragraph(console, f"The result of every selected task is in {Path(a.out, 'fetch.json')}")
+    facts = [("Selected", f"{len(selected):,} of {terminal.count(len(rows), 'task')}, for {summary['purpose']}")]
+    facts += [("Left out" if not i else "", f"{n:,} {why}") for i, (why, n) in enumerate(excluded.items())]
+    facts.append(("Output", str(a.out)))
+    if not terminal.is_live(console):
+        console.print()
+    terminal.facts(console, facts)
+    record = f"The result of every selected task is in {Path(a.out, 'fetch.json')}"
+    done = ", ".join(f"{counts.get(word, 0):,} {word}" for word in ("fetched", "cached", "failed"))
+    level = "CRITICAL" if counts.get("failed") else "OK" if selected else "WARNING"
+    terminal.result(console, [f"{level}: {done}. {record}"])
+    if counts.get("fetched") or counts.get("cached"):
+        check = shlex.join(["pgs", "harbor", "check", str(a.out)])
+        terminal.next_steps(console, [("check that every task can be solved and is not solved by doing nothing:", check)])
     return 1 if counts.get("failed") else 0

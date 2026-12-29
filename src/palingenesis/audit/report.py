@@ -56,17 +56,19 @@ def print_report(
     console: Console | None = None,
     result=None,
     subject: str = "",
+    titled: bool = False,
 ) -> None:
     """The report as text. `result` (the AuditResult it was made from) adds what the JSON does not hold: the counts
-    behind the shares, the reward by step, why there are no trends. `subject`: the paths as the user gave them."""
+    behind the shares, the reward by step, why there are no trends. `subject`: the paths as the user gave them. `titled`: the title is printed already."""
     console = console or terminal.make_console()
-    terminal.title(console, "pgs audit", subject or ", ".join(s["label"] for s in report.get("sources") or []))
+    if not titled:
+        terminal.title(console, "pgs audit", subject or ", ".join(s["label"] for s in report.get("sources") or []))
     if report["status"] == "NO_DATA":
-        terminal.issues(console, ["WARNING: no trajectories found"])
         _notes_and_outputs(console, report, packet)
+        terminal.result(console, ["WARNING: no trajectories found"])
         return
     for kind, overview in report["overview"].items():
-        terminal.heading(console, kind)
+        terminal.heading(console, f"Source {kind}")
         terminal.facts(console, _overview(report, kind, overview, result))
     if report["trends"]:
         _print_trends(console, report["trends"])
@@ -74,11 +76,11 @@ def print_report(
         _print_hypotheses(console, report["hypotheses"], result)
     if report["cases"]:
         _print_cases(console, report["cases"], report.get("found", {}))
-        if not packet:
-            terminal.paragraph(console, "To read them as Markdown, their flags marked: the same command with --out DIR")
     _notes_and_outputs(console, report, packet)
-    console.print()
-    terminal.issues(console, [_verdict(report)])
+    terminal.result(console, [_verdict(report)])
+    if report["cases"] and not packet:
+        command = f"pgs audit {subject or '<the same paths>'} --out DIR"
+        terminal.next_steps(console, [("the cases as Markdown, their flags marked:", command)])
 
 
 def _overview(report: dict[str, Any], kind: str, o: dict[str, Any], result) -> list[tuple[str, str]]:
@@ -106,7 +108,8 @@ def _overview(report: dict[str, Any], kind: str, o: dict[str, Any], result) -> l
         counts = _counts(result, kind)
         rows.append(("Flagged", ", ".join(f"{k} {o['flagged'][k]:.1%}{counts.get(k, '')}" for k in flagged)))
     if o["tasks_seen_at_several_steps"]:
-        rows.append(("Recurring", f"{o['tasks_seen_at_several_steps']:,} tasks seen at 2 or more {unit}s"))
+        seen = terminal.count(o["tasks_seen_at_several_steps"], "task")
+        rows.append(("Recurring", f"{seen} seen at 2 or more {unit}s"))
     if result is not None and steps:
         rows.append(("Trends", _trends_fact([t for t in result.trends if t.kind == kind], o["dumped_steps"], unit)))
     return rows
@@ -147,7 +150,7 @@ def _print_trends(console: Console, trends: list[dict[str, Any]]) -> None:
     rows = [
         [Text("flagged", terminal.WARN) if t["flagged"] else "", f"{t['kind']} {t['metric']}",
          shown(t["metric"], t["early"]), shown(t["metric"], t["late"]), t["direction"],
-         f"{t['p']:.3g}" if t.get("p") is not None else "-", f"{t['n'][0]}/{t['n'][1]}", t.get("note", "")]
+         terminal.pvalue(t["p"]) if t.get("p") is not None else "-", f"{t['n'][0]}/{t['n'][1]}", t.get("note", "")]
         for t in trends
     ]  # fmt: skip
     columns = [("", "left"), ("signal", "left"), ("early", "right"), ("late", "right"), ("change", "left"),
@@ -190,7 +193,7 @@ def _print_cases(console: Console, cases: list[dict[str, Any]], found: dict[str,
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for case in cases:
         groups.setdefault((case["kind"], case["title"]), []).append(case)
-    apart = "\n" if terminal.is_terminal(console) else " | "
+    folded = terminal.is_terminal(console)
     rows = []
     for (kind, title), group in groups.items():
         why = ("" if len({c["why"] for c in group}) == 1 else "for example ") + group[0]["why"]
@@ -198,9 +201,13 @@ def _print_cases(console: Console, cases: list[dict[str, Any]], found: dict[str,
         every = all(len(c["also"]) == len(also) for c in group)
         why += f" ({'' if every else 'some '}also {', '.join(also)})" if also else ""
         ids = ", ".join(" -> ".join(c["ids"]) for c in group)
-        parts = (terminal.visible(title), apart, (terminal.visible(why), terminal.QUIET), apart, ids)
-        rows.append((kind, Text.assemble(*parts)))
-    terminal.table(console, [("reason", "left"), ("what, why, trajectories", "left")], rows)
+        title, why = terminal.visible(title), Text(terminal.visible(why), terminal.QUIET)
+        rows.append((kind, Text.assemble(title, "\n", why, "\n", ids)) if folded else (kind, ids, title, why))
+    if folded:
+        columns = [("reason", "left"), ("what, why, trajectories", "left")]
+    else:  # one line per case, what one copies first
+        columns = [("reason", "left"), ("trajectories", "left"), ("what", "left"), ("why", "left")]
+    terminal.table(console, columns, rows)
 
 
 def _notes_and_outputs(console: Console, report: dict[str, Any], packet: str | None) -> None:

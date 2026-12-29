@@ -58,8 +58,11 @@ def _mixed(label):
 
 def test_a_log_ends_with_all_settings_in_one_table_fitting_ones_first(fit):
     code, out = fit(_mixed)
-    table = out.split("Fastest first\n")[1].split("\n\n")[0].splitlines()[1:]
-    assert code == 0 and len(table) == out.count("running: ")
+    work, table = out.split("Settings, fastest first\n")
+    table = table.split("\n\n")[0].splitlines()[1:]
+    assert code == 0 and len(table) >= out.count("running: ")  # those that were skipped too
+    assert "peak GiB" not in work and "no checkpointing: GPU out of memory, after 0" in work  # one layout at a time
+    table = [line for line in table if not line.endswith("skipped")]
     assert "+20%" in table[0] and table[0].endswith("fits  <- fastest")
     assert table[-1].endswith("GPU out of memory") and "9.0 GiB over limit" in table[-2]
     assert "Your config fits: 8.0 of 11.0 GiB. The fastest setting is 20% faster and takes 3.0 GiB less." in out
@@ -67,14 +70,13 @@ def test_a_log_ends_with_all_settings_in_one_table_fitting_ones_first(fit):
 
 def test_a_terminal_does_not_repeat_the_table(fit):
     code, out = fit(_mixed, tty=80)
-    assert code == 0 and "Fastest first" not in out and "Your config fits" in out
+    assert code == 0 and "fastest first" not in out and "Your config fits" in out
 
 
-def test_one_measured_setting_is_not_repeated(fit):
-    _, out = fit(lambda label: _result(5.0, 1000.0) if label.startswith("as configured") else OOM)
-    assert "Fastest first" not in out
+def test_the_first_fit_is_not_called_the_fastest(fit):
     _, out = fit(lambda label: _result(5.0 if label.startswith("full") else 20.0, 1000.0), "--first-fit")
-    assert "Fastest first" not in out and "Your config does not fit: 20.0 GiB, 9.0 GiB over the limit." in out
+    assert "fastest first" not in out and "Your config does not fit: 20.0 GiB, 9.0 GiB over the limit." in out
+    assert "WARNING: Your config" in out and "The first setting that fits: full" in out
 
 
 def test_out_of_memory_below_the_budget_is_not_called_too_large_for_it(fit):
@@ -95,8 +97,8 @@ def test_a_failure_gives_its_reason_and_the_command_that_repeats_it_once(fit):
 
 def test_failures_beside_settings_over_the_limit_are_counted(fit):
     code, out = fit(lambda label: {"error": "ValueError: x"} if "SeCO" in label else _result(20.0, 1000.0))
-    assert code == 1 and "Closest to the limit first" in out
-    assert re.search(r"No setting fits\.\n  \d failed for another reason", out)
+    assert code == 1 and "closest to the limit first" in out
+    assert re.search(r"CRITICAL: No setting fits\. Closest: .*\n  INFO: \d failed for another reason", out)
 
 
 def test_a_setting_that_fits_without_a_speed_is_not_reported_as_too_large(fit):

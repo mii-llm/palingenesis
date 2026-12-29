@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import json
 import math
+import shlex
 import sys
 import time
 from collections import Counter
@@ -80,7 +81,9 @@ def run_audit(console, live, scenario, rows: list[dict], seed: int, loop=None, s
     Returns the report, the oracles below their floor ({role: (floor, reward per row)}) and the work done, as text."""
     partners = [(role, name) for role, table in scenario.partners().items() for name in table if role in scenario.roles]
     degenerate = [f"{role}/{name}" for role, name in partners if name != "oracle"]
-    width = max(24, *map(len, [*scenario.roles, *degenerate]))
+    width = 11 + max(8, *map(len, [*scenario.roles, *degenerate]))
+    columns = [("partner", width, "left"), ("must", 7, "left"), ("mean reward", 11, "right"), ("result", None, "left")]
+    table = terminal.Rows(console, columns)
     total = len(rows) * (1 + len(degenerate))
     unpaid: dict[str, tuple[float, list]] = {}
 
@@ -94,22 +97,31 @@ def run_audit(console, live, scenario, rows: list[dict], seed: int, loop=None, s
         state = [("FAIL", terminal.BAD)] if failed else []
         if math.isnan(value):
             state += [", " if failed else "", ("not scored", terminal.WARN)]
-        shown = f"{'-':>6}" if math.isnan(value) else f"{value:+.3f}"
-        needs = f"needs >= {bound:.2f}" if oracle else "needs <= 0"
-        line = Text.assemble(f"{kind:<11} {name:<{width}} {shown}  {needs:<13}  ", *(state or [("ok", terminal.GOOD)]))
-        console.print(line, soft_wrap=True)
+        shown = "-" if math.isnan(value) else f"{value:+.3f}"
+        needs = f">= {bound:.2f}" if oracle else "<= 0"
+        table.row(f"{kind:<10} {name}", needs, shown, Text.assemble(*(state or [("ok", terminal.GOOD)])))
 
     start = time.monotonic()
+    if show and not terminal.is_live(live):
+        terminal.timed(live, "running: audit with the scripted partners", f"{total:,} episodes")
+        console.print()
     if show:
-        console.print(Text("mean reward per session, scripted partners:", terminal.QUIET), soft_wrap=True)
-    with terminal.progress(live, "audit", total, "episodes") as update:
+        table.header()
+    with terminal.progress(live, "audit", total, "episodes", logged=show) as update:
         report = scenario.audit(seed=seed, rows=rows, loop=loop, on_episode=update, on_result=on_result)
     seconds = time.monotonic() - start
     if show:
-        for name, value in report["degenerate"].items():
-            if math.isnan(value):
-                terminal.echo(console, f"WARN  degenerate {name}: no session was scored, so this partner is not tested")
-    return report, unpaid, f"{total} episodes, {f'{seconds:.1f}s' if seconds < 10 else terminal.duration(seconds)}"
+        terminal.note(console, "mean reward per session")
+    return report, unpaid, f"{total:,} episodes, {terminal.took(seconds)}"
+
+
+def untested(audit: dict) -> list[str]:
+    """The partners of an audit that say nothing."""
+    names = [name for name, value in audit["degenerate"].items() if math.isnan(value)]
+    if not names:
+        return []
+    these = "these partners are" if len(names) > 1 else "this partner is"
+    return [f"WARNING: degenerate {', '.join(names)}: no session was scored, so {these} not tested"]
 
 
 def unpaid_rows(scenario, floor: float, per_row: list, rows: list[dict], numbers: list[int]) -> str:
@@ -144,23 +156,28 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     report: dict = {"config": path, "failures": [], "warnings": [], "prompts": [], "audit": None}
     failures, say = report["failures"], (lambda text: None) if as_json else (lambda text: terminal.echo(console, text))
 
+    def fact(label: str, value: str) -> None:
+        if not as_json:
+            terminal.facts(console, [(f"{label:<8}", value)])
+
     def done() -> int:
         if as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         else:
+            found = [f"{'CRITICAL' if failures else 'OK'}: scenario check: {'FAILED' if failures else 'passed'}{work}"]
             for failure in failures:
-                terminal.echo(console, f"FAIL  {failure}")
-                for start, detail in details.items():
-                    if failure.startswith(start):
-                        terminal.echo(console, f"      {detail}")
-            for warning in report["warnings"]:
-                terminal.echo(console, f"WARN  {warning}")
-            terminal.echo(console, f"scenario check: {'FAILED' if failures else 'passed'}{work}")
+                more = "".join(f"; {detail}" for start, detail in details.items() if failure.startswith(start))
+                found.append(f"CRITICAL: {failure}{more}")
+            found += [f"WARNING: {warning}" for warning in report["warnings"]]
+            terminal.result(console, found + (untested(report["audit"]) if report["audit"] else []))
+            if not failures:
+                terminal.next_steps(console, [("train on it:", f"pgs rl --config {shlex.quote(path)}")])
         return 1 if failures else 0
 
     if not as_json:
         terminal.title(console, "pgs scenario check", path)
-        terminal.facts(console, [*terminal.log_facts(console), ("Seed", str(seed))])
+        for label, value in [*terminal.log_facts(console), ("Seed", str(seed))]:
+            fact(label, value)
     config = RLConfig.from_yaml(path)
     if not config.scenario.type:
         failures.append("the config has no scenario.type (see `pgs scenario patterns`)")
@@ -185,9 +202,9 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
         return done()
     scenario.bind(rewards, sandbox, config)
     report.update(scenario=scenario.name, roles=list(scenario.roles), rewards=[r.name for r in rewards])
-    say(f"scenario    {scenario.name}: roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
+    fact("Scenario", f"{scenario.name}: roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
     if scenario.uses_rewards:
-        say("rewards     " + ", ".join(f"{r.name} ({r.kind or 'custom'}, x{r.weight:g})" for r in rewards))
+        fact("Rewards", ", ".join(f"{r.name} ({r.kind or 'custom'}, x{r.weight:g})" for r in rewards))
 
     from palingenesis.rl.data import load_rows
     from palingenesis.rl.formats import convert
@@ -209,7 +226,7 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     valid = [rows[i] for i in numbers]
     bad = [(i, p[0]) for i, p in problems.items() if p]
     report.update(rows=len(rows), checked=len(sample), valid=len(valid))
-    say(f"rows        {len(rows)} in {config.data.dataset}; {len(sample)} checked, {len(valid)} fit the scenario")
+    fact("Rows", f"{len(rows)} in {config.data.dataset}; {len(sample)} checked, {len(valid)} fit the scenario")
     if bad:
         failures.append(f"{len(bad)} of {len(sample)} rows do not fit; row {bad[0][0]}: {bad[0][1]}")
     report["warnings"] += scenario.advice(valid)
@@ -237,7 +254,9 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
                 first.setdefault(session.role, opening(session))
             for role in scenario.roles:
                 report["prompts"].append({"role": role, "language": language, "messages": first.get(role)})
-                say(f"\n--- prompt of {role}" + (f" ({language})" if language else "") + f" ---  row {number}")
+                if not as_json:
+                    of = f" ({language})" if language else ""
+                    terminal.heading(console, f"Prompt of {role}{of}, row {number}")
                 for message in first.get(role) or [
                     {"role": "-", "content": "(no session of this role in the episode)"}
                 ]:
@@ -281,22 +300,37 @@ def show_list(console) -> None:
 
     from palingenesis.rl.scenarios.base import BUILTIN, GENERATED, build_scenario
 
-    for name in BUILTIN:
+    terminal.title(console, "pgs scenario list", terminal.count(len(BUILTIN), "scenario"))
+    last = ""
+    for name in sorted(BUILTIN, key=lambda name: name not in GENERATED):
         scenario = build_scenario(name)
         kind = "generator" if name in GENERATED else "pattern over your dataset"
-        terminal.echo(console, f"{name} ({kind}): roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
+        if kind != last:
+            terminal.heading(console, "With their own data (generator)" if name in GENERATED else "Patterns over your dataset")
+            last = kind
+        else:
+            console.print()
+        head = f"roles {', '.join(scenario.roles)}; outcome {scenario.outcome}"
+        terminal.paragraph(console, Text.assemble((name, terminal.NAME), f"  {head}"))
         doc = (inspect.getdoc(inspect.getmodule(type(scenario))) or "").split("\n\n")[0].replace("\n", " ")
         terminal.paragraph(console, doc.removeprefix(f"{name}: "), indent=4)
         roles: dict[tuple, list[str]] = {}  # roles with the same partners share a line
         for role, table in scenario.partners().items():
             roles.setdefault(tuple(table), []).append(role)
         for names, same in roles.items():
-            terminal.paragraph(console, f"{', '.join(same)} partners: {', '.join(names)}", indent=4)
+            text = f"partners of {', '.join(same)}: {', '.join(names)}"
+            terminal.paragraph(console, text, indent=4, style=terminal.QUIET)
+    steps = [
+        ("rows of a generator, and its audit:", ["pgs scenario generate <name> --out rows.jsonl", "pgs scenario audit <name>"]),
+        ("the fields and options of the patterns:", "pgs scenario patterns"),
+    ]  # fmt: skip
+    terminal.next_steps(console, steps)
 
 
 def show_patterns(console, patterns: list[dict]) -> None:
+    terminal.title(console, "pgs scenario patterns", terminal.count(len(patterns), "pattern"))
     for p in patterns:
-        terminal.title(console, p["pattern"])
+        terminal.heading(console, p["pattern"])
         terminal.paragraph(console, p["summary"])
         weights = "; ".join(
             f"{role}: {', '.join(f'{name} x{weight:g}' for name, weight in components.items())}"
@@ -308,17 +342,14 @@ def show_patterns(console, patterns: list[dict]) -> None:
             [
                 ("roles", f"{', '.join(p['roles'])} (outcome: {p['outcome']}); scored by {p['scored_by']}"),
                 *([("weights", weights)] if weights else []),
-                ("options", ", ".join(f"{k}={v!r}" for k, v in p["options"].items())),
+                ("options", ", ".join(f"{k}: {json.dumps(v)}" for k, v in p["options"].items())),
                 *(("partners", f"{role}: {', '.join(names)}") for role, names in p["partners"].items()),
             ],
         )
+        console.print()
         terminal.table(console, [("row fields", "left"), ("what they hold", "left")], list(p["fields"].items()))
-        terminal.echo(console, "")
-    terminal.paragraph(
-        console,
-        "Use one with scenario: {type: <pattern>, args: {...}} in an RL config, then pgs scenario check --config.",
-        indent=0,
-    )
+    why = "use one with scenario: {type: <pattern>, args: {...}} in an RL config, then check your rows:"
+    terminal.next_steps(console, [(why, "pgs scenario check --config rl.yaml")])
 
 
 def export(console, args) -> int:
@@ -341,16 +372,55 @@ def export(console, args) -> int:
         rows, kept = sft_rows(records, args.roles, args.min_reward), f"reward >= {args.min_reward:g}"
     count = 0
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    terminal.title(console, "pgs scenario export", str(args.directory))
+    if started := terminal.log_facts(console):
+        terminal.facts(console, started)
     with terminal.activity(console, "", f"read {args.directory}"), open(args.out, "w") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             count += 1
-    terminal.echo(console, f"{count} {args.format} rows -> {args.out}")
     roles = ", ".join(f"{role} {n}" for role, n in sorted(sessions.items()))
     read = f"{sessions.total()} sessions read" + (f" ({roles})" if roles else "")
     asked = f"roles {', '.join(args.roles)}" if args.roles else "all roles"
-    terminal.echo(console, f"{'      ' if count else 'WARN  '}{read}; asked for: {asked}, {kept}")
+    terminal.facts(console, [("Read", read), ("Asked for", f"{asked}, {kept}")])
+    terminal.result(console, [f"{'OK' if count else 'WARNING'}: {count} {args.format} rows -> {args.out}"])
     return 0 if count else 1
+
+
+def show_plan(layout, args) -> None:
+    """A plan for a reader, on stderr: stdout is its JSON."""
+    console, plan = terminal.make_console(sys.stderr), layout.to_dict()
+    terminal.title(console, "pgs scenario plan", args.config)
+    cluster = f"{args.nodes} x {args.gpus_per_node} GPUs of {args.gpu_memory_gb:g} GB, a policy of {args.params_b:g}B"
+    names = {
+        "trainer_gb": "trainer",
+        "engine_weights_gb": "engine weights",
+        "engine_gb": "weights per engine GPU",
+        "kv_gb_per_engine": "KV cache per engine",
+        "free_gb": "free",
+    }
+    memory = ", ".join(f"{name} {plan[key]:.1f}" for key, name in names.items() if key in plan)
+    ranks = len(plan["trainers"]) if "trainers" in plan else plan["ranks"]
+    facts = [
+        *terminal.log_facts(console),
+        ("Cluster", cluster),
+        ("Trainers", f"{terminal.count(ranks, 'rank')}, {plan['mode']}"),
+        ("GB per GPU", memory),
+    ]
+    if "engines" in plan:
+        push = f"{plan['push']}, {plan['push_mb']:,.0f} MB in {terminal.took(plan['push_seconds'])} per update"
+        facts += [("Engines", ", ".join(engine["address"] for engine in plan["engines"])), ("Push", push)]
+    if plan["overrides"]:
+        facts.append(("Settings", ", ".join(f"{k}: {json.dumps(v)}" for k, v in plan["overrides"].items())))
+    terminal.facts(console, facts)
+    for text in plan["notes"]:
+        terminal.note(console, text)
+    fits = "OK: the layout fits"
+    terminal.result(console, [f"CRITICAL: {error}" for error in plan["errors"]] or [fits])
+    if plan["command"] and not plan["errors"]:
+        steps = [("start each engine:", [engine["command"] for engine in plan.get("engines", ())])]
+        steps = steps if plan.get("engines") else []
+        terminal.next_steps(console, [*steps, ("train:", plan["command"].splitlines())])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -425,7 +495,9 @@ def main(argv: list[str] | None = None) -> int:
         rows = build_scenario(args.scenario).generate(args.n, args.seed, **json.loads(args.params))
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
-        terminal.echo(console, f"{len(rows)} rows of {args.scenario} (seed {args.seed}) -> {args.out}")
+        terminal.title(console, "pgs scenario generate", args.scenario)
+        text = f"OK: {terminal.count(len(rows), 'row')} of {args.scenario} (seed {args.seed}) -> {args.out}"
+        terminal.result(console, [text])
         return 0
     if args.command == "audit":
         scenario = build_scenario(args.scenario, json.loads(args.args))
@@ -440,9 +512,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            for failure in report["failures"]:
-                terminal.echo(console, f"FAIL  {failure}")
-            terminal.echo(console, f"verifier audit: {'FAILED' if report['failures'] else 'passed'} ({work})")
+            word = "CRITICAL: verifier audit: FAILED" if report["failures"] else "OK: verifier audit: passed"
+            found = [f"{word} ({work})", *(f"CRITICAL: {failure}" for failure in report["failures"])]
+            terminal.result(console, [*found, *untested(report)])
         return 1 if report["failures"] else 0
     if args.command == "export":
         return export(console, args)
@@ -468,11 +540,13 @@ def main(argv: list[str] | None = None) -> int:
             base_partner=any(role.partner == BASE for role in config.roles.values()),
         )
         print(json.dumps(pool.to_dict(), indent=2))
+        show_plan(pool, args)
         return 1 if pool.errors else 0
     layout = plan(
         Cluster(args.nodes, args.gpus_per_node, args.gpu_memory_gb), workload_of(config, args.params_b), args.config
     )
     print(json.dumps(layout.to_dict(), indent=2))
+    show_plan(layout, args)
     return 1 if layout.errors else 0
 
 
