@@ -6,6 +6,7 @@ which is what made raw capability checks wrong on AMD.
 """
 
 import logging
+import re
 import sys
 import types
 
@@ -191,7 +192,7 @@ def test_pgs_version_names_the_platform(gpu, monkeypatch, capsys):
     cli.main()
     out = capsys.readouterr().out
     assert "CUDA:" not in out
-    assert "GPU: 8x AMD Instinct MI300X (64 GB), ROCm 7.2.53211, arch gfx942" in out
+    assert re.search(r"GPU +8x AMD Instinct MI300X \(64 GB\), ROCm 7\.2\.53211, arch gfx942", out)
 
 
 def test_train_reports_missing_gpu_for_the_installed_build(gpu, train_mod):

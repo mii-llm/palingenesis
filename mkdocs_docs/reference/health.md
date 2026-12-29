@@ -124,11 +124,11 @@ These appear as standard Python `WARNING` log messages.
 Health monitoring is always active. No configuration needed. Metrics appear in your wandb/trackio dashboard (and any
 `logging.trackers` backend) under the `health/` prefix.
 
-The console line does not print them: it shows the loss, the learning rate, throughput, the gradient norm and the step
-time, plus the output entropy with `logging.rl_readiness`, MoE router statistics and evaluation results when present:
+The console line does not print them: it shows the loss, the learning rate, throughput, the gradient norm, the step
+time, the total number of steps and the time left, plus the output entropy with `logging.rl_readiness`, MoE router statistics and evaluation results when present:
 
 ```
-step=100 loss=1.2345 lr=2.00e-05 tok/s=12345 grad_norm=0.812 dt=1.53s
+step=100 loss=1.2345 lr=2.00e-05 tok/s=12345 grad_norm=0.812 dt=1.53s total=5000 left=2h05m
 ```
 
 !!! note "Gradient metrics and `gradient_release`"

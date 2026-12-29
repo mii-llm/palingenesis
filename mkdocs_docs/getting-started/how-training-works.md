@@ -376,7 +376,7 @@ Every value below is a config key ([configuration reference](../reference/config
 Every step logs one line (keep it: `pgs train --config sft.yaml 2>&1 | tee train.log`):
 
 ```
-step=120 loss=1.3421 lr=1.98e-05 tok/s=6012 grad_norm=0.412 dt=1.21s eval=1.4012
+step=120 loss=1.3421 lr=1.98e-05 tok/s=6012 grad_norm=0.412 dt=1.21s eval=1.4012 total=500 left=7m50s
 ```
 
 | Field | Watch for |
@@ -386,6 +386,7 @@ step=120 loss=1.3421 lr=1.98e-05 tok/s=6012 grad_norm=0.412 dt=1.21s eval=1.4012
 | `lr` | the schedule: rising during warm-up, then decaying. |
 | `tok/s`, `dt` | throughput and seconds per step. The first step is slow (compilation). |
 | `eval` | on evaluation steps only: the held-out loss. |
+| `total`, `left` | the number of steps and the time left (`~`: the number of steps is an estimate). |
 
 `pgs monitor` reads that log and gives the state in one line (status, loss trend, throughput, time left); `pgs loss` analyses the whole curve:
 

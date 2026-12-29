@@ -334,9 +334,9 @@ torchrun --standalone --nproc_per_node=1 -m palingenesis.train --config configs/
 Console output:
 
 ```
-step=50 loss=2.3412 lr=4.50e-05 tok/s=6102 grad_norm=1.412 dt=1.20s
-step=100 loss=1.8931 lr=4.50e-05 tok/s=6234 grad_norm=1.127 dt=1.20s eval=1.9204
-step=150 loss=1.6705 lr=4.40e-05 tok/s=6180 grad_norm=0.981 dt=1.20s
+step=50 loss=2.3412 lr=4.50e-05 tok/s=6102 grad_norm=1.412 dt=1.20s total=3000 left=59m00s
+step=100 loss=1.8931 lr=4.50e-05 tok/s=6234 grad_norm=1.127 dt=1.20s eval=1.9204 total=3000 left=58m30s
+step=150 loss=1.6705 lr=4.40e-05 tok/s=6180 grad_norm=0.981 dt=1.20s total=3000 left=57m10s
 ```
 
 (illustrative values; other fields, such as `ce=`, `entropy=` or `moe[...]`, appear when the features that produce them are on)
@@ -346,6 +346,7 @@ step=150 loss=1.6705 lr=4.40e-05 tok/s=6180 grad_norm=0.981 dt=1.20s
 - `eval` — validation loss (appears every `eval_every` steps, and once as `step=0 eval=... (before training)`)
 - `eval_sources=name:loss,...` — with per-source eval sets (`data.eval_sources`), each source's loss follows the composite `eval`, so a regression on one source shows in the plain log ([per-capability eval](data.md#per-capability-eval-eval_sources))
 - `dt` — wall-clock per step. Should be stable; spikes indicate GC stalls.
+- `total`, `left` — the number of steps and the time left, evaluations and checkpoints included; `~` when the number of steps is an estimate
 
 Healthy training: loss decreases smoothly, grad_norm is stable, tok/s is constant.
 

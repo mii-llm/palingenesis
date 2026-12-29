@@ -26,9 +26,9 @@ The first run downloads the model (Qwen3-0.6B, ~1.5 GB) and starts streaming Ult
 optimizer step (the numbers below only show the format; yours depend on the GPU and the data):
 
 ```
-step=1 loss=1.8423 lr=8.00e-07 tok/s=310 grad_norm=4.215 dt=52.10s    ← first step: compilation
-step=2 loss=1.7961 lr=1.60e-06 tok/s=14820 grad_norm=3.874 dt=1.09s   ← normal speed
-step=3 loss=1.8107 lr=2.40e-06 tok/s=15102 grad_norm=3.502 dt=1.07s
+step=1 loss=1.8423 lr=8.00e-07 tok/s=310 grad_norm=4.215 dt=52.10s total=500    ← first step: compilation
+step=2 loss=1.7961 lr=1.60e-06 tok/s=14820 grad_norm=3.874 dt=1.09s total=500 left=9m03s   ← normal speed
+step=3 loss=1.8107 lr=2.40e-06 tok/s=15102 grad_norm=3.502 dt=1.07s total=500 left=8m57s
 ...
 ```
 
