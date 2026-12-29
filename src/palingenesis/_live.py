@@ -92,14 +92,21 @@ class _Screen:
 
     def _erase(self) -> None:
         if self.drawn:
-            self.file.write(ERASE)
             self.drawn = False
+            self._put(ERASE)
 
     def _draw(self) -> None:
         if self.fresh and self.renders and self.line and self._is_free():
-            self.file.write(f"{self.line}\r")
+            self.drawn = self._put(f"{self.line}\r")
+
+    def _put(self, text: str) -> bool:
+        """Never an error: the terminal of a run that goes on without it (disown) may be closed."""
+        try:
+            self.file.write(text)
             self.file.flush()
-            self.drawn = True
+            return True
+        except (OSError, ValueError):
+            return False
 
     def _is_free(self) -> bool:
         """Whether nobody else needs the bottom of the terminal now: a prompt, or the shell this process left."""
@@ -116,7 +123,6 @@ class _Screen:
         if event == "builtins.input" and self.renders:
             with self.lock:
                 self._erase()
-                self.file.flush()
                 self.asking = True
         elif event == "builtins.input/result":
             self.asking = False
@@ -141,7 +147,6 @@ class _Screen:
             self.line = ""
             if not self.renders:
                 self.stop.set()
-                self.file.flush()
         self.tick()
 
     def _run(self, stop: threading.Event) -> None:

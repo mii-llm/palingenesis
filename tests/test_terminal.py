@@ -92,6 +92,23 @@ def test_the_live_line_is_removed_when_the_work_raises():
     assert out.getvalue().endswith("\x1b[2K") and "\n" not in out.getvalue()
 
 
+def test_a_terminal_that_goes_away_does_not_end_the_work():
+    class Gone(Tty):
+        def write(self, text):
+            raise OSError(5, "Input/output error")
+
+    with terminal.activity(terminal.make_console(Gone()), "", "working"):
+        done = True
+    assert done
+
+
+def test_an_error_in_the_status_line_does_not_end_the_work():
+    out = Tty()
+    with terminal.status(terminal.make_console(out), lambda: 1 / 0):
+        pass
+    assert "ZeroDivisionError in the status line" in out.getvalue()
+
+
 def test_a_dumb_terminal_gets_a_log(monkeypatch):
     monkeypatch.setenv("TERM", "dumb")
     assert not terminal.is_live(terminal.make_console(Tty()))
