@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 
 from palingenesis.config import ConfigError
+from palingenesis.distributed import is_main
 from palingenesis.logits import scored_ce_sum
 from palingenesis.loss import shift_labels
 from palingenesis.multimodal import forward_kwargs
@@ -286,14 +287,15 @@ class MultiEvaluator:
                 # Check regression floor
                 if src["regression_floor"] is not None and avg_loss > src["regression_floor"]:
                     regressions.append(src["name"])
-                    logger.warning(
+                    logger.log(
+                        logging.WARNING if is_main() else logging.DEBUG,  # every rank has the same loss
                         f"⚠️  REGRESSION: eval source '{src['name']}' loss={avg_loss:.4f} "
                         f"exceeds floor={src['regression_floor']}"
                     )
 
         model.train()
 
-        if regressions:
+        if regressions and is_main():
             logger.warning(f"Regression detected on: {regressions}. Consider reducing source weights or stopping.")
 
         return MultiEvalResult(

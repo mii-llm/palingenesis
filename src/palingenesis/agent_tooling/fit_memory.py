@@ -41,6 +41,7 @@ from palingenesis.config import Config, ConfigError
 
 RESULT_PREFIX = "FIT_RESULT "
 SECO_CHUNKS = (8192, 4096, 2048, 1024)
+SAME_SPEED = 0.95  # one step is timed: speeds this close are not in order
 # "Balanced" in the summary: at least this share of the fastest setting's speed, at most this share of its peak
 BALANCED_SPEED, BALANCED_PEAK = 0.9, 0.9
 
@@ -392,6 +393,14 @@ class Report:
                 less, slower = 1 - c.peak_gb / best.peak_gb, 1 - c.tokens_per_sec / best.tokens_per_sec
                 numbers += f": {less:.0%} less memory, {slower:.0%} slower"
             terminal.facts(self.console, [(f"{name:<9}", Text(c.label or c.name, terminal.NAME)), ("", numbers)])
+        near = [
+            c for c in self.cands
+            if c is not best and c.fits(self.limit_gb) and (c.tokens_per_sec or 0) >= SAME_SPEED * best.tokens_per_sec
+        ]  # fmt: skip
+        if near:
+            named = ", ".join(f"{c.label or c.name} ({c.peak_gb:.1f} GiB)" for c in near)
+            note = f"within {1 - SAME_SPEED:.0%} of its speed, which one timed step does not tell apart: {named}"
+            terminal.note(self.console, note)
 
     def next_steps(self, best: Candidate, first_fit: bool, config_path: str, overrides: list[str]) -> None:
         """The command to train with, the same as config lines, and the options of the balanced setting."""

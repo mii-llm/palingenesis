@@ -149,8 +149,10 @@ class Details:
         if r.get("step") is None:
             return
         step = self.steps.setdefault(
-            r["step"], {"n": 0, "finish": Counter(), "sums": Counter(), "rewards": [], "k1": []}
+            r["step"], {"n": 0, "finish": Counter(), "sums": Counter(), "rewards": [], "k1": [], "prompts": set()}
         )
+        if "group" in r:
+            step["prompts"].add((r.get("rank", 0), r["group"]))
         step["n"] += 1
         step["finish"][finish] += 1
         for key, value in (("loops", bool(r.get("loop"))), ("calls", r.get("tool_calls") or 0),
@@ -190,6 +192,7 @@ def analyze(records, top: int = 5, thresholds: dict | None = None, details: Deta
     output_tokens: list[float] = []
     turn_seconds: list[float] = []
     k1: list[float] = []
+    by_step: dict[int, Counter] = defaultdict(Counter)  # for the last third of the steps
     slow_turns, slow_calls = _Top(top), _Top(top)
     lowest, longest, highest_k1 = _Top(top), _Top(top), _Top(top)
     for r in records:
@@ -208,6 +211,9 @@ def analyze(records, top: int = 5, thresholds: dict | None = None, details: Deta
             groups[(step, r.get("rank", 0), r["group"])] = bool(r["kept"])
         if r.get("loop"):
             loops += 1
+        if step is not None:
+            by_step[step].update(n=1, loop_share=bool(r.get("loop")), calls=r.get("tool_calls") or 0,
+                                 tool_errors=r.get("tool_errors") or 0, **{f"{finish}_share": 1})  # fmt: skip
         role = roles[r["role"]] if r.get("role") else None
         if role is not None:
             role["n"] += 1
@@ -318,9 +324,45 @@ def analyze(records, top: int = 5, thresholds: dict | None = None, details: Deta
             value = values.get(f"{role}.{key}", 0.0)
             if key in limits and value > limits[key]:
                 alarms.append(f"role {role}: {key} {value:.3f} > {limits[key]:g}: {EXPLAIN[key]}")
+    late = _last_third(by_step, groups)
+    if late:
+        report["last_third"] = late
+        for name in ("length_share", "turns_share", "error_share", "loop_share", "zero_variance_share"):
+            found = late["shares"].get(name)
+            if found and found["low"] > limits[name] and not values.get(name, 0.0) > limits[name]:
+                a, b = late["steps"]
+                alarms.append(
+                    f"last third: {name} {found['share']:.3f} > {limits[name]:g} (steps {a} to {b}, {found['of']}, at "
+                    f"least {found['low']:.3f} at 95%; {values.get(name, 0.0):.3f} over the whole run): {EXPLAIN[name]}"
+                )
     report["alarms"] = alarms
     report["status"] = "ISSUES" if alarms else "HEALTHY"
     return report
+
+
+def _last_third(by_step: dict[int, Counter], groups: dict[tuple, bool]) -> dict:
+    """The shares of the latest third of the dumped steps, which the steps before it would hide in the pooled ones.
+    `low`: the lower end of the 95% interval, counting prompts where they are known: the rollouts of one prompt are
+    not independent. Empty with fewer than 3 steps."""
+    from palingenesis.evalstats import wilson_interval
+
+    steps = sorted(by_step)
+    if len(steps) < 3:
+        return {}
+    late = steps[-(len(steps) // 3) :]
+    sums = sum((by_step[s] for s in late), Counter())
+    kept = [k for (step, *_), k in groups.items() if step in set(late)]
+    units = len(kept) or sums["n"]
+    of = terminal.count(units, "prompt") if kept else terminal.count(units, "rollout")
+
+    def share(value: float) -> dict:
+        return {"share": round(value, 4), "low": round(wilson_interval(round(value * units), units)[0], 4), "of": of}
+
+    names = ("length_share", "turns_share", "error_share", "loop_share")
+    shares = {name: share(sums[name] / sums["n"]) for name in names}
+    if kept:
+        shares["zero_variance_share"] = share(sum(not k for k in kept) / len(kept))
+    return {"steps": [late[0], late[-1]], "trajectories": sums["n"], "prompts": len(kept) or None, "shares": shares}
 
 
 DISTRIBUTION = [("", "left"), ("mean", "right"), ("p50", "right"), ("p95", "right"), ("max", "right"), ("n", "right")]
@@ -360,7 +402,7 @@ def _print_steps(console: Console, steps: dict[int, dict]) -> None:
     rows = min(len(numbers), STEP_ROWS)
     ranges = [numbers[i * len(numbers) // rows : (i + 1) * len(numbers) // rows] for i in range(rows)]
     finishes = [k for k, _ in sum((s["finish"] for s in steps.values()), Counter()).most_common()]
-    has = {key: any(s[key] for s in steps.values()) for key in ("rewards", "k1")}
+    has = {key: any(s[key] for s in steps.values()) for key in ("rewards", "k1", "prompts")}
     has["calls"] = any(s["sums"]["calls"] for s in steps.values())
     table = []
     for part in ranges:
@@ -369,6 +411,8 @@ def _print_steps(console: Console, steps: dict[int, dict]) -> None:
         finish = sum((s["finish"] for s in parts), Counter())
         sums = sum((s["sums"] for s in parts), Counter())
         row = [str(part[0]) if len(part) == 1 else f"{part[0]}-{part[-1]}", f"{n:,}"]
+        if has["prompts"]:
+            row.append(f"{sum(len(s['prompts']) for s in parts):,}")
         for key in ("rewards", "k1"):
             values = [v for s in parts for v in s[key]]
             if has[key]:
@@ -378,7 +422,7 @@ def _print_steps(console: Console, steps: dict[int, dict]) -> None:
         if has["calls"]:
             row.append(f"{sums['errors'] / sums['calls']:.1%}" if sums["calls"] else "-")
         table.append([*row, f"{sums['tokens'] / n:,.0f}"])
-    names = ["steps", "n", *(["reward"] if has["rewards"] else []), *(["KL"] if has["k1"] else []), *finishes, "loops"]
+    names = ["steps", "n", *(["prompts"] if has["prompts"] else []), *(["reward"] if has["rewards"] else []), *(["KL"] if has["k1"] else []), *finishes, "loops"]
     names += [*(["tool errors"] if has["calls"] else []), "tokens"]
     terminal.heading(console, "By step (shares of episodes, means)")
     terminal.table(console, [(name, "right") for name in names], table)
@@ -473,6 +517,11 @@ def print_report(report: dict, console: Console | None = None, details: Details 
     if "zero_variance_share" in report:
         share = f"{report['zero_variance_share']:.1%} of {report['groups']:,}{_limit(limits, 'zero_variance_share')}"
         facts.append(("Zero-variance groups", f"{share}: no training signal"))
+    if late := report.get("last_third"):
+        a, b = late["steps"]
+        names = [n for n, v in late["shares"].items() if v["share"] > 0 or n in ("length_share", "loop_share")]
+        shown = ", ".join(f"{n.removesuffix('_share').replace('_', ' ')} {late['shares'][n]['share']:.1%}" for n in names)
+        facts.append(("Last third", f"steps {a:,} to {b:,}, {late['shares']['length_share']['of']}: {shown}"))
     terminal.facts(console, facts)
     if report.get("roles"):
         terminal.heading(console, "Roles")

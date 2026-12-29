@@ -31,6 +31,7 @@ import re
 from collections import deque
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,8 @@ class HealthMonitor:
             return 0
         if name not in self._raised:
             self._raised[name] = step or 0
-            logger.warning(f"alarm{at}: {message}")
+            main = not dist.is_initialized() or dist.get_rank() == 0  # the norms are global: one rank says it
+            logger.log(logging.WARNING if main else logging.DEBUG, f"alarm{at}: {message}")
         return 1
 
     def record_microstep(

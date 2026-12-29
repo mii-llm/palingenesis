@@ -10,7 +10,9 @@ speed is items and generated tokens per second of the task's own wall-clock (eng
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 from rich.cells import cell_len
@@ -54,12 +56,16 @@ def overall(results: list[dict]) -> dict[str, Any]:
         "seconds": seconds,
         "generated_tokens": sum(r.get("generated_tokens") or 0 for r in results),
         "macro_mean": {},
+        "macro_stderr": {},  # items resampled within the tasks, which are the ones there are
     }
     out["tokens_per_second"] = out["generated_tokens"] / seconds if seconds > 0 else 0.0
     out["items_per_second"] = sum(r.get("items") or 0 for r in results) / seconds if seconds > 0 else 0.0
     for mode in dict.fromkeys(r["mode"] for r in scored):
         values = [r["mean_score"]["estimate"] for r in scored if r["mode"] == mode]
         out["macro_mean"][mode] = sum(values) / len(values)
+        errors = [r.get("stderr") for r in scored if r["mode"] == mode]
+        if all(e is not None for e in errors):
+            out["macro_stderr"][mode] = math.sqrt(sum(e * e for e in errors)) / len(errors)
     firsts = [r["time_to_first_result"] for r in results if r.get("time_to_first_result") is not None]
     if firsts:
         out["time_to_first_result"] = firsts[0]
@@ -98,7 +104,11 @@ def print_results(
             scores.append(["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", "", ""])
     total = overall(results)
     for mode, value in total["macro_mean"].items():
-        scores.append([Text("mean of tasks", terminal.NAME), mode, "", Text(f"{value:.4f}", terminal.NAME), "", ""])
+        error = total["macro_stderr"].get(mode)
+        z = NormalDist().inv_cdf(0.5 + confidence / 2)
+        interval = f"[{value - z * error:.4f}, {value + z * error:.4f}]" if error is not None else ""
+        mean = Text(f"{value:.4f}", terminal.NAME)
+        scores.append([Text("mean of tasks", terminal.NAME), mode, "", mean, interval, ""])
     names = ("task", "mode", "items", "score", f"{100 * confidence:g}% CI", "pass@k")
     terminal.table(console, _columns(names), scores)
     console.print()
@@ -209,7 +219,11 @@ def print_verdict(console: Console, results: list[dict]) -> None:
             mean, r = scored[0]["mean_score"], scored[0]
             what = f"{r['task']} [{r['mode']}] {mean['estimate']:.4f}, CI [{mean['lo']:.4f}, {mean['hi']:.4f}]"
         elif means := overall(results)["macro_mean"]:
-            shown = ", ".join(f"{value:.4f} [{mode}]" for mode, value in means.items())
+            errors = overall(results)["macro_stderr"]
+            shown = ", ".join(
+                f"{value:.4f}" + (f" ± {errors[mode]:.4f}" if mode in errors else "") + f" [{mode}]"
+                for mode, value in means.items()
+            )
             what = f"mean of tasks {shown}; {what}"
         found.append(f"OK: {what}" + ("" if found else ", no warning"))
     else:

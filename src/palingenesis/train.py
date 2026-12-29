@@ -2730,7 +2730,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             if _adamc is not None:
                                 _adamc.step()
                         global_step += 1
-                        logger.warning(
+                        logger.log(  # the norm is the global one: every rank skips, one says it
+                            logging.WARNING if is_main() else logging.DEBUG,
                             f"step={global_step} SPIKE SKIPPED (grad_norm={gn_val:.1f}, avg={_spike_detector.mean:.2f})"
                         )
                         skipped_in_a_row = 0 if math.isfinite(gn_val) else skipped_in_a_row + 1

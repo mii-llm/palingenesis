@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -108,6 +109,32 @@ def _first_diverging_turn(resp_a: Any, resp_b: Any) -> dict[str, Any] | None:
     return None
 
 
+def _samples(rows: list[dict[str, Any]], score_field: str) -> list[float]:
+    """Every sample's score of one item: a row each, or a list in one row."""
+    out: list[float] = []
+    for row in rows:
+        if isinstance(row.get("scores"), list) and row["scores"] and row.get(score_field) is None:
+            out += [float(x) for x in row["scores"]]
+        elif (score := _item_score(row, score_field)) is not None:
+            out.append(score)
+    return out
+
+
+def _chance_of_flip(before: list[float], after: list[float], threshold: float) -> float | None:
+    """How likely the item flips when both runs are the same model: its samples dealt out again at random. None when
+    that cannot be told: one sample a side, or scores that are not 0 / 1."""
+    a, b, both = len(before), len(after), [*before, *after]
+    if min(a, b) < 2 or any(s not in (0.0, 1.0) for s in both):
+        return None
+    solved = int(sum(both))
+    ways = sum(
+        math.comb(a, x) * math.comb(b, solved - x)
+        for x in range(max(0, solved - b), min(a, solved) + 1)
+        if (x / a >= threshold) != ((solved - x) / b >= threshold)
+    )
+    return ways / math.comb(a + b, solved)
+
+
 @dataclass
 class _Details:
     """What the printed report shows and the JSON does not hold."""
@@ -153,6 +180,7 @@ def _diff(
 
     scores_a: list[float] = []
     scores_b: list[float] = []
+    chances: list[float | None] = []
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
     dpo_pairs: list[dict[str, Any]] = []
@@ -172,6 +200,9 @@ def _diff(
         rb = min(scored_b, key=lambda x: x[1])[0]
         scores_a.append(sa)
         scores_b.append(sb)
+        chances.append(
+            _chance_of_flip(_samples(grouped_a[iid], score_field), _samples(grouped_b[iid], score_field), threshold)
+        )
         pa = sa >= threshold
         pb = sb >= threshold
         if pa and pb:
@@ -230,6 +261,7 @@ def _diff(
         "improvements": len(improvements),
         "regressions": len(regressions),
         "mcnemar_p": round(mcnemar_p, 6),
+        "flips_expected_by_chance": round(sum(chances), 2) if chances and None not in chances else None,
         "paired_bootstrap": paired,
         "mined_regression_pairs": len(dpo_pairs),
         "skipped_len_ratio": skipped_len,
@@ -339,6 +371,10 @@ def _show(
                 f"{better} better (fail -> pass), {worse} worse (pass -> fail), McNemar p {terminal.pvalue(details.mcnemar_p)}",
             ),
         ]
+        if (expected := report["flips_expected_by_chance"]) is not None:
+            rows.append(("", f"{better + worse} flips; about {expected:.3g} would come from sampling alone, were both one model"))
+        elif better or worse:
+            rows.append(("", "how many are sampling noise is not known: it takes 2 or more 0 / 1 samples an item (--k 4)"))
     if args.mine_out:
         mined, long = report["mined_regression_pairs"], report["skipped_len_ratio"]
         rows.append(("Mined", f"{mined} regression-repair DPO pairs -> {args.mine_out}"))

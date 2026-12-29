@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
-from palingenesis.audit.trends import MIN_CLUSTERS, MIN_STEPS
+from palingenesis.audit.trends import ALPHA, MIN_CLUSTERS, MIN_STEPS
 
 
 def to_dict(result) -> dict[str, Any]:
@@ -35,6 +35,7 @@ def to_dict(result) -> dict[str, Any]:
         "sources": [{"label": s.label, "kind": s.kind, "controlled": s.controlled} for s in result.sources],
         "overview": overview,
         "trends": [t.to_dict() for t in result.trends if t.flagged or t.direction != "flat"],
+        "trends_tested": [t.to_dict() for t in result.trends],  # also those that did not change by more than chance
         "hypotheses": [h.to_dict() for h in result.hypotheses],
         "cases": [c.to_dict() for c in result.cases],
         "found": dict(getattr(result, "found", {}) or {}),  # candidates per selector (cases show a few of them)
@@ -136,8 +137,16 @@ def _trends_fact(trends: list, steps: int, unit: str) -> str:
     a, b, c, d = trends[0].steps
     flagged = sum(t.flagged for t in trends)
     moved = sum(t.direction != "flat" and not t.flagged for t in trends)
-    found = f"{flagged} flagged, {moved} changed without a flag" if flagged or moved else "no change found"
-    return f"{found}, {unit}s {a:,} to {b:,} against {c:,} to {d:,}"
+    found = f"{flagged} flagged, {moved} changed without a flag" if flagged or moved else f"none with p < {ALPHA:g}"
+    tested = {t.metric: t for t in trends if t.p is not None}
+    numbers = [
+        f"{said} {t.early:{spec}} -> {t.late:{spec}} (p {terminal.pvalue(t.p)})"
+        for said, name, spec in (("reward", "reward_mean", ".3f"), ("tokens", "tokens_mean", ",.0f"))
+        if (t := tested.get(name))
+    ]
+    first = next(iter(tested.values()))
+    size = f"{first.n[0]:,} against {first.n[1]:,} groups"
+    return f"{found}, {unit}s {a:,} to {b:,} against {c:,} to {d:,}, {size}: {', '.join(numbers) or 'no reward'}"
 
 
 def _print_trends(console: Console, trends: list[dict[str, Any]]) -> None:

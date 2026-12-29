@@ -648,6 +648,16 @@ def _mean_lengths(rows: list[dict], args: argparse.Namespace) -> str:
     )
 
 
+LONGER = 0.65  # from this share of pairs on, length alone tells the chosen answer from the rejected one too well
+
+
+def _longer_side(rows: list[dict], args: argparse.Namespace) -> tuple[float, int]:
+    """The share of the pairs whose chosen answer is the longer one, and the pairs with a longer one."""
+    sides = [_dpo_sides(row, args.prompt_field, args.chosen_field, args.rejected_field) for row in rows]
+    uneven = [len(chosen) > len(rejected) for _, chosen, rejected in sides if len(chosen) != len(rejected)]
+    return (sum(uneven) / len(uneven) if uneven else 0.5), len(uneven)
+
+
 def _print_check(
     console: terminal.Console, report: dict[str, Any], args: argparse.Namespace, rows: list[dict]
 ) -> None:
@@ -662,6 +672,9 @@ def _print_check(
     facts = [("Pairs", f"{report['rows']:,}")]
     if rows:
         facts.append(("Mean length", _mean_lengths(rows, args)))
+        longer, uneven = _longer_side(rows, args)
+        said = f"the chosen answer in {longer:.0%} of the {uneven:,} pairs with a longer one (50%: no signal in length)"
+        facts.append(("Longer side", said if uneven else "none: every pair has two answers of one length"))
     facts += [
         ("Identical", found("identical", "with the same chosen and rejected text")),
         ("Contradictions", found("contradictions", "whose reversed pair is in the file too")),
@@ -677,7 +690,15 @@ def _print_check(
     terminal.facts(console, facts)
     if any(report["examples"].values()):
         terminal.note(console, "row numbers count from 0, without blank lines")
-    terminal.result(console, _check_issues(report, args.require_balanced))
+    issues = _check_issues(report, args.require_balanced)
+    if rows and uneven >= 20 and max(longer, 1 - longer) >= LONGER:
+        which, learnt = ("longer", "to write more") if longer > 0.5 else ("shorter", "to write less")
+        issues = [i for i in issues if not i.startswith("OK")]
+        issues.append(
+            f"WARNING: the chosen answer is the {which} one in {max(longer, 1 - longer):.0%} of the pairs: DPO can "
+            f"learn {learnt} instead of what is better (limit {LONGER:.0%}; dpo.length_norm, or pairs of closer lengths)."
+        )
+    terminal.result(console, issues)
 
 
 def _check_issues(report: dict[str, Any], require_balanced: bool) -> list[str]:

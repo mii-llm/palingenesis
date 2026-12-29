@@ -30,6 +30,7 @@ import json
 import math
 import sys
 from collections.abc import Callable
+from statistics import NormalDist
 
 from rich.console import Console
 from rich.text import Text
@@ -176,6 +177,13 @@ def compare(a: dict[str, dict], b: dict[str, dict], ks: list[int], threshold: fl
             "p_bootstrap": boot["p"],
             "p_permutation": perm["p"],
         }
+    changes = [y - x for x, y in zip(_per_item(rows_a, None, threshold), _per_item(rows_b, None, threshold))]
+    out["flips"] = {"higher": sum(d > 0 for d in changes), "lower": sum(d < 0 for d in changes),
+                    "equal": sum(d == 0 for d in changes)}  # fmt: skip
+    boot = out["mean_score"]
+    z = NormalDist().inv_cdf(0.5 + confidence / 2)
+    error = (boot["hi"] - boot["lo"]) / (2 * z)  # of the paired difference
+    out["detectable_diff"] = (z + NormalDist().inv_cdf(0.8)) * error
     single = all(len(i["scores"]) == 1 for i in rows_a + rows_b)
     binary = all(s in (0.0, 1.0) for i in rows_a + rows_b for s in i["scores"])
     if single and binary:
@@ -254,6 +262,8 @@ def _print_comparison(c: dict, interval: str, resamples: int, console: Console) 
     metrics = {key: v for key, v in c.items() if isinstance(v, dict) and "diff" in v}
     terminal.heading(console, f"B - A over {c['paired_items']:,} paired items")
     terminal.note(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
+    flips = c["flips"]
+    terminal.note(console, f"{flips['higher']:,} items higher in B, {flips['lower']:,} lower, {flips['equal']:,} equal")
     higher = [key for key, v in metrics.items() if v["lo"] > 0]
     lower = [key for key, v in metrics.items() if v["hi"] < 0]
     unclear = [key for key in metrics if key not in higher and key not in lower]
@@ -264,6 +274,14 @@ def _print_comparison(c: dict, interval: str, resamples: int, console: Console) 
     if unclear:
         why = "the interval contains 0, which does not show that they are equal"
         terminal.paragraph(console, f"No clear difference: {', '.join(unclear)} ({why})")
+    if (seen := c["detectable_diff"]) > 0:
+        shown = f"a true difference of {seen:.4f} in mean_score would be found 8 times out of 10 with these items"
+        needed = c["paired_items"] * (seen / 0.01) ** 2
+        more = f"; one of 0.01 needs about {float(f'{needed:.2g}'):,.0f} items" if seen > 0.01 else ""
+        terminal.paragraph(console, f"What this can show: {shown}{more}")
+    if len(metrics) > 2:
+        note = f"{len(metrics)} metrics tested on the same items: decide on the one chosen before the comparison"
+        terminal.note(console, note)
     console.print()
 
     def diff(key: str, v: dict) -> Text:

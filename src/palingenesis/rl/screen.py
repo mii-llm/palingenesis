@@ -323,6 +323,31 @@ def _warnings(summary: dict, args) -> list[str]:
     return found
 
 
+def _chance_facts(config, records: list[tuple[dict, dict]]) -> list[tuple[str, str]]:
+    """What k rollouts can say of a row, and the share of groups without signal the kept rows would give the trainer."""
+    results = [r for _, r in records if r.get("samples") and r.get("pass_rate") is not None]
+    if not results:
+        return []
+    k = min(r["samples"] for r in results)
+    missed, doubled = 0.9**k, 0.9 ** (2 * k)
+    unsolved = (
+        f"a row solved 10% of the time gets 0 of {k} in {missed:.0%} of the cases (with --k {2 * k}: {doubled:.0%}), "
+        f"and one solved 90% of the time gets {k} of {k} as often"
+    )
+    facts = [("By chance", unsolved)]
+    size, rates = config.rollout.group_size, [r["pass_rate"] for r in results if r.get("kept")]
+    if rates:
+        same = sum(p**size + (1 - p) ** size for p in rates) / len(rates)
+        facts.append(
+            (
+                "Signal",
+                f"about {same:.0%} of the groups of {size} from the kept rows would get one reward for all their "
+                f"rollouts (groups/zero_variance), taking the measured pass rates as the true ones",
+            )
+        )
+    return facts
+
+
 def print_report(console, config, args, overrides: list[str], records: list[tuple[dict, dict]], summary: dict) -> None:
     """The summary, the files written and, when training rows were kept, the command that trains on them."""
     ks = ", ".join(str(k) for k in sorted({r["samples"] for _, r in records})) or args.k
@@ -332,7 +357,12 @@ def print_report(console, config, args, overrides: list[str], records: list[tupl
     console.print()
     terminal.facts(
         console,
-        [("Screened", f"{summary['rows']:,} rows, k = {ks}: {counts}{mean}"), ("Kept", kept), *_finish_facts(records)],
+        [
+            ("Screened", f"{summary['rows']:,} rows, k = {ks}: {counts}{mean}"),
+            ("Kept", kept),
+            *_chance_facts(config, records),
+            *_finish_facts(records),
+        ],
     )
     console.print()
     columns = [("pass rate", "left"), ("rows", "right"), ("share", "right"), ("", "left")]

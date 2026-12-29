@@ -145,6 +145,8 @@ class TrainingEval:
                 prefix = f"tasks/{task.name}/{mode}"
                 if summary.get("mean_score"):
                     metrics[f"{prefix}/score"] = summary["mean_score"]["estimate"]
+                    metrics[f"{prefix}/lo"], metrics[f"{prefix}/hi"] = (summary["mean_score"][k] for k in ("lo", "hi"))
+                    metrics[f"{prefix}/items"] = summary["items"]
                     k = summary["k"]
                     if k > 1 and f"pass@{k}" in summary:
                         metrics[f"{prefix}/pass@{k}"] = summary[f"pass@{k}"]["estimate"]
