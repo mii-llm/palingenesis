@@ -400,6 +400,105 @@ class PackedRow:
         lengths = np.asarray([len(p) for p in self.paths], dtype=np.int64)
         return self._tensor("cu_k", np.concatenate([[0], np.cumsum(lengths)]), device, torch.int32)
 
+    def _chains(self) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, int, int]:
+        """Decompose tree segments into edge-disjoint heavy root/branch-to-leaf chains for attention.
+
+        Only recurrent layers need per-segment boundaries; FlashAttention can process each chain as a single
+        varlen sequence (reading each chain's root-to-leaf K/V path ONCE instead of once per segment).
+        On deep multi-turn agent trees where every turn forks, this halves gathered K/V rows, attention time,
+        and peak memory while producing mathematically identical outputs and gradients (TRL #9230).
+        """
+        cached = getattr(self, "_chains_cache", None)
+        if cached is not None:
+            return cached
+        n_seg = self.num_segments
+        starts = self.seg_starts
+        parents = self.seg_parents
+        children: list[list[int]] = [[] for _ in range(n_seg)]
+        roots: list[int] = []
+        for s, p in enumerate(parents):
+            pi = int(p)
+            if pi < 0:
+                roots.append(s)
+            else:
+                children[pi].append(s)
+        # Heavy-path decomposition (parents[s] < s in BFS order, so reverse iteration is exact bottom-up)
+        sub_depth = [0] * n_seg
+        heavy = [-1] * n_seg
+        for s in range(n_seg - 1, -1, -1):
+            seg_len = int(starts[s + 1] - starts[s])
+            best_c, best_d = -1, -1
+            for c in children[s]:
+                if sub_depth[c] > best_d:
+                    best_d, best_c = sub_depth[c], c
+            heavy[s] = best_c
+            sub_depth[s] = seg_len + (best_d if best_c >= 0 else 0)
+
+        heads = list(roots)
+        for p in range(n_seg):
+            h = heavy[p]
+            for c in children[p]:
+                if c != h:
+                    heads.append(c)
+
+        q_parts: list[np.ndarray] = []
+        kv_parts: list[np.ndarray] = []
+        q_lens: list[int] = []
+        k_lens: list[int] = []
+        for head in heads:
+            cur = head
+            last = head
+            seg_tokens: list[np.ndarray] = []
+            while cur >= 0:
+                seg_tokens.append(np.arange(int(starts[cur]), int(starts[cur + 1]), dtype=np.int64))
+                last = cur
+                cur = heavy[cur]
+            q_chain = seg_tokens[0] if len(seg_tokens) == 1 else np.concatenate(seg_tokens)
+            kv_chain = self.paths[last]
+            q_parts.append(q_chain)
+            kv_parts.append(kv_chain)
+            q_lens.append(len(q_chain))
+            k_lens.append(len(kv_chain))
+
+        q_idx_arr = np.concatenate(q_parts)
+        is_identity = bool(np.array_equal(q_idx_arr, np.arange(self.num_tokens, dtype=np.int64)))
+        kv_idx_arr = np.concatenate(kv_parts)
+        cu_q = np.concatenate([[0], np.cumsum(q_lens, dtype=np.int64)])
+        cu_k = np.concatenate([[0], np.cumsum(k_lens, dtype=np.int64)])
+        result = (
+            None if is_identity else q_idx_arr,
+            kv_idx_arr,
+            cu_q,
+            cu_k,
+            max(q_lens),
+            max(k_lens),
+        )
+        self._chains_cache = result
+        return result
+
+    @property
+    def chain_gathered_tokens(self) -> int:
+        """K/V rows gathered by chain-decomposed tree attention (<= gathered_tokens; ~2x smaller on deep trees)."""
+        return int(len(self._chains()[1]))
+
+    def attention_chains(
+        self, device
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+        """Device tensors for chain-decomposed `TreeFlashAttention`: (q_index, kv_index, cu_q, cu_k, max_q, max_k)."""
+
+        def make():
+            q_idx, kv_idx, cu_q, cu_k, max_q, max_k = self._chains()
+            return (
+                None if q_idx is None else torch.from_numpy(q_idx).to(device),
+                torch.from_numpy(kv_idx).to(device),
+                torch.from_numpy(cu_q).to(device, torch.int32),
+                torch.from_numpy(cu_k).to(device, torch.int32),
+                max_q,
+                max_k,
+            )
+
+        return self._cached("attn_chains", device, make)
+
     def max_seqlen_q(self) -> int:
         return int(np.diff(self.seg_starts).max())
 
@@ -700,30 +799,39 @@ def _flash_capable(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
 
 
 class TreeFlashAttention(torch.autograd.Function):
-    """Variable-length flash attention of each segment's queries over its gathered path, causal bottom-right.
-    q [N, H, D], k / v [N, Hkv, D]. Saves the ungathered K/V (N rows, not the gathered paths) and gathers
-    again in the backward; the K/V gradients of shared tokens are summed in fp32."""
+    """Variable-length flash attention of each tree chain's queries over its root-to-leaf K/V path, causal
+    bottom-right. q [N, H, D], k / v [N, Hkv, D]. Saves the ungathered K/V (N rows, not the gathered paths)
+    and gathers again in backward; K/V gradients of shared tokens are summed in fp32."""
 
     @staticmethod
-    def forward(ctx, q, k, v, kv_index, cu_q, cu_k, max_q: int, max_k: int, scale: float):
+    def forward(ctx, q, k, v, kv_index, cu_q, cu_k, max_q: int, max_k: int, scale: float, q_index=None):
+        qg = q if q_index is None else q.index_select(0, q_index)
         kg, vg = k.index_select(0, kv_index), v.index_select(0, kv_index)
-        out, lse, rng, unused, _ = torch.ops.aten._flash_attention_forward(
-            q, kg, vg, cu_q, cu_k, max_q, max_k, 0.0, True, False, scale=scale
+        out_g, lse, rng, unused, _ = torch.ops.aten._flash_attention_forward(
+            qg, kg, vg, cu_q, cu_k, max_q, max_k, 0.0, True, False, scale=scale
         )
-        ctx.save_for_backward(q, k, v, out, lse, rng, unused, kv_index, cu_q, cu_k)
+        del qg, kg, vg
+        if q_index is None:
+            out = out_g
+        else:
+            out = torch.empty_like(q)
+            out.index_copy_(0, q_index, out_g)
+        ctx.save_for_backward(q, k, v, out_g, lse, rng, unused, kv_index, cu_q, cu_k, q_index)
         ctx.max_q, ctx.max_k, ctx.scale = max_q, max_k, scale
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        q, k, v, out, lse, rng, unused, kv_index, cu_q, cu_k = ctx.saved_tensors
+        q, k, v, out_g, lse, rng, unused, kv_index, cu_q, cu_k, q_index = ctx.saved_tensors
+        qg = q if q_index is None else q.index_select(0, q_index)
+        dout_g = dout.contiguous() if q_index is None else dout.index_select(0, q_index).contiguous()
         kg, vg = k.index_select(0, kv_index), v.index_select(0, kv_index)
-        dq, dkg, dvg = torch.ops.aten._flash_attention_backward(
-            dout.contiguous(),
-            q,
+        dq_g, dkg, dvg = torch.ops.aten._flash_attention_backward(
+            dout_g,
+            qg,
             kg,
             vg,
-            out,
+            out_g,
             lse,
             cu_q,
             cu_k,
@@ -735,8 +843,14 @@ class TreeFlashAttention(torch.autograd.Function):
             unused,
             scale=ctx.scale,
         )
-        del kg, vg
-        # shared tokens: the gradients of every path through them, summed in fp32 a slice of gathered rows at a
+        del qg, dout_g, kg, vg
+        if q_index is None:
+            dq = dq_g
+        else:
+            dq = torch.empty_like(q)
+            dq.index_copy_(0, q_index, dq_g)
+            del dq_g
+        # shared tokens: the gradients of every chain through them, summed in fp32 a slice of gathered rows at a
         # time (an fp32 copy of all the gathered rows would double the backward's peak)
         dk = torch.zeros(k.shape, dtype=torch.float32, device=k.device)
         dv = torch.zeros(v.shape, dtype=torch.float32, device=v.device)
@@ -744,7 +858,7 @@ class TreeFlashAttention(torch.autograd.Function):
             index = kv_index[a : a + BACKWARD_GATHER_ROWS]
             dk.index_add_(0, index, dkg[a : a + BACKWARD_GATHER_ROWS].float())
             dv.index_add_(0, index, dvg[a : a + BACKWARD_GATHER_ROWS].float())
-        return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None, None, None, None
+        return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None, None, None, None, None
 
 
 def _math_attention(q, k, v, mask, scale):
@@ -792,10 +906,8 @@ def verify_flash_tree(device, dtype=torch.bfloat16) -> None:
         v = torch.randn(n, 2, 64, generator=gen).to(device, dtype).requires_grad_(True)
         grad = torch.randn(n, 4, 64, generator=gen).to(device, dtype)
         scale = 0.125
-        out = TreeFlashAttention.apply(
-            q, k, v, row.kv_index(device), row.cu_seqlens_q(device), row.cu_seqlens_k(device), row.max_seqlen_q(),
-            row.max_seqlen_k(), scale,
-        )  # fmt: skip
+        q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
+        out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
         got = torch.autograd.grad(out, (q, k, v), grad)
         qf, kf, vf = (t.detach().double().requires_grad_(True) for t in (q, k, v))
         ref = _math_attention(qf, kf, vf, row.attention_mask(device), scale)
@@ -837,17 +949,8 @@ def packed_attention(module, query, key, value, row: PackedRow, scaling, dropout
                 raise PackingError(
                     "the flash tree attention runs after its self-check: call prepare_model(model, device) first"
                 )
-            out = TreeFlashAttention.apply(
-                q,
-                k,
-                v,
-                row.kv_index(device),
-                row.cu_seqlens_q(device),
-                row.cu_seqlens_k(device),
-                row.max_seqlen_q(),
-                row.max_seqlen_k(),
-                scale,
-            )
+            q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
+            out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
         return out.unsqueeze(0)
     if row.num_tokens > MATH_ATTENTION_WARN_TOKENS and not _WARNED.is_set():
         _WARNED.set()

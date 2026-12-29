@@ -699,6 +699,8 @@ class VLLMColocateRollout:
             self._wake_up("weights")
         self.llm.apply_model(lambda model: model.load_weights(named_tensors))
         self.llm.reset_prefix_cache()
+        if hasattr(self.llm, "reset_mm_cache"):
+            self.llm.reset_mm_cache()
         if self.track_tokens:
             self.spans.switch(self.stream_progress(), version)
         self.version = version
@@ -747,6 +749,8 @@ class VLLMColocateRollout:
         request = LoRARequest(lora_name=f"{name}-v{version}", lora_int_id=number * 1_000_000 + version, lora_path=path)
         self.adapters[name] = request
         self.llm.reset_prefix_cache()
+        if hasattr(self.llm, "reset_mm_cache"):
+            self.llm.reset_mm_cache()
 
     def _lora(self, adapter: str) -> dict:
         if not adapter or adapter == "base":

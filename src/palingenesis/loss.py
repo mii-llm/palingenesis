@@ -193,6 +193,7 @@ class _FusedLinearCEBridge(torch.autograd.Function):
         return grad_hidden, grad_weight, None, None, None
 
 
+@torch.compiler.disable
 def _fused_chunked_linear_ce(
     hidden_states: torch.Tensor,
     flat: torch.Tensor,

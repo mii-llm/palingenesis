@@ -867,7 +867,9 @@ def policy_loss(
             )
             clipped = ((seq_adv > 0) & (s > 1 + config.gspo_eps)) | ((seq_adv < 0) & (s < 1 - config.gspo_eps))
             clipped_tok = clipped[seq]
-            coef = ((~clipped).float() * s)[seq] * advantage / seq_len[seq] * s_mask
+            # Use torch.where instead of (~clipped).float() * s so an overflowed clipped s=inf yields 0.0, not NaN.
+            safe_s = torch.where(clipped, torch.zeros_like(s), s)
+            coef = safe_s[seq] * advantage / seq_len[seq] * s_mask
             stats["clipped"] = clipped_tok.sum().float()
             if details is not None:
                 details["clipped"] = clipped_tok
@@ -904,7 +906,8 @@ def policy_loss(
             coef = torch.where(advantage > 0, pos_w * advantage, (~neg_low).float() * capped * advantage)
         elif config.type == "icepop":
             clipped = (ratio < config.icepop_low) | (ratio > config.icepop_high)
-            coef = (~clipped).float() * ratio * advantage
+            # torch.where avoids 0.0 * inf = NaN when an outlier async ratio overflows exp()
+            coef = torch.where(clipped, torch.zeros_like(ratio), ratio * advantage)
         elif config.type == "ipo":
             clipped = (lp.detach().exp() - behaviour.exp()).abs() > config.ipo_eps
             coef = (~clipped).float() * capped * advantage
@@ -923,10 +926,11 @@ def policy_loss(
             clipped = ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
             over = omega > config.is_cap
             if getattr(config, "behaviour_weight", "clamp") == "mask":
-                held = omega.masked_fill(over, 0.0)
+                held = torch.where(over, torch.zeros_like(omega), omega)
             else:
                 held = omega.clamp(max=config.is_cap)
-            coef = (~clipped).float() * held * u * advantage
+            # torch.where avoids 0.0 * inf = NaN when a clipped proximal ratio u overflows exp()
+            coef = torch.where(clipped, torch.zeros_like(u), held * u * advantage)
             stats["behaviour_capped"] = over.sum().float()
             stats["behaviour_weight"] = held.sum() if forced is None else held.masked_fill(forced, 0.0).sum()
             stats["proximal_dev"] = (u - 1).abs().sum()
@@ -1141,17 +1145,28 @@ def assign_advantages(
         if not scored:
             continue
         rewards = dict(zip(map(id, scored), group_rewards(scored, pass_k)))
-        mean = sum(rewards.values()) / len(scored)
-        scale = len(scored) / (len(scored) - 1) if baseline == "leave_one_out" and len(scored) > 1 else 1.0
-        for t in group:
-            t.advantage = (rewards[id(t)] - mean) * scale if t.scored else 0.0
-            t.turn_advantages = []
-        if std == "group":
-            sd = math.sqrt(sum(t.advantage**2 for t in scored) / len(scored))
-            denom = max(sd, floor) + eps
-            for t in scored:
-                t.advantage /= denom
-                denom_of[id(t)] = denom
+        r_vals = list(rewards.values())
+        if min(r_vals) == max(r_vals):
+            # Exact tie: zero advantages directly instead of amplifying IEEE-754 (r - mean) rounding dust
+            for t in group:
+                t.advantage = 0.0
+                t.turn_advantages = []
+            if std == "group":
+                denom = floor + eps
+                for t in scored:
+                    denom_of[id(t)] = denom
+        else:
+            mean = sum(r_vals) / len(scored)
+            scale = len(scored) / (len(scored) - 1) if baseline == "leave_one_out" and len(scored) > 1 else 1.0
+            for t in group:
+                t.advantage = (rewards[id(t)] - mean) * scale if t.scored else 0.0
+                t.turn_advantages = []
+            if std == "group":
+                sd = math.sqrt(sum(t.advantage**2 for t in scored) / len(scored))
+                denom = max(sd, floor) + eps
+                for t in scored:
+                    t.advantage /= denom
+                    denom_of[id(t)] = denom
         vals = [t.advantage for t in scored]
         centered += vals
         if use_family:
