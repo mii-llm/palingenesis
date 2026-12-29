@@ -382,8 +382,11 @@ def versions_fact() -> str:
             pass
     said.append(f"Python {platform.python_version()}")
     if torch.cuda.is_available():
-        gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
-        said.append(f"{gpu.name} {gpu.total_memory / 2**30:.0f} GiB")
+        try:
+            gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+            said.append(f"{gpu.name} {gpu.total_memory / 2**30:.0f} GiB")
+        except (RuntimeError, AssertionError) as error:  # a line of the log: the run says itself what is wrong
+            said.append(f"GPU not readable ({str(error).splitlines()[0]})")
     from palingenesis.cli import _commit
 
     commit = _commit(Path(__file__).resolve().parent)

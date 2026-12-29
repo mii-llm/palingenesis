@@ -97,6 +97,10 @@ Training issue?
 │   ├── Check: python -m palingenesis.agent_tooling.check_loss --log_file ...
 │   ├── Likely causes: LR too low, masking wrong, data issue
 │   └── Debug: python -m palingenesis.agent_tooling.validate_masking --config ...
+├── Is each update too large, too small, or of one data source only? (options, off by default: they cost time)
+│   ├── RL: logging.update_kl_every: 10 (policy/update_kl against policy/update_kl_floor: near it, too small to see)
+│   ├── Any trainer: logging.update_ratio_every: 10 (update/ratio by part of the model)
+│   └── SFT: logging.source_loss_every: 50 (source/<name>/loss), logging.train_probe_rows: 64 (train_probe/loss)
 ├── OOM error
 │   ├── Check: python -m palingenesis.agent_tooling.profile_memory --config ... --gpu_memory_gb 80
 │   ├── Likely causes: Seq too long, batch too big, no checkpointing

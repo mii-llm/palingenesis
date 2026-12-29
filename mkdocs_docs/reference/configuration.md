@@ -379,6 +379,9 @@ Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3
 | `health_tier2_every` | int | `10` | Steps between tier-2 health checks (grad cosine sim, GNS, CUDA memory). Should be a multiple of `train.logging_steps`. See [Health Metrics](health.md). |
 | `health_tier3_every` | int | `100` | Steps between tier-3 health checks (weight norms, stable rank, weight drift). Lower it for short runs: a run under 100 steps otherwise produces no tier-3 metrics. |
 | `rl_readiness` | bool | `false` | Monitor output entropy for SFT → RL readiness. Warns if entropy collapses. |
+| `update_ratio_every` | int | `0` | Every N steps, the size of the update relative to the weights (`update/ratio`, by part of the model), from sampled positions. 0: off. See [Optional measurements](../guides/observability.md#optional-measurements). |
+| `train_probe_rows` | int | `0` | The loss on the first N training rows, the same ones at every `data.eval_every` (`train_probe/loss`). 0: off. |
+| `source_loss_every` | int | `0` | Every N steps, the cross-entropy of the step's rows by `data.sources` entry (`source/<name>/loss`). 0: off. |
 | `rl_entropy_floor` | float | `1.0` | Warning threshold: alert when the mean entropy drops below this. |
 
 !!! info "Tracker behavior (automatic, no config)"
@@ -709,6 +712,8 @@ RL configs run multi-role episodes when they have a `scenario:` section ([Multi-
 | `dump_trajectories` | int | `0` | Every N steps, write the batch's trajectories to `<output_dir>/rollouts/` (0 = never); read them with `pgs rollouts`. |
 | `dump_groups` | int | `0` | Groups per dumped batch, drawn at random (0 = all). |
 | `dump_content` | bool | `true` | `false`: counts, timings and rewards only. |
+| `update_ratio_every` | int | `0` | Every N steps, the size of the update relative to the weights (`update/ratio`, by part of the model), from sampled positions. 0: off. See [Optional measurements](../guides/observability.md#optional-measurements). |
+| `update_kl_every` | int | `0` | Every N steps, how far the update moved the policy (`policy/update_kl`), on one micro-batch of the step's rollouts. 0: off. |
 | `behavior_metrics` | bool | `true` | `behavior/*` metrics every step: loops in text, reasoning and tool calls, calls without new information, the thinking share. |
 | `use_wandb`, `use_trackio` | bool | `false` | Mirror metrics to wandb / trackio. |
 | `trackers` | list | `[]` | Further metric backends ([Observability](../guides/observability.md#your-own-backend)). |
@@ -905,6 +910,8 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `dump_trajectories` | int | `0` | Every N steps, write the batch's completions to `<output_dir>/rollouts/` (0 = never); read them with `pgs rollouts`. |
 | `dump_groups` | int | `0` | Prompts (with all their rollouts) per dumped batch, drawn at random (0 = all). |
 | `dump_content` | bool | `true` | `false`: counts and log-probs only, no prompts or completions. |
+| `update_ratio_every` | int | `0` | Every N steps, the size of the update relative to the weights (`update/ratio`, by part of the model), from sampled positions. 0: off. See [Optional measurements](../guides/observability.md#optional-measurements). |
+| `dev_kl_per_prompt` | bool | `false` | Score held-out completions one at a time, so that `dev_kl_se` is the error over completions. Slower evaluations, the same training steps. |
 
 ---
 
