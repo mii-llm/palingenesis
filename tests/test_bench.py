@@ -292,3 +292,84 @@ def test_operation_of_a_kernel():
         == "SplitWithSizesBackward0"
     )
     assert operation_of("cudaMemcpyAsync", []) == "cudaMemcpyAsync"
+
+
+# ── what the command prints
+
+RUN = {"tokens_per_s": 1000.0, "step_ms_median": 500.0, "step_ms_p90": 510.0, "peak_allocated_gib": 10.0,
+       "peak_reserved_gib": 11.0, "peak_process_gib": 12.0, "tokens_per_step": 512.0, "slow_steps": 1,
+       "steps_run": 25, "timed_steps": 15, "gpu": "Test GPU"}  # fmt: skip
+
+
+def run_main(monkeypatch, results, *args):
+    """pgs bench with these results instead of runs."""
+    from palingenesis.agent_tooling import bench
+
+    config = str(Path(__file__).parent.parent / "configs" / "llama3_8b.yaml")
+    left = iter(results)
+    monkeypatch.setattr(bench, "measure_in_subprocess", lambda *a: next(left))
+    return bench.main(["--config", config, *args])
+
+
+def test_runs_report_as_they_end_and_the_comparison_is_last(monkeypatch, capsys):
+    fast = {**RUN, "tokens_per_s": 1100.0}
+    oom = {"oom": True, "steps_run": 3, "timed_steps": 0}
+    crash = {"error": "exit code 1: ValueError: bad [data] in file"}
+    code = run_main(monkeypatch, [RUN, fast, oom, RUN, fast, crash], "--repeat", "2", "--variant", "base:",
+                    "--variant", "fast:model.compile=true", "--variant", "big:train.per_device_batch_size=64")  # fmt: skip
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "train.per_device_batch_size=64" in out and "(base config)" in out
+    lines = out.splitlines()
+    assert any("1/6" in x and "running: base, run 1/2" in x and "25 steps" in x for x in lines)
+    assert any("2/6" in x and "running: fast" in x and "earlier runs took" in x for x in lines)
+    assert any("2/6" in x and "1,100 tok/s (+10.0%)" in x and "left" in x for x in lines)
+    failed = next(x for x in lines if "3/6" in x and "FAILED" in x)
+    assert "out of memory (after 3 steps)" in failed and "done" not in failed
+    assert "left" not in next(x for x in lines if "6/6" in x and "FAILED" in x)
+    tail = out[out.index("Comparison") :]
+    assert "Test GPU" in tail and "2/30" in tail and "base 11.0, fast 11.0" in tail
+    assert "big: 2 of 2 runs failed: out of memory (after 3 steps); exit code 1: ValueError: bad [data] in file" in tail
+    assert lines[-1].strip() == "fastest: fast, +10.0% against base; the ranges of their runs do not overlap"
+
+
+def test_a_partial_failure_keeps_its_reason():
+    from palingenesis.agent_tooling.bench import Variant, summary
+
+    text = report([summary(Variant("a", results=[RUN, {"error": "exit code 1: killed"}]))])
+    assert "a: 1 of 2 runs failed: exit code 1: killed" in text and "1,000" in text
+
+
+def test_what_the_runs_say_about_the_fastest():
+    from palingenesis.agent_tooling.bench import Variant, summary
+
+    def last_line(*speeds):
+        results = [[{**RUN, "tokens_per_s": x} for x in runs] or [{"oom": True}] for runs in speeds]
+        variants = [Variant(name, results=r) for name, r in zip("abc", results)]
+        return report([summary(v) for v in variants]).splitlines()[-1]
+
+    assert "fastest: b, +5.0% against a; the ranges of their runs overlap" in last_line(
+        [900.0, 1100.0], [1050.0, 1050.0]
+    )
+    assert "fastest: a, +25.0% against b" in last_line([1000.0], [800.0]) and "one run" in last_line([1000.0], [800.0])
+    assert "fastest: c, +100.0% against b" in last_line([], [500.0], [1000.0])  # the first variant has no result
+    assert "nothing to compare" in last_line([1000.0], [])
+
+
+def test_json_goes_alone_to_stdout(monkeypatch, capsys):
+    import json
+
+    assert run_main(monkeypatch, [RUN], "--json", "--trace", "out", "--profile", "1") == 0
+    out, err = capsys.readouterr()
+    data = json.loads(out)
+    assert set(data) == {"variants", "runs"} and data["runs"] == {"config": [RUN]}
+    assert "gpu" not in data["variants"][0] and "seconds" not in data["variants"][0]
+    assert "running: config" in err and "28 steps" in err  # 10 + 15, 1 profiled, 1 with stacks, 1 with the allocations
+
+
+def test_a_run_that_stops_in_the_warm_up_says_so_once():
+    from palingenesis.agent_tooling.bench import Variant, summary
+
+    note = "the run stopped after 3 steps"
+    text = report([summary(Variant("a", results=[{"steps_run": 3, "timed_steps": 0, "note": note}]))])
+    assert "FAILED" in text and text.count(note) == 1

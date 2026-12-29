@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -86,15 +87,19 @@ class AuditResult:
     def kinds(self) -> list[str]:
         return list(dict.fromkeys(row.kind for row in self.rows))
 
-    def flag_shares(self, kind: str | None = None) -> dict[str, float]:
-        """Per signal: the share of the trajectories (that the signal applies to) it flagged."""
+    def flag_counts(self, kind: str | None = None) -> dict[str, tuple[int, int]]:
+        """Per signal: how many trajectories it flagged, of how many it applies to (a tool signal needs calls)."""
         rows = [r for r in self.rows if kind is None or r.kind == kind]
         applied: Counter = Counter()
         flagged: Counter = Counter()
         for row in rows:
             applied.update(row.values.keys())
             flagged.update(row.flags)
-        return {name: flagged[name] / applied[name] for name in applied}
+        return {name: (flagged[name], applied[name]) for name in applied}
+
+    def flag_shares(self, kind: str | None = None) -> dict[str, float]:
+        """Per signal: the share of the trajectories (that the signal applies to) it flagged."""
+        return {name: flagged / applied for name, (flagged, applied) in self.flag_counts(kind).items()}
 
 
 def row_of(t: Trajectory, source: Source) -> Row:
@@ -182,8 +187,13 @@ def _task_collisions(rows: list[Row]) -> list[str]:
     ]
 
 
-def run_audit(sources: list[Source], options: Options | None = None) -> AuditResult:
-    """Measure, follow over steps, select and explain (the parts registered in palingenesis.audit.registry)."""
+def run_audit(
+    sources: list[Source],
+    options: Options | None = None,
+    reading: Callable[[list[Source]], Iterable[Source]] | None = None,
+) -> AuditResult:
+    """Measure, follow over steps, select and explain (the parts registered in palingenesis.audit.registry).
+    `reading` hands out the sources one by one, each when the one before has been read: it can show the progress."""
     from palingenesis.audit.hypotheses import explain
     from palingenesis.audit.selectors import select
     from palingenesis.audit.trends import follow
@@ -192,7 +202,7 @@ def run_audit(sources: list[Source], options: Options | None = None) -> AuditRes
     options = options or Options()
     rows: list[Row] = []
     seen: set[str] = set()
-    for source in sources:
+    for source in reading(sources) if reading else sources:
         source.skipped, source.first_error = 0, ""  # counts of this audit (sources can be audited again)
         count = 0
         for t in source.trajectories():

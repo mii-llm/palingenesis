@@ -23,7 +23,9 @@ Exit code 0 when a setting fits, 1 when none does, 2 for a mistake in the comman
 
 import copy
 import json
+import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -183,10 +185,9 @@ def smallest(measured: list[Candidate], limit_gb: float, than: Candidate) -> Can
     return least if least.peak_gb <= BALANCED_PEAK * than.peak_gb else None
 
 
-def measure_in_subprocess(config_path: str, extra_args: list[str], candidate: Candidate, steps: int) -> dict:
-    """Measure one candidate in its own process: an out-of-memory error ends that process only, and every
-    candidate starts from an empty allocator."""
-    command = [
+def measure_command(config_path: str, extra_args: list[str], candidate: Candidate, steps: int) -> list[str]:
+    """The command that measures one candidate."""
+    return [
         sys.executable,
         "-m",
         "palingenesis.agent_tooling.fit_memory",
@@ -198,7 +199,12 @@ def measure_in_subprocess(config_path: str, extra_args: list[str], candidate: Ca
         *extra_args,
         *candidate.flags(),
     ]
-    proc = subprocess.run(command, capture_output=True, text=True)
+
+
+def measure_in_subprocess(config_path: str, extra_args: list[str], candidate: Candidate, steps: int) -> dict:
+    """Measure one candidate in its own process: an out-of-memory error ends that process only, and every
+    candidate starts from an empty allocator."""
+    proc = subprocess.run(measure_command(config_path, extra_args, candidate, steps), capture_output=True, text=True)
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith(RESULT_PREFIX):
             return json.loads(line[len(RESULT_PREFIX) :])
@@ -220,56 +226,150 @@ def _measure_one(config: Config, steps: int) -> dict:
         return {"error": f"{type(e).__name__}: {str(e)[:200]}"}
 
 
+def explain(error: str) -> str:
+    """An error for the report: names the signal that killed the process, whose last line of output need not be the
+    cause. The JSON keeps the error as it is."""
+    match = re.match(r"exit code -(\d+): (.*)", error, re.DOTALL)
+    if not match:
+        return error
+    number, tail = int(match[1]), match[2]
+    try:
+        name = signal.Signals(number).name
+    except ValueError:
+        name = f"signal {number}"
+    hint = " (sent by the system when the host runs out of memory)" if name == "SIGKILL" else ""
+    return f"exit code -{number}: killed by {name}{hint}; its last output: {tail}"
+
+
+class TimeLeft(str):
+    """What activity() shows beside its clock: in a log the estimate when the setting starts, on a terminal, which
+    formats it at every redraw, what is left of it by then."""
+
+    def __new__(cls, seconds: float, after: float):
+        """seconds: for this setting and the rest; after: for the rest only, which is left however long this one runs."""
+        self = super().__new__(cls, f"about {terminal.duration(seconds)} left")
+        self.end, self.after = time.perf_counter() + seconds, after
+        return self
+
+    def __format__(self, spec: str) -> str:
+        left = max(self.end - time.perf_counter(), self.after)
+        return f"about {terminal.duration(left)} left" if left > 0 else ""
+
+
 class Report:
     """The report of a run, printed while it is measured."""
 
     def __init__(self, console: Console, cands: list[Candidate], limit_gb: float):
         self.console, self.cands, self.limit_gb = console, cands, limit_gb
         self.last_reason = ""
-        # On a wide terminal and in a log also the position and the time of each setting
-        self.wide = console.width >= 96
         label = max(len(c.label or c.name) for c in cands)
+        # In a log and on a wide terminal also the position, the time and the speed against the config's
+        self.wide = not terminal.is_terminal(console) or console.width >= label + 65
         if not self.wide:
             label = max(16, min(label, console.width - 35))  # what the other columns leave
         columns = [("setting", label, "left"), ("peak GiB", 8, "right"), ("tok/s", 7, "right")]
         if self.wide:
-            columns = [("", 5, "right"), *columns, ("time", 6, "right")]
+            columns = [("", 5, "right"), *columns, ("vs config", 9, "right"), ("time", 6, "right")]
         self.rows = terminal.Rows(console, [*columns, ("result", None, "left")])
+
+    def numbers(self, c: Candidate) -> list[str]:
+        """Peak, speed, and speed against the config as it is."""
+        own = self.cands[0].tokens_per_sec
+        against = f"{c.tokens_per_sec / own - 1:+.0%}" if own and c.tokens_per_sec and c is not self.cands[0] else "-"
+        peak = f"{c.peak_gb:.1f}" if c.peak_gb is not None else "-"
+        return [peak, f"{c.tokens_per_sec:,.0f}" if c.tokens_per_sec else "-", against]
+
+    def state(self, c: Candidate) -> Text:
+        result = c.result or {}
+        if c.skipped:
+            return Text("skipped", terminal.QUIET)
+        if c.result is None:
+            return Text("not measured", terminal.QUIET)
+        if result.get("oom"):
+            return Text("GPU out of memory" if self.wide else "out of memory", terminal.BAD)
+        if result.get("error"):
+            return Text("failed", terminal.BAD)
+        if c.fits(self.limit_gb):
+            return Text("fits", terminal.GOOD)
+        over = f"{c.peak_gb - self.limit_gb:.1f} GiB " if self.wide else ""
+        return Text(f"{over}over limit", terminal.WARN)
 
     def add(self, position: str, c: Candidate, seconds: float | None = None) -> None:
         """One setting's row, and why it was not measured when it was not."""
-        result = c.result or {}
-        peak = speed = "-"
-        reason = ""
-        if c.skipped:
-            state, reason = Text("skipped", terminal.QUIET), c.skipped
-        elif c.result is None:
-            state = Text("not measured", terminal.QUIET)
-        elif result.get("oom"):
-            state = Text("out of memory", terminal.BAD)
-        elif result.get("error"):
-            state, reason = Text("failed", terminal.BAD), result["error"]
-        else:
-            peak = f"{c.peak_gb:.1f}"
-            speed = f"{c.tokens_per_sec:,.0f}" if c.tokens_per_sec else "-"
-            state = Text("fits", terminal.GOOD) if c.fits(self.limit_gb) else Text("over limit", terminal.WARN)
-        name = Text(c.label or c.name, terminal.QUIET if c.skipped else "")
-        cells = [name, peak, speed]
+        state = self.state(c)
+        reason = c.skipped or explain((c.result or {}).get("error") or "")
+        repeated = reason and reason == self.last_reason  # often the same for several settings in a row
+        if repeated and self.wide:
+            state.append(" (same reason)")
+        peak, speed, against = self.numbers(c)
+        cells = [Text(c.label or c.name, terminal.QUIET if c.skipped else ""), peak, speed]
         if self.wide:
             took = terminal.duration(seconds) if seconds is not None else "-"
-            cells = [Text(position, terminal.QUIET), *cells, Text(took, terminal.QUIET)]
+            cells = [Text(position, terminal.QUIET), *cells, against, Text(took, terminal.QUIET)]
         self.rows.row(*cells, state)
-        if reason and reason != self.last_reason:  # often the same for several settings in a row
-            terminal.paragraph(self.console, reason, indent=9 if self.wide else 4, style=terminal.QUIET)
+        if reason and not repeated:
+            self.note(reason)
         self.last_reason = reason
+
+    def note(self, text: str) -> None:
+        """A line that belongs to the row above it."""
+        terminal.paragraph(self.console, text, indent=9 if self.wide else 4, style=terminal.QUIET)
+
+    def comparison(self, best: Candidate | None) -> None:
+        """The settings that ran in one table: in a log, the rows above have other lines between them."""
+        ran = [c for c in self.cands if c.result is not None]
+        if terminal.is_live(self.console) or sum(c.peak_gb is not None for c in ran) < 2:
+            return
+
+        def order(c: Candidate) -> tuple[int, float]:
+            if c.peak_gb is None:
+                return 2, 0.0
+            return (0, -(c.tokens_per_sec or 0)) if c.fits(self.limit_gb) else (1, c.peak_gb)
+
+        marks = {c.name: f"  <- {role.lower()}" for role, c in self.choices(best)} if best else {}
+        rows = [
+            (c.label or c.name, *self.numbers(c), Text.assemble(self.state(c), marks.get(c.name, "")))
+            for c in sorted(ran, key=order)
+        ]
+        columns = [("setting", "left"), ("peak GiB", "right"), ("tok/s", "right"), ("vs config", "right")]
+        terminal.heading(self.console, "Fastest first" if best else "Closest to the limit first")
+        terminal.table(self.console, [*columns, ("result", "left")], rows)
+
+    def choices(self, best: Candidate) -> list[tuple[str, Candidate]]:
+        """The settings the summary names."""
+        trade = balanced(self.cands, self.limit_gb, best)
+        least = smallest(self.cands, self.limit_gb, trade or best)
+        named = [("Fastest", best), ("Balanced", trade), ("Smallest", least)]
+        return [(role, c) for role, c in named if c is not None]
+
+    def own_config(self, best: Candidate, first_fit: bool) -> None:
+        """Whether the config as it is fits, and what the fastest setting changes."""
+        own = self.cands[0]
+        if own.result is None:
+            return
+        if own.result.get("oom"):
+            text = "Your config does not fit: it ran out of memory on this GPU."
+        elif own.peak_gb is None:
+            text = "Your config could not be measured: the reason is above."
+        elif not own.fits(self.limit_gb):
+            over = own.peak_gb - self.limit_gb
+            text = f"Your config does not fit: {own.peak_gb:.1f} GiB, {over:.1f} GiB over the limit."
+        else:
+            text = f"Your config fits: {own.peak_gb:.1f} of {self.limit_gb:.1f} GiB."
+            if best is own and not first_fit:
+                text += " No other setting measured here is faster and fits."
+            elif best is not own and own.tokens_per_sec:
+                more = best.peak_gb - own.peak_gb
+                text += (
+                    f" The fastest setting is {best.tokens_per_sec / own.tokens_per_sec - 1:.0%} faster and takes "
+                    f"{abs(more):.1f} GiB {'more' if more >= 0 else 'less'}."
+                )
+        terminal.paragraph(self.console, text)
+        self.console.print()
 
     def summary(self, best: Candidate, first_fit: bool) -> None:
         """What the numbers say: the fastest setting, and what giving up speed buys."""
-        trade = None if first_fit else balanced(self.cands, self.limit_gb, best)
-        least = None if first_fit else smallest(self.cands, self.limit_gb, trade or best)
-        for name, c in (("First fit" if first_fit else "Fastest", best), ("Balanced", trade), ("Smallest", least)):
-            if c is None:
-                continue
+        for name, c in [("First fit", best)] if first_fit else self.choices(best):
             numbers = f"{c.peak_gb:.1f} GiB, {c.tokens_per_sec:,.0f} tok/s"
             if c is not best:
                 less, slower = 1 - c.peak_gb / best.peak_gb, 1 - c.tokens_per_sec / best.tokens_per_sec
@@ -300,13 +400,27 @@ class Report:
                     console, "For longer sequences or larger batches, keep the config as it is: the balanced setting."
                 )
 
-    def nothing_fits(self) -> None:
+    def nothing_fits(self, gpu_gb: float) -> None:
         """Why no setting can be recommended, and what to change."""
         measured = [c for c in self.cands if c.peak_gb is not None]
         if not measured and not any((c.result or {}).get("oom") for c in self.cands):
             text = "No setting could be measured: the reasons are above. This is not about memory."
             return terminal.paragraph(self.console, text, style=terminal.BAD)
-        terminal.paragraph(self.console, "No setting fits.", style=terminal.BAD)
+        if any(c.fits(self.limit_gb) for c in measured):
+            text = "No setting can be recommended: the speed of those that fit is not known."
+            return terminal.paragraph(self.console, text, style=terminal.BAD)
+        text = "No setting fits."
+        if self.limit_gb > gpu_gb and any((c.result or {}).get("oom") for c in self.cands):
+            text = (
+                f"No setting is known to fit: this GPU ran out of memory at {gpu_gb:.1f} GiB, below the limit of "
+                f"{self.limit_gb:.1f} GiB."
+            )
+        terminal.paragraph(self.console, text, style=terminal.BAD)
+        failed = sum(bool((c.result or {}).get("error")) for c in self.cands)
+        if failed:
+            terminal.paragraph(
+                self.console, f"{failed} failed for another reason, given above: not known to fit or not."
+            )
         if measured:
             c = min(measured, key=lambda c: c.peak_gb)
             over = c.peak_gb - self.limit_gb
@@ -377,10 +491,15 @@ def main(argv: list[str] | None = None) -> int:
     limit_gb = budget_gb * args.headroom
     console = terminal.make_console(sys.stderr if args.json else sys.stdout)
     terminal.title(console, "pgs fit", config.model.name_or_path)
-    gpu = getattr(torch.cuda.get_device_properties(0), "name", "GPU 0")
+    device = torch.cuda.get_device_properties(0)
+    gpu_gb = device.total_memory / 2**30
+    pairs = config.train.per_device_batch_size
+    batch = f"{pairs * (2 if config.dpo.enabled else 1)} x {config.data.max_seq_length:,} tokens per micro-batch"
+    timed = f"{args.steps} optimizer steps in a new process, the last one timed"
     facts = [
-        ("Rows", f"{config.train.per_device_batch_size} x {config.data.max_seq_length:,} tokens per micro-batch"),
-        ("GPU", gpu),
+        ("Rows", batch + (f" ({pairs} DPO pairs)" if config.dpo.enabled else "")),
+        ("Each", timed if args.steps > 1 else "1 optimizer step in a new process, timed"),
+        ("GPU", f"{getattr(device, 'name', 'GPU 0')}, {gpu_gb:.1f} GiB"),
         ("Limit", f"{limit_gb:.1f} GiB ({args.headroom:.0%} of {budget_gb:.1f} GiB)"),
     ]
     terminal.facts(console, [*terminal.log_facts(console), *facts])
@@ -390,12 +509,20 @@ def main(argv: list[str] | None = None) -> int:
             "Unified memory: the GPU allocates from the host's RAM, so the budget is the host memory available "
             "now (--gpu overrides it). The training process's own host memory is not in the measured peaks.",
         )
+    if limit_gb > gpu_gb:
+        larger = (
+            f"WARNING: the limit is above the {gpu_gb:.1f} GiB of this GPU: a setting that runs out of memory here may "
+            "still fit the budget."
+        )
+        terminal.issues(console, [larger])
     console.print()
 
     cands = candidates(config, unified_memory=unified)
     report = Report(console, cands, limit_gb)
     interrupted = _measure_all(report, args, rest)
     best = recommend(cands, limit_gb)
+    if not args.json and not args.first_fit:
+        report.comparison(best)
 
     if args.json and not interrupted:
         out = {
@@ -410,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
     elif best is not None:
         console.print()
+        report.own_config(best, args.first_fit)
         report.summary(best, args.first_fit)
         console.print()
         if not interrupted:  # part of the settings is no ground for a recommendation
@@ -423,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif not interrupted:
         console.print()
-        report.nothing_fits()
+        report.nothing_fits(gpu_gb)
     if interrupted:
         return 130
     return 0 if best else 1
@@ -436,15 +564,17 @@ def _measure_all(report: Report, args, overrides: list[str]) -> bool:
     times: list[float] = []
     start = time.perf_counter()
     report.rows.header()
-    interrupted = stopped = False
+    interrupted = stopped = explained = False
     left_out: list[Candidate] = []
     for i, c in enumerate(cands, 1):
         position = f"{i}/{len(cands)}"
         if c.skipped:
             report.add(position, c)
             continue
-        left = sum(times) / len(times) * (todo - len(times)) if times and not args.first_fit else 0
-        note = f"about {terminal.duration(left)} left" if left else ""
+        note = ""
+        if times and not args.first_fit:
+            mean, rest = sum(times) / len(times), todo - len(times)
+            note = TimeLeft(mean * rest, mean * (rest - 1))
         began = time.perf_counter()
         try:
             with terminal.activity(console, position, c.label, note):
@@ -455,6 +585,11 @@ def _measure_all(report: Report, args, overrides: list[str]) -> bool:
             break
         times.append(time.perf_counter() - began)
         report.add(position, c, times[-1])
+        if (c.result or {}).get("error") and not explained:
+            explained = True
+            report.note("To see all of its output:")
+            command = shlex.join(measure_command(args.config, overrides, c, args.steps))
+            terminal.command_line(console, command, indent=11 if report.wide else 6)
         if args.first_fit and c.fits(report.limit_gb):
             stopped = True
             left_out = cands[i:]

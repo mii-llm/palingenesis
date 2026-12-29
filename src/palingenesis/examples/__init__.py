@@ -8,6 +8,7 @@ pgs init rl my_rl.yaml     another file name
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from importlib import resources
 from pathlib import Path
@@ -51,8 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.list or a.name is None:
         console = terminal.make_console()
         terminal.title(console, "Example configs", "(pgs init <name> [dest])")
-        rows = [(name, what, f"{cmd} --config {name}.yaml") for name, (cmd, what) in EXAMPLES.items()]
-        terminal.table(console, [("name", "left"), ("", "left"), ("then run", "left")], rows)
+        rows = [(name, f"{cmd} --config {name}.yaml", what) for name, (cmd, what) in EXAMPLES.items()]
+        terminal.table(console, [("name", "left"), ("then run", "left"), ("what it trains", "left")], rows)
         return 0
     try:
         path = write_example(a.name, a.dest, a.force)
@@ -60,8 +61,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     console = terminal.make_console()
-    terminal.paragraph(console, f"Wrote {path}. Edit the model and the data, then check them and train:")
-    if EXAMPLES[a.name][0] == "pgs train":
-        terminal.command_line(console, f"pgs validate {path}")
-    terminal.command_line(console, f"{EXAMPLES[a.name][0]} --config {path}")
+    command = EXAMPLES[a.name][0]
+    checked = command == "pgs train"  # pgs validate reads the config of pgs train only
+    then = "check them and train" if checked else "train"
+    terminal.paragraph(console, f"Wrote {path}. Edit the model and the data, then {then}:")
+    if checked:
+        terminal.command_line(console, shlex.join(["pgs", "validate", str(path)]))
+    terminal.command_line(console, f"{command} --config {shlex.quote(str(path))}")
     return 0

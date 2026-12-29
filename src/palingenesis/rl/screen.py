@@ -36,10 +36,14 @@ of unsolved rows.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
+import shlex
 import sys
+import time
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -186,21 +190,176 @@ def screen(
     max_rate: float = 1.0,
     chunk: int = 256,
     sink=None,
+    console=None,
 ) -> list[tuple[dict, dict]]:
     """Screen `rows` with an RLPipeline: k rollouts each, `chunk` rows at a time; `sink(row, record)` is called for
-    every finished row (in order). Returns (row, record) pairs; record["kept"] says whether the row is kept."""
+    every finished row (in order). Returns (row, record) pairs; record["kept"] says whether the row is kept.
+    `console`: where the progress inside each chunk is shown (None: nowhere)."""
     out = []
+    begin = time.monotonic()
     for start in range(0, len(rows), chunk):
         part = rows[start : start + chunk]
-        groups = pipeline._await(pipeline._eval(part, temperature, k))
+        done = min(start + chunk, len(rows))
+        what = f"screening rows {start + 1:,} to {done:,}"
+        # one bar per chunk: the log line after each chunk would break into a bar over all of them
+        bar = nullcontext(lambda n: None) if console is None else terminal.progress(console, what, len(part), "rows")
+        with bar as update:
+            finished = itertools.count(1)
+            groups = pipeline._await(pipeline._eval(part, temperature, k, on_group=lambda _: update(next(finished))))
         for row, group in zip(part, groups):
             record = group_stats(group, threshold)
             record["kept"] = keep(record, min_rate, max_rate)
             out.append((row, record))
             if sink is not None:
                 sink(row, record)
-        logger.info("screened %d / %d rows", min(start + chunk, len(rows)), len(rows))
+        spent = max(time.monotonic() - begin, 1e-9)
+        logger.info(
+            "screened %d / %d rows, %s elapsed, %.1f rows/min, about %s left, %.1f%% kept so far",
+            done,
+            len(rows),
+            terminal.duration(spent),
+            done / spent * 60,
+            terminal.duration(spent / done * (len(rows) - done)),
+            100 * sum(record["kept"] for _, record in out) / done,
+        )
     return out
+
+
+# ---------------------------------------------------------------------- report
+
+
+def _keep_rule(args) -> str:
+    return f"{args.min_rate:g} < pass rate < {args.max_rate:g}"
+
+
+def print_header(console, config, args, model: str, sampling: str, n_rows: int, n_done: int) -> None:
+    """What is about to be screened, and how: printed before the hours of rollouts."""
+    d = config.data
+    held = d.eval_dataset or d.dataset
+    sources = {"train": d.dataset, "eval": held, "all": " + ".join(dict.fromkeys((d.dataset, held)))}
+    first = f" (the first {args.rows:,}: --rows)" if args.rows else ""
+    scoring = [f"rewards {', '.join(config.rewards)}"] if config.rewards else []
+    scoring += [f"environment {config.env.type}"] if config.env.type != "single_turn" else []
+    terminal.title(console, "pgs screen", str(args.config))
+    facts = [
+        *terminal.log_facts(console),
+        ("Model", f"{model} ({config.rollout.backend})"),
+        ("Data", f"{sources[args.split]}, split {args.split}: {n_rows:,} rows{first}"),
+        ("Rollouts", f"k = {args.k} per row, {sampling}"),
+        ("Scoring", "; ".join([*scoring, f"success = reward >= {d.success_threshold:g}"])),
+        ("Keep", _keep_rule(args)),
+        ("Output", f"{args.output}, written every {args.chunk:,} rows (the same command resumes)"),
+    ]
+    if n_done:
+        reused = f"{n_done:,} rows already in the output, with the model and sampling of that run (not recorded there)"
+        facts.append(("Reused", reused))
+    terminal.facts(console, facts)
+
+
+def _pass_rates(summary: dict) -> list[tuple[str, str, str, str]]:
+    """The histogram with the rows never and always solved apart from the bins they are counted in."""
+    (_, low), *middle, (_, high) = summary["histogram"].items()
+    bins = [
+        ("0 (unsolved)", summary["unsolved"]),
+        (f"(0, {HISTOGRAM_EDGES[1]:g}]", low - summary["unsolved"]),
+        *middle,
+        (f"({HISTOGRAM_EDGES[-2]:g}, 1)", high - summary["solved"]),
+        ("1 (solved)", summary["solved"]),
+        ("none (failed)", summary["failed"]),
+    ]
+    top = max(max(n for _, n in bins), 1)
+    total = max(summary["rows"], 1)
+    return [(name, f"{n:,}", f"{n / total:.1%}", "█" * (n and max(1, round(20 * n / top)))) for name, n in bins]
+
+
+def _finish_facts(records: list[tuple[dict, dict]]) -> list[tuple[str, str]]:
+    """How the rollouts ended: rows cut at the token limit look unsolved."""
+
+    def finishes(found: list[dict]) -> Counter:
+        return sum((Counter(r["finishes"]) for r in found), Counter())
+
+    every = [r for _, r in records]
+    counts = finishes(every)
+    if not counts:
+        return []
+    tokens = sum(r["completion_tokens"] * r["samples"] for r in every) / counts.total()
+    ends = ", ".join(f"{name} {n / counts.total():.1%}" for name, n in counts.most_common())
+    facts = [("Finishes", f"{ends}; {tokens:,.0f} completion tokens on average")]
+    if unsolved := finishes([r for r in every if band(r) == "unsolved"]):
+        share = unsolved["length"] / unsolved.total()
+        facts.append(("Unsolved", f"{share:.1%} of the rollouts of these rows ended on length"))
+    return facts
+
+
+def _print_families(console, families: dict[str, dict]) -> None:
+    rows = [
+        (terminal.visible(name), f"{s['rows']:,}", f"{s['kept']:,}", f"{s['kept_share']:.1%}", f"{s['unsolved']:,}",
+         f"{s['solved']:,}", f"{s['failed']:,}",
+         "-" if s["mean_pass_rate"] is None else f"{s['mean_pass_rate']:.3f}")
+        for name, s in families.items()
+    ]  # fmt: skip
+    names = ("rows", "kept", "share", "unsolved", "solved", "failed", "mean pass rate")
+    console.print()
+    terminal.table(console, [("family", "left"), *((name, "right") for name in names)], rows)
+
+
+def _warnings(summary: dict, args) -> list[str]:
+    found = []
+    if summary["failed"]:
+        found.append(
+            f"WARNING: {summary['failed']:,} rows failed (no rollout could be scored). Running the command again skips "
+            f"them: to screen them again, remove their lines from {args.output}."
+        )
+    if not summary["rows"]:
+        found.append("WARNING: nothing kept: there are no rows to screen. Exit code 1.")
+    elif not summary["kept"]:
+        largest = max(BANDS, key=lambda b: summary[b])
+        found.append(
+            f"WARNING: nothing kept: no row has {_keep_rule(args)}; {summary[largest]:,} of {summary['rows']:,} are "
+            f"{largest}. Exit code 1."
+        )
+    return found
+
+
+def print_report(console, config, args, overrides: list[str], records: list[tuple[dict, dict]], summary: dict) -> None:
+    """The summary, the files written and, when training rows were kept, the command that trains on them."""
+    ks = ", ".join(str(k) for k in sorted({r["samples"] for _, r in records})) or args.k
+    counts = ", ".join(f"{summary[b]:,} {b}" for b in BANDS)
+    mean = "" if summary["mean_pass_rate"] is None else f"; mean pass rate {summary['mean_pass_rate']:.3f}"
+    kept = f"{summary['kept']:,} rows ({summary['kept_share']:.1%})"
+    console.print()
+    terminal.facts(
+        console,
+        [("Screened", f"{summary['rows']:,} rows, k = {ks}: {counts}{mean}"), ("Kept", kept), *_finish_facts(records)],
+    )
+    console.print()
+    columns = [("pass rate", "left"), ("rows", "right"), ("share", "right"), ("", "left")]
+    terminal.table(console, columns, _pass_rates(summary))
+    if summary.get("families"):
+        _print_families(console, summary["families"])
+    if found := _warnings(summary, args):
+        console.print()
+        terminal.issues(console, found)
+
+    files = [("kept", summary["kept_file"]), ("all, with results", args.output)]
+    if "triage" in summary:
+        files += [("unsolved", summary["triage"]["zero_pass_file"]), ("solved", summary["triage"]["solved_file"])]
+    terminal.heading(console, "Files")
+    for name, path in files:  # not facts(): a path to copy is never folded
+        terminal.command_line(console, f"{name:<17}  {path}", indent=2)
+
+    if summary["kept"] and args.split == "train":
+        policy = ["--model.policy", args.model] if args.model else []
+        command = ["pgs", "rl", "--config", args.config, *overrides, *policy, "--data.dataset", summary["kept_file"]]
+        console.print()
+        terminal.paragraph(console, "Next, train on the kept rows:", style=terminal.QUIET)
+        terminal.command_line(console, shlex.join(command))
+        if config.data.eval_size and not config.data.eval_dataset:
+            terminal.paragraph(
+                console,
+                f"data.eval_size is {config.data.eval_size}: this takes its held-out rows from the kept rows, not the "
+                "rows held out here.",
+            )
 
 
 # ------------------------------------------------------------------------- CLI
@@ -372,7 +531,25 @@ def main(argv: list[str] | None = None) -> int:
                     row = json.loads(line)
                     done[row_key(row)] = ({k: v for k, v in row.items() if k != "screen"}, row["screen"])
     todo = [row for row in rows if row_key(row) not in done]
+    temperature = config.rollout.temperature if args.temperature is None else args.temperature
+    truncated = config.rollout.top_p < 1 or config.rollout.top_k > 0  # as in training
+    console = terminal.make_console(sys.stderr if args.json else None)
+    if not args.json:
+        sampling = f"temperature {temperature:g}"
+        if truncated:
+            sampling += f", top_p {config.rollout.top_p:g}, top_k {config.rollout.top_k}"
+        print_header(console, config, args, model, sampling, len(rows), len(rows) - len(todo))
     logger.info("%d rows to screen (%d already in %s), k = %d", len(todo), len(rows) - len(todo), output, args.k)
+    stored = [done[key][1]["samples"] for key in map(row_key, rows) if key in done]
+    if other := [n for n in stored if n != args.k]:
+        logger.warning(
+            "%d rows already in %s have k = %s, not %d: their results are used as they are (another --output screens "
+            "them again)",
+            len(other),
+            output,
+            ", ".join(map(str, sorted(set(other)))),
+            args.k,
+        )
 
     tok = AutoTokenizer.from_pretrained(model)
     kwargs = m.chat_template_kwargs
@@ -387,8 +564,9 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
 
+    if todo:
+        terminal.timed(console, f"running: loading {model} ({config.rollout.backend})")
     engine = _engine(config, model, stop_ids, pad_id) if todo else None
-    temperature = config.rollout.temperature if args.temperature is None else args.temperature
     threshold = config.data.success_threshold
     pipeline = None
     try:
@@ -413,12 +591,12 @@ def main(argv: list[str] | None = None) -> int:
                     f.flush()
 
                 sampling = temperature
-                if config.rollout.top_p < 1 or config.rollout.top_k > 0:  # truncated as in training
+                if truncated:
                     from palingenesis.opd.rollout import Sampling
 
                     sampling = Sampling(temperature, config.rollout.top_p, config.rollout.top_k)
                 fresh = screen(pipeline, todo, args.k, sampling, threshold, args.min_rate, args.max_rate,
-                               args.chunk, sink)  # fmt: skip
+                               args.chunk, sink, console)  # fmt: skip
             for row, record in fresh:
                 done[row_key(row)] = (row, record)
     finally:
@@ -455,23 +633,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
-        console = terminal.make_console()
-        terminal.title(console, "pgs screen", str(args.config))
-        kept = f"{summary['kept']:,} rows ({summary['kept_share']:.1%}) -> {kept_path}"
-        counts = ", ".join(f"{summary[k]:,} {k}" for k in ("unsolved", "partial", "solved", "failed"))
-        terminal.facts(console, [("Screened", f"{summary['rows']:,} rows, k = {args.k}: {counts}"), ("Kept", kept)])
-        console.print()
-        rows = [(edges, f"{n:,}") for edges, n in summary["histogram"].items()]
-        terminal.table(console, [("pass rate", "left"), ("rows", "right")], rows)
-        if summary.get("families"):
-            console.print()
-            rows = [
-                (name, f"{s['rows']:,}", f"{s['kept']:,}", f"{s['kept_share']:.1%}",
-                 "-" if s["mean_pass_rate"] is None else f"{s['mean_pass_rate']:.3f}")
-                for name, s in summary["families"].items()
-            ]  # fmt: skip
-            names = ("rows", "kept", "share", "mean pass rate")
-            terminal.table(console, [("family", "left"), *((name, "right") for name in names)], rows)
+        print_report(console, config, args, overrides, records, summary)
     return 0 if summary["kept"] else 1
 
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Gradient health check — per-layer norm analysis.
+"""Gradient health check: one forward and backward pass, norms per tensor and per layer.
 
 Runs a single forward-backward pass on a small batch and reports
-per-layer gradient statistics to diagnose:
+gradient statistics to diagnose:
     - Vanishing gradients (norms < 1e-7)
     - Exploding gradients (norms > 100 before clipping)
-    - Dead layers (zero gradient)
+    - Tensors without a gradient
     - Imbalanced norms across depth (gradient should flow smoothly)
 
 Usage:
@@ -14,7 +14,10 @@ Usage:
 Requires 1 GPU. Loads model, runs 1 forward-backward, reports norms.
 """
 
+import math
+import re
 import sys
+import time
 
 import torch
 from rich.console import Console
@@ -26,17 +29,33 @@ from palingenesis.agent_tooling._pipeline import load_tokenizer, training_sample
 from palingenesis.config import Config
 from palingenesis.data import collate_fn
 
+STACK = re.compile(r"(.*?\b(?:layers?|blocks?|h))\.(\d+)\.")  # "model.layers.3.": the stack and the layer's number
+MAX_DEPTH_ROWS = 12
 
-def check_gradients(config: Config) -> dict:
-    """Run one step and collect per-layer gradient norms."""
+
+def check_gradients(config: Config, console: Console | None = None) -> dict:
+    """Run one step and collect the gradient norm of every tensor. `console` gets the progress lines (default:
+    stderr, since a caller may print JSON)."""
+    console = console or terminal.make_console(sys.stderr)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    # One batch of exactly what the trainer consumes, read first: data without a sample is known before the model loads
+    terminal.timed(console, "running: reading the tokenizer and 2 rows of the data")
     tokenizer = load_tokenizer(config)
+    samples = []
+    for s in training_samples(config, tokenizer):
+        samples.append({k: v for k, v in s.items() if k != "side"})
+        if len(samples) >= 2:
+            break
+    if not samples:
+        return _empty_result()
 
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
     model_dtype = dtype_map[config.model.torch_dtype]
 
-    print(f"Loading model: {config.model.name_or_path} ({model_dtype})", file=sys.stderr)
+    how = "initialising at random" if config.model.init == "random" else "loading"
+    terminal.timed(console, f"running: {how} the model {config.model.name_or_path} ({model_dtype})")
+    began = time.perf_counter()
     if config.model.init == "random":  # training from scratch: the gradients of the initialisation the run starts from
         from palingenesis import model_init
 
@@ -53,35 +72,10 @@ def check_gradients(config: Config) -> dict:
             dtype=model_dtype,
             trust_remote_code=config.model.trust_remote_code,
         ).to(device)
+    where = device.type if device.type == "cuda" else "cpu (no GPU found)"
+    terminal.timed(console, f"model on {where} after {terminal.duration(time.perf_counter() - began)}")
     model.config.use_cache = False
     model.train()
-
-    # One batch of exactly what the trainer consumes
-    chat_ds = training_samples(config, tokenizer)
-
-    samples = []
-    for s in chat_ds:
-        samples.append({k: v for k, v in s.items() if k != "side"})
-        if len(samples) >= 2:
-            break
-
-    if not samples:
-        return {  # every key print_report reads
-            "issues": ["CRITICAL: No samples processed from dataset."],
-            "loss": float("nan"),
-            "total_grad_norm": 0.0,
-            "total_params": 0,
-            "params_with_grad": 0,
-            "zero_grad_params": 0,
-            "num_layers": 0,
-            "min_norm": 0,
-            "max_norm": 0,
-            "median_norm": 0,
-            "dead_layers": [],
-            "tiny_grad_layers": [],
-            "huge_grad_layers": [],
-            "top_layers": [],
-        }
 
     pad_id = tokenizer.pad_token_id or 0
     batch = collate_fn(samples, pad_id)
@@ -90,14 +84,15 @@ def check_gradients(config: Config) -> dict:
     batch = {k: batch[k].to(device) for k in ("input_ids", "attention_mask", "labels")}
 
     # Forward-backward
-    print("Running forward-backward pass...", file=sys.stderr)
-    with torch.amp.autocast("cuda", dtype=model_dtype, enabled=config.train.bf16):
-        outputs = model(**batch)
-        loss = outputs.loss
+    with terminal.activity(console, "", "forward and backward pass"):
+        with torch.amp.autocast("cuda", dtype=model_dtype, enabled=config.train.bf16):
+            outputs = model(**batch)
+            loss = outputs.loss
 
-    loss.backward()
+        loss.backward()
+        loss_value = loss.item()
 
-    # Collect per-layer gradient norms
+    # Gradient norm of every tensor
     layer_norms = {}
     total_params = 0
     grad_params = 0
@@ -148,14 +143,17 @@ def check_gradients(config: Config) -> dict:
         issues.append(f"WARNING: {len(huge_grad)} layers have large gradients (>100).")
 
     # Check gradient flow across depth (for transformer layers)
-    layer_pattern_norms = []
-    for name, info in layer_norms.items():
-        if "layers." in name and ".self_attn." in name and "q_proj" in name:
-            layer_pattern_norms.append(info["norm"])
-
-    if len(layer_pattern_norms) > 4:
-        ratio = max(layer_pattern_norms) / max(min(layer_pattern_norms), 1e-30)
+    q_proj = [
+        (name, info["norm"])
+        for name, info in layer_norms.items()
+        if "layers." in name and ".self_attn." in name and "q_proj" in name
+    ]
+    depth_extremes = None
+    if len(q_proj) > 4:
+        lowest, highest = min(q_proj, key=lambda x: x[1]), max(q_proj, key=lambda x: x[1])
+        ratio = highest[1] / max(lowest[1], 1e-30)
         if ratio > 1000:
+            depth_extremes = (lowest, highest)
             issues.append(
                 f"WARNING: Gradient norm ratio across layers is {ratio:.0f}x — "
                 "possible vanishing/exploding gradient flow."
@@ -165,7 +163,7 @@ def check_gradients(config: Config) -> dict:
         issues.append("OK: Gradient health looks good.")
 
     return {
-        "loss": loss.item(),
+        "loss": loss_value,
         "total_grad_norm": sum(n**2 for n in norms) ** 0.5 if norms else 0,
         "total_params": total_params,
         "params_with_grad": grad_params,
@@ -184,38 +182,168 @@ def check_gradients(config: Config) -> dict:
             key=lambda x: x[1],
             reverse=True,
         )[:20],
+        # Every tensor of each kind, as (name, norm)
+        "nan_tensors": [(k, v["norm"]) for k, v in layer_norms.items() if v.get("has_nan")],
+        "inf_tensors": [(k, v["norm"]) for k, v in layer_norms.items() if v.get("has_inf")],
+        "zero_tensors": [(k, 0.0) for k in dead_layers],
+        "vanishing_tensors": [(k, layer_norms[k]["norm"]) for k in tiny_grad],
+        "exploding_tensors": [(k, layer_norms[k]["norm"]) for k in huge_grad],
+        "layer_norms": _norms_by_layer(layer_norms),
+        "depth_extremes": depth_extremes,
+        "batch_rows": len(samples),
+        "batch_tokens": int(batch["attention_mask"].sum()),
+        "trained_tokens": int((batch["labels"][:, 1:] != -100).sum()),  # nothing predicts the first token
+        "clip_norm": _clip_norm(config),
     }
+
+
+def _empty_result() -> dict:
+    return {  # every key of a result
+        "issues": ["CRITICAL: No samples processed from dataset."],
+        "loss": float("nan"),
+        "total_grad_norm": 0.0,
+        "total_params": 0,
+        "params_with_grad": 0,
+        "zero_grad_params": 0,
+        "num_layers": 0,
+        "min_norm": 0,
+        "max_norm": 0,
+        "median_norm": 0,
+        "dead_layers": [],
+        "tiny_grad_layers": [],
+        "huge_grad_layers": [],
+        "top_layers": [],
+        "nan_tensors": [],
+        "inf_tensors": [],
+        "zero_tensors": [],
+        "vanishing_tensors": [],
+        "exploding_tensors": [],
+        "layer_norms": {},
+        "depth_extremes": None,
+        "batch_rows": 0,
+        "batch_tokens": 0,
+        "trained_tokens": 0,
+        "clip_norm": 0.0,
+    }
+
+
+def _norms_by_layer(tensors: dict[str, dict]) -> dict[str, list[tuple[int, float]]]:
+    """Per stack of layers ("model.layers", "model.visual.blocks"): the gradient norm of each layer, in order."""
+    squares: dict[str, dict[int, float]] = {}
+    for name, info in tensors.items():
+        if match := STACK.match(name):
+            layers = squares.setdefault(match[1], {})
+            layers[int(match[2])] = layers.get(int(match[2]), 0.0) + info["norm"] ** 2
+    return {stack: [(i, layers[i] ** 0.5) for i in sorted(layers)] for stack, layers in squares.items()}
+
+
+def _clip_norm(config: Config) -> float:
+    """The global norm the trainer clips to; 0: it does not clip globally."""
+    replaced = config.train.adagc or config.memory.gradient_release
+    return 0.0 if replaced else config.train.max_grad_norm
+
+
+def _not_applied(config: Config) -> list[str]:
+    """What the config asks for and this check leaves out."""
+    options = {
+        "train.freeze_embeddings": config.train.freeze_embeddings,
+        "train.freeze_non_attention": config.train.freeze_non_attention,
+        "plugins.custom": config.plugins.custom,
+        "the DPO loss": config.dpo.enabled,
+        "images": config.multimodal.enabled,
+    }
+    return [name for name, used in options.items() if used]
+
+
+def _tensors(n: int) -> str:
+    return f"{n:,} tensor" + ("" if n == 1 else "s")
+
+
+def _print_depth(console: Console, stacks: dict[str, list[tuple[int, float]]]) -> None:
+    """The norm of each layer; in a deep stack, the lowest and the highest of each range of layers."""
+    for stack, layers in stacks.items():
+        terminal.heading(console, f"Gradient norm by depth, {stack.removeprefix('model.')}")
+        if len(layers) <= MAX_DEPTH_ROWS:
+            rows = [(str(i), f"{norm:.2e}") for i, norm in layers]
+            terminal.table(console, [("layer", "left"), ("norm", "right")], rows)
+            continue
+        size = math.ceil(len(layers) / MAX_DEPTH_ROWS)
+        rows = []
+        for start in range(0, len(layers), size):
+            part = layers[start : start + size]
+            norms = sorted(norm for _, norm in part if not math.isnan(norm)) or [math.nan]
+            highest = math.nan if any(math.isnan(norm) for _, norm in part) else norms[-1]
+            first, last = part[0][0], part[-1][0]
+            rows.append((str(first) if first == last else f"{first}-{last}", f"{norms[0]:.2e}", f"{highest:.2e}"))
+        terminal.table(console, [("layers", "left"), ("lowest", "right"), ("highest", "right")], rows)
+
+
+def _printed_issue(issue: str, result: dict) -> str:
+    """An issue for the reader: what the messages call layers are tensors, and the depth warning names its two ends."""
+    if issue.startswith("OK") and (zero := len(result["zero_tensors"])):
+        verb = "has" if zero == 1 else "have"
+        return f"{issue} {zero:,} of {_tensors(result['num_layers'])} {verb} a zero gradient (a warning above 30%)."
+    if "ratio across layers" in issue:
+        (low_name, low), (high_name, high) = result["depth_extremes"]
+        ratio = f"{high / low:,.0f}x" if low else "unbounded, one is zero"
+        return (
+            f"WARNING: Gradient norm ratio across the layers' q_proj is {ratio} ({low_name} {low:.2e}, "
+            f"{high_name} {high:.2e}): possible vanishing/exploding gradient flow."
+        )
+    if match := re.match(r"WARNING: (\d+) layers have ", issue):
+        n = int(match[1])
+        return f"WARNING: {_tensors(n)} {'has' if n == 1 else 'have'} {issue[match.end() :]}"
+    return issue
 
 
 def print_report(result: dict, console: Console | None = None):
     console = console or terminal.make_console()
+    if result["num_layers"]:
+        _print_numbers(result, console)
+    console.print()
+    terminal.issues(console, [_printed_issue(issue, result) for issue in result["issues"]])
+
+
+def _print_numbers(result: dict, console: Console) -> None:
+    zero, count = len(result["zero_tensors"]), _tensors(result["num_layers"])
+    # total_grad_norm and the norms below leave NaN tensors out
+    total = "nan" if result["nan_tensors"] else f"{result['total_grad_norm']:.4f}"
+    clip = f", before clipping (train.max_grad_norm {result['clip_norm']:g})" if result["clip_norm"] else ""
+    left_out = " and ".join(w for w, some in (("zero", zero), ("NaN", result["nan_tensors"])) if some)
     norms = f"min {result['min_norm']:.2e}, median {result['median_norm']:.2e}, max {result['max_norm']:.2e}"
+    trained = f"{result['trained_tokens']:,} trained"
+    if not result["trained_tokens"]:
+        trained += ": the loss has no target"
     terminal.facts(
         console,
         [
+            ("Batch", f"{result['batch_rows']} rows, {result['batch_tokens']:,} tokens, {trained}"),
             ("Loss", f"{result['loss']:.4f}"),
-            ("Gradient norm", f"{result['total_grad_norm']:.4f} in total"),
+            ("Gradient norm", f"{total} in total{clip}"),
             ("Parameters", f"{result['total_params']:,} in total, {result['params_with_grad']:,} with a gradient"),
-            ("Zero gradient", f"{result['zero_grad_params']:,} parameters"),
-            ("Layer norms", norms),
+            ("Zero gradient", f"{result['zero_grad_params']:,} parameters, {zero:,} of {count}"),
+            ("Tensor norms", norms + (f" ({left_out} left out)" if left_out else "")),
         ],
     )
-    if result["top_layers"]:
-        terminal.heading(console, "Largest gradient norms")
-        rows = [(f"{norm:.4e}", name.replace("model.", "")) for name, norm in result["top_layers"][:10]]
-        terminal.table(console, [("norm", "right"), ("parameter", "left")], rows)
-    for text, names in (
-        ("Dead: no gradient at all", result["dead_layers"][:5]),
-        ("Vanishing: norm below 1e-7", result["tiny_grad_layers"]),
-        ("Exploding: norm above 100", result["huge_grad_layers"]),
+    for text, tensors in (
+        ("NaN in the gradient", result["nan_tensors"]),
+        ("Inf in the gradient", result["inf_tensors"]),
+        ("Zero: no gradient, or all zeros", result["zero_tensors"]),
+        ("Vanishing: norm below 1e-7", result["vanishing_tensors"]),
+        ("Exploding: norm above 100", result["exploding_tensors"]),
     ):
-        if names:
-            terminal.heading(console, text)
-            for entry in names:
-                name, norm = entry if isinstance(entry, (tuple, list)) else (entry, None)
-                terminal.paragraph(console, name if norm is None else f"{name}  {norm:.2e}", indent=4)
-    console.print()
-    terminal.issues(console, result["issues"])
+        if tensors:
+            shown = tensors[:5]
+            more = f", {len(shown)} shown" if len(tensors) > len(shown) else ""
+            terminal.heading(console, f"{text} ({_tensors(len(tensors))}{more})")
+            for name, norm in shown:
+                terminal.paragraph(console, f"{norm:.2e}  {name}" if norm > 0 else name, indent=4)
+    _print_depth(console, result["layer_norms"])
+    if result["top_layers"]:
+        top = result["top_layers"][:10]
+        terminal.heading(console, f"Largest gradient norms ({len(top)} of {count})")
+        rows = [(f"{norm:.4e}", name.removeprefix("model.")) for name, norm in top]
+        terminal.table(console, [("norm", "right"), ("tensor", "left")], rows)
 
 
 def main(argv: list[str] | None = None):
@@ -223,9 +351,14 @@ def main(argv: list[str] | None = None):
     _, config = _args.config_command(parser, argv)
     console = terminal.make_console()
     terminal.title(console, "pgs gradients", config.model.name_or_path)
-    terminal.facts(console, [*terminal.log_facts(console), ("Data", _args.data_name(config))])
+    facts = [*terminal.log_facts(console), ("Data", _args.data_name(config))]
+    if missing := _not_applied(config):
+        facts.append(("Not applied", f"{', '.join(missing)} (here: the model's own loss, every parameter trained)"))
+    terminal.facts(console, facts)
     console.print()
-    result = check_gradients(config)
+    result = check_gradients(config, console)
+    if result["num_layers"]:
+        console.print()
     print_report(result, console)
     sys.exit(0 if all("OK" in i for i in result["issues"]) else 1)
 

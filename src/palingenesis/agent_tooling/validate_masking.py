@@ -21,25 +21,36 @@ or the config.
 import shlex
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
+from itertools import islice
 
 from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
 from palingenesis.agent_tooling import _args
-from palingenesis.agent_tooling._pipeline import load_tokenizer, training_samples
+from palingenesis.agent_tooling._pipeline import iterate, load_tokenizer, row_counts, training_dataset
 from palingenesis.config import Config
 from palingenesis.data import IGNORE_INDEX
 
 
-def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], None] | None = None) -> dict:
-    """Run masking validation. Returns a report dict. on_sample: called with the number of samples read so far."""
+def validate(
+    config: Config,
+    num_samples: int = 100,
+    on_sample: Callable[[int], None] | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> dict:
+    """Run masking validation. Returns a report dict. on_sample: called with the number of samples read so far, first
+    with 0 when the data is open. on_stage: called with what is about to be loaded."""
+    on_sample, on_stage = on_sample or (lambda done: None), on_stage or (lambda what: None)
+    on_stage("loading the tokenizer")
     tokenizer = load_tokenizer(config)
-    chat_ds = training_samples(config, tokenizer)  # exactly what the trainer consumes
+    on_stage("opening the data")
+    dataset = training_dataset(config, tokenizer)  # exactly what the trainer consumes
 
     results = {
         "total_samples": 0,
-        "skipped_samples": 0,  # returned None from _process
+        "skipped_samples": 0,  # rows (or preference pairs) read and dropped
         "total_tokens": 0,
         "total_trained": 0,
         "samples_all_masked": 0,  # 0 trained tokens
@@ -48,14 +59,18 @@ def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], 
         "seq_lengths": [],
         "train_ratios": [],
         "issues": [],
+        "rows": {},  # what became of the rows read (see _pipeline.row_counts)
+        "max_seq_length": config.data.max_seq_length,
+        "unit": "block" if config.data.packing and not config.dpo.enabled else "sample",
+        "order": _order(config),
+        "pairs": config.dpo.enabled,  # the samples are chosen, rejected, chosen, ...
     }
 
     processed = 0
+    on_sample(0)
 
-    for sample in chat_ds:
-        if processed >= num_samples:
-            break
-
+    # islice: one sample more would count (and tokenise) rows that are not in the report
+    for sample in islice(iterate(config, dataset), num_samples):
         input_ids = sample["input_ids"]
         labels = sample["labels"]
         attn = sample["attention_mask"]
@@ -80,10 +95,14 @@ def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], 
         results["pad_tokens_trained"] += ((attn == 0) & trained_mask).sum().item()
 
         processed += 1
-        if on_sample is not None:
-            on_sample(processed)
+        on_sample(processed)
 
     results["total_samples"] = processed
+    results["rows"] = dict(row_counts(dataset))
+    data = config.data
+    if data.repeat_unlikelihood or data.stop_unlikelihood or data.reasoning_loop_recovery:  # else it changes nothing
+        results["offset_masker_failed"] = results["rows"].get("offset_masker_failed", 0)
+    results["skipped_samples"] = sum(n for n, _ in _dropped(results["rows"], config.dpo.enabled))
 
     # Analyze and flag issues
     if processed == 0:
@@ -127,29 +146,129 @@ def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], 
     return results
 
 
+def _order(config: Config) -> str:
+    """Which rows the first samples are: a report on 100 samples says little about the end of a sorted file."""
+    data = config.data
+    if not config.dpo.enabled:
+        if data.sources:
+            return "sources mixed as in training"
+        if data.pretrain_replay_dataset:
+            return "mixed with data.pretrain_replay_dataset as in training"
+        if data.packing:
+            return "packed blocks of whole conversations"
+    return "in file order"
+
+
+def _dropped(rows: dict, pairs: bool) -> list[tuple[int, str]]:
+    """(rows, why) for every reason the data pipeline has to drop a row; what it drops is in no sample."""
+    if pairs:
+        reasons = {
+            "dropped_unusable": "no prompt, chosen or rejected answer that can be read and trained on",
+            "dropped_chosen_too_long": "the chosen answer does not fit data.max_seq_length",
+            "dropped_rejected_too_long": "the rejected answer does not fit data.max_seq_length",
+            "dropped_identical": "chosen and rejected are the same",
+        }
+    else:
+        cut = rows.get("dropped_image_cut", 0)
+        reasons = {
+            "dropped_no_target": "nothing to train on (no trained assistant turn, or messages that cannot be read"
+            + (f"; {cut:,} cut inside an image)" if cut else ")"),
+            "dropped_too_long": "no trained assistant turn fits data.max_seq_length",
+        }
+    return [(rows.get(key, 0), why) for key, why in reasons.items()]
+
+
+def _row_facts(results: dict) -> list[tuple[str, str | Text]]:
+    """What became of the rows read; nothing for sources that do not count them (pretraining text)."""
+    rows, pairs = results.get("rows", {}), results.get("pairs", False)
+    dropped = [(n, why) for n, why in _dropped(rows, pairs) if n]
+    kept, lost = rows.get("pairs" if pairs else "kept", 0), sum(n for n, _ in dropped)
+    facts: list[tuple[str, str | Text]] = []
+    if kept or lost:
+        note = "; chat sources only, each in its current pass" if "mixed" in results.get("order", "") else ""
+        facts.append(("Rows read", f"{kept + lost:,}: {kept:,} kept, {lost:,} dropped{note}"))
+        facts += [("  dropped", Text.assemble((f"{n:,}", terminal.WARN), f"  {why}")) for n, why in dropped]
+        cut = rows.get("rejected_truncated" if pairs else "truncated", 0)
+        facts.append(("Cut to max length", _count(cut, "rejected answer" if pairs else "row")))
+    if skipped := rows.get("loop_recovery_skipped", 0):
+        facts.append(("Loop recovery", f"{_count(skipped, 'row')} left unaugmented (the pasted context would not fit)"))
+    if untrained := rows.get("loop_recovery_untrained_turn", 0):
+        facts.append(("Loop recovery", f"{_count(untrained, 'turn')} without loss (copies not found in the render)"))
+    if failed := results.get("offset_masker_failed", 0):
+        what = "no repeat / stop targets and no reasoning loop recovery"
+        facts.append(("Offset masker", Text.assemble("failed on ", _count(failed, "row"), f": {what}")))
+    return facts
+
+
+def _sample(results: dict, index: int) -> str:
+    """`sample 3`, the number `pgs inspect` gives it too."""
+    side = (" (rejected)" if index % 2 else " (chosen)") if results.get("pairs") else ""
+    return f"{results.get('unit', 'sample')} {index + 1}{side}"
+
+
 def print_report(results: dict, console: Console | None = None, num_samples: int | None = None):
     """The statistics, then the verdict. num_samples: how many samples were asked for."""
     console = console or terminal.make_console()
-    total = results["total_samples"]
+    total, unit = results["total_samples"], results.get("unit", "sample")
     lengths, ratios = results["seq_lengths"], results["train_ratios"]
     share = results["total_trained"] / max(results["total_tokens"], 1)
-    fewer = f" (all there are; {num_samples:,} asked for)" if num_samples and total < num_samples else ""
+    lost = results.get("skipped_samples", 0)
+    samples = f"{total:,}"
+    if num_samples and total < num_samples:
+        samples += f" (all {'that can be used' if lost else 'there are'}; {num_samples:,} asked for)"
+    if total and results.get("pairs"):
+        samples += ", chosen and rejected of each pair"
+    if total and results.get("order"):
+        samples += f", {results['order']}"
     rows: list[tuple[str, str | Text]] = [
-        ("Samples", f"{total:,}{fewer}"),
+        ("Samples", samples),
+        *_row_facts(results),
         ("Length", f"{sum(lengths) / max(total, 1):,.0f} tokens on average, {max(lengths, default=0):,} at most"),
-        ("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"),
-        ("Nothing trained", _count(results["samples_all_masked"], "sample")),
-        ("Everything trained", _count(results["samples_all_trained"], "sample")),
-        ("Padding trained", _count(results["pad_tokens_trained"], "token")),
     ]
+    if lengths:
+        ordered, longest = sorted(lengths), max(lengths)
+        spread = f"median {ordered[total // 2]:,}, p95 {ordered[min(int(total * 0.95), total - 1)]:,}"
+        if limit := results.get("max_seq_length"):
+            spread += f"; longest: {_sample(results, lengths.index(longest))}, {longest / limit:.0%} of max"
+        rows.append(("Length spread", spread))
+    rows.append(("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"))
     if ratios:
         spread = f"min {min(ratios):.1%}, median {sorted(ratios)[len(ratios) // 2]:.1%}, max {max(ratios):.1%}"
         if not console.options.ascii_only:
             spread += f"   0% {terminal.histogram(ratios)} 100%"
-        rows.insert(3, ("Per sample", spread))
+        rows.append(("Per sample" if unit == "sample" else f"Per {unit}", spread))
+        if min(ratios) < max(ratios):
+            i = ratios.index(min(ratios))
+            trained = f"{round(ratios[i] * lengths[i]):,} of {lengths[i]:,} tokens"
+            rows.append(("Least trained", f"{_sample(results, i)}: {trained}"))
+    rows += [
+        ("Nothing trained", _count(results["samples_all_masked"], unit)),
+        ("Everything trained", _count(results["samples_all_trained"], unit)),
+        ("Padding trained", _count(results["pad_tokens_trained"], "token")),
+    ]
     terminal.facts(console, rows)
     console.print()
     terminal.issues(console, results["issues"])
+    read = lost + results.get("rows", {}).get("pairs" if results.get("pairs") else "kept", 0)
+    if total and lost > read * 0.1:  # not one of the issues: those are also in the JSON of pgs diagnose
+        terminal.issues(console, [f"WARNING: {lost:,} of {read:,} rows read were dropped: training will not see them."])
+
+
+def _no_samples_hint(config: Config, results: dict) -> str:
+    """What to look at when no sample came out."""
+    rows, data = results.get("rows", {}), config.data
+    if config.dpo.enabled:
+        fields = f"{config.dpo.prompt_field}, {config.dpo.chosen_field}, {config.dpo.rejected_field}"
+        what = f"the columns of the pairs (dpo.prompt_field, dpo.chosen_field, dpo.rejected_field: {fields})"
+    elif data.sources:
+        what = "the messages_field or text_field, mode and split of each entry of data.sources"
+    else:
+        what = f"that rows have assistant turns, in the column data.messages_field names ({data.messages_field})"
+    if any(rows.get(key) for key in ("dropped_too_long", "dropped_chosen_too_long", "dropped_rejected_too_long")):
+        what += f", and data.max_seq_length ({data.max_seq_length:,}): rows were dropped as too long"
+    elif not results.get("skipped_samples") and not data.sources:
+        what = f"data.dataset and data.dataset_split ({data.dataset_split}): no row was read"
+    return f"Next, check {what}."
 
 
 def _count(n: int, what: str) -> Text:
@@ -171,11 +290,30 @@ def main(argv: list[str] | None = None):
     )  # fmt: skip
     console.print()
 
-    with terminal.progress(console, "reading samples", args.num_samples) as on_sample:
-        results = validate(config, args.num_samples, on_sample)
+    with ExitStack() as work:
+        bar: list[Callable[[int], None]] = []
+
+        def on_sample(done: int) -> None:
+            if not bar:  # only now: the tokenizer and the data may be downloaded before, with bars of their own
+                bar.append(
+                    work.enter_context(terminal.progress(console, "reading samples", args.num_samples, "samples"))
+                )
+            bar[0](done)
+
+        results = validate(
+            config, args.num_samples, on_sample, lambda what: terminal.timed(console, f"running: {what}")
+        )
+    console.print()
     print_report(results, console, args.num_samples)
     # Exit 1 if critical issues
     failed = any(i.startswith(("CRITICAL", "BUG")) for i in results["issues"])
+    if not results["total_samples"]:
+        console.print()
+        terminal.paragraph(console, _no_samples_hint(config, results), style=terminal.QUIET)
+    elif not all(i.startswith("OK") for i in results["issues"]):
+        console.print()
+        terminal.paragraph(console, "Next, see which tokens are trained, sample by sample:", style=terminal.QUIET)
+        terminal.command_line(console, shlex.join(["pgs", "inspect", args.config]))
     if not failed:
         console.print()
         terminal.paragraph(console, "Next, the fastest memory settings for this GPU:", style=terminal.QUIET)

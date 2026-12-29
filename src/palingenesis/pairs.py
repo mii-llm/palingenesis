@@ -40,6 +40,7 @@ import random
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from itertools import permutations
 from pathlib import Path
 from typing import Any
@@ -226,8 +227,10 @@ def check_pairs(
     chosen_field: str = "chosen",
     rejected_field: str = "rejected",
     max_edit: float = 0.5,
+    on_row: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
-    """Report on a DPO file (see the module docstring). Each list holds at most 20 example row indices."""
+    """Report on a DPO file (see the module docstring). Each list holds at most 20 example row indices. `on_row`:
+    called with the number of rows whose twin search is done."""
     sides = []
     for i, row in enumerate(rows):
         try:
@@ -249,6 +252,8 @@ def check_pairs(
         by_chosen[c].append(i)
     twins, unbalanced, edits = [], [], []
     for i, (p, c, r) in enumerate(sides):
+        if on_row:
+            on_row(i)
         if c == r:
             continue
         partner = None
@@ -364,6 +369,7 @@ def mine_preference_pairs(
     balance_by: str = "",
     drop_truncated: bool = True,
     seed: int = 0,
+    on_buckets: Callable[[dict[str, int]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Mine verified on-policy DPO preference pairs from scored rollout / eval sample rows.
 
@@ -374,6 +380,7 @@ def mine_preference_pairs(
         minimizing |len(chosen) - len(rejected)|, avoiding brevity/verbosity bias in DPO.
       - "max_margin": maximizes reward_chosen - reward_rejected (breaking ties by closest length).
       - "shortest_chosen": picks the shortest passing winner against a failing loser.
+    `on_buckets`: called with the pairs per `balance_by` value before they are downsampled to equal counts.
     """
     if strategy not in MINE_STRATEGIES:
         raise ValueError(f"strategy must be one of {MINE_STRATEGIES}, got {strategy!r}")
@@ -484,6 +491,8 @@ def mine_preference_pairs(
         buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for p in pairs:
             buckets[str(p.get(balance_by, "other"))].append(p)
+        if on_buckets:
+            on_buckets({k: len(v) for k, v in buckets.items()})
         cap = min(len(v) for v in buckets.values())
         balanced: list[dict[str, Any]] = []
         for k in sorted(buckets):
@@ -513,6 +522,161 @@ def mine_preference_pairs(
     if by_bal:
         report["by_bucket"] = dict(sorted(by_bal.items()))
     return pairs, report
+
+
+def _n(count: int, noun: str) -> str:
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
+
+
+# build's drop reasons: what is counted, and why it was dropped
+_DROPS = {
+    "no_sibling": ("twin group", "only one row in the group"),
+    "same_prompt": ("pair", "the two prompts are the same text"),
+    "same_answer": ("pair", "the two answers are the same text"),
+    "prompts_too_different": ("pair", "the prompts differ by more than the limit"),
+    "not_misread": ("pair", "the model did not give the sibling's answer (--only_misread)"),
+}
+
+
+def _print_build(console: terminal.Console, report: dict[str, Any], args: argparse.Namespace) -> None:
+    limit = f"at most {args.max_edit * 100:.4g}% of the prompt's words changed (--max_edit)"
+    if args.max_edit_words:
+        limit += f", at most {_n(args.max_edit_words, 'word')} (--max_edit_words)"
+    facts = [("Limit", limit), ("Rows", f"{report['rows']:,} in {_n(report['twin_groups'], 'twin group')}")]
+    for reason, count in report["dropped"].items():
+        noun, why = _DROPS[reason]
+        facts.append(("Dropped", f"{_n(count, noun)}: {why}"))
+    facts.append(("Pairs", f"{report['pairs']:,} (each direction of a twin is one pair)"))
+    if report["prompt_edit_words_mean"] is not None:
+        facts.append(("Prompt edit", f"{report['prompt_edit_words_mean']:.4g} words changed on average"))
+    if "misread_pairs" in report:
+        facts.append(("Misread", f"{_n(report['misread_pairs'], 'pair')}: the model gave the sibling's answer"))
+    terminal.facts(console, [*facts, ("Output", report["output"])])
+    console.print()
+    _print_written(console, report["pairs"])
+
+
+def _print_header(console: terminal.Console, command: str, subject: str) -> None:
+    terminal.title(console, f"pgs pairs {command}", subject)
+    if facts := terminal.log_facts(console):
+        terminal.facts(console, facts)
+
+
+def _print_written(console: terminal.Console, pairs: int) -> None:
+    written = f"OK: {_n(pairs, 'pair')} written."
+    terminal.issues(console, [written if pairs else "CRITICAL: No pairs: the output file is empty."])
+
+
+def _print_mine(
+    console: terminal.Console, report: dict[str, Any], args: argparse.Namespace, buckets: dict[str, int]
+) -> None:
+    """`buckets`: the pairs per --balance-by value before downsampling."""
+    limits = [f"reward margin at least {args.min_margin:g}"]
+    if args.min_chosen_reward is not None:
+        limits.append(f"chosen reward at least {args.min_chosen_reward:g}")
+    if args.max_rejected_reward is not None:
+        limits.append(f"rejected reward at most {args.max_rejected_reward:g}")
+    if args.max_len_ratio > 0:
+        limits.append(f"length ratio at most {args.max_len_ratio:g}")
+    failed = "failed" if args.keep_truncated else "failed or cut off (--keep-truncated keeps the cut off ones)"
+    facts = [
+        ("Strategy", f"{report['strategy']}, at most {_n(args.max_per_prompt, 'pair')} per prompt"),
+        ("Limits", ", ".join(limits)),
+        ("Rows", f"{report['rows_in']:,}"),
+        ("Skipped", f"{_n(report['skipped_finish'], 'row')}: {failed}"),
+        ("Skipped", f"{_n(report['skipped_unusable'], 'row')}: no reward, prompt or response"),
+        ("Prompts", f"{report['prompt_groups']:,} with a usable row"),
+        ("Without pair", f"{_n(report['skipped_no_gap'], 'prompt')}: one usable row, or no two within the limits"),
+    ]
+    if args.max_len_ratio > 0:
+        skipped = _n(report["skipped_len_ratio"], "candidate pair")
+        facts.append(("Too uneven", f"{skipped} over the length ratio (--max-len-ratio)"))
+    if buckets:
+        found = sum(buckets.values())
+        facts.append(("Pairs", f"{report['pairs']:,} of {found:,} found, after balancing by {args.balance_by}"))
+    else:
+        facts.append(("Pairs", f"{report['pairs']:,}"))
+    if report["pairs"]:
+        lengths = (
+            f"chosen {report['mean_len_chosen']:,.1f}, rejected {report['mean_len_rejected']:,.1f} characters "
+            f"(difference {report['mean_len_diff']:+,.1f}, ratio {report['len_ratio']}), "
+            "with reasoning and tool calls"
+        )
+        facts.append(("Mean length", lengths))
+    facts.append(("Output", f"{report['output']} ({_n(report['train_pairs'], 'pair')})"))
+    if "eval_output" in report:
+        held_out = f"{_n(report['eval_pairs'], 'pair')}, none of their prompts in the output"
+        facts.append(("Eval output", f"{report['eval_output']} ({held_out})"))
+    terminal.facts(console, facts)
+    if "by_bucket" in report:
+        console.print()
+        rows = [(name, f"{buckets[name]:,}", f"{kept:,}") for name, kept in report["by_bucket"].items()]
+        terminal.table(console, [(args.balance_by, "left"), ("found", "right"), ("kept", "right")], rows)
+    console.print()
+    if report["pairs"] and not report["train_pairs"]:
+        terminal.issues(console, ["WARNING: Every pair went to the eval split: the output file is empty."])
+    else:
+        _print_written(console, report["pairs"])
+
+
+def _mean_lengths(rows: list[dict], args: argparse.Namespace) -> str:
+    sides = [_dpo_sides(row, args.prompt_field, args.chosen_field, args.rejected_field) for row in rows]
+    chosen, rejected = (sum(len(side[k]) for side in sides) / len(sides) for k in (1, 2))
+    ratio = f", ratio {chosen / rejected:.2f}" if rejected else ""
+    return (
+        f"chosen {chosen:,.1f}, rejected {rejected:,.1f} characters "
+        f"(difference {chosen - rejected:+,.1f}{ratio}), without the reasoning field"
+    )
+
+
+def _print_check(
+    console: terminal.Console, report: dict[str, Any], args: argparse.Namespace, rows: list[dict]
+) -> None:
+    def found(key: str, meaning: str) -> str:
+        count, examples = report[key], report["examples"][key]
+        if not count:
+            return f"0 rows {meaning}"
+        first = f"the first {len(examples)}: " if count > len(examples) else ""
+        listed = ", ".join(map(str, examples))
+        return f"{_n(count, 'row')} ({count / len(rows):.1%}) {meaning}: {first}{listed}"
+
+    facts = [("Pairs", f"{report['rows']:,}")]
+    if rows:
+        facts.append(("Mean length", _mean_lengths(rows, args)))
+    facts += [
+        ("Identical", found("identical", "with the same chosen and rejected text")),
+        ("Contradictions", found("contradictions", "whose reversed pair is in the file too")),
+        ("Duplicates", found("duplicates", "equal to an earlier one")),
+        ("Twins", found("twin_pairs", "whose rejected answer is the chosen one of a similar prompt")),
+    ]
+    if report["twin_pairs"]:
+        edit = f"{report['prompt_edit_words_mean']:.4g} words changed between the prompts of twins, on average"
+        facts += [
+            ("Twin edit", edit),
+            ("Unbalanced", found("unbalanced_twin_pairs", "of a twin without the reverse direction")),
+        ]
+    terminal.facts(console, facts)
+    if any(report["examples"].values()):
+        terminal.paragraph(console, "Row numbers count from 0, without blank lines.", style=terminal.QUIET)
+    console.print()
+    terminal.issues(console, _check_issues(report, args.require_balanced))
+
+
+def _check_issues(report: dict[str, Any], require_balanced: bool) -> list[str]:
+    """The verdict: CRITICAL is what makes the exit code 1."""
+    if not report["rows"]:
+        return ["WARNING: The file has no pairs."]
+    issues = []
+    if n := report["identical"]:
+        issues.append(f"CRITICAL: {_n(n, 'row')} with the same chosen and rejected text: no preference to learn.")
+    if n := report["contradictions"]:
+        issues.append(f"CRITICAL: {_n(n, 'row')} whose reversed pair, on the same prompt, is in the file too.")
+    if n := report["unbalanced_twin_pairs"]:
+        level, note = ("CRITICAL", "") if require_balanced else ("WARNING", " (an error with --require_balanced)")
+        issues.append(f"{level}: {_n(n, 'twin pair')} without the reverse direction{note}.")
+    if n := report["duplicates"]:
+        issues.append(f"WARNING: {_n(n, 'duplicate row')}.")
+    return issues or ["OK: No identical, contradictory, duplicate or unbalanced pairs."]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -558,13 +722,20 @@ def main(argv: list[str] | None = None) -> int:
     for p in (b, m, c):
         p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    console = terminal.make_console(sys.stderr if args.json else sys.stdout)
+    buckets: dict[str, int] = {}
     try:
         if args.command == "mine":
             if not 0.0 <= args.eval_frac <= 0.5:
                 raise ValueError("--eval-frac must be in [0, 0.5]")
             if args.eval_frac > 0 and not args.eval_out:
                 raise ValueError("--eval-frac requires --eval-out so the held-out eval pairs are not discarded")
-            rows = [row for path in _expand_jsonl_inputs(args.inputs) for row in _load(path)]
+            paths = _expand_jsonl_inputs(args.inputs)
+            if not args.json:
+                files = f" ({_n(len(paths), 'file')})" if paths != args.inputs else ""
+                _print_header(console, "mine", ", ".join(args.inputs) + files)
+            with terminal.activity(console, "", f"reading {_n(len(paths), 'file')}"):
+                rows = [row for path in paths for row in _load(path)]
             pairs, report = mine_preference_pairs(
                 rows,
                 strategy=args.strategy,
@@ -580,6 +751,7 @@ def main(argv: list[str] | None = None) -> int:
                 balance_by=args.balance_by,
                 drop_truncated=not args.keep_truncated,
                 seed=args.seed,
+                on_buckets=buckets.update,
             )
             train_pairs, eval_pairs = pairs, []
             if args.eval_frac > 0 and pairs:
@@ -605,10 +777,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not 0 < args.max_edit <= 1:
                 raise ValueError("--max_edit must be in (0, 1]")
-            rows = _load(args.input)
+            if args.command == "build" and args.only_misread and not args.prediction_field:
+                raise ValueError("--only_misread needs --prediction_field")
+            if not args.json:
+                _print_header(console, args.command, args.input)
+            with terminal.activity(console, "", "reading the file"):
+                rows = _load(args.input)
             if args.command == "build":
-                if args.only_misread and not args.prediction_field:
-                    raise ValueError("--only_misread needs --prediction_field")
                 pairs, report = build_twin_pairs(
                     rows,
                     args.twin_field,
@@ -625,7 +800,9 @@ def main(argv: list[str] | None = None) -> int:
                 report["output"] = args.output
                 code = 0 if pairs else 1
             else:
-                report = check_pairs(rows, args.prompt_field, args.chosen_field, args.rejected_field, args.max_edit)
+                fields = (args.prompt_field, args.chosen_field, args.rejected_field)
+                with terminal.progress(console, "looking for twins", len(rows), "rows") as on_row:
+                    report = check_pairs(rows, *fields, args.max_edit, on_row=on_row)
                 errors = report["identical"] + report["contradictions"]
                 if args.require_balanced:
                     errors += report["unbalanced_twin_pairs"]
@@ -636,9 +813,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        rows = [(key, str(value)) for key, value in report.items() if key != "examples"]
-        rows += [(key, f"rows {value}") for key, value in report.get("examples", {}).items() if value]
-        terminal.facts(terminal.make_console(), rows)
+        console.print()
+        if args.command == "mine":
+            _print_mine(console, report, args, buckets)
+        elif args.command == "build":
+            _print_build(console, report, args)
+        else:
+            _print_check(console, report, args, rows)
     return code
 
 

@@ -109,6 +109,65 @@ def test_screen_cli_end_to_end_and_resume(tmp_path, monkeypatch, capsys):
     assert code == 0 and len(engines) == 1
     summary = json.loads(capsys.readouterr().out)
     assert summary["kept"] == 2
+    # the report in a log: what is screened comes before the results; records of another k are pointed out
+    assert main(["--config", str(config), "--k", "8", "--output", str(out), "--triage"]) == 0
+    fresh = tmp_path / "fresh.jsonl"
+    assert main(["--config", str(config), "--k", "4", "--output", str(fresh), "--chunk", "2"]) == 0
+    text, log = capsys.readouterr()
+    assert "3 rows already in" in log and "have k = 4, not 8" in log
+    assert "screened 2 / 3 rows, " in log and "screened 3 / 3 rows, " in log
+    assert text.index("Rollouts") < text.index("running: loading") < text.rindex("Screened")
+    assert "screened.zero_pass.jsonl" in text and "screened.solved.jsonl" in text
+
+
+def _records(rates, k=4, finish="stop"):
+    """One row per number of successes out of k (None: no rollout scored), as main() hands them to the report."""
+    out = []
+    for i, n in enumerate(rates):
+        group = [_t(float(n is not None and j < n), scored=n is not None, finish=finish) for j in range(k)]
+        record = group_stats(group, 0.5)
+        out.append(({"prompt": str(i), "task": "a"}, {**record, "kept": keep(record, 0.0, 1.0)}))
+    return out
+
+
+def _report(records, overrides=(), **options):
+    from palingenesis import terminal
+    from palingenesis.rl.config import RLConfig
+    from palingenesis.rl.screen import print_report
+
+    config = RLConfig()
+    config.data.eval_size = options.pop("eval_size", 0)
+    args = SimpleNamespace(
+        **{"config": "rl.yaml", "output": "s.jsonl", "k": 4, "split": "train", "model": "", "min_rate": 0.0,
+           "max_rate": 1.0, **options}
+    )  # fmt: skip
+    summary = {**summarize(records, ["task"]), "kept_file": "s.kept.jsonl"}
+    return terminal.rendered(lambda c: print_report(c, config, args, list(overrides), records, summary))
+
+
+def test_report_separates_the_rows_never_and_always_solved_from_the_bins():
+    text = _report(_records([0, 0, 1, 4, None], k=8) + _records([8], k=8))
+    lines = {name: next(x for x in text.splitlines() if x.startswith(f"  {name} ")).split(name)[1].split() for name in
+             ("0 (unsolved)", "(0, 0.125]", "(0.875, 1)", "1 (solved)", "none (failed)")}  # fmt: skip
+    assert [v[0] for v in lines.values()] == ["2", "1", "0", "1", "1"]
+    assert "2 unsolved, 2 partial, 1 solved, 1 failed" in text
+    assert "WARNING: 1 rows failed" in text
+
+
+def test_report_next_command_only_for_kept_training_rows():
+    records = _records([0, 2])
+    text = _report(records, ["--rollout.backend", "hf"], model="my model", eval_size=5)
+    assert "pgs rl --config rl.yaml --rollout.backend hf --model.policy 'my model' --data.dataset s.kept.jsonl" in text
+    assert "data.eval_size is 5" in text
+    assert "pgs rl" not in _report(records, split="eval")
+    nothing = _report(_records([0, 0, 4], finish="length"))
+    assert "pgs rl" not in nothing and "2 of 3 are unsolved. Exit code 1." in nothing
+    assert "100.0% of the rollouts of these rows ended on length" in nothing
+    assert "there are no rows to screen" in _report([])
+
+
+def test_report_says_the_k_the_records_have():
+    assert "k = 2, 4:" in _report(_records([1], k=2) + _records([1], k=4))
 
 
 def test_screen_refuses_an_empty_band(tmp_path):

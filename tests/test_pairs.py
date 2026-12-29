@@ -92,3 +92,60 @@ def test_cli(tmp_path, capsys):
     assert main(["check", str(one_way)]) == 0 and main(["check", str(one_way), "--require_balanced"]) == 1
     assert main(["build", str(src), "-o", str(out), "--only_misread"]) == 1  # needs --prediction_field
     assert "--prediction_field" in capsys.readouterr().err
+
+
+def _run(capsys, *argv):
+    code = main([str(a) for a in argv])
+    return code, capsys.readouterr().out
+
+
+def _write(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def test_check_report_says_why_it_fails(tmp_path, capsys):
+    bad = [{"prompt": f"q{i}", "chosen": "a", "rejected": "A"} for i in range(25)]
+    bad += [{"prompt": "p", "chosen": "x", "rejected": "y"}, {"prompt": "p", "chosen": "y", "rejected": "x"}]
+    code, out = _run(capsys, "check", _write(tmp_path / "bad.jsonl", bad))
+    assert code == 1
+    assert "CRITICAL: 25 rows with the same" in out and "CRITICAL: 2 rows whose reversed" in out
+    assert "the first 20: 0, 1, 2" in out and "too: 25, 26" in out and "count from 0" in out
+    assert "OK:" not in out
+
+
+def test_check_report_of_duplicates_twins_and_nothing(tmp_path, capsys):
+    row = {"prompt": "q", "chosen": "long answer", "rejected": ""}
+    code, out = _run(capsys, "check", _write(tmp_path / "dup.jsonl", [row, row]))
+    assert code == 0 and "WARNING: 1 duplicate row." in out and "chosen 11.0, rejected 0.0" in out
+    assert "None" not in out and "Unbalanced" not in out  # no twins: nothing to say about them
+
+    pairs, _ = build_twin_pairs(TWINS)
+    one_way = _write(tmp_path / "one_way.jsonl", [pairs[0], ONE_WAY_SIBLING])
+    code, out = _run(capsys, "check", one_way)
+    assert code == 0 and "WARNING: 1 twin pair without" in out and "1 words changed between" in out
+    code, out = _run(capsys, "check", one_way, "--require_balanced")
+    assert code == 1 and "CRITICAL: 1 twin pair without" in out
+
+    code, out = _run(capsys, "check", _write(tmp_path / "empty.jsonl", []))
+    assert code == 0 and "WARNING: The file has no pairs." in out and "OK:" not in out
+
+
+def test_build_report_names_every_drop(tmp_path, capsys):
+    src, out_file = _write(tmp_path / "twins.jsonl", TWINS), tmp_path / "out.jsonl"
+    code, out = _run(capsys, "build", src, "-o", out_file, "--prediction_field", "pred", "--only_misread")
+    assert code == 0 and "1 twin group: only one row" in out and "2 pairs: the two answers" in out
+    assert "2 pairs: the prompts differ" in out and "3 pairs: the model did not" in out
+    assert "OK: 1 pair written." in out and str(out_file) in out
+    code, out = _run(capsys, "build", _write(tmp_path / "alone.jsonl", TWINS[-1:]), "-o", out_file)
+    assert code == 1 and "CRITICAL: No pairs" in out and "None" not in out
+
+
+def test_json_keeps_stdout_for_the_report(tmp_path, capsys):
+    src = _write(tmp_path / "twins.jsonl", TWINS)
+    assert main(["build", str(src), "-o", str(tmp_path / "o.jsonl"), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert set(json.loads(captured.out)) == {
+        "rows", "twin_groups", "pairs", "dropped", "prompt_edit_words_mean", "output"
+    }  # fmt: skip
+    assert "running: reading" in captured.err

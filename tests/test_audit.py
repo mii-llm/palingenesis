@@ -1299,3 +1299,91 @@ def test_hypotheses_of_two_runs_stay_apart_and_dropped_looping_groups_count(tmp_
         row.kept = False
     (case,) = ZeroSignalLoops().select(result)  # shaped rewards that differ, but the trainer dropped the group
     assert "dropped" in case.title
+
+
+def _printed(result, packet=None, file=None) -> str:
+    import io
+
+    from palingenesis import terminal
+    from palingenesis.audit import print_report, to_dict
+
+    file = file or io.StringIO()
+    print_report(to_dict(result), packet, terminal.make_console(file), result=result, subject="outputs/rl")
+    return file.getvalue()
+
+
+def test_report_says_what_a_share_counts_and_shows_every_case(tmp_path):
+    result = run_audit(discover([_run_dir(tmp_path)]))
+    text = _printed(result)
+    assert "repeated_calls 100.0% (6 of the 6 it applies to)" in text and "text_loop 11.8% (12 of 102)" in text
+    assert "by step 0.529" in text and "steps 0 to 10 against 40 to 50" in text
+    assert "not tested: 2 steps with data, 4 needed" in text
+    assert "--out DIR" in text and "--out DIR" not in _printed(result, packet="audit")
+    reading = text[text.index("To read:") :].splitlines()
+    for case in result.cases:  # none left out, and grep finds the reason and the trajectory on one line
+        assert any(case.kind in line and case.title in line and all(i in line for i in case.ids) for line in reading)
+    for h in result.hypotheses:
+        assert h.rule in text and h.statement in text and all(i in text for i in h.evidence)
+    assert text.rstrip().endswith(f"{len(result.cases)} cases to read.") and "WARNING: 3 hypotheses" in text
+
+
+def test_report_on_a_narrow_terminal_keeps_ids_whole(tmp_path, monkeypatch):
+    import io
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setenv("TERM", "dumb")
+    result = run_audit(discover([_run_dir(tmp_path)]))
+    text = _printed(result, file=Tty())
+    assert all(i in text for case in result.cases if len(case.ids) == 1 for i in case.ids)
+    assert max(map(len, text.splitlines())) <= 80
+
+
+def test_report_of_an_error_burst_prints_its_steps_and_messages():
+    from palingenesis.audit.hypotheses import infrastructure_burst
+
+    trajectories = []
+    for step in range(0, 1100, 100):
+        for n in range(4):
+            meta = {"error": "ConnectionError: sandbox [pool] gone"} if step == 1000 else {}
+            finish = "error" if step == 1000 else "stop"
+            trajectories.append(traj([("fine", "")], id=f"{step}-{n}", step=step, finish=finish, reward=1.0, meta=meta))
+    result = _result(trajectories)
+    result.series, result.trends = follow(result.rows)
+    result.hypotheses = infrastructure_burst(result)
+    messages = result.hypotheses[0].metrics["messages"]
+    text = _printed(result)
+    assert messages and all(f"4x {message}" in text for message in messages)
+    assert "steps  1,000" in text
+
+
+def test_report_formats_trends_and_a_healthy_verdict():
+    from palingenesis.audit.trends import Trend
+
+    result = _result([traj([("fine", "")], id=f"t{n}", step=n) for n in range(6)])
+    assert "OK: no hypotheses to confirm, no flagged trends" in _printed(result)
+    span, n = (0, 1, 4, 5), (12, 14)
+    result.trends = [
+        Trend("rl", "tokens_mean", 1234.0, 2468.0, 0.001, False, "rising", span, n, "the reward rises with it"),
+        Trend("rl", "flagged/text_loop", 0.00456, 0.25, 0.002, True, "rising", span, n),
+    ]
+    text = _printed(result)
+    assert "1,234" in text and "2,468" in text and "the reward rises with it" in text and "12/14" in text
+    assert "0.456%" in text and "25%" in text and "1 flagged, 1 changed without a flag" in text
+    assert "WARNING: no hypotheses to confirm, 1 flagged trend," in text
+
+
+def test_checkpoints_are_named_by_their_position(tmp_path, capsys):
+    from palingenesis.agent_tooling.audit import main
+
+    a, b = tmp_path / "base", tmp_path / "tuned"
+    for path in (a, b):
+        _eval_dir(path, 0, {"a": (1.0, "fine")})
+    text = _printed(run_audit(discover([a, b])))
+    assert "checkpoints 0 to 1 (2 with data)" in text and "0 = eval base, 1 = eval tuned" in text
+    main([str(a), str(b), "--json"])
+    out = capsys.readouterr()
+    assert json.loads(out.out)["status"] and "running: read eval  2 sources" in out.err  # progress is not in the JSON

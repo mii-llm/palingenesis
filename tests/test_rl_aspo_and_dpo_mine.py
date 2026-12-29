@@ -188,3 +188,34 @@ def test_pgs_dpo_mine_length_matched_and_balanced_cli(tmp_path, capsys):
     assert pairs_main(["mine", str(rdir), "-o", str(out_dir_tr), "--json"]) == 0
     dir_rep = json.loads(capsys.readouterr().out)
     assert dir_rep["pairs"] == 2 and dir_rep["rows_in"] == len(rows)
+
+
+def test_mine_report(tmp_path, capsys):
+    def row(q, answer, reward, task, finish="stop"):
+        return {"prompt": q, "response": answer, "reward": reward, "task": task, "finish": finish}
+
+    rows = [row(q, a, r, t) for q, t in (("q1", "math"), ("q2", "math"), ("q3", "tool")) for a, r in (("good", 1), ("bad", 0))]
+    rows += [row("q4", "alone", 1, "math"), row("q5", "cut", 1, "math", "length"), {"prompt": "q6"}]
+    inp = tmp_path / "rollouts.jsonl"
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out_file = tmp_path / "pairs.jsonl"
+    mine = ["mine", str(inp), "-o", str(out_file)]
+
+    assert pairs_main([*mine, "--balance-by", "task", "--max-len-ratio", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "2 of 3 found, after balancing by task" in out and "OK: 2 pairs written." in out
+    assert "1 row: failed or cut off" in out and "1 row: no reward" in out and "1 prompt: one usable row" in out
+    assert "0 candidate pairs over the length ratio" in out
+    assert [line.split() for line in out.splitlines() if line.split()[:1] in (["math"], ["tool"])] == [
+        ["math", "2", "1"], ["tool", "1", "1"]
+    ]  # fmt: skip
+
+    assert pairs_main([*mine, "--balance-by", "task", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["by_bucket"] == {"math": 1, "tool": 1}
+
+    assert pairs_main([*mine, "--min-margin", "5"]) == 1
+    assert "CRITICAL: No pairs" in capsys.readouterr().out
+
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows[:2]))  # one prompt: it goes to the eval split
+    assert pairs_main([*mine, "--eval-out", str(tmp_path / "eval.jsonl"), "--eval-frac", "0.5"]) == 0
+    assert "WARNING: Every pair went to the eval split" in capsys.readouterr().out

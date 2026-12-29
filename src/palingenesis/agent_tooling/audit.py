@@ -19,6 +19,7 @@ a tracker that is not installed) or a failed wandb / trackio export (the report 
 import argparse
 import json
 import sys
+from itertools import groupby
 from pathlib import Path
 
 from palingenesis import terminal
@@ -58,6 +59,25 @@ def _installed(module: str) -> bool:
     except ImportError:
         return False
     return True
+
+
+def _reading(console):
+    """run_audit's `reading`: says which source is read; the sources of one kind (evaluations at many steps) are one
+    count."""
+
+    def follow(sources):
+        for kind, same in groupby(sources, key=lambda source: source.kind):
+            group = list(same)
+            if len(group) == 1:
+                with terminal.activity(console, "", f"read {group[0].label}"):
+                    yield group[0]
+                continue
+            with terminal.progress(console, f"read {kind}", len(group), "sources") as done:
+                for n, source in enumerate(group):
+                    done(n)
+                    yield source
+
+    return follow
 
 
 def main(argv=None):
@@ -124,9 +144,13 @@ def main(argv=None):
         return 2
     options = Options(seed=args.seed, per_kind=args.per_kind, since=args.since, until=args.until,
                       success_reward=args.success_reward, failure_reward=args.failure_reward)  # fmt: skip
-    result = run_audit(sources, options)
+    console = terminal.make_console(sys.stderr if args.json else None)
+    result = run_audit(sources, options, _reading(console))
+    packet = None
     try:
-        packet = write_packet(result, args.out) if args.out else None
+        if args.out:
+            with terminal.activity(console, "", f"write the packet, {len(result.cases)} cases"):
+                packet = write_packet(result, args.out)
     except OSError as e:  # a folder that cannot be written is a usage error, not a finding
         print(f"pgs audit: cannot write the packet to {args.out}: {e}", file=sys.stderr)
         return 2
@@ -161,17 +185,16 @@ def main(argv=None):
             if trajectories is None:  # read back once for both trackers
                 from palingenesis.audit.export import selected_trajectories
 
-                trajectories = selected_trajectories(result)
+                with terminal.activity(console, "", f"read the {len(result.cases)} cases again"):
+                    trajectories = selected_trajectories(result)
+            terminal.timed(console, f"running: log the audit to {tracker}")
             report[tracker] = export(trajectories)
         except Exception as e:  # noqa: BLE001 — auth, network, a full disk: the report still prints, then exit 2
             report[f"{tracker}_error"] = f"{type(e).__name__}: {e}"
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        print_report(report, str(packet) if packet else None)
-        for tracker in exports:
-            if report.get(tracker):
-                terminal.paragraph(terminal.make_console(), f"{tracker}: {report[tracker]}")
+        print_report(report, str(packet) if packet else None, result=result, subject=", ".join(args.paths))
     failed = [tracker for tracker in exports if report.get(f"{tracker}_error")]
     for tracker in failed:
         print(f"pgs audit: the {tracker} export failed: {report[f'{tracker}_error']}", file=sys.stderr)
