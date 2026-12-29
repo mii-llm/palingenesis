@@ -937,6 +937,17 @@ def test_cli_lists_the_patterns_and_checks_a_dataset_against_one(tmp_path, capsy
     assert main(["check", "--config", config("worked.yaml", worked)]) == 1
     out = capsys.readouterr().out
     assert "FAIL  oracle solver" in out and "the gold text does not pass your rewards" in out
+    assert "below 0.90 on 6 of 6 rows; first: row 0, answer = 'It is 26, of course'" in out
+    assert out.index("FAIL  oracle solver") < out.index("WARN  an oracle answers") < out.index("check: FAILED (")
+
+    # text of the data that looks like a finding is indented under its prompt; the JSON has nothing around it
+    loud = _write(tmp_path / "loud.jsonl", [{"question": "What is 1 + 1?\nFAIL  not a finding", "answer": "2"}] * 3)
+    assert main(["check", "--config", config("loud.yaml", loud)]) == 0
+    out = capsys.readouterr().out
+    assert "\n    FAIL  not a finding\n" in out and "\nFAIL" not in out and "solver (en) ---  row 0" in out
+    assert main(["check", "--config", config("loud.yaml", loud), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["valid"] == 3 and "running: audit" in captured.err
 
     # a reward that reads a column the rows do not have
     assert main(["check", "--config", config("col.yaml", good, rewards="{c: {fn: math, args: {field: target}}}")]) == 1

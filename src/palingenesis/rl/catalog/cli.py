@@ -26,7 +26,9 @@ rows    rows of the environment for `pgs rl`: data.dataset: <output>, env.type: 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import shlex
 import sys
 import time
 from collections import Counter
@@ -36,6 +38,8 @@ from typing import Any
 from rich.text import Text
 
 from palingenesis import terminal
+
+CUT_OFF = 0.2  # the share of episodes ended by a limit worth a warning (pgs rollouts' alarm)
 
 
 def _print_json(value: Any) -> None:
@@ -65,6 +69,24 @@ def _spec(name: str):
         raise SystemExit(f"pgs env: {error}") from None
 
 
+def _say_downloading(spec, dataset: str) -> None:
+    """On stderr: which Hub dataset is about to be read (`datasets` draws its own bars, so no live line)."""
+    source = spec.datasets.get(dataset or spec.default_dataset)
+    if source is not None and source.kind == "hub":
+        where = f"{source.hub_id} ({source.split})"
+        terminal.timed(terminal.make_console(sys.stderr), f"running: reading rows from the Hub dataset {where}")
+
+
+def _rows(command: str, spec, args) -> list[dict]:
+    from palingenesis.rl.catalog.runner import DatasetError, load_rows
+
+    _say_downloading(spec, args.dataset)
+    try:
+        return load_rows(spec, args.dataset, args.n, args.seed, **_options(args.option))
+    except DatasetError as error:
+        raise SystemExit(f"pgs env {command}: {error}") from None
+
+
 # ----------------------------------------------------------------------- list
 
 
@@ -80,21 +102,22 @@ def cmd_list(args) -> int:
     console = terminal.make_console()
     if not found:
         terminal.paragraph(console, "no environments match")
-    width = max((len(spec.name) for spec in found), default=4)
+    else:
+        name, version = (max(len(getattr(s, field)) for s in found) for field in ("name", "version"))
+        columns = [("  environment", max(name + 2, 13), "left"), ("version", max(version, 7), "left")]
+        table = terminal.Rows(console, [*columns, ("turns", 5, "right"), ("summary", None, "left")])
+        table.header()
     for family in dict.fromkeys(spec.family for spec in found):
         terminal.heading(console, family)
-        rows = []
         for spec in (s for s in found if s.family == family):
             flags = [spec.sandbox if spec.sandbox != "none" else "", "eval-only" if spec.eval_only else "",
                      "" if spec.permissive else f"licence {spec.license}", spec.source if spec.source != "builtin" else ""]  # fmt: skip
             tail = f"  [{', '.join(f for f in flags if f)}]" if any(flags) else ""
-            rows.append(
-                [f"{spec.name:<{width}}", f"{spec.version:<7}", Text.assemble(spec.summary, (tail, terminal.QUIET))]
-            )
-        terminal.table(console, [("", "left")] * 3, rows)
+            summary = Text.assemble(spec.summary, (tail, terminal.QUIET))
+            table.row(f"  {spec.name}", spec.version, str(spec.max_turns), summary)
     console.print()
     for error in errors:
-        terminal.issues(console, [f"WARNING: not loaded: {error}"])
+        terminal.echo(console, f"  WARN  not loaded: {error}")
     terminal.paragraph(
         console, f"{len(found)} environments. pgs env info <name> for the entry, pgs env test <name> for its audit."
     )
@@ -122,11 +145,11 @@ def rl_config(spec, dataset: str = "rows.jsonl") -> str:
 def cmd_info(args) -> int:
     spec = _spec(args.name)
     entry = spec.describe()
-    row, tools, problem = None, [], ""
+    row, tools, problem, kind = None, [], "", spec.datasets[spec.default_dataset].kind
     try:
         from palingenesis.rl.catalog.runner import load_rows
 
-        if spec.datasets[spec.default_dataset].kind == "generator" and not spec.missing_requirements():
+        if kind == "generator" and not spec.missing_requirements():
             row = load_rows(spec, n=1)[0]
             tools = spec.tool_schemas(row)
     except Exception as error:  # noqa: BLE001 — the entry is still worth showing
@@ -152,7 +175,8 @@ def cmd_info(args) -> int:
         ("citation", spec.citation or ""),
         ("requires", ", ".join(spec.requires or ()) + (f"  (missing: {', '.join(missing)})" if missing else "")),
         ("audit", f"oracle: {'yes' if policies['oracle'] else 'none'}; degenerate: {', '.join(policies['degenerate']) or '-'} "
-                  f"(+ empty, refusal, echo_prompt, tool_spam); chance {spec.chance:g}"),
+                  f"(+ empty, refusal, echo_prompt, tool_spam); chance {spec.chance:g}"
+                  + ("; the environment brings its own audit" if spec.audit is not None else "")),
         ("notes", spec.notes or ""),
     ]  # fmt: skip
     terminal.facts(console, [(name, value) for name, value in facts if value])
@@ -178,6 +202,15 @@ def cmd_info(args) -> int:
             what = (function.get("description") or "").splitlines()
             rows.append([f"{function['name']}({parameters})", what[0] if what else ""])
         terminal.table(console, [("", "left")] * 2, rows)
+    elif row is None:  # they may depend on the row, which was not made
+        if missing:
+            why = f"Python modules are missing: {', '.join(missing)}"
+        else:
+            why = {
+                "file": "they may depend on the row, and the rows are yours",
+                "hub": "they may depend on the row, and the rows are on the Hub",
+            }.get(kind, "no example row, see below")
+        terminal.heading(console, f"tools: not listed ({why})")
     else:
         terminal.heading(console, "tools: none (the reply is the answer)")
     if spec.reference:
@@ -196,10 +229,11 @@ def cmd_info(args) -> int:
                 terminal.paragraph(console, terminal.visible(line), indent=4)
     if problem:
         console.print()
-        terminal.issues(console, [f"WARNING: could not build an example row: {problem}"])
+        terminal.echo(console, f"  WARN  could not build an example row: {problem}")
     if spec.trainable:
         terminal.heading(console, "to train on it")
-        terminal.command_line(console, f"pgs env rows {spec.name} --n 2000 --output rows.jsonl")
+        dataset = " --dataset <path>" if kind == "file" else ""
+        terminal.command_line(console, f"pgs env rows {spec.name}{dataset} --n 2000 --output rows.jsonl")
         terminal.paragraph(console, "and in the RL config:")
         for line in rl_config(spec).splitlines():
             terminal.command_line(console, line)
@@ -209,27 +243,54 @@ def cmd_info(args) -> int:
 # ----------------------------------------------------------------------- test
 
 
+def _audit(spec, args, console, position: str) -> dict:
+    """The audit of one environment; its report printed as it is made, or nothing but what runs with --json."""
+    from palingenesis.rl.catalog.audit import Table, audit
+
+    options = dict(n=args.n, seed=args.seed, dataset=args.dataset, concurrency=args.concurrency)
+    what = f"audit of {spec.name}"
+    if args.json:
+        _say_downloading(spec, args.dataset)
+        terminal.timed(terminal.make_console(sys.stderr), position, f"running: {what}")
+        return audit(spec, **options)
+    table = Table(console)
+    running: Any = contextlib.nullcontext()
+    if spec.audit is not None:  # the environment's own: no callbacks, and a container per task for Harbor
+        running = terminal.activity(console, position, what)
+    else:
+        _say_downloading(spec, args.dataset)
+        options.update(on_start=table.start, on_policy=table.policy)
+    with running:
+        report = audit(spec, **options)
+    table.finish(report)
+    return report
+
+
 def cmd_test(args) -> int:
     from palingenesis.rl.catalog import registry
-    from palingenesis.rl.catalog.audit import audit, render
+    from palingenesis.rl.catalog.runner import DatasetError
 
     names = registry.names() if args.all else args.names
     if not names:
         raise SystemExit("pgs env test: name an environment or pass --all")
     console = terminal.make_console()
     reports, skipped = [], []
-    for name in names:
+    for i, name in enumerate(names):
         spec = _spec(name)
         if args.all and spec.datasets[spec.default_dataset].kind == "file" and not args.dataset:
             skipped.append(name)  # no built-in rows (harbor): audited with --dataset
             continue
-        report = audit(spec, n=args.n, seed=args.seed, dataset=args.dataset, concurrency=args.concurrency)
-        reports.append(report)
-        if not args.json:
-            terminal.echo(console, render(report))
+        if reports and not args.json:
+            console.print()
+        try:
+            reports.append(_audit(spec, args, console, f"{i + 1}/{len(names)}" if len(names) > 1 else ""))
+        except DatasetError as error:
+            raise SystemExit(f"pgs env test: {error}") from None
     if args.json:
         _print_json(reports if len(reports) != 1 else reports[0])
     else:
+        if skipped:
+            console.print()
         for name in skipped:
             terminal.echo(console, f"{name}: skipped (no built-in rows; pgs env test {name} --dataset <path>)")
         if len(reports) > 1:
@@ -237,6 +298,7 @@ def cmd_test(args) -> int:
             terminal.echo(
                 console,
                 f"\n{len(reports) - len(failed)} of {len(reports)} audits passed"
+                + (f", {len(skipped)} skipped" if skipped else "")
                 + (f"; FAILED: {', '.join(failed)}" if failed else ""),
             )
     return 0 if all(r["ok"] for r in reports) else 1
@@ -245,21 +307,32 @@ def cmd_test(args) -> int:
 # ----------------------------------------------------------------------- rows
 
 
-def cmd_rows(args) -> int:
-    from palingenesis.rl.catalog.runner import load_rows
+def _level_counts(spec, rows: list[dict]) -> str:
+    """How many rows there are of each difficulty level or task type, when the rows say."""
+    field = spec.difficulty.get("row_field")
+    counts = Counter(str(row[field]) for row in rows if field in row)
+    shown = [f"{level}: {count}" for level, count in sorted(counts.items())[:12]]
+    more = [f"{len(counts) - 12} more"] if len(counts) > 12 else []
+    return f"  by {field}  {', '.join(shown + more)}" if counts else ""
 
+
+def cmd_rows(args) -> int:
     spec = _spec(args.name)
     if spec.eval_only and not args.allow_eval_only:
         raise SystemExit(
             f"pgs env rows: {spec.name} is evaluation-only ({spec.notes or 'its verifier is not safe to optimize'}); "
             "--allow-eval-only writes the rows anyway"
         )
-    rows = load_rows(spec, args.dataset, args.n, args.seed, **_options(args.option))
+    rows = _rows("rows", spec, args)
     with open(args.output, "w") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
     console = terminal.make_console()
-    terminal.echo(console, f"{len(rows)} rows -> {args.output}\n")
+    fewer = f"  ({args.n} asked for; the dataset gave fewer)" if len(rows) < args.n else ""
+    terminal.echo(console, f"{len(rows)} rows -> {args.output}{fewer}")
+    if levels := _level_counts(spec, rows):
+        terminal.echo(console, levels)
+    console.print()  # what follows the first empty line is YAML
     terminal.echo(console, rl_config(spec, args.output))
     return 0
 
@@ -385,6 +458,21 @@ def _sandbox(spec, choice: str):
     return make_sandbox(config)
 
 
+@contextlib.contextmanager
+def _episode_progress(spec, rows: int, k: int):
+    """The episodes finished so far, on stderr (stdout ends with the summary); yields the function that adds some."""
+    done = 0
+    console = terminal.make_console(sys.stderr)
+    with terminal.progress(console, f"{spec.name}, {rows} rows x {k}", rows * k, "episodes") as update:
+
+        def add(count: int) -> None:
+            nonlocal done
+            done += count
+            update(done)
+
+        yield add
+
+
 def _run_engine(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, list[dict]]:
     """k episodes per row with a model loaded here (vLLM, SGLang or Hugging Face): (summary, per-row records)."""
     from transformers import AutoTokenizer
@@ -414,25 +502,28 @@ def _run_engine(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, lis
         from palingenesis.opd.rollout import Sampling
 
         temperature = Sampling(args.temperature, args.top_p, args.top_k)
+    terminal.timed(terminal.make_console(sys.stderr), f"running: loading {args.model} ({args.backend})")
     engine = _engine(config, args.model, stop_ids, pad_id)
-    summary, records = evaluate(
-        spec,
-        engine,
-        tokenizer,
-        rows,
-        args.k,
-        env_args,
-        samples=args.samples or None,
-        mode={"on": "think", "off": "plain"}.get(args.thinking, "default"),
-        temperature=temperature,
-        chat_template_kwargs=kwargs,
-        model=args.model,
-        max_turns=max_turns,
-        max_new_tokens=max_new_tokens,
-        max_model_len=args.max_model_len,
-        max_concurrent=args.max_concurrent,
-        tool_timeout=args.tool_timeout,
-    )
+    with _episode_progress(spec, len(rows), args.k) as on_done:
+        summary, records = evaluate(
+            spec,
+            engine,
+            tokenizer,
+            rows,
+            args.k,
+            env_args,
+            samples=args.samples or None,
+            mode={"on": "think", "off": "plain"}.get(args.thinking, "default"),
+            temperature=temperature,
+            chat_template_kwargs=kwargs,
+            model=args.model,
+            max_turns=max_turns,
+            max_new_tokens=max_new_tokens,
+            max_model_len=args.max_model_len,
+            max_concurrent=args.max_concurrent,
+            tool_timeout=args.tool_timeout,
+            on_group=lambda group: on_done(args.k),
+        )
     summary["backend"] = args.backend
     return summary, records
 
@@ -475,16 +566,19 @@ def _run_endpoint(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, l
     episodes_in = [row for row in rows for _ in range(args.k)]
     pool = make_pool(spec, args.max_concurrent, env_args)
 
-    async def play_all():
+    max_turns = args.max_turns or spec.max_turns
+
+    async def play_all(on_episode):
         try:
             return await play_many(
-                pool, episodes_in, policy, args.max_turns or spec.max_turns, args.concurrency, args.tool_timeout
+                pool, episodes_in, policy, max_turns, args.concurrency, args.tool_timeout, on_episode=on_episode
             )
         finally:
             await pool.shutdown()
 
     start = time.perf_counter()
-    episodes = asyncio.run(play_all())
+    with _episode_progress(spec, len(rows), args.k) as on_done:
+        episodes = asyncio.run(play_all(lambda episode: on_done(1)))
     seconds = time.perf_counter() - start
     groups = [episodes[i * args.k : (i + 1) * args.k] for i in range(len(rows))]
     summary, records = summarize(spec, rows, groups, seconds, args.k)
@@ -510,16 +604,78 @@ def _run_endpoint(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, l
     return summary, records
 
 
+def _interval(records: list[dict], k: int) -> str:
+    """The 95% interval of pass@1 over rows (the samples of one row are not independent)."""
+    from palingenesis.evalstats import bootstrap_ci, wilson_interval
+
+    rates = [sum(r["scores"]) / len(r["scores"]) for r in records if r["scores"]]
+    if k == 1 and rates:
+        low, high = wilson_interval(int(sum(rates)), len(rates))
+    elif len(set(rates)) > 1:
+        ci = bootstrap_ci(rates, resamples=2000)
+        low, high = ci["lo"], ci["hi"]
+    else:  # resampling equal values says nothing
+        return ""
+    return f"  [{low:.3f}, {high:.3f}] 95%, over rows"
+
+
+def report_run(console, spec, args, summary: dict, records: list[dict]) -> None:
+    """The summary of `pgs env run` as text."""
+
+    def rate(value) -> str:
+        return "-" if value is None else f"{value:.3f}"
+
+    k, finishes = args.k, summary["finishes"]
+    passed = [(sum(r["scores"]), len(r["scores"])) for r in records if r["scores"]]
+    always, never = sum(p == n for p, n in passed), sum(p == 0 for p, _ in passed)
+    solved = f"always solved {always}, sometimes {len(passed) - always - never}, never {never}"
+    if len(passed) < len(records):
+        solved += f", not scored {len(records) - len(passed)}"
+    where = summary["backend"] + (f" {summary['base_url']}" if summary.get("base_url") else "")
+    speed = f"{summary['episodes_per_s']:.2f} episodes/s"
+    facts = [
+        ("setup", f"{where}, dataset {summary['dataset']}, temperature {args.temperature:g}, thinking {args.thinking}"),
+        ("episodes", f"{summary['episodes']} in {terminal.duration(summary['seconds'])}, {speed}"),
+        ("pass@1", rate(summary["pass@1"]) + _interval(records, k)),
+        (f"pass@{k}", rate(summary[f"pass@{k}"]) if k > 1 else ""),
+        ("mean reward", rate(summary["mean_reward"])),
+        ("rows", solved),
+        ("finishes", ", ".join(f"{name} {share:.0%}" for name, share in finishes.items())),
+        ("tools", f"{summary['tool_calls_per_episode']:.1f} calls per episode, tool error rate {summary['tool_error_rate']:.1%}"),
+        ("tokens", f"{summary['completion_tokens']:,.0f} completion tokens per episode"),
+        ("unscored", f"{summary['unscored']} episodes"),
+        ("errors", ", ".join(f"{name} {count}" for name, count in summary.get("errors", {}).items())),
+        ("results", args.output),
+        ("samples", args.samples),
+        ("SFT rows", f"{summary['sft_rows']} written to {summary['sft_out']}" if "sft_out" in summary else ""),
+    ]  # fmt: skip
+    terminal.title(console, f"{spec.name} {spec.version}", f"{summary['model']}  {summary['rows']} rows x {k}")
+    terminal.facts(console, [(name, value) for name, value in facts if value])
+    context = "" if args.base_url else f", --max_model_len {args.max_model_len}"
+    limits = {
+        "length": f"a token limit (--max_new_tokens {args.max_new_tokens or spec.max_new_tokens} per turn{context})",
+        "turns": f"the turn limit (--max_turns {args.max_turns or spec.max_turns})",
+    }
+    for finish, limit in limits.items():
+        if finishes.get(finish, 0.0) > CUT_OFF:
+            terminal.echo(console, f"  WARN  {finishes[finish]:.0%} of the episodes ended at {limit}")
+    if args.output or args.samples:
+        terminal.heading(console, "to compare it with another checkpoint")
+    if args.output:
+        terminal.command_line(console, f"pgs compare <baseline>.jsonl {shlex.quote(args.output)}")
+    if args.samples:
+        terminal.command_line(console, f"pgs audit <baseline samples> {shlex.quote(args.samples)}")
+
+
 def cmd_run(args) -> int:
     from palingenesis.logging import setup_logging
-    from palingenesis.rl.catalog.runner import load_rows
 
     setup_logging(rank=0)
     spec = _spec(args.name)
     missing = spec.missing_requirements()
     if missing:
         raise SystemExit(f"pgs env run: {spec.name} needs the Python modules {', '.join(missing)}")
-    rows = load_rows(spec, args.dataset, args.n, args.seed, **_options(args.option))
+    rows = _rows("run", spec, args)
     if not rows:
         raise SystemExit("pgs env run: no rows")
     env_args = json.loads(args.env_args) if args.env_args else {}
@@ -552,19 +708,7 @@ def cmd_run(args) -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, default=str))
     else:
-
-        def rate(value) -> str:
-            return "-" if value is None else f"{value:.3f}"
-
-        print(
-            f"{spec.name} {spec.version}  {summary['model']}  {summary['rows']} rows x {args.k}: "
-            f"pass@1 {rate(summary['pass@1'])}  pass@{args.k} {rate(summary[f'pass@{args.k}'])}  "
-            f"mean reward {rate(summary['mean_reward'])}  {summary['episodes_per_s']:.2f} episodes/s"
-        )
-        print("  finishes: " + ", ".join(f"{name} {share:.0%}" for name, share in summary["finishes"].items())
-              + f"; tool error rate {summary['tool_error_rate']:.1%}; unscored {summary['unscored']}")  # fmt: skip
-        if "sft_out" in summary:
-            print(f"  SFT rows: {summary['sft_rows']} written to {summary['sft_out']}")
+        report_run(terminal.make_console(), spec, args, summary, records)
     return 0
 
 

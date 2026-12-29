@@ -676,11 +676,13 @@ def play(
     seed: int = 0,
     episodes: int = 1,
     loop: asyncio.AbstractEventLoop | None = None,
+    on_row: Callable[[int], None] | None = None,
 ) -> list:
     """Run `scenario` on `rows` with every role a partner: [[Episode, ...] per row]. No model is involved, so
     this is how a scenario's verifier is audited (oracle partners must earn the reward, degenerate ones must
     not) and how its rules are tested. `loop`: an event loop to run on instead of a new one per call (several
-    calls that share something bound to a loop, such as a code sandbox)."""
+    calls that share something bound to a loop, such as a code sandbox). `on_row` is called with the number of
+    rows played, after each."""
 
     async def one(row: dict, group: int, index: int) -> Episode:
         episode = Episode(PartnerHost(partners), row, group, index, seed, training=False)
@@ -691,6 +693,11 @@ def play(
         return episode
 
     async def all_rows() -> list:
-        return [[await one(row, g, k) for k in range(episodes)] for g, row in enumerate(rows)]
+        played = []
+        for g, row in enumerate(rows):
+            played.append([await one(row, g, k) for k in range(episodes)])
+            if on_row:
+                on_row(len(played))
+        return played
 
     return loop.run_until_complete(all_rows()) if loop is not None else asyncio.run(all_rows())

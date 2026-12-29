@@ -11,10 +11,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from palingenesis.rl.catalog.spec import DatasetSpec, EnvSpec, Policy
+
+
+class DatasetError(KeyError):
+    """The environment has no such dataset, or no rows of its own."""
+
+    def __str__(self) -> str:  # KeyError shows its message in quotes
+        return str(self.args[0])
 
 
 def _resolve(ref: Any) -> Any:
@@ -38,12 +46,12 @@ def load_rows(spec: EnvSpec, dataset: str = "", n: int = 0, seed: int = 0, **opt
         from pathlib import Path
 
         if not Path(name).exists():
-            raise KeyError(
+            raise DatasetError(
                 f"{spec.name} has no dataset {name!r} (and no such file); datasets: {', '.join(spec.datasets)}"
             )
         source = DatasetSpec(path=name)
     if source.kind == "file" and not source.path:
-        raise KeyError(
+        raise DatasetError(
             f"{spec.name} has no built-in rows: pass a dataset path ({source.description or 'a file of rows'})"
         )
     convert = _resolve(source.convert)
@@ -269,14 +277,23 @@ async def play(
 
 
 async def play_many(
-    pool, rows: list[dict], policy: Policy, max_turns: int = 16, concurrency: int = 32, tool_timeout: float = 60.0
+    pool,
+    rows: list[dict],
+    policy: Policy,
+    max_turns: int = 16,
+    concurrency: int = 32,
+    tool_timeout: float = 60.0,
+    on_episode: Callable[[Episode], None] | None = None,
 ) -> list[Episode]:
-    """Episodes of every row, `concurrency` at a time, in row order."""
+    """Episodes of every row, `concurrency` at a time, in row order. on_episode: called with each when it is done."""
     gate = asyncio.Semaphore(max(1, concurrency))
 
     async def one(i: int, row: dict) -> Episode:
         async with gate:
-            return await play(pool, row, policy, max_turns, tool_timeout, group=i)
+            episode = await play(pool, row, policy, max_turns, tool_timeout, group=i)
+        if on_episode is not None:
+            on_episode(episode)
+        return episode
 
     return list(await asyncio.gather(*(one(i, row) for i, row in enumerate(rows))))
 

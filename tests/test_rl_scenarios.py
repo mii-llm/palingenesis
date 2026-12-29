@@ -1429,3 +1429,70 @@ def test_episode_open_forwards_per_session_chat_template_kwargs():
             "chat_template_kwargs": {"reasoning_effort": "low"},
         }
     ]
+
+
+# ------------------------------------------------- what `pgs scenario` prints
+
+
+class Unjudged(Scenario):
+    """One role; the partner "mute" is never scored, "cheat" is paid like the oracle."""
+
+    name, roles, outcome = "unjudged", ("solo",), "solo"
+    weights = {"solo": {"done": 1.0}}
+
+    @classmethod
+    def generate(cls, n, seed=0, **params):
+        return [{"scenario": cls.name, "id": str(i), "language": "en"} for i in range(n)]
+
+    async def run(self, episode, row):
+        session = await episode.run("solo", [user("go")])
+        session.reward("done", None if session.text == "mute" else 1.0)
+
+    def partners(self):
+        done, mute = (lambda messages: "done"), (lambda messages: "mute")
+        return {"solo": {"oracle": done, "mute": mute, "cheat_with_a_name_longer_than_its_column": done}}
+
+
+def test_audit_reports_results_and_progress_as_they_come():
+    seen, counts = [], []
+    scenario = Unjudged()
+    report = scenario.audit(3, on_episode=counts.append, on_result=lambda *result: seen.append(result))
+    assert counts == list(range(1, 10))
+    assert [(kind, name) for kind, name, *_ in seen][:2] == [("oracle", "solo"), ("degenerate", "solo/mute")]
+    assert seen[0][2:] == (1.0, 0.9, [1.0] * 3) and seen[1][4] == [None] * 3
+    assert report["oracle"] == {"solo": 1.0} and len(report["failures"]) == 1
+
+
+def test_cli_audit_says_which_partner_was_not_scored(capsys, monkeypatch):
+    from palingenesis.rl.scenarios import base
+    from palingenesis.rl.scenarios.cli import main
+
+    monkeypatch.setitem(base.BUILTIN, "unjudged", f"{__name__}:Unjudged")
+    assert main(["audit", "unjudged", "--n", "3", "--seed", "5"]) == 1
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "pgs scenario audit  unjudged" and "3 asked for, seed 5" in out and "9 episodes" in out
+    assert any("solo/mute" in x and x.endswith("needs <= 0     not scored") for x in lines)
+    assert any("cheat_with_a_name_longer_than_its_column +1.000  needs <= 0     FAIL" in x for x in lines)
+    assert "WARN  degenerate solo/mute: no session was scored" in out and "nan" not in out
+    assert "\x1b" not in out and lines[-1].startswith("verifier audit: FAILED (9 episodes")
+
+    assert main(["audit", "unjudged", "--n", "3", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert set(json.loads(captured.out)) == {"oracle", "degenerate", "failures"} and "running: audit" in captured.err
+
+
+def test_cli_export_says_what_it_read_when_nothing_is_kept(tmp_path, capsys):
+    from palingenesis.rl.scenarios.cli import main
+
+    record = {"prompt": [{"role": "user", "content": "q"}], "turns": [{"content": "a"}], "reward": 1.0}
+    records = [{**record, "role": role, "step": 1} for role in ("lead", "worker", "worker")]
+    (tmp_path / "rollouts").mkdir()
+    (tmp_path / "rollouts" / "step_000001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    command = ["export", str(tmp_path / "rollouts"), "--out", str(tmp_path / "out.jsonl")]
+    assert main([*command, "--roles", "worker"]) == 0
+    out = capsys.readouterr().out
+    assert "2 sft rows -> " in out and "3 sessions read (lead 1, worker 2); asked for: roles worker, reward >= 1" in out
+    assert "WARN" not in out
+    assert main([*command, "--roles", "leed"]) == 1
+    assert "WARN  3 sessions read (lead 1, worker 2); asked for: roles leed, reward >= 1" in capsys.readouterr().out

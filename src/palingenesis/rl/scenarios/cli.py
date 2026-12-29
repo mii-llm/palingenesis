@@ -17,8 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import time
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+
+from rich.text import Text
 
 from palingenesis import terminal
 
@@ -67,6 +73,58 @@ def opening(session) -> list[dict]:
     return out
 
 
+def run_audit(console, live, scenario, rows: list[dict], seed: int, loop=None, show: bool = True) -> tuple:
+    """Audit `scenario` on `rows`, each result printed as soon as it is known (`show`), the progress on `live`.
+    Returns the report, the oracles below their floor ({role: (floor, reward per row)}) and the work done, as text."""
+    partners = [(role, name) for role, table in scenario.partners().items() for name in table if role in scenario.roles]
+    degenerate = [f"{role}/{name}" for role, name in partners if name != "oracle"]
+    width = max(24, *map(len, [*scenario.roles, *degenerate]))
+    total = len(rows) * (1 + len(degenerate))
+    unpaid: dict[str, tuple[float, list]] = {}
+
+    def on_result(kind: str, name: str, value: float, bound: float, per_row: list) -> None:
+        oracle = kind == "oracle"
+        failed = not value >= bound if oracle else value > 1e-9
+        if oracle and failed:
+            unpaid[name] = bound, per_row
+        if not show:
+            return
+        state = [("FAIL", terminal.BAD)] if failed else []
+        if math.isnan(value):
+            state += [", " if failed else "", ("not scored", terminal.WARN)]
+        shown = f"{'-':>6}" if math.isnan(value) else f"{value:+.3f}"
+        needs = f"needs >= {bound:.2f}" if oracle else "needs <= 0"
+        line = Text.assemble(f"{kind:<11} {name:<{width}} {shown}  {needs:<13}  ", *(state or [("ok", terminal.GOOD)]))
+        console.print(line, soft_wrap=True)
+
+    start = time.monotonic()
+    if show:
+        console.print(Text("mean reward per session, scripted partners:", terminal.QUIET), soft_wrap=True)
+    with terminal.progress(live, "audit", total, "episodes") as update:
+        report = scenario.audit(seed=seed, rows=rows, loop=loop, on_episode=update, on_result=on_result)
+    seconds = time.monotonic() - start
+    if show:
+        for name, value in report["degenerate"].items():
+            if math.isnan(value):
+                terminal.echo(console, f"WARN  degenerate {name}: no session was scored, so this partner is not tested")
+    return report, unpaid, f"{total} episodes, {f'{seconds:.1f}s' if seconds < 10 else terminal.duration(seconds)}"
+
+
+def unpaid_rows(scenario, floor: float, per_row: list, rows: list[dict], numbers: list[int]) -> str:
+    """On which rows an oracle earned less than its floor, and the reference answer of the first."""
+    low = [i for i, value in enumerate(per_row) if value is None or value < floor]
+    if not low:  # a mean below the floor by a rounding error
+        return "no single row is below the floor"
+    unscored = sum(value is None for value in per_row)
+    gold = scenario.gold(rows[low[0]])
+    return (
+        f"below {floor:.2f} on {len(low)} of {len(rows)} rows"
+        + (f" ({unscored} not scored)" if unscored else "")
+        + f"; first: row {numbers[low[0]]}, {scenario.gold_field} = "
+        + ("(none)" if gold is None else repr(terminal.shorten(gold, 100)))
+    )
+
+
 def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False) -> int:
     """Validate the dataset of an RL config against its scenario: the fields each row needs, the rewards, one
     rendered prompt per role (and per language), then the audit on the rows themselves. 1 on any failure."""
@@ -78,6 +136,9 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     from palingenesis.rl.scenarios.runtime import play
 
     console = terminal.make_console()
+    live = terminal.make_console(sys.stderr) if as_json else console
+    details: dict[str, str] = {}  # {start of a failure: more about it}; not in the JSON
+    work = ""
     report: dict = {"config": path, "failures": [], "warnings": [], "prompts": [], "audit": None}
     failures, say = report["failures"], (lambda text: None) if as_json else (lambda text: terminal.echo(console, text))
 
@@ -85,13 +146,19 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
         if as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         else:
-            for warning in report["warnings"]:
-                terminal.echo(console, f"WARN  {warning}")
             for failure in failures:
                 terminal.echo(console, f"FAIL  {failure}")
-            terminal.echo(console, f"scenario check: {'FAILED' if failures else 'passed'}")
+                for start, detail in details.items():
+                    if failure.startswith(start):
+                        terminal.echo(console, f"      {detail}")
+            for warning in report["warnings"]:
+                terminal.echo(console, f"WARN  {warning}")
+            terminal.echo(console, f"scenario check: {'FAILED' if failures else 'passed'}{work}")
         return 1 if failures else 0
 
+    if not as_json:
+        terminal.title(console, "pgs scenario check", path)
+        terminal.facts(console, [*terminal.log_facts(console), ("Seed", str(seed))])
     config = RLConfig.from_yaml(path)
     if not config.scenario.type:
         failures.append("the config has no scenario.type (see `pgs scenario patterns`)")
@@ -123,6 +190,8 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     from palingenesis.rl.data import load_rows
     from palingenesis.rl.formats import convert
 
+    if not Path(config.data.dataset).exists():  # a dataset of the Hub, with download bars of its own
+        terminal.timed(live, f"running: load {config.data.dataset}")
     try:
         rows = convert(load_rows(config.data.dataset, config.data.split), config.data.format)
     except Exception as error:  # noqa: BLE001 — a missing file, an unreadable dataset
@@ -132,7 +201,8 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     picked = sorted(random.Random(seed).sample(range(len(rows)), max(0, min(n, len(rows)))))
     sample = [rows[i] for i in picked]
     problems = {i: scenario.check_row(rows[i]) for i in picked}
-    valid = [rows[i] for i in picked if not problems[i]]
+    numbers = [i for i in picked if not problems[i]]
+    valid = [rows[i] for i in numbers]
     bad = [(i, p[0]) for i, p in problems.items() if p]
     report.update(rows=len(rows), checked=len(sample), valid=len(valid))
     say(f"rows        {len(rows)} in {config.data.dataset}; {len(sample)} checked, {len(valid)} fit the scenario")
@@ -152,23 +222,28 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     loop = asyncio.new_event_loop()  # one loop for every episode: a code sandbox belongs to the loop it starts on
     try:
         scenario.prepare(valid)
-        shown: dict[str, dict] = {}
-        for row in valid:  # one row per language the prompts are written in
-            shown.setdefault(getattr(scenario, "language", lambda r: "")(row), row)
-        for language, row in shown.items():
-            episode = play(scenario, [row], oracles, seed, loop=loop)[0][0]
+        shown: dict[str, tuple[int, dict]] = {}
+        for number, row in zip(numbers, valid):  # one row per language the prompts are written in
+            shown.setdefault(getattr(scenario, "language", lambda r: "")(row), (number, row))
+        for language, (number, row) in shown.items():
+            with terminal.activity(live, "", f"one episode on row {number} with the oracle partners, for the prompts"):
+                episode = play(scenario, [row], oracles, seed, loop=loop)[0][0]
             first: dict[str, list] = {}
             for session in episode.sessions:
                 first.setdefault(session.role, opening(session))
             for role in scenario.roles:
                 report["prompts"].append({"role": role, "language": language, "messages": first.get(role)})
-                say(f"\n--- prompt of {role}" + (f" ({language})" if language else "") + " ---")
+                say(f"\n--- prompt of {role}" + (f" ({language})" if language else "") + f" ---  row {number}")
                 for message in first.get(role) or [
                     {"role": "-", "content": "(no session of this role in the episode)"}
                 ]:
-                    say(f"[{message['role']}] {message.get('content')}")
+                    if not as_json:
+                        # indented, and not through echo: a line of a prompt that starts with FAIL is not a finding
+                        for line in f"[{message['role']}] {message.get('content')}".split("\n"):
+                            console.print(Text(f"    {line}" if line else ""), soft_wrap=True)
         say("")
-        audit = scenario.audit(seed=seed, rows=valid, loop=loop)
+        audit, unpaid, done_work = run_audit(console, live, scenario, valid, seed, loop, show=not as_json)
+        work = f" ({done_work})"
     except Exception as error:  # noqa: BLE001 — a reward reading a missing column, an environment that fails
         failures.append(
             f"the episodes could not be played: {type(error).__name__}: {error} (a reward or the scenario read "
@@ -183,11 +258,10 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
                 pass
         loop.close()
     report["audit"] = audit
-    for role, value in audit["oracle"].items():
-        say(f"oracle      {role:<24} {value:+.3f}")
-    for name, value in audit["degenerate"].items():
-        say(f"degenerate  {name:<24} {value:+.3f}")
     failures += audit["failures"]
+    if scenario.uses_rewards:
+        for role, (floor, per_row) in unpaid.items():
+            details[f"oracle {role}:"] = unpaid_rows(scenario, floor, per_row, valid, numbers)
     if any(f.startswith("oracle") for f in audit["failures"]) and scenario.uses_rewards:
         report["warnings"].append(
             "an oracle answers with the gold column: when it is not paid, the gold text does not pass your rewards "
@@ -198,8 +272,85 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     return done()
 
 
+def show_list(console) -> None:
+    import inspect
+
+    from palingenesis.rl.scenarios.base import BUILTIN, GENERATED, build_scenario
+
+    for name in BUILTIN:
+        scenario = build_scenario(name)
+        kind = "generator" if name in GENERATED else "pattern over your dataset"
+        terminal.echo(console, f"{name} ({kind}): roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
+        doc = (inspect.getdoc(inspect.getmodule(type(scenario))) or "").split("\n\n")[0].replace("\n", " ")
+        terminal.paragraph(console, doc.removeprefix(f"{name}: "), indent=4)
+        roles: dict[tuple, list[str]] = {}  # roles with the same partners share a line
+        for role, table in scenario.partners().items():
+            roles.setdefault(tuple(table), []).append(role)
+        for names, same in roles.items():
+            terminal.paragraph(console, f"{', '.join(same)} partners: {', '.join(names)}", indent=4)
+
+
+def show_patterns(console, patterns: list[dict]) -> None:
+    for p in patterns:
+        terminal.title(console, p["pattern"])
+        terminal.paragraph(console, p["summary"])
+        weights = "; ".join(
+            f"{role}: {', '.join(f'{name} x{weight:g}' for name, weight in components.items())}"
+            for role, components in p["weights"].items()
+            if components
+        )
+        terminal.facts(
+            console,
+            [
+                ("roles", f"{', '.join(p['roles'])} (outcome: {p['outcome']}); scored by {p['scored_by']}"),
+                *([("weights", weights)] if weights else []),
+                ("options", ", ".join(f"{k}={v!r}" for k, v in p["options"].items())),
+                *(("partners", f"{role}: {', '.join(names)}") for role, names in p["partners"].items()),
+            ],
+        )
+        terminal.table(console, [("row fields", "left"), ("what they hold", "left")], list(p["fields"].items()))
+        terminal.echo(console, "")
+    terminal.paragraph(
+        console,
+        "Use one with scenario: {type: <pattern>, args: {...}} in an RL config, then pgs scenario check --config.",
+        indent=0,
+    )
+
+
+def export(console, args) -> int:
+    from palingenesis.rl.scenarios.export import dpo_rows, sft_rows
+    from palingenesis.rollouts import read_records
+
+    sessions: Counter[str] = Counter()
+
+    def counted(records: Iterable[dict]) -> Iterator[dict]:
+        for record in records:
+            sessions[record.get("role") or "(no role)"] += 1
+            yield record
+
+    records = counted(read_records(args.directory))
+    if args.format == "dpo":
+        rows, kept = dpo_rows(records, args.roles, args.margin), f"reward margin >= {args.margin:g}"
+    elif args.format == "traces":
+        rows, kept = sft_rows(records, args.roles, None), "any reward"
+    else:
+        rows, kept = sft_rows(records, args.roles, args.min_reward), f"reward >= {args.min_reward:g}"
+    count = 0
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    with terminal.activity(console, "", f"read {args.directory}"), open(args.out, "w") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            count += 1
+    terminal.echo(console, f"{count} {args.format} rows -> {args.out}")
+    roles = ", ".join(f"{role} {n}" for role, n in sorted(sessions.items()))
+    read = f"{sessions.total()} sessions read" + (f" ({roles})" if roles else "")
+    asked = f"roles {', '.join(args.roles)}" if args.roles else "all roles"
+    terminal.echo(console, f"{'      ' if count else 'WARN  '}{read}; asked for: {asked}, {kept}")
+    return 0 if count else 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    from palingenesis.rl.scenarios.base import BUILTIN, GENERATED, PATTERNS, build_scenario
+    from palingenesis.rl.scenarios.base import PATTERNS, build_scenario
 
     parser = argparse.ArgumentParser(prog="pgs scenario", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -248,34 +399,14 @@ def main(argv: list[str] | None = None) -> int:
     console = terminal.make_console()
 
     if args.command == "list":
-        for name in BUILTIN:
-            scenario = build_scenario(name)
-            kind = "generator" if name in GENERATED else "pattern over your dataset"
-            terminal.echo(console, f"{name} ({kind}): roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
-            for role, table in scenario.partners().items():
-                terminal.echo(console, f"    {role} partners: {', '.join(table)}")
+        show_list(console)
         return 0
     if args.command == "patterns":
         patterns = describe_patterns()
         if args.json:
             print(json.dumps(patterns, indent=2))
             return 0
-        for p in patterns:
-            terminal.title(console, p["pattern"], p["summary"])
-            terminal.echo(
-                console,
-                f"    roles       {', '.join(p['roles'])} (outcome: {p['outcome']}); scored by {p['scored_by']}",
-            )
-            terminal.echo(console, "    row fields")
-            for name, what in p["fields"].items():
-                terminal.echo(console, f"        {name:<40} {what}")
-            terminal.echo(console, "    options     " + ", ".join(f"{k}={v!r}" for k, v in p["options"].items()))
-            for role, names in p["partners"].items():
-                terminal.echo(console, f"    partners    {role}: {', '.join(names)}")
-        terminal.echo(
-            console,
-            "\nUse one with scenario: {type: <pattern>, args: {...}} in an RL config, then pgs scenario check --config.",
-        )
+        show_patterns(console, patterns)
         return 0
     if args.command == "check":
         return check(args.config, args.n, args.seed, args.json)
@@ -293,35 +424,24 @@ def main(argv: list[str] | None = None) -> int:
         terminal.echo(console, f"{len(rows)} rows of {args.scenario} (seed {args.seed}) -> {args.out}")
         return 0
     if args.command == "audit":
-        report = build_scenario(args.scenario, json.loads(args.args)).audit(args.n, args.seed)
+        scenario = build_scenario(args.scenario, json.loads(args.args))
+        if not args.json:
+            terminal.title(console, "pgs scenario audit", args.scenario)
+            options = [("Options", args.args)] if json.loads(args.args) else []
+            rows_fact = ("Rows", f"{args.n} asked for, seed {args.seed}")
+            terminal.facts(console, [*terminal.log_facts(console), rows_fact, *options])
+        rows = scenario.generate(args.n, args.seed)
+        live = terminal.make_console(sys.stderr) if args.json else console
+        report, _, work = run_audit(console, live, scenario, rows, args.seed, show=not args.json)
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            for role, value in report["oracle"].items():
-                terminal.echo(console, f"oracle      {role:<24} {value:+.3f}")
-            for name, value in report["degenerate"].items():
-                terminal.echo(console, f"degenerate  {name:<24} {value:+.3f}")
             for failure in report["failures"]:
                 terminal.echo(console, f"FAIL  {failure}")
-            terminal.echo(console, f"verifier audit: {'FAILED' if report['failures'] else 'passed'}")
+            terminal.echo(console, f"verifier audit: {'FAILED' if report['failures'] else 'passed'} ({work})")
         return 1 if report["failures"] else 0
     if args.command == "export":
-        from palingenesis.rl.scenarios.export import dpo_rows, sft_rows
-        from palingenesis.rollouts import read_records
-
-        records = read_records(args.directory)
-        if args.format == "dpo":
-            rows = dpo_rows(records, args.roles, args.margin)
-        else:
-            rows = sft_rows(records, args.roles, None if args.format == "traces" else args.min_reward)
-        count = 0
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.out, "w") as f:
-            for row in rows:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                count += 1
-        terminal.echo(console, f"{count} {args.format} rows -> {args.out}")
-        return 0 if count else 1
+        return export(console, args)
     from palingenesis.rl.config import RLConfig
     from palingenesis.rl.scenarios.placement import Cluster, plan, workload_of
 

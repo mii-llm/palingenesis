@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import importlib
 import re
+from collections.abc import Callable
 from typing import Any
 
 from palingenesis.rl.scenarios.runtime import Episode, Partner, play
@@ -104,12 +105,23 @@ class Scenario:
 
     # ------------------------------------------------------------------ audit
 
-    def audit(self, n: int = 200, seed: int = 0, rows: list[dict] | None = None, loop: Any = None) -> dict:
+    def audit(
+        self,
+        n: int = 200,
+        seed: int = 0,
+        rows: list[dict] | None = None,
+        loop: Any = None,
+        on_episode: Callable[[int], None] | None = None,
+        on_result: Callable[[str, str, float, float, list[float | None]], None] | None = None,
+    ) -> dict:
         """Play the scripted partners through the verifier on `n` generated rows (or on `rows`: a dataset of
         your own): the oracles together, then each degenerate partner in its role with oracles in the others.
         Returns {"oracle": {role: mean reward}, "degenerate": {"role/name": mean reward}, "failures": [...]}:
         an oracle must earn more than 0.9 of its role's best reward, a degenerate partner at most 0 on average.
-        `loop`: an event loop to play on (see `play`)."""
+        `loop`: an event loop to play on (see `play`). `on_episode` is called with the number of episodes played;
+        `on_result` with each result as soon as it is known: "oracle" or "degenerate", the name, the mean reward, the
+        bound it must respect (at least, for an oracle; at most, for the others) and the mean reward on each row
+        (None: not scored)."""
         rows = self.generate(n, seed) if rows is None else list(rows)
         self.prepare(rows)
         table = self.partners()
@@ -118,28 +130,47 @@ class Scenario:
             raise ValueError(f"scenario {self.name}: no oracle partner for {missing}")
         oracles = {role: table[role]["oracle"] for role in self.roles}
 
-        def means(partners: dict[str, Partner]) -> dict[str, float]:
-            totals: dict[str, list[float]] = {role: [] for role in self.roles}
-            for episodes in play(self, rows, partners, seed, loop=loop):
+        played = 0
+
+        def on_row(done: int) -> None:
+            if on_episode:
+                on_episode(played + done)
+
+        def mean(values: list[float]) -> float:
+            return sum(values) / len(values) if values else float("nan")
+
+        def rewards(partners: dict[str, Partner]) -> dict[str, list[list[float]]]:
+            """{role: the rewards of its scored sessions, per row}"""
+            nonlocal played
+            found: dict[str, list[list[float]]] = {role: [[] for _ in rows] for role in self.roles}
+            for i, episodes in enumerate(play(self, rows, partners, seed, loop=loop, on_row=on_row)):
                 for episode in episodes:
                     for session in episode.sessions:
                         value = self.reward(session.role, session.rewards)
                         if value is not None:
-                            totals[session.role].append(value)
-            return {role: sum(v) / len(v) if v else float("nan") for role, v in totals.items()}
+                            found[session.role][i].append(value)
+            played += len(rows)
+            return found
 
-        report: dict[str, Any] = {"oracle": means(oracles), "degenerate": {}, "failures": []}
-        for role, value in report["oracle"].items():
+        def result(kind: str, name: str, per_row: list[list[float]], bound: float) -> float:
+            value = mean([v for row in per_row for v in row])
+            if on_result:
+                on_result(kind, name, value, bound, [mean(row) if row else None for row in per_row])
+            return value
+
+        report: dict[str, Any] = {"oracle": {}, "degenerate": {}, "failures": []}
+        for role, per_row in rewards(oracles).items():
             best = sum(abs(w) for w in self.weights.get(role, {}).values() if w > 0) or 1.0
             floor = self.oracle_floor.get(role, 0.9 * best)
+            value = report["oracle"][role] = result("oracle", role, per_row, floor)
             if not value >= floor:
                 report["failures"].append(f"oracle {role}: mean reward {value:.3f} (expected >= {floor:.2f})")
         for role in self.roles:
             for name, partner in table.get(role, {}).items():
                 if name == "oracle":
                     continue
-                value = means({**oracles, role: partner})[role]
-                report["degenerate"][f"{role}/{name}"] = value
+                per_row = rewards({**oracles, role: partner})[role]
+                value = report["degenerate"][f"{role}/{name}"] = result("degenerate", f"{role}/{name}", per_row, 0.0)
                 if value > 1e-9:
                     report["failures"].append(f"degenerate {role}/{name}: mean reward {value:.3f} (must be <= 0)")
         return report

@@ -29,8 +29,12 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from rich.console import Console
 
 from palingenesis import terminal
 
@@ -38,7 +42,16 @@ from palingenesis import terminal
 class Stub:
     """The scripted endpoint's state: the script, the request log, the served model name."""
 
-    def __init__(self, script: list[dict], out: str | Path, model: str = "qwen3.5-0.8b", final: str = "Done."):
+    def __init__(
+        self,
+        script: list[dict],
+        out: str | Path,
+        model: str = "qwen3.5-0.8b",
+        final: str = "Done.",
+        on_request: Callable[[int, dict], None] | None = None,
+    ):
+        """on_request: called with the number of requests so far and the entry just recorded."""
+        self.on_request = on_request
         self.script, self.out, self.model, self.final = list(script), Path(out), model, final
         self.lock = threading.Lock()
         self.requests: list[dict] = []
@@ -51,6 +64,8 @@ class Stub:
             self.requests.append(entry)
             with open(self.out, "a") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            if self.on_request is not None:
+                self.on_request(len(self.requests), entry)
 
     def turn(self, body: dict) -> dict:
         """The next scripted turn of this conversation (keyed by its first two messages; a harness that drops a
@@ -222,13 +237,16 @@ def capture(
     extra_ak: list[str] = (),
     extra_ae: list[str] = (),
     timeout: float = 1800,
+    on_request: Callable[[int, dict], None] | None = None,
+    on_exit: Callable[[int], None] | None = None,
 ) -> Path:
+    """Returns the path of the recorded requests. on_request: see Stub; on_exit: called with harbor's exit code."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     log = out / "requests.jsonl"
     if log.exists():
         log.unlink()
-    stub = Stub(script, log, model)
+    stub = Stub(script, log, model, on_request=on_request)
     server = serve(stub, "0.0.0.0", 0)
     port = server.server_address[1]
     ip = host_ip or subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()[0]
@@ -264,12 +282,43 @@ def capture(
     (out / "command.json").write_text(json.dumps({"cmd": cmd, "base_url": base}, indent=1))
     try:
         with open(out / "harbor.log", "w") as f:
-            subprocess.run(
+            done = subprocess.run(
                 cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout, env={**os.environ, **env}, check=False
             )
+        if on_exit is not None:
+            on_exit(done.returncode)
     finally:
         server.shutdown()
     return log
+
+
+def _print_profiles(console: Console) -> None:
+    from palingenesis.rl.envs.harness import available, get_profile
+
+    profiles = [get_profile(key) for key in available()]
+    columns = [("profile", "left"), ("tools", "right")]
+    columns += [(name, "left") for name in ("protocol", "mcp", "skills", "resume")]
+    rows = [(p.id, str(len(p.tools)), p.protocol.name, p.mcp, p.skills, "yes" if p.resume else "no") for p in profiles]
+    terminal.table(console, columns, rows)
+    console.print()
+    names = [p.name for p in profiles]
+    for name in sorted({n for n in names if names.count(n) > 1}):
+        terminal.paragraph(console, f"{name} without a version is {get_profile(name).id}")
+    terminal.paragraph(
+        console,
+        "mcp, skills: how the policy is given a task's MCP servers and skills. "
+        "resume: whether the session can continue in the next step of a multi-step task.",
+    )
+    terminal.heading(console, "What each profile emulates")
+    terminal.table(console, [("", "left"), ("", "left")], [(p.id, p.emulates) for p in profiles])
+
+
+def _request_line(console: Console, n: int, entry: dict) -> None:
+    body = entry["body"] if isinstance(entry["body"], dict) else {}
+    held = f"{len(body.get('messages') or [])} messages, {len(body.get('tools') or [])} tools"
+    refused = not entry["path"].rstrip("/").endswith("/chat/completions")
+    path = terminal.visible(entry["path"])
+    terminal.timed(console, f"request {n}", path, "refused (501): not served by the stub" if refused else held)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -291,15 +340,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
+    console = terminal.make_console()
     if a.cmd == "profiles":
-        from palingenesis.rl.envs.harness import available, get_profile
-
-        rows = [(key, get_profile(key).emulates) for key in available()]
-        terminal.table(terminal.make_console(), [("profile", "left"), ("emulates", "left")], rows)
+        _print_profiles(console)
         return 0
     script = json.loads(Path(a.script).read_text())
+    on_request = partial(_request_line, console)
     if a.cmd == "serve":
-        server = serve(Stub(script, a.out, a.model), a.host, a.port)
+        server = serve(Stub(script, a.out, a.model, on_request=on_request), a.host, a.port)
         print(f"recording stub on http://{a.host}:{server.server_address[1]}/v1 -> {a.out}", flush=True)
         try:
             while True:
@@ -307,9 +355,17 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             server.shutdown()
         return 0
-    log = capture(a.agent, a.task, script, a.out, a.model, a.harbor, a.host_ip, a.ak, a.ae)
+    exits: list[int] = []
+    output = Path(a.out) / "harbor.log"
+    with terminal.activity(console, "", f"harbor run with {a.agent}", f"its output: {output}"):
+        log = capture(
+            a.agent, a.task, script, a.out, a.model, a.harbor, a.host_ip, a.ak, a.ae,
+            on_request=on_request, on_exit=exits.append,
+        )  # fmt: skip
     n = sum(1 for _ in open(log)) if log.exists() else 0
     print(f"{n} requests recorded -> {log}")
+    if not n or any(exits):
+        terminal.paragraph(console, f"harbor exited with {exits[0]}; its output: {output}")
     return 0 if n else 1
 
 

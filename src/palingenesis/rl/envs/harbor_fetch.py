@@ -41,6 +41,7 @@ setuid bits cleared); a task already fetched from the same pinned source is not 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import logging
@@ -48,13 +49,18 @@ import os
 import random
 import re
 import shutil
+import sys
 import tarfile
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from rich.console import Console
+
+from palingenesis import terminal
 from palingenesis.rl.envs import harbor_sources as sources
 from palingenesis.rl.envs.harbor_spec import content_restriction, restriction
 
@@ -350,8 +356,10 @@ def fetch_row(row: dict, out: Path, inventory: str | None, revision: str, includ
 
 
 def fetch(rows: list[dict], out: str | Path, inventory: str | None, revision: str, workers: int = 4,
-          include_restricted: bool = False) -> list[Fetched]:  # fmt: skip
-    """Fetch the rows (in parallel); Git rows are checked out once per repository and commit."""
+          include_restricted: bool = False,
+          on_result: Callable[[Fetched], None] | None = None) -> list[Fetched]:  # fmt: skip
+    """Fetch the rows (in parallel); Git rows are checked out once per repository and commit.
+    on_result: called from this thread with each result, in the order of the rows."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     staged: dict[int, Path | Exception] = {}
@@ -373,7 +381,11 @@ def fetch(rows: list[dict], out: str | Path, inventory: str | None, revision: st
         return fetch_row(row, out, inventory, revision, include_restricted, staged.get(i))
 
     with ThreadPoolExecutor(max(1, workers)) as pool:
-        results = list(pool.map(one, range(len(rows))))
+        results = []
+        for result in pool.map(one, range(len(rows))):
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
     shutil.rmtree(out / ".staging", ignore_errors=True)
     return results
 
@@ -436,7 +448,33 @@ def resolve_source(a: argparse.Namespace) -> tuple[list[dict], str | None, str, 
     return rows, inventory or a.repo, revision, {"source": "inventory"}
 
 
+def _fetch_reported(console: Console, selected: list[dict], a: argparse.Namespace, *args) -> list[Fetched]:
+    """fetch, with its progress on `console` and, unless --json, each failure on stdout when it is known."""
+    # huggingface_hub draws bars of its own for the files of an inventory's rows
+    own_bars = terminal.is_live(console) and any(not r.get("harbor_source") for r in selected)
+    if own_bars or not selected:
+        terminal.timed(console, f"running: fetching {len(selected)} tasks into {a.out}")
+        bar = contextlib.nullcontext(lambda done: None)
+    else:
+        bar = terminal.progress(console, f"fetching into {a.out}", len(selected), "tasks")
+    done = 0
+    report = terminal.make_console()
+    with bar as update:
+        update(0)
+
+        def on_result(r: Fetched) -> None:
+            nonlocal done
+            done += 1
+            if r.status == "failed" and not a.json:
+                terminal.echo(report, f"FAILED {r.task_id}: {terminal.visible(r.error)}")
+            update(done)
+
+        return fetch(selected, a.out, *args, on_result=on_result)
+
+
 def run(a: argparse.Namespace) -> int:
+    console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
+    terminal.timed(console, f"running: reading the list of tasks of {a.dataset}")
     try:
         rows, inventory, revision, info = resolve_source(a)
     except sources.SourceError as e:
@@ -451,7 +489,7 @@ def run(a: argparse.Namespace) -> int:
         if loose:
             excluded["not pinned (--require-pinned)"] += len(loose)
             selected = [r for r in selected if r not in loose]
-    results = fetch(selected, a.out, inventory, revision, a.workers, keep_restricted)
+    results = _fetch_reported(console, selected, a, inventory, revision, a.workers, keep_restricted)
     counts = Counter(r.status for r in results)
     for r in results:
         if r.status == "excluded":
@@ -477,10 +515,8 @@ def run(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps({**summary, "tasks": [r.__dict__ for r in results]}, indent=1))
     else:
-        for r in results:
-            if r.status == "failed":
-                print(f"FAILED {r.task_id}: {r.error}")
         print(json.dumps(summary, indent=1))
         if excluded:
             print("excluded: " + ", ".join(f"{n} {why}" for why, n in excluded.items()))
+    terminal.paragraph(console, f"The result of every selected task is in {Path(a.out, 'fetch.json')}")
     return 1 if counts.get("failed") else 0

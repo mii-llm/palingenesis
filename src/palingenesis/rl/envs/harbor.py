@@ -56,6 +56,7 @@ user. The reward is the verifier's number, or its components (a reward.json dict
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import contextlib
 import functools
@@ -69,15 +70,22 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
 from palingenesis.rl.envs.harbor_spec import (
     ALLOWLIST,
     ARTIFACTS_DIR,
@@ -2323,6 +2331,7 @@ def check_task(
     semantics: str = "auto",
     options: RuntimeOptions | None = None,
     max_image_bytes: int | None = None,
+    errors: dict[str, str] | None = None,
 ) -> dict:
     """Harbor's oracle / nop check: the oracle solution (solution/solve.sh, or each step's) must pass, doing nothing
     must not. A reply-graded task's oracle reply is solution/final_message.md (given to the tests as
@@ -2330,12 +2339,16 @@ def check_task(
     ship no solve.sh at all (the oracle is then the reply alone). A reply-graded task also runs nop with an empty final
     message ("nop_reply"), since training always writes the file: tests that pass on an empty reply must score 0 there.
     workdir: overrides the task's working directory. options: RuntimeOptions (network overrides, GPUs, ...).
-    max_image_bytes: skip the task (valid None, "skipped" says why) when an image it would download is larger."""
+    max_image_bytes: skip the task (valid None, "skipped" says why) when an image it would download is larger.
+    errors: receives what went wrong per mode ("load": the task could not be read), uncut: the result keeps the first
+    300 characters, and the cause of a failed docker build is at the end."""
+    errors = {} if errors is None else errors
     try:
         task = HarborTask.load(task_dir, semantics)
     except (TaskFormatError, OSError, ValueError) as e:
+        errors["load"] = f"{type(e).__name__}: {e}"
         return {"task": Path(task_dir).name, "valid": False, "oracle": None, "nop": None,
-                "oracle_error": f"{type(e).__name__}: {e}"[:300]}  # fmt: skip
+                "oracle_error": errors["load"][:300]}  # fmt: skip
     if options is not None:
         task.options = options
     out: dict[str, Any] = {"task": task.name}
@@ -2380,7 +2393,8 @@ def check_task(
             out[mode] = rt.verify(final_message=final).get("reward", 0.0)
         except Exception as e:  # noqa: BLE001
             out[mode] = None
-            out[f"{mode}_error"] = f"{type(e).__name__}: {e}"[:300]
+            errors[mode] = f"{type(e).__name__}: {e}"
+            out[f"{mode}_error"] = errors[mode][:300]
         finally:
             rt.stop()
     out["valid"] = (
@@ -2506,11 +2520,97 @@ def _options(a) -> RuntimeOptions:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    import argparse
-    import sys
-    from concurrent.futures import ThreadPoolExecutor
+def _reason(res: dict, errors: dict[str, str]) -> str:
+    """Why a checked task is not valid, or was skipped: everything that failed, on one line."""
+    if res.get("skipped"):
+        return str(res["skipped"])
+    modes: dict[str, list[str]] = {}  # an image that does not build fails every mode with the same error
+    for mode, error in errors.items():
+        modes.setdefault(error, []).append(mode)
+    why = [f"{', '.join(names)}: {terminal.shorten(error, 1000)}" for error, names in modes.items()]
+    if "load" not in errors:
+        oracle, nop, empty = (res.get(k) for k in ("oracle", "nop", "nop_reply"))
+        if oracle is None and "oracle" not in errors:
+            why.append("no oracle to run (solution/solve.sh, or one in every step)")
+        elif oracle is not None and oracle != 1.0:
+            why.append(f"the oracle earns {oracle}, not 1.0")
+        if nop is not None and nop >= 1.0:
+            why.append(f"doing nothing earns {nop}")
+        if empty:
+            why.append(f"an empty reply earns {empty}")
+    if res.get("oracle_exit"):
+        why.append(f"the oracle's solve.sh exited with {res['oracle_exit']}")
+    return terminal.visible("; ".join(why))
 
+
+def _check_all(console: Console, dirs: list[Path], a: argparse.Namespace, options: RuntimeOptions,
+               max_image_bytes: int | None) -> list[dict]:  # fmt: skip
+    """check_task on every directory, results in their order. The report gets a row as soon as a task is done; with
+    --json the console shows the progress only."""
+    log = not terminal.is_live(console)
+    replies = any((d / "solution" / "final_message.md").exists() for d in dirs)
+    modes = ("oracle", "nop", "nop_reply") if replies else ("oracle", "nop")
+    columns = [("", 8, "left")] if log else []
+    columns += [("", 4, "left"), *(("", len(m) + 4, "left") for m in modes), ("", 7, "right"), ("", None, "left")]
+    out = terminal.Rows(console, columns)
+
+    def one(d: Path) -> tuple[dict, dict[str, str], float]:
+        if log:
+            terminal.timed(console, f"running: {d.name}")
+        start, errors = time.monotonic(), {}
+        res = check_task(d, a.workdir, a.semantics, options, max_image_bytes, errors=errors)
+        return res, errors, time.monotonic() - start
+
+    def show(d: Path, res: dict, errors: dict[str, str], seconds: float) -> None:
+        word, style = ("BAD", terminal.BAD) if res["valid"] is False else ("ok", terminal.GOOD)
+        word, style = ("skip", terminal.QUIET) if res.get("skipped") else (word, style)
+        rewards = [f"{m}={'-' if res.get(m) is None else res[m]}" for m in modes]
+        name = str(res["task"]) + ("" if res["task"] == d.name else f" ({d.name})")
+        why = _reason(res, errors)
+        out.row(*([f"{datetime.now():%H:%M:%S}"] if log else []), Text(word, style), *rewards,
+                terminal.duration(seconds), name + (f"  {why}" if why else ""))  # fmt: skip
+
+    if not a.json:
+        terminal.title(console, "pgs harbor check", str(a.tasks_dir))
+        facts = [*terminal.log_facts(console), ("Tasks", f"{len(dirs)}, {max(1, a.workers)} at a time")]
+        terminal.facts(console, facts)
+        console.print()
+    if not dirs:
+        return []
+    results: dict[Path, dict] = {}
+    with ThreadPoolExecutor(max(1, a.workers)) as ex, terminal.progress(
+        console, "checking tasks", len(dirs), "tasks"
+    ) as update:
+        update(0)
+        jobs = {ex.submit(one, d): d for d in dirs}
+        try:
+            for job in as_completed(jobs):
+                res, errors, seconds = job.result()
+                results[jobs[job]] = res
+                if not a.json:
+                    show(jobs[job], res, errors, seconds)
+                update(len(results))
+        except BaseException:  # Ctrl-C: do not start the tasks still waiting
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
+    return [results[d] for d in dirs]
+
+
+def _print_counts(console: Console, results: list[dict], tasks_dir: str, seconds: float) -> None:
+    skipped = sum(bool(x.get("skipped")) for x in results)
+    valid, bad = (sum(x["valid"] is v for x in results) for v in (True, False))
+    counts = [f"{valid}/{len(results) - skipped} valid", f"{bad} BAD" if bad else "",
+              f"{skipped} skipped" if skipped else "", f"in {terminal.duration(seconds)}"]  # fmt: skip
+    if results:
+        console.print()
+    terminal.paragraph(console, ", ".join(c for c in counts if c))
+    if not results:
+        terminal.paragraph(console, f"Nothing was checked: no folder with a task.toml or instruction.md in {tasks_dir}")
+    elif skipped == len(results):
+        terminal.paragraph(console, "Nothing was checked: every task was skipped")
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pgs harbor", description="Harbor task directories for palingenesis RL")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -2568,12 +2668,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "inspect":
         print(json.dumps(describe_task(a.task_dir, a.semantics, _options(a)), indent=1, ensure_ascii=False))
         return 0
-    options = _options(a)
     limit = None if a.max_image_gb is None else int(a.max_image_gb * 2**30)
     dirs = task_dirs(a.tasks_dir)
+    console = terminal.make_console(sys.stderr if a.json else sys.stdout)
+    start = time.monotonic()
     try:
-        with ThreadPoolExecutor(max(1, a.workers)) as ex:
-            results = list(ex.map(lambda d: check_task(d, a.workdir, a.semantics, options, limit), dirs))
+        results = _check_all(console, dirs, a, _options(a), limit)
     finally:
         if a.cleanup_images:
             removed = remove_images(set(created_images))
@@ -2581,26 +2681,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         print(json.dumps(results, indent=1))
     else:
-        from rich.text import Text
-
-        from palingenesis import terminal
-
-        console = terminal.make_console()
-        rows = []
-        for res in results:
-            word, style = ("BAD", terminal.BAD) if res["valid"] is False else ("ok", terminal.GOOD)
-            word, style = ("skip", terminal.QUIET) if res.get("skipped") else (word, style)
-            why = res.get("skipped") or ""
-            if res["valid"] is False:
-                why = res.get("oracle_error") or res.get("nop_error") or res.get("nop_reply_error") or ""
-            rows.append([Text(word, style), *(str(res.get(k, "-")) for k in ("oracle", "nop", "nop_reply")),
-                         str(res["task"]), str(why)])  # fmt: skip
-        columns = [("", "left"), ("oracle", "right"), ("nop", "right"), ("nop reply", "right"), ("task", "left"), ("", "left")]
-        terminal.table(console, columns, rows)
-        skipped = sum(bool(x.get("skipped")) for x in results)
-        console.print()
-        valid = f"{sum(x['valid'] is True for x in results)}/{len(results) - skipped} valid"
-        terminal.paragraph(console, valid + (f", {skipped} skipped" if skipped else ""))
+        _print_counts(console, results, a.tasks_dir, time.monotonic() - start)
     return 0 if all(x["valid"] is not False for x in results) else 1
 
 

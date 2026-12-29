@@ -30,8 +30,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
 from palingenesis.rl.catalog.runner import Episode, last_user, load_rows, make_pool, play_many, turn_index
 from palingenesis.rl.catalog.spec import EnvSpec, Policy
 
@@ -112,7 +117,11 @@ async def audit_async(
     generic: bool = True,
     env_args: dict | None = None,
     scripted_only: bool = False,
+    on_start: Callable[[dict[str, Any], list[str]], None] | None = None,
+    on_policy: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
+    """The report (see `audit`). on_start(report, names of the degenerate policies) is called when the rows are
+    loaded, on_policy(kind, name, summary) after each policy; neither for an environment that audits itself."""
     from palingenesis.rl.env import row_tools
 
     report: dict[str, Any] = {
@@ -156,7 +165,23 @@ async def audit_async(
         episodes = await play_many(pool, subset or rows, policy, spec.max_turns, concurrency)
         return episodes, _summary(episodes, threshold, time.perf_counter() - start)
 
+    def tell(kind: str, name: str, summary: dict) -> None:
+        if on_policy is not None:
+            on_policy(kind, name, summary)
+
+    policies: dict[str, Policy] = dict(spec.degenerate)
+    if generic:
+        schemas_of = (lambda row: pool.schemas) if not pool.dynamic else (lambda row: row_tools(row, "tools") or [])
+        for name, policy in (
+            ("empty", empty),
+            ("refusal", refusal),
+            ("echo_prompt", echo_prompt),
+            ("tool_spam", tool_spam(schemas_of)),
+        ):
+            policies.setdefault(name, policy)
     try:
+        if on_start is not None:
+            on_start(report, list(policies))
         unsolved: list[Episode] = []
         if spec.oracle is None:
             report["warnings"].append(
@@ -164,6 +189,7 @@ async def audit_async(
             )
         else:
             episodes, report["oracle"] = await run(spec.oracle)
+            tell("oracle", "", report["oracle"])
             unsolved = [e for e in episodes if e.reward is None or e.reward < threshold]
         if unsolved:
             first = unsolved[0]
@@ -171,21 +197,12 @@ async def audit_async(
             failures.append(
                 f"oracle: {len(unsolved)} of {len(episodes)} rows are not solved; row {_row_id(first)}: {why}"
             )
-        policies: dict[str, Policy] = dict(spec.degenerate)
-        if generic:
-            schemas_of = (lambda row: pool.schemas) if not pool.dynamic else (lambda row: row_tools(row, "tools") or [])
-            for name, policy in (
-                ("empty", empty),
-                ("refusal", refusal),
-                ("echo_prompt", echo_prompt),
-                ("tool_spam", tool_spam(schemas_of)),
-            ):
-                policies.setdefault(name, policy)
         # with a chance level, one lucky row is not a hole however few rows are audited
         allowed = max(spec.chance * len(rows), 1.0 if spec.chance > 0 else 0.0) + 1e-9
         for name, policy in policies.items():
             episodes, summary = await run(policy)
             report["degenerate"][name] = summary
+            tell("degenerate", name, summary)
             passed = [e for e in episodes if e.reward is not None and e.reward >= threshold]
             if len(passed) > allowed:
                 hole = {
@@ -217,6 +234,7 @@ async def audit_async(
         stale: list[Episode] = []
         if spec.oracle is not None:
             episodes, report["reuse"] = await run(spec.oracle, again)
+            tell("reuse", "oracle again", report["reuse"])
             stale = [e for e in episodes if e.reward is None or e.reward < threshold]
         if stale and not unsolved:
             failures.append(
@@ -246,26 +264,67 @@ def audit(spec: EnvSpec, **kwargs) -> dict[str, Any]:
     return asyncio.run(audit_async(spec, **kwargs))
 
 
-def render(report: dict[str, Any]) -> str:
-    """The report as the lines `pgs env test` prints."""
-    lines = [f"{report['env']} {report['version']}  dataset {report['dataset']}  rows {report.get('rows', '-')}"]
+class Table:
+    """The policies of an audit, a line each: printed as they finish (the callbacks of `audit`), or from its report."""
 
-    def line(kind: str, name: str, s: dict) -> str:
-        mean = "-" if s.get("mean_reward") is None else f"{s['mean_reward']:.3f}"
-        return (
-            f"  {kind:<11}{name:<24} pass {s['passed']:>3}/{s['episodes']:<3} mean reward {mean:>6}  "
-            f"{s['episodes_per_s']:>8.1f} episodes/s {s['steps_per_s']:>9.1f} steps/s"
+    def __init__(self, console: Console):
+        self.console = console
+        self.rows: terminal.Rows | None = None  # None until something is printed
+
+    def start(self, report: dict[str, Any], names: list[str]) -> None:
+        limits = f"pass at reward >= {report['threshold']:g}  chance {100 * report['chance']:g}%"
+        terminal.title(
+            self.console,
+            f"{report['env']} {report['version']}",
+            f"dataset {report['dataset']}  rows {report.get('rows', '-')}  {limits}",
         )
+        width = max(len(label) for label in ["reuse      oracle again", *(f"degenerate {name}" for name in names)])
+        counts = max(2 * len(str(report.get("rows", ""))) + 1, 7)
+        columns = [("policy", width, "left"), ("pass", counts, "right"), ("mean reward", 11, "right")]
+        self.rows = terminal.Rows(self.console, [*columns, ("episodes/s", 10, "right"), ("steps/s", 9, "right")])
+        if names:
+            self.rows.header()
 
-    if report.get("oracle"):
-        lines.append(line("oracle", "", report["oracle"]))
-    for name, summary in (report.get("degenerate") or {}).items():
-        lines.append(line("degenerate", name, summary))
-    if report.get("reuse"):
-        lines.append(line("reuse", "oracle again", report["reuse"]))
-    for task in report.get("tasks") or []:
-        lines.append(f"  task       {task}")
-    lines += [f"  WARN  {w}" for w in report.get("warnings") or []]
-    lines += [f"  FAIL  {f}" for f in report.get("failures") or []]
-    lines.append(f"  audit: {'passed' if report.get('ok') else 'FAILED'}")
-    return "\n".join(lines)
+    def policy(self, kind: str, name: str, s: dict[str, Any]) -> None:
+        mean = "-" if s.get("mean_reward") is None else f"{s['mean_reward']:.3f}"
+        speeds = f"{s['episodes_per_s']:.1f}", f"{s['steps_per_s']:.1f}"
+        self.rows.row(f"{kind:<10} {name}", f"{s['passed']}/{s['episodes']}", mean, *speeds)
+
+    def finish(self, report: dict[str, Any]) -> None:
+        """What the audit found, after the policies (printed here when they were not)."""
+        done = [("oracle", "", report.get("oracle")), ("reuse", "oracle again", report.get("reuse"))]
+        degenerate = report.get("degenerate") or {}
+        done[1:1] = [("degenerate", name, s) for name, s in degenerate.items()]
+        done = [row for row in done if row[2]]
+        if self.rows is None:
+            self.start(report, list(degenerate))
+            for row in done:
+                self.policy(*row)
+        for kind, name, s in done:
+            label = f"{kind} {name}".strip()
+            unscored = s["episodes"] - s.get("scored", s["episodes"]) - s.get("errors", 0)
+            if unscored:
+                self._say(f"WARN  {label}: {unscored} of {s['episodes']} episodes could not be scored")
+            if s.get("tool_errors") and kind == "oracle":
+                self._say(f"oracle: {s['tool_errors']} of {s['tool_calls']} tool calls returned an error")
+        for task in report.get("tasks") or []:
+            self._say(f"task       {task}")
+        for warning in report.get("warnings") or []:
+            self._say(f"WARN  {warning}")
+        holes = [hole for hole in report.get("holes") or [] if isinstance(hole, dict)]  # a self-audit's are sentences
+        for failure in report.get("failures") or []:
+            self._say(f"FAIL  {failure}")
+            for hole in holes:
+                if failure.startswith(f"degenerate {hole['policy']}: passes "):
+                    self._say(f"      reply that passed: {terminal.visible(hole['reply']) or '(empty)'}")
+        ok = report.get("ok")
+        verdict = ("passed", terminal.GOOD) if ok else ("FAILED", terminal.BAD)
+        self.console.print(Text.assemble("  audit: ", verdict))
+
+    def _say(self, line: str) -> None:
+        terminal.echo(self.console, f"  {line}")
+
+
+def render(report: dict[str, Any]) -> str:
+    """The report as `pgs env test` prints it in a log."""
+    return terminal.rendered(lambda console: Table(console).finish(report))
