@@ -307,6 +307,7 @@ def run_main(monkeypatch, results, *args):
 
     config = str(Path(__file__).parent.parent / "configs" / "llama3_8b.yaml")
     left = iter(results)
+    monkeypatch.setattr(bench, "_has_gpu", lambda: True)  # no run is started: these tests need none
     monkeypatch.setattr(bench, "measure_in_subprocess", lambda *a: next(left))
     return bench.main(["--config", config, *args])
 
@@ -330,7 +331,7 @@ def test_runs_report_as_they_end_and_the_comparison_is_last(monkeypatch, capsys)
     tail = out[out.index("Comparison") :]
     assert "Test GPU" in tail and "2/30" in tail and "base 11.0, fast 11.0" in tail
     assert "big: 2 of 2 runs failed: out of memory (after 3 steps); exit code 1: ValueError: bad [data] in file" in tail
-    assert lines[-1].strip() == "fastest: fast, +10.0% against base; the ranges of their runs do not overlap"
+    assert lines[-1].strip() == "INFO: fastest: fast, +10.0% against base; the ranges of their runs do not overlap"
 
 
 def test_a_partial_failure_keeps_its_reason():

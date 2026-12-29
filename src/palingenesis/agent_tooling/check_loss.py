@@ -32,7 +32,7 @@ from rich.text import Text
 
 from palingenesis import terminal
 from palingenesis._help import Parser
-from palingenesis.agent_tooling import _args
+from palingenesis.agent_tooling import _args, _verdict
 
 
 @dataclass
@@ -53,6 +53,38 @@ class LossAnalysis:
     max_loss: float = 0.0
     issues: list[str] = field(default_factory=list)
     healthy: bool = True
+    kind: str = "train"  # rl, distill: the loss is a surrogate
+
+
+def judge(analysis: LossAnalysis, text: str) -> LossAnalysis:
+    """Adds what the rest of the log says to the analysis of the loss: whether the evaluations got worse, and in RL and
+    distillation how the reward, or the distance to the teacher, went."""
+    from palingenesis.agent_tooling._logparse import parse_evals, parse_steps
+
+    steps = parse_steps(text)
+    found = _verdict.judge_evals(parse_evals(text), steps)
+    course = _verdict.judge_course(steps)
+    if analysis.kind == "train":  # analyze_losses has said the rest of the loss
+        course = [] if analysis.is_diverging else [i for i in course if i.startswith("WARNING")]
+    found += course
+    if any(i.startswith("WARNING") for i in found):
+        analysis.healthy = False
+    fine = [i for i in analysis.issues if i.startswith("OK")]
+    if found and fine:
+        analysis.issues = [i for i in analysis.issues if i not in fine]
+    analysis.issues += found
+    return analysis
+
+
+def analyze_log(text: str) -> LossAnalysis:
+    """The losses of a log, and everything `judge` adds."""
+    from palingenesis.agent_tooling._logparse import parse_steps
+
+    pairs = sorted(parse_losses_from_text(text))
+    steps = [step for step, _ in pairs]
+    return judge(
+        analyze_losses([value for _, value in pairs], steps=steps, kind=_verdict.kind(parse_steps(text))), text
+    )
 
 
 def parse_losses_from_text(text: str) -> list[tuple[int, float]]:
@@ -95,15 +127,18 @@ def parse_losses_from_text(text: str) -> list[tuple[int, float]]:
     return pairs
 
 
-def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | None = None) -> LossAnalysis:
-    """Analyze a loss curve for common training pathologies.
+def analyze_losses(
+    losses: list[float], window: int = 20, steps: list[int] | None = None, kind: str = "train"
+) -> LossAnalysis:
+    """Analyze a loss curve for common training pathologies. kind: rl or distill for a surrogate loss, of which only
+    NaN and Inf say something: its level, sign and spikes do not.
 
     steps: the logged step of each loss. With it, the steps reported (NaN / Inf, spikes, plateau ranges) are the
     trainer's step numbers; without it they are positions in `losses`, which differ as soon as logging_steps > 1,
     the run was resumed, or the log starts at step 1."""
     if steps is not None and len(steps) != len(losses):
         raise ValueError(f"analyze_losses: {len(steps)} steps for {len(losses)} losses")
-    result = LossAnalysis()
+    result = LossAnalysis(kind=kind)
     result.total_steps = len(losses)
     result.losses = losses
     result.steps = list(steps) if steps is not None else list(range(len(losses)))
@@ -147,6 +182,12 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
     # Filter finite losses for remaining analysis
     finite = [(step_of(i), value) for i, value in enumerate(losses) if math.isfinite(value)]
     if len(finite) < 5:
+        return result
+    if kind != "train":
+        if not result.issues:
+            result.issues.append(
+                "OK: no NaN or Inf in the loss, which is a surrogate: its level and trend are not judged."
+            )
         return result
 
     # Spike detection (>3x rolling average)
@@ -204,20 +245,23 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
                 )
                 result.healthy = False
 
-    # Initial loss sanity check (for language models, CE loss starts around ln(vocab_size))
+    # Initial loss sanity check: ln(vocab_size) is what an untrained model starts at
     if result.initial_loss > 20:
         result.issues.append(
-            f"WARNING: Initial loss is very high ({result.initial_loss:.2f}). "
-            "Expected ~10-12 for a 32k-128k vocab. Check model-data alignment."
+            f"WARNING: Initial loss is very high ({result.initial_loss:.2f}). Expected ~10-12 for untrained weights "
+            "and a 32k-128k vocab, 1-3 for a pretrained model. Check model-data alignment."
         )
 
-    # Check overall improvement
+    # Check overall improvement, on the medians of both ends: single steps say little
     if len(finite) > 10:
-        improvement = (result.initial_loss - result.final_loss) / max(result.initial_loss, 1e-8)
+        edge = min(EDGE, len(finite) // 2)
+        first = statistics.median(v for _, v in finite[:edge])
+        last = statistics.median(v for _, v in finite[-edge:])
+        improvement = (first - last) / max(first, 1e-8)
         if improvement < 0:
             result.issues.append(
-                f"WARNING: Loss increased overall ({result.initial_loss:.4f} → {result.final_loss:.4f}). "
-                "Training may not be working."
+                f"WARNING: Loss increased overall ({first:.4f} → {last:.4f}, medians of the first and last {edge} "
+                "steps). Training may not be working."
             )
         elif improvement < 0.01 and len(finite) > 100:
             result.issues.append(
@@ -242,15 +286,31 @@ def print_report(analysis: LossAnalysis, console: Console | None = None, text: s
     console = console or terminal.make_console()
     healthy = Text("HEALTHY", terminal.GOOD) if analysis.healthy else Text("UNHEALTHY", terminal.BAD)
     if analysis.total_steps:
-        terminal.facts(console, [("Status", healthy), *_curve_facts(analysis), *_eval_facts(text)])
+        terminal.facts(console, [("Status", healthy), *_score_facts(text), *_curve_facts(analysis), *_eval_facts(text)])
         _print_where(console, analysis, text)
     else:
         terminal.facts(console, [("Status", healthy)])
     found = list(analysis.issues)
     finite = sum(math.isfinite(value) for value in analysis.losses)
-    if analysis.total_steps and finite < JUDGED:
+    if analysis.kind != "train":
+        pass  # no trend of the loss is looked for
+    elif analysis.total_steps and finite < JUDGED:
         found.append(f"INFO: too few finite losses to look for trends ({finite}, it takes {JUDGED}).")
     verdict(console, found)
+
+
+def _score_facts(text: str) -> list[tuple[str, str]]:
+    """In RL and distillation: the reward, or the distance to the teacher, which the loss does not show."""
+    from palingenesis.agent_tooling._logparse import parse_steps
+
+    steps = parse_steps(text)
+    if _verdict.kind(steps) == "train":
+        return []
+    name, _ = _verdict.score(steps)
+    values = [s[name] for s in steps if math.isfinite(s.get(name, math.nan))]
+    said = "Reward" if "reward" in name else "KL"
+    course = _verdict.describe_course(steps) or f"{values[0]:.4g} -> {values[-1]:.4g}, single steps"
+    return [(said, f"{course} [{name}]"), *([(f"{said} curve", terminal.sparkline(values))] if len(values) > 1 else [])]
 
 
 def _curve_facts(analysis: LossAnalysis) -> list[tuple[str, str | Text]]:
@@ -284,6 +344,11 @@ def _curve_facts(analysis: LossAnalysis) -> list[tuple[str, str | Text]]:
         ]
         rows.append(("Curve", terminal.sparkline(analysis.losses, spikes=spikes) + "".join(f"  {m}" for m in marks)))
     ranges = ", ".join(f"steps {a:,} to {b:,}" for a, b in analysis.plateau_ranges)
+    if analysis.kind != "train" and not (analysis.nan_steps or analysis.inf_steps):
+        return [
+            *rows,
+            ("Anomalies", "none: 0 NaN, 0 Inf (spikes, plateaus and trend: not looked for in a surrogate loss)"),
+        ]
     if analysis.healthy and not (analysis.spike_steps or ranges or analysis.is_diverging):
         return [*rows, ("Anomalies", "none: 0 NaN, 0 Inf, 0 spikes, 0 plateaus, not diverging")]
     return [
@@ -386,8 +451,7 @@ def main(argv: list[str] | None = None):
             'pgs train / rl / distill, {"train/loss": ..., "train/global_step": ...} records, or one number per line.'
         )
 
-    pairs = sorted(pairs)
-    analysis = analyze_losses([value for _, value in pairs], steps=[step for step, _ in pairs])
+    analysis = analyze_log(text)
     terminal.title(console, "pgs loss", args.log_file or "stdin")
     print_report(analysis, console, text)
     terminal.next_steps(console, _next_steps(analysis, text, args.log_file))
@@ -402,7 +466,12 @@ def _next_steps(analysis: LossAnalysis, text: str, path: str | None) -> list[tup
     config = command[-1] if command else "CONFIG.yaml"
     if analysis.nan_steps or analysis.inf_steps:
         return [("the gradients of one step (it needs a GPU):", f"pgs gradients {config}")]
-    steps = [("what the loss is computed on:", f"pgs validate {config}")]
+    if analysis.kind == "train":
+        steps = [("what the loss is computed on:", f"pgs validate {config}")]
+    else:
+        output = re.findall(r"\| run: output +(\S.*)", text)
+        folder = shlex.quote(output[-1].strip()) if output else "OUTPUT_DIR"
+        steps = [("what the rollouts do (logging.dump_trajectories writes them):", f"pgs rollouts --dir {folder}")]
     if path:
         steps.append(("speed, learning rate and evaluations of the run:", shlex.join(["pgs", "monitor", path])))
     return steps

@@ -26,6 +26,10 @@ _KV = re.compile(r"(?<![\w/])([a-z_/]+)=([^\s,]+)")
 _KIND = re.compile(r"(?:^|[\s|])(?<!eval_tasks )(step|train|eval) (\d+) \| (.*)$")
 
 
+_LEFT = re.compile(r"\sleft=~?((?:\d+[hms])+)(?:\s|$)")  # left=1h03m: evaluations and checkpoints counted in
+_SECONDS = {"h": 3600, "m": 60, "s": 1}
+
+
 def _number(value: str) -> float | None:
     try:
         return float(value.rstrip("s"))
@@ -46,15 +50,21 @@ def _parse(text: str) -> tuple[dict[int, dict], dict[int, dict]]:
                 if number is not None:
                     fields[key] = number
             fields["step"] = int(m.group(2))
-            (evals if m.group(1) == "eval" else steps)[fields["step"]] = fields
+            if m.group(1) == "eval":  # the held-out evaluation and eval_tasks write a line each for one step
+                evals[fields["step"]] = {**evals.get(fields["step"], {}), **fields}
+            else:
+                steps[fields["step"]] = fields
             continue
         m = _STEP.search(line)
         if not m:
             continue
         fields = {k: v for k, v in ((k, _number(v)) for k, v in _KV.findall(line[m.start() :])) if v is not None}
         step = int(m.group(1))
+        if left := _LEFT.search(line, m.start()):
+            fields["left"] = sum(int(n) * _SECONDS[unit] for n, unit in re.findall(r"(\d+)([hms])", left[1]))
         if "eval" in fields:
-            evals[step] = {"step": step, "loss": fields["eval"]}
+            errors = {k: fields[f"eval_{k}"] for k in ("se", "change", "change_se") if f"eval_{k}" in fields}
+            evals[step] = {"step": step, "loss": fields["eval"], **errors}
         if "loss" in fields:
             fields["step"] = step
             steps[step] = fields

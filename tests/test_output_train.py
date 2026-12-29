@@ -70,7 +70,7 @@ def test_a_completed_run_says_what_it_is_and_how_it_ended(config, caplog):
     assert [s["step"] for s in steps] == [1, 2, 3, 4] and [e["step"] for e in evals] == [0, 2, 4]
     assert all(s["total"] == 4 for s in steps)
     assert steps[-1]["best_step"] == result.best_step and "best" not in steps[0]
-    assert re.search(r"step=2 .* total=4 left=\d+s\n", log) and re.search(r"step=4 .* total=4\n", log)
+    assert re.search(r"step=2 .* total=4 left=\d+s eval_se=", log) and re.search(r"step=4 .* total=4 eval_se=", log)
     assert not any(parse_steps(line) or parse_evals(line) for line in log.splitlines() if STORY.search(line))
 
 

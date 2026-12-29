@@ -54,7 +54,7 @@ def test_init_prints_commands_to_copy(tmp_path, capsys, name):
     out = capsys.readouterr().out
     assert f"{EXAMPLES[name][0]} --config '{path}'" in out
     checked = f"pgs validate '{path}'" in out
-    assert checked == ("check them" in out) == (EXAMPLES[name][0] == "pgs train")
+    assert checked == ("check the data" in out) == (EXAMPLES[name][0] == "pgs train")
 
 
 def test_from_cli_with_an_empty_list_ignores_sys_argv(monkeypatch):

@@ -633,6 +633,8 @@ class MultimodalConfig:
 class LoggingConfig:
     project: str = "palingenesis"
     run_name: str | None = None
+    # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
+    metrics_file: bool = True
     use_wandb: bool = True
     use_trackio: bool = True
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)

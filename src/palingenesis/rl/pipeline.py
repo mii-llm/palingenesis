@@ -14,6 +14,7 @@ engine is never touched while the trainer updates the weights it loads.
 """
 
 import asyncio
+import hashlib
 import inspect
 import itertools
 import json
@@ -1142,18 +1143,18 @@ class RLPipeline:
 
     def _outcome_stats(self, groups: list[list[Trajectory]]) -> dict[str, float]:
         """Over every finished group, kept or not (the "reward" above covers only the informative groups that train,
-        whose mix shifts as groups saturate): reward_all, pass@1 (share of rollouts at or above
+        whose mix shifts as groups saturate): how the rollouts ended (episode_stats), reward_all, pass@1 (share of rollouts at or above
         data.success_threshold), pass@G (share of groups with at least one such rollout: falling pass@G under rising
         pass@1 is the sharpening signature) and surprisal (mean -log p of sampled tokens, an entropy proxy). With
         data.metrics_key, the same per family as family/<name>/<metric>. With the retry queue, also pass@1_fresh and
         pass@1_revisit (rows drawn from the epoch order / from the queue)."""
         # Exclude mid-episode forked groups from outcome/pass@k (they start partway through an episode).
-        groups = [
-            [t for t in g if t.scored] for g in groups if not any(t.info.get("forked_prefix_messages") for t in g)
-        ]
+        groups = [g for g in groups if not any(t.info.get("forked_prefix_messages") for t in g)]
+        episodes = episode_stats(groups)  # with the unscored rollouts: the failed ones are among them
+        groups = [[t for t in g if t.scored] for g in groups]
         groups = [g for g in groups if g]
         if not groups:
-            return {}
+            return episodes
         d = self.config.data
         threshold = d.success_threshold
 
@@ -1187,6 +1188,9 @@ class RLPipeline:
             }
 
         out = {f"outcome/{k}": v for k, v in summarize(groups).items() if k != "completion_len"}
+        out.update(episodes)
+        out.update(solved_shares([[float(_unaided_pass(t)) for t in g] for g in groups]))
+        out.update(length_stats(groups, _unaided_pass))
         if getattr(self.sampler, "queue_on", False):
             # the retry queue changes the prompt mix (hard and partly solved rows come back), so pass@1 above moves with
             # the mix as well as with the policy: fresh draws alone are comparable with a run without the queue
@@ -1217,6 +1221,7 @@ class RLPipeline:
             self.engine.sleep()
         trajectories = [t for g in groups for t in g]
         stats = self._group_stats(trajectories)
+        self.eval_results = [self._eval_result(row, g) for row, g in zip(rows, groups)]
         if self.config.logging.behavior_metrics:
             stats.update(step_metrics(trajectories))
         d = self.config.data
@@ -1231,6 +1236,14 @@ class RLPipeline:
                 stats[f"family/{family}/completion_len"] = sum(t.sampled_tokens for t in ts) / len(ts)
                 stats[f"family/{family}/n"] = float(len(ts))
         return stats
+
+    def _eval_result(self, row: dict, rollouts: list[Trajectory]) -> dict:
+        """What one held-out prompt got, in the form `pgs compare` reads; no `scores` when no rollout has a reward."""
+        scored = [t for t in rollouts if t.scored]
+        out = {"id": row_id(row, self.config.data.prompt_field), "tokens": [t.sampled_tokens for t in scored]}
+        if scored:
+            out |= {"scores": [float(t.reward) for t in scored], "finish": [t.finish for t in scored]}
+        return out
 
     async def _eval(
         self,
@@ -1316,6 +1329,60 @@ def _timeline_stats(timeline: list[tuple[float, int, int]]) -> dict[str, float]:
         "engine/tail_s": times[-1] - tail_start,
         "engine/step_ms": 1000 * span / (len(timeline) - 1),
     }
+
+
+def row_id(row: dict, prompt_field: str = "") -> str:
+    """A name for the row that is the same in every run on the same data: its own `id`, or a hash of the prompt."""
+    if isinstance(row.get("id"), str | int):
+        return str(row["id"])
+    names = [prompt_field] if prompt_field else ["messages", "prompt", "question", "problem"]
+    content = next((row[name] for name in names if row.get(name)), row)
+    return hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def episode_stats(groups: list[list[Trajectory]]) -> dict[str, float]:
+    """How the rollouts of every finished group ended. The same shares without `outcome/` cover only the groups that
+    train: a prompt whose rollouts are all cut, or all fail, gives equal rewards, is dropped, and is missing there."""
+    ts = [t for g in groups for t in g]
+    if not ts:
+        return {}
+    calls = sum(t.tool_calls for t in ts)
+    return {
+        "outcome/truncated": sum(t.finish == "length" for t in ts) / len(ts),
+        "outcome/turn_limit": sum(t.finish == "turns" for t in ts) / len(ts),
+        "outcome/rollout_errors": sum(t.finish == "error" for t in ts) / len(ts),
+        "outcome/completion_len": sum(t.sampled_tokens for t in ts) / len(ts),
+        "outcome/rollouts": float(len(ts)),
+        **({"outcome/tool_errors": sum(t.tool_errors for t in ts) / calls} if calls else {}),
+    }
+
+
+def solved_shares(groups: list[list[float]]) -> dict[str, float]:
+    """The share of prompts no rollout solves, and of prompts all of them solve: which of the two makes a group's
+    rewards all the same says whether the data is too hard or too easy."""
+    return {
+        "outcome/all_fail": sum(not any(g) for g in groups) / len(groups),
+        "outcome/all_pass": sum(all(g) for g in groups) / len(groups),
+    }
+
+
+def length_stats(groups: list[list[Trajectory]], passed: Callable[[Trajectory], bool]) -> dict[str, float]:
+    """Tokens of the rollouts that pass and of those that fail, and the correlation of length with reward among the
+    rollouts of one prompt: a policy that is paid for length, or for giving up early, shows here first."""
+    out: dict[str, float] = {}
+    for name, wanted in (("pass", True), ("fail", False)):
+        lengths = [t.sampled_tokens for g in groups for t in g if passed(t) == wanted]
+        if lengths:
+            out[f"outcome/len_{name}"] = sum(lengths) / len(lengths)
+    both = tokens = rewards = 0.0
+    for g in groups:
+        length, reward = sum(t.sampled_tokens for t in g) / len(g), sum(t.reward for t in g) / len(g)
+        both += sum((t.sampled_tokens - length) * (t.reward - reward) for t in g)
+        tokens += sum((t.sampled_tokens - length) ** 2 for t in g)
+        rewards += sum((t.reward - reward) ** 2 for t in g)
+    if tokens > 0 and rewards > 1e-12:
+        out["outcome/len_corr"] = both / math.sqrt(tokens * rewards)
+    return out
 
 
 def row_family(row: dict, keys: list[str]) -> str:

@@ -108,6 +108,7 @@ class MultiEvalResult:
     per_source: dict[str, float] = field(default_factory=dict)  # name → loss
     regressions: list[str] = field(default_factory=list)  # sources above floor
     tokens_total: int = 0
+    units: list[tuple[float, list[tuple[float, int]]]] = field(default_factory=list)  # weight, (loss, tokens) per batch
 
 
 class MultiEvaluator:
@@ -247,6 +248,7 @@ class MultiEvaluator:
 
         per_source: dict[str, float] = {}
         regressions: list[str] = []
+        units: list[tuple[float, list[tuple[float, int]]]] = []
         tokens_total = 0
         weighted_sum = 0.0
 
@@ -256,6 +258,7 @@ class MultiEvaluator:
 
             source_loss = 0.0
             source_tokens = 0
+            batches: list[tuple[float, int]] = []
 
             for batch in src["batches"]:
                 batch_device = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
@@ -271,10 +274,12 @@ class MultiEvaluator:
                 )
                 source_loss += loss
                 source_tokens += valid
+                batches.append((float(loss), int(valid)))
 
             if source_tokens > 0:
                 avg_loss = source_loss / source_tokens
                 per_source[src["name"]] = avg_loss
+                units.append((src["weight"], batches))
                 weighted_sum += avg_loss * src["weight"]
                 tokens_total += source_tokens
 
@@ -296,4 +301,5 @@ class MultiEvaluator:
             per_source=per_source,
             regressions=regressions,
             tokens_total=tokens_total,
+            units=units,
         )

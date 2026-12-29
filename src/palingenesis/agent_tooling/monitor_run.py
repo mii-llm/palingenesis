@@ -25,7 +25,7 @@ import shlex
 import statistics
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from rich.console import Console
@@ -33,7 +33,7 @@ from rich.text import Text
 
 from palingenesis import terminal
 from palingenesis._help import Parser
-from palingenesis.agent_tooling import _args
+from palingenesis.agent_tooling import _args, _verdict
 
 
 @dataclass
@@ -44,6 +44,7 @@ class StepInfo:
     tokens_per_sec: float = 0.0
     grad_norm: float = 0.0
     step_time: float = 0.0
+    fields: dict = field(default_factory=dict)  # every metric of the line
 
 
 def parse_training_log(text: str) -> list[StepInfo]:
@@ -59,14 +60,22 @@ def parse_training_log(text: str) -> list[StepInfo]:
             tokens_per_sec=f.get("tok/s", f.get("rollout_tok_s", 0.0)),
             grad_norm=f.get("grad_norm", 0.0),
             step_time=f.get("dt", f.get("time/step", 0.0)),
+            fields=f,
         )
         for f in parse_steps(text)
     ]
 
 
-def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tuple[str, str] | None = None) -> dict:
+def analyze_run(
+    steps: list[StepInfo],
+    max_steps: int | None = None,
+    ended: tuple[str, str] | None = None,
+    evals: list[dict] | None = None,
+) -> dict:
     """Analyze training run health from step data. ended: how the run ended, from log_state: good steps do not make a
-    run healthy that failed after them."""
+    run healthy that failed after them. evals: the evaluations of the log: a falling training loss does not either
+    when they get worse. The loss of `pgs rl` and `pgs distill` is a surrogate: their reward, and their distance to the
+    teacher, are judged instead."""
     if not steps:
         return {
             "status": "NO_DATA",
@@ -84,6 +93,8 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tupl
     avg_recent_loss = sum(s.loss for s in recent) / len(recent)
     avg_earlier_loss = sum(s.loss for s in earlier) / len(earlier) if earlier else avg_recent_loss
     loss_trend = (avg_recent_loss - avg_earlier_loss) / max(abs(avg_earlier_loss), 1e-8)
+    records = [s.fields or {"step": s.step, "loss": s.loss} for s in steps]
+    kind = _verdict.kind(records)
 
     avg_tok_s = sum(s.tokens_per_sec for s in recent) / len(recent)
     avg_step_time = sum(s.step_time for s in recent) / len(recent) if recent[0].step_time > 0 else 0
@@ -96,9 +107,12 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tupl
     issues = []
     if ended and ended[0] == "failed":
         issues.append("CRITICAL: The run failed before its end; the numbers are of the steps it did.")
+    course, held_out = _verdict.judge_course(records), _verdict.judge_evals(evals or [], records)
     if math.isnan(latest.loss) or math.isinf(latest.loss):
         issues.append("CRITICAL: Latest loss is NaN/Inf — training has crashed.")
-    elif loss_trend > 0.1 and n > 20:
+    elif kind != "train" or any(i.startswith("WARNING") for i in course):
+        pass  # `course` says it: with the reward, or with means and their noise
+    elif loss_trend > 0.1 and n > 20 and _rises([s.loss for s in recent], [s.loss for s in earlier]):
         issues.append(f"WARNING: Loss trending UP ({loss_trend:+.1%} over last 20 steps). May be diverging.")
     elif n >= 100:
         # Plateau: judged on 50-step means (single steps are too noisy)
@@ -106,6 +120,7 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tupl
         prev50 = sum(s.loss for s in steps[-100:-50]) / 50
         if abs(last50 - prev50) / max(abs(prev50), 1e-8) < 0.005:
             issues.append("INFO: Loss has plateaued (mean of the last 50 steps within 0.5% of the 50 before).")
+    issues += [*held_out, *course]
 
     # Gradient norms are logged before clipping and their scale depends on the model,
     # vocabulary and objective, so judge the latest one against the run's own history.
@@ -136,11 +151,14 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tupl
     elif any("WARNING" in i for i in issues):
         status = "WARNING"
 
-    if not issues:
-        issues.append("Training is progressing normally.")
+    if status == "HEALTHY" and not any("plateau" in i for i in issues):
+        issues.insert(0, "Training is progressing normally.")
 
     return {
         "status": status,
+        "kind": kind,
+        "course": _verdict.describe_course(records),
+        "score": {k: records[-1][k] for k in [_verdict.score(records)[0]] if kind != "train"},
         "current_step": latest.step,
         "current_loss": round(latest.loss, 4),
         "current_lr": latest.lr,
@@ -156,6 +174,13 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tupl
         "eta_human": _format_time(eta_seconds) if eta_seconds else "unknown",
         "issues": issues,
     }
+
+
+def _rises(recent: list[float], earlier: list[float]) -> bool:
+    """Whether the mean rose by more than the noise of the steps explains."""
+    from palingenesis.audit.trends import welch_p
+
+    return welch_p(earlier, recent) < 0.01
 
 
 def _format_time(seconds: float | None) -> str:
@@ -180,7 +205,9 @@ def print_brief(result: dict):
         f"trend={result['loss_trend_pct']:+.1f}% "
         f"tok/s={result['tokens_per_sec']:.0f} "
         f"eta={result['eta_human']}"
-    )
+        + "".join(f" {name.rpartition('/')[2] if '/reward' in name else name}={value:.4g}"
+                  for name, value in result["score"].items())
+    )  # fmt: skip
 
 
 STATUS_STYLES = {"HEALTHY": terminal.GOOD, "WARNING": terminal.WARN, "CRASHED": terminal.BAD, "NO_DATA": terminal.WARN}
@@ -189,8 +216,20 @@ STATUS_STYLES = {"HEALTHY": terminal.GOOD, "WARNING": terminal.WARN, "CRASHED": 
 # Metrics of the last step that say how it goes, per part of the run; a trainer logs some of them
 MORE = {
     "Objective": ("ce", "kd", "gold_ce", "acc", "margin", "k1", "completion_len"),
-    "Rollouts": ("reward", "truncated", "rollout_errors", "groups/zero_variance"),
-    "Policy": ("policy/mismatch_k3", "policy/kl_ref"),
+    "Reward": ("outcome/reward_all", "outcome/pass@1", "reward"),
+    "Rollouts": (
+        "outcome/truncated",
+        "outcome/turn_limit",
+        "outcome/tool_errors",
+        "outcome/rollout_errors",
+        "outcome/all_fail",
+        "outcome/all_pass",
+        "truncated",
+        "rollout_errors",
+        "groups/zero_variance",
+    ),
+    "Length": ("outcome/completion_len", "outcome/len_pass", "outcome/len_fail", "outcome/len_corr"),
+    "Policy": ("policy/mismatch_k3", "policy/kl_ref", "policy/clipped", "policy/entropy"),
 }
 PARTS = {"rollout": "time/rollout", "train": "time/train", "waiting": "time/wait_batch"}  # of an RL / distillation step
 _TOTAL = re.compile(r"total_steps=(\d+)")
@@ -271,13 +310,16 @@ def _next_steps(result: dict, state: dict, path: str) -> list[tuple[str, str | l
     return steps
 
 
-def _time_left(result: dict, last_step: int | None, done: bool) -> str:
+def _time_left(result: dict, last_step: int | None, done: bool, said: float | None = None) -> str:
+    """said: what the trainer wrote on its last line, which counts evaluations and checkpoints."""
     if done:
         return "none: the run ended"
     if last_step is None:
         return "unknown (--max_steps N or --config gives the last step)"
     if result["current_step"] >= last_step:
         return "none: the last step is reached"
+    if said is not None:
+        return f"{terminal.duration(said)}, as the run said at its last step, evaluations and checkpoints counted in"
     if not result["step_time_s"]:
         return "unknown: the log has no step times"
     seconds = (last_step - result["current_step"]) * result["step_time_s"]
@@ -306,7 +348,7 @@ def print_full(
     records, evals = records or [], evals or []
     latest = records[-1] if records else {}
     n, step = result["total_steps_logged"], result["current_step"]
-    last_step = max_steps or state.get("total_steps")
+    last_step = max_steps or state.get("total_steps") or int(latest.get("total", 0)) or None
     of = f" of {last_step:,} ({step / last_step:.0%})" if last_step else ""
     if last_step and not (state.get("done") and step >= last_step):
         of += f", {max(last_step - step, 0):,} {'not run' if state.get('done') else 'remaining'}"
@@ -320,12 +362,11 @@ def print_full(
         ("Status", _status(result, state, last_step)),
         *_log_rows(state),
         ("Step", f"{step:,}{of}"),
-        ("Time left", _time_left(result, last_step, state.get("done", False))),
         (
-            "Loss",
-            f"{result['current_loss']} (first {result['initial_loss']}, improvement {result['improvement_pct']:.1f}%)",
+            "Time left",
+            _time_left(result, last_step, state.get("done", False), None if max_steps else latest.get("left")),
         ),
-        ("Loss trend", f"{result['loss_trend_pct']:+.2f}% ({trend})"),
+        *_loss_rows(result, trend),
         *_curves(records),
         *_more(latest),
         ("Learning rate", f"{result['current_lr']:.2e}"),
@@ -367,12 +408,29 @@ def print_full(
         terminal.next_steps(console, _next_steps(result, state, path))
 
 
+def _loss_rows(result: dict, trend: str) -> list[tuple[str, str]]:
+    loss, first = result["current_loss"], result["initial_loss"]
+    moved = f"{result['loss_trend_pct']:+.2f}%"
+    if result["kind"] == "train":
+        return [
+            ("Loss", f"{loss} (first {first}, improvement {result['improvement_pct']:.1f}%)"),
+            ("Loss trend", f"{moved} ({trend})"),
+            *([("Loss, start", result["course"])] if result["course"] else []),
+        ]
+    what = "Reward, start" if result["kind"] == "rl" else "KL, start"
+    return [
+        *([(what, result["course"])] if result["course"] else []),
+        ("Loss", f"{loss} (first {first}; {trend}: {moved}): a surrogate, its level is not judged"),
+    ]
+
+
 def _curves(records: list[dict]) -> list[tuple[str, str]]:
     rows = []
-    for key in ("loss", "reward"):
+    reward = "outcome/reward_all" if any("outcome/reward_all" in r for r in records) else "reward"
+    for name, key in (("Loss", "loss"), ("Reward", reward)):
         values = [r[key] for r in records if key in r]
         if len(values) >= 2:
-            rows.append((f"{key.capitalize()} curve", terminal.sparkline(values)))
+            rows.append((f"{name} curve", terminal.sparkline(values)))
     return rows
 
 
@@ -428,10 +486,10 @@ def main(argv: list[str] | None = None):
         steps = steps[-args.last :]
 
     state = log_state(args.log_file, text)
-    result = analyze_run(steps, max_steps=args.max_steps, ended=state["ended"])
     from palingenesis.agent_tooling._logparse import parse_evals, parse_steps
 
     evals = parse_evals(text)
+    result = analyze_run(steps, max_steps=args.max_steps, ended=state["ended"], evals=evals)
     if evals and result["status"] != "NO_DATA":
         result["latest_eval"] = evals[-1]
 

@@ -711,6 +711,8 @@ class RLLoggingConfig:
     # Online DriftSentinel: every N steps (0 = off), measure exact embed_head vs trunk L2^2 drift energy against the
     # starting weights (CPU float32 snapshot, zero extra GPU VRAM) and warn if embed_head exceeds 40% of drift.
     drift_sentinel_every: int = 0
+    # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
+    metrics_file: bool = True
     use_wandb: bool = False
     use_trackio: bool = False
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)

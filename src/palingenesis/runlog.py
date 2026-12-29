@@ -12,6 +12,7 @@ carry it where days matter. None of them contains `step=N`, `step N |` or `loss=
 
 import ctypes
 import logging
+import math
 import os
 import re
 import signal
@@ -168,17 +169,84 @@ class Course:
         return f"{self.name} {value:{self.digits}} {curve}".strip()
 
 
+def metric_line(metrics: Mapping[str, float], first: tuple[str, ...] = ()) -> str:
+    """`key=value` of every metric: those of `first` in that order (`kl/` and `pass@` stand for all with this start),
+    then the others by name, so that what decides is at the start of a line of a hundred numbers."""
+    names = sorted(metrics)
+    head = [n for f in first for n in names if n == f or (f.endswith(("/", "@")) and n.startswith(f))]
+    order = list(dict.fromkeys([*head, *names]))
+    return " ".join(f"{name}={number(metrics[name])}" for name in order)
+
+
+def number(value: float) -> str:
+    """Four digits; a count, and what is above 10,000, in full: `1.235e+06` tokens cannot be added up."""
+    value = float(value)
+    if math.isfinite(value) and abs(value) < 1e15 and (value.is_integer() or abs(value) >= 1e4):
+        return f"{value:.0f}"
+    return f"{value:.4g}"
+
+
 class Alarms:
     """Warns once when the mean of a metric over its last values goes above its limit, and says when it is back below.
-    limits: {metric: (limit, what it means and what to do)}."""
+    limits: {metric: (limit, what it means and what to do)}. lowest: {metric that should fall: (factor, what it means)}:
+    warns when that mean is more than `factor` times the lowest it has been. finite: metrics that warn at once when they
+    are not a number, for which no mean is needed."""
 
-    def __init__(self, logger: logging.Logger, limits: Mapping[str, tuple[float, str]], window: int = 10):
-        self.logger, self.limits, self.window = logger, limits, window
+    def __init__(
+        self,
+        logger: logging.Logger,
+        limits: Mapping[str, tuple[float, str]],
+        window: int = 10,
+        lowest: Mapping[str, tuple[float, str]] | None = None,
+        finite: tuple[str, ...] = (),
+    ):
+        self.logger, self.limits, self.window, self.lowest, self.finite = logger, limits, window, lowest or {}, finite
+        self._least: dict[str, tuple[float, int]] = {}  # metric -> its lowest mean and the step of it
         self.raised: dict[str, int] = {}  # metric -> step at which its alarm was raised, while it lasts
         self.history: list[str] = []  # for the end of the run: "truncated (steps 60 to 74)"
-        self._values = {name: deque(maxlen=window) for name in limits}
+        self._values = {name: deque(maxlen=window) for name in (*limits, *self.lowest)}
+
+    def _broken(self, step: int, metrics: Mapping[str, float]) -> None:
+        for name in self.finite:
+            if name not in metrics:
+                continue
+            key, bad = f"{name} not finite", not math.isfinite(metrics[name])
+            if bad and key not in self.raised:
+                self.raised[key] = step
+                self.logger.warning(
+                    f"alarm at step {step}: {name} is {metrics[name]}: the weights may be broken from this step on; "
+                    "go back to a checkpoint before it, and lower the learning rate or look at the batch"
+                )
+            elif not bad and key in self.raised:
+                self.history.append(f"{key} (steps {self.raised.pop(key)} to {step})")
+                self.logger.info(f"progress: alarm cleared at step {step}: {name} {metrics[name]:.3g}")
+
+    def _risen(self, step: int, metrics: Mapping[str, float]) -> None:
+        for name, (factor, meaning) in self.lowest.items():
+            values = self._values[name]
+            if name not in metrics or not math.isfinite(metrics[name]):
+                continue
+            values.append(float(metrics[name]))
+            if len(values) < self.window:
+                continue
+            mean = sum(values) / len(values)
+            least, at = self._least.get(name, (math.inf, step))
+            if mean < least:
+                least, at = self._least[name] = mean, step
+            over = least > 0 and mean > factor * least
+            if over and name not in self.raised:
+                self.raised[name] = step
+                self.logger.warning(
+                    f"alarm at step {step}: {name} {mean:.3g} is {mean / least:.1f}x its lowest ({least:.3g} at step "
+                    f"{at}, means of {len(values)}; limit {factor:g}x): {meaning}"
+                )
+            elif not over and name in self.raised:
+                self.history.append(f"{name} (steps {self.raised.pop(name)} to {step})")
+                self.logger.info(f"progress: alarm cleared at step {step}: {name} {mean:.3g}")
 
     def check(self, step: int, metrics: Mapping[str, float]) -> None:
+        self._broken(step, metrics)
+        self._risen(step, metrics)
         for name, (limit, meaning) in self.limits.items():
             values = self._values[name]
             if name not in metrics or metrics[name] != metrics[name]:  # absent, or NaN: nothing was measured

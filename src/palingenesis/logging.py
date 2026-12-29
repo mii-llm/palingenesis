@@ -1,8 +1,10 @@
 """Metrics: wandb, trackio and pluggable backends, rank-aware. Only rank 0 logs."""
 
+import itertools
 import json
 import logging
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +73,7 @@ class Tracker:
         self._reset()
         if not is_main:
             return
+        self._file = MetricsFile.of(config.logging, config.train.output_dir, _will_resume(config))
 
         stage = "dpo" if config.dpo.enabled else "sft"
         name = config.logging.run_name or f"{stage}-{config.model.name_or_path.split('/')[-1]}"
@@ -112,6 +115,7 @@ class Tracker:
         import secrets
 
         resuming = run_id is not None
+        tracker._file = MetricsFile.of(logging_config, output_dir, resuming)
         tracker.run_id = run_id or secrets.token_hex(8)
         log = logging_config
         tracker._open(
@@ -127,6 +131,7 @@ class Tracker:
         return tracker
 
     def _reset(self) -> None:
+        self._file: MetricsFile | None = None
         self._backends: list[list] = []  # [spec, backend, errors]
         self._wandb = None
         self._trackio = None
@@ -199,7 +204,14 @@ class Tracker:
             except Exception as e:
                 logger.warning(f"tracker {spec} init failed: {e}")
 
+    @property
+    def file(self) -> str:
+        """The run's metrics.jsonl; empty when there is none."""
+        return str(self._file.path) if self._file else ""
+
     def log(self, metrics: dict[str, Any], step: int | None = None):
+        if self._file:
+            self._file.write(metrics, step)
         self.latest.update({k: float(v) for k, v in metrics.items() if isinstance(v, int | float)})
         plain = metrics
         # Include the step as a metric so wandb's define_metric x-axis works
@@ -260,6 +272,63 @@ class Tracker:
                 logger.warning(f"tracker {spec} finish failed: {e}")
 
 
+class MetricsFile:
+    """<output_dir>/metrics.jsonl: every value that goes to the trackers, one JSON object per call, with or without a
+    tracker. The step log has the values people read; the others (health/*, plugins, per-task and per-family ones)
+    would be nowhere on a machine without wandb or trackio.
+
+    A resumed run goes on in the file, so a step done twice is there twice: the later line counts. A new run in the
+    same folder keeps the old file under the time it was last written."""
+
+    NAME = "metrics.jsonl"
+
+    def __init__(self, path: Path, resuming: bool):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size and not resuming:
+            written = datetime.fromtimestamp(path.stat().st_mtime)
+            kept = path.with_name(f"metrics.until-{written:%Y%m%d-%H%M%S}.jsonl")
+            for n in itertools.count(2):
+                if not kept.exists():
+                    break
+                kept = path.with_name(f"metrics.until-{written:%Y%m%d-%H%M%S}.{n}.jsonl")
+            path.rename(kept)
+        self._broken = False
+
+    @classmethod
+    def of(cls, logging_config, output_dir: str, resuming: bool) -> "MetricsFile | None":
+        if not getattr(logging_config, "metrics_file", True):
+            return None
+        try:
+            return cls(Path(output_dir) / cls.NAME, resuming)
+        except OSError as e:
+            logger.warning(f"no {cls.NAME}: {e}")
+            return None
+
+    def write(self, metrics: dict[str, Any], step: int | None) -> None:
+        if self._broken:
+            return
+        row = {k: v if isinstance(v, bool | int | str) else _number(v) for k, v in metrics.items()}
+        row = {k: v for k, v in row.items() if v is not None}
+        if step is not None:
+            row["step"] = step
+        row["time"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            with open(self.path, "a", encoding="utf-8") as f:  # opened each time: complete lines, whatever ends the run
+                f.write(json.dumps(row) + "\n")
+        except OSError as e:  # a full disk must not end the training
+            self._broken = True
+            logger.warning(f"{self.path}: {e}; no more metrics are written to it (training goes on)")
+
+
+def _number(value: Any) -> float | None:
+    """None for what is not one number (a tracker's image or table)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
 def _will_resume(config: Config) -> bool:
     """True when this training will resume from a checkpoint.
 
@@ -313,7 +382,8 @@ def _load_or_create_run_id(output_dir: str, name: str, reuse: bool = True) -> st
 
 def _flatten(config: Config) -> dict:
     out = {}
-    for section in ("model", "data", "train", "parallel", "memory", "plugins", "preprocess", "logging"):
+    for section in ("model", "data", "train", "parallel", "memory", "plugins", "preprocess", "logging",
+                    "dpo", "distill", "moe", "multimodal", "eval_tasks"):  # fmt: skip
         for k, v in asdict(getattr(config, section)).items():
             out[f"{section}/{k}"] = v
     return out

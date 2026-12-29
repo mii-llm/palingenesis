@@ -400,6 +400,8 @@ class OPDLoggingConfig:
     dump_trajectories: int = 0
     dump_groups: int = 0  # prompts (with all their rollouts) per dumped batch, drawn at random (0 = all of them)
     dump_content: bool = True  # false: counts and log-probs only (no prompts or completions)
+    # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
+    metrics_file: bool = True
     use_wandb: bool = False
     use_trackio: bool = False
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)

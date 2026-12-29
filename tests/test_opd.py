@@ -444,7 +444,7 @@ def test_mcqa_source_cot_eval(tmp_path):
     engine = FakeEngine()
     metrics = source.evaluate(engine)
     assert engine.calls == [("greedy", 4, 8), ("greedy", 4, 300)]
-    assert set(metrics) == {"dev_acc", "dev_acc_cot"}
+    assert {k for k in metrics if not k.endswith("_se")} == {"dev_acc", "dev_acc_cot", "dev_n"}
 
 
 def write_chat(path, rows):

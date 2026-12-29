@@ -34,7 +34,7 @@ import torch
 from torch import Tensor
 from transformers import AutoTokenizer
 
-from palingenesis import runlog
+from palingenesis import runlog, runstats
 from palingenesis.accelerator import check_visible_devices
 from palingenesis.hooks import PolicyPlugins
 from palingenesis.kernels import apply_liger_kernel, model_type_of
@@ -137,9 +137,7 @@ class OPDTrainer:
         chat_kwargs = config.model.chat_template_kwargs
 
         # Tokenizers and alignment first: pairing errors surface before any weights load.
-        self.tok = AutoTokenizer.from_pretrained(
-            config.model.student, trust_remote_code=config.model.trust_remote_code
-        )
+        self.tok = AutoTokenizer.from_pretrained(config.model.student, trust_remote_code=config.model.trust_remote_code)
         self.stop_ids = student_stop_ids(self.tok, config.model.student, config.model.stop_tokens, chat_kwargs)
         self.pad_id = self.tok.pad_token_id if self.tok.pad_token_id is not None else self.stop_ids[0]
         self.kinds: dict[str, str] = {}
@@ -249,9 +247,9 @@ class OPDTrainer:
         )
         logger.info("Loading student %s (fp32 master weights, bf16 autocast) on %s", student_path, self.device)
         with runlog.phase(logger, "loading the student"):
-            student = load_causal_lm(
-                student_path, torch.float32, trust_remote_code=config.model.trust_remote_code
-            ).to(self.device)
+            student = load_causal_lm(student_path, torch.float32, trust_remote_code=config.model.trust_remote_code).to(
+                self.device
+            )
         self.student = self.plugins.transform_model(student)
         # MoE students: router balancing and routing statistics. No routing replay: the loss scores the student's
         # current distribution on its own samples, it has no importance ratio against the rollout engine.
@@ -809,8 +807,9 @@ class OPDTrainer:
         group.sort(key=lambda s: len(s.completion))
         return [group[start : start + micro_seqs] for start in range(0, len(group), micro_seqs)]
 
-    def _scores(self, batch: Batch, train: bool) -> dict[str, float]:
-        """Loss over a whole batch in micro-batches per teacher; per-teacher sums of the stats."""
+    def _scores(self, batch: Batch, train: bool, units: list | None = None) -> dict[str, float]:
+        """Loss over a whole batch in micro-batches per teacher; per-teacher sums of the stats. units: gets each
+        micro-batch's (log-ratio sum, tokens), for the error of their mean."""
         samples = batch.samples
         total_tokens = sum(len(s.completion) for s in samples)
         stats: dict[str, float] = defaultdict(float)
@@ -821,8 +820,11 @@ class OPDTrainer:
                 1.0 / (len(s.completion) * len(samples)) if self.config.loss.length_norm else 1.0 / total_tokens
                 for s in micro
             ]
-            for k, v in self._score(micro, weights, train).items():
+            scored = self._score(micro, weights, train)
+            for k, v in scored.items():
                 stats[f"{k}/{name}"] += v
+            if units is not None:
+                units.append((scored["k1"], scored["tokens"]))
             stats[f"samples/{name}"] += len(micro)
         return stats
 
@@ -862,7 +864,7 @@ class OPDTrainer:
                 waited = time.perf_counter() - t0
                 run.at = f"in step {step + 1}"
                 if not batch.samples:
-                    logger.warning("step %d: no non-empty completions, skipping", step)
+                    logger.warning("step %d: no non-empty completions, skipping", step + 1)
                     self.weights.publish()  # the producer waits for this step's version
                     run.done = step + 1
                     continue
@@ -981,14 +983,21 @@ class OPDTrainer:
             ("output", str(t.output_dir)),
             ("steps", f"{steps}, learning rate {t.learning_rate:g} ({t.lr_scheduler})"),
             ("rollouts", rollouts),
-            ("evaluation", f"every {t.eval_every} steps and at the end" if t.eval_every else "none (train.eval_every 0)"),
+            (
+                "evaluation",
+                f"every {t.eval_every} steps and at the end" if t.eval_every else "none (train.eval_every 0)",
+            ),
             *([("eval tasks", task_names(config.eval_tasks))] if config.eval_tasks.enabled else []),
             ("checkpoints", saves),
+            ("sources", ", ".join(f"{n} ({s.path}{runstats.file_fact(s.path)})" for n, s in config.sources.items())),
+            ("sampling", f"temperature {r.temperature:g}, seed {t.seed}"),
+            *reproduce_rows(config, t.output_dir, "opd_config.json", self.tracker),
         ]
         runlog.summary(logger, "run", rows)
         limits = {"truncated": (_alarm_limit("length_share"), TRUNCATED)}
         pause = max(t.eval_every, t.save_steps)
-        return RunLog(logger, self.start_step, end, limits, self.resume_path, pause_every=pause)
+        lowest = {f"kl/{name}": (2.0, RISEN) for name in config.teachers}
+        return RunLog(logger, self.start_step, end, limits, self.resume_path, pause_every=pause, lowest=lowest)
 
     def _summarize(self, stats: dict[str, float], batch: Batch) -> dict[str, float]:
         metrics = {k: v for k, v in batch.stats.items()}
@@ -1180,9 +1189,13 @@ class OPDTrainer:
             batch = self.pipeline.run(requests, self.config.rollout.temperature)
             if not batch.samples:
                 return {"dev_kl": float("nan"), "dev_len": 0.0}
-            stats = self._scores(batch, train=False)
+            units: list[tuple[float, float]] = []
+            stats = self._scores(batch, train=False, units=units)
         tokens = stats[f"tokens/{teacher}"]
         metrics = {"dev_kl": stats[f"k1/{teacher}"] / tokens, "dev_len": tokens / len(batch.samples)}
+        metrics["dev_n"] = float(len(batch.samples))
+        if (error := runstats.mean_error(units)[1]) is not None:
+            metrics["dev_kl_se"] = error
         if self.kinds[teacher] == "full_rkl":
             metrics["dev_kl_full"] = stats[f"kl/{teacher}"] / tokens
         return metrics
@@ -1190,7 +1203,8 @@ class OPDTrainer:
     # ------------------------------------------------------------- bookkeeping
 
     def _log(self, kind: str, metrics: dict[str, float], step: int) -> None:
-        logger.info("%s %d | %s", kind, step, " ".join(f"{k}={v:.4g}" for k, v in sorted(metrics.items())))
+        first = ("kl/", "k1/", "loss", "stop_rate", "completion_len", "grad_norm", "lr", "time/step")
+        logger.info("%s %d | %s", kind, step, runlog.metric_line(metrics, first if kind == "step" else EVAL_SCORES))
         if kind == "eval" and getattr(self, "run_log", None) is not None:
             self.run_log.evaluated(step, metrics)
         self.tracker.log({(f"eval/{k}" if kind == "eval" else k): v for k, v in metrics.items()}, step)
@@ -1287,6 +1301,10 @@ class OPDTrainer:
 
 
 TRUNCATED = "completions reach their token budget before they end: raise max_new_tokens of their source"
+RISEN = (
+    "the student moves away from this teacher: lower the learning rate, or check that the prompts and the teacher's "
+    "context did not change"
+)
 EVAL_SCORES = ("reward", "dev_kl", "dev_acc")  # what the end of a run compares: first evaluation and last
 PROGRESS_S = 30.0  # `progress:` lines are at least this far apart, whatever logging.log_every
 
@@ -1294,14 +1312,28 @@ PROGRESS_S = 30.0  # `progress:` lines are at least this far apart, whatever log
 class RunLog:
     """The `progress:` and `end:` lines of `pgs distill` and `pgs rl` (palingenesis.runlog), next to the metric lines.
     It only reads what the trainer has computed. `main`: off on the ranks that do not log, which still name their own
-    failure. `pause_every`: steps between two evaluations or checkpoints, which the time left averages over."""
+    failure. `pause_every`: steps between two evaluations or checkpoints, which the time left averages over. `lowest`:
+    see runlog.Alarms. `held_out`: the run's runstats.HeldOut, for the end."""
 
     def __init__(
-        self, log, start: int, total: int, limits: dict, checkpoint=None, main: bool = True, pause_every: int = 0
+        self,
+        log,
+        start: int,
+        total: int,
+        limits: dict,
+        checkpoint=None,
+        main: bool = True,
+        pause_every: int = 0,
+        lowest: dict | None = None,
+        held_out: runstats.HeldOut | None = None,
     ):
         self.log, self.main, self.checkpoint = log, main, checkpoint
         self.first, self.done, self.total = start, start, total
-        self.pace, self.alarms = runlog.Pace(total, max(runlog.RECENT, 2 * pause_every)), runlog.Alarms(log, limits)
+        self.pace = runlog.Pace(total, max(runlog.RECENT, 2 * pause_every))
+        self.alarms = runlog.Alarms(log, limits, lowest=lowest, finite=("loss", "grad_norm"))
+        self.held_out, self.spent = held_out, runstats.Spent()
+        self.course: dict[str, runstats.Ends] = {}  # the training score at both ends of the run
+        self.trained = self.sampled = 0.0
         self.at = "before the first step"  # what the trainer is doing, for the line of a failure
         self.evals: list[tuple[int, dict]] = []
         self.figure: runlog.Course | None = None  # the reward, or the distance to the first teacher
@@ -1350,10 +1382,18 @@ class RunLog:
             return
         self.pace.step(step)
         self.alarms.check(step, {**metrics, **_truncated(metrics)})
-        name = "reward" if "reward" in metrics else min((k for k in metrics if k.startswith("kl/")), default=None)
+        # `reward` covers the groups that train, whose mix shifts: the other one says where the run goes
+        rewards = [k for k in ("outcome/reward_all", "reward") if k in metrics]
+        name = rewards[0] if rewards else min((k for k in metrics if k.startswith("kl/")), default=None)
         if name is not None:
-            self.figure = self.figure or runlog.Course(name.replace("/", " to ", 1))
+            self.figure = self.figure or runlog.Course(_spoken(name))
             self.figures = self.figure.add(metrics[name])
+        for key in rewards[:1] + [k for k in metrics if k == "outcome/pass@1" or k.startswith("kl/")]:
+            self.course.setdefault(key, runstats.Ends()).add(step, metrics[key])
+        self.trained += metrics.get("trained_tokens", 0.0)
+        self.sampled += metrics.get("rollout_tokens", 0.0)
+        for key, what in (("time/wait_batch", "waiting for rollouts"), ("time/train", "training")):
+            self.spent.add(what, metrics.get(key, 0.0))
         text = describe(metrics, self._recent)
         now = time.monotonic()
         if logged and (self._shown is None or now - self._shown >= PROGRESS_S or step >= self.total):
@@ -1378,10 +1418,34 @@ class RunLog:
             shown = [f"{k} {before[k]:.3g} -> {v:.3g}" for k, v in after.items() if k in before]
             if last > first and shown:
                 out.append(("held-out", f"step {first} -> step {last}: " + ", ".join(shown)))
+        if self.held_out is not None:
+            out += [(f"held-out {name}", text) for name, text in self.held_out.describe()]
+            if command := self.held_out.compare():
+                rows = [*rows, ("next", command)]
+        out += [(_spoken(name), text) for name, ends in self.course.items() if (text := ends.describe())]
+        if self.trained or self.sampled:
+            tokens = [f"{n:,.0f} {what}" for n, what in ((self.sampled, "sampled"), (self.trained, "trained on")) if n]
+            out.append(("tokens", ", ".join(tokens)))
+        if any(self.spent.seconds.values()):
+            out.append(
+                ("time", self.spent.describe(time.monotonic() - self._began, "evaluation, checkpoints and rest"))
+            )
         runlog.summary(self.log, "end", [*out, ("alarms", self.alarms.seen()), *rows])
 
     def failed(self, error: BaseException) -> None:
         runlog.failed(self.log, error, f"{self.at} ({self.done:,} of {self.total:,} steps done)", self.checkpoint)
+
+
+def _spoken(metric: str) -> str:
+    """`outcome/reward_all` -> `reward`, `kl/teacher` -> `kl to teacher`."""
+    return {"outcome/reward_all": "reward", "outcome/pass@1": "pass@1"}.get(metric, metric.replace("/", " to ", 1))
+
+
+def reproduce_rows(config, output_dir, name: str, tracker) -> list[tuple[str, str]]:
+    """The `run:` rows from which the run can be repeated, and where its numbers are."""
+    path = Path(output_dir) / name
+    metrics = [("metrics", f"{tracker.file} (every metric of every logged step)")] if tracker.file else []
+    return [*runstats.config_facts(config, path), ("versions", runstats.versions_fact()), *metrics]
 
 
 def _truncated(metrics: dict) -> dict:

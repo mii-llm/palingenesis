@@ -141,13 +141,12 @@ def diagnose_post(
     # 1. Loss analysis
     console.print()
     terminal.timed(console, f"running: analysis of the loss in {log_file}")
-    from palingenesis.agent_tooling.check_loss import analyze_losses, parse_losses_from_text
+    from palingenesis.agent_tooling.check_loss import analyze_log
 
     with open(log_file, encoding="utf-8", errors="replace") as f:  # it can hold the output of any program
         text = f.read()
-    pairs = sorted(parse_losses_from_text(text))
-    analysis = analyze_losses([value for _, value in pairs], steps=[step for step, _ in pairs])
-    if pairs:
+    analysis = analyze_log(text)
+    if analysis.total_steps:
         check = {
             "status": "pass" if analysis.healthy else "fail",
             "steps": analysis.total_steps,

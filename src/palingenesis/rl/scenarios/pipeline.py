@@ -33,7 +33,7 @@ from palingenesis.lora import use_adapter
 from palingenesis.opd.orchestrator import PublishedWeights
 from palingenesis.rl.concurrency import gate_for
 from palingenesis.rl.generation import GenerationClient
-from palingenesis.rl.pipeline import RLBatch, RLPipeline
+from palingenesis.rl.pipeline import RLBatch, RLPipeline, episode_stats, solved_shares
 from palingenesis.rl.scenarios.base import Scenario
 from palingenesis.rl.scenarios.credit import RowGroup
 from palingenesis.rl.scenarios.runtime import (
@@ -418,6 +418,14 @@ class ScenarioPipeline(RLPipeline, Host):
             if key:
                 client.close()
 
+    def _eval_result(self, row: dict, rollouts: list) -> dict:
+        """The held-out score of a row is the episode's, or the outcome role's."""
+        out = super()._eval_result(row, [t for t in rollouts if t.role == self.outcome_role])
+        episodes = getattr(rollouts, "episodes", []) if getattr(self.scenario, "episodic_outcome", False) else []
+        if outcomes := [float(e["outcome"]) for e in episodes if e["outcome"] is not None]:
+            out = {"id": out["id"], "scores": outcomes}
+        return out
+
     # ------------------------------------------------------------- statistics
 
     def _group_stats(self, trajectories: list) -> dict[str, float]:
@@ -455,6 +463,7 @@ class ScenarioPipeline(RLPipeline, Host):
             if getattr(self.scenario, "episodic_outcome", False)
         ]
         episodes = [e for e in episodes if e]
+        stats.update(episode_stats(groups))  # how sessions end is told over every role
         if episodes:
             threshold = self.config.data.success_threshold
             values = [v for e in episodes for v in e]
@@ -464,4 +473,5 @@ class ScenarioPipeline(RLPipeline, Host):
                 any(v >= threshold for v in e) for e in episodes
             ) / len(episodes)
             stats["outcome/groups"] = float(len(episodes))
+            stats.update(solved_shares([[float(v >= threshold) for v in e] for e in episodes]))
         return stats

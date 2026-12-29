@@ -42,6 +42,7 @@ from palingenesis.opd.formatting import (
 )
 from palingenesis.opd.pool import load_pool, question_hash, split_pool
 from palingenesis.privileged import privileged_template_error, with_privileged
+from palingenesis.runstats import share_error
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ class McqaPoolSource:
         """
         rows = self.dev_rows[: self.eval_samples]
 
-        def _acc(fast: bool, template, max_new_tokens: int, last: bool) -> float:
+        def _acc(name: str, fast: bool, template, max_new_tokens: int, last: bool) -> dict[str, float]:
             prompts = [
                 build_messages(
                     r,
@@ -140,11 +141,12 @@ class McqaPoolSource:
             ]
             texts = engine.greedy_generate(prompts, max_new_tokens=max_new_tokens)
             correct = sum(1 for r, t in zip(rows, texts) if extract_letter(t, last=last) == r["answer"])
-            return correct / max(1, len(rows))
+            share = correct / max(1, len(rows))
+            return {name: share, **({f"{name}_se": share_error(share, len(rows))} if len(rows) > 1 else {})}
 
-        metrics = {"dev_acc": _acc(True, self.fast_template, 8, last=False)}
+        metrics = {**_acc("dev_acc", True, self.fast_template, 8, last=False), "dev_n": float(len(rows))}
         if self.config.cot_fraction > 0:
-            metrics["dev_acc_cot"] = _acc(False, self.cot_template, self.config.cot_max_new_tokens, last=True)
+            metrics |= _acc("dev_acc_cot", False, self.cot_template, self.config.cot_max_new_tokens, last=True)
         return metrics
 
     def batch_stats(self, rollouts):
@@ -321,6 +323,8 @@ class ChatMessagesSource:
             )
             correct = sum(_same_number(extract_number(t), str(r["answer"])) for r, t in zip(graded, texts))
             metrics["dev_acc"] = correct / len(graded)
+            if len(graded) > 1:
+                metrics["dev_acc_se"] = share_error(correct / len(graded), len(graded))
         return metrics
 
     def batch_stats(self, rollouts):

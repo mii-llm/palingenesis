@@ -1308,6 +1308,7 @@ class PreferenceEvaluator:
         if was_training:
             model.train()
         r_c, r_r = torch.cat(chosen), torch.cat(rejected)
+        self.pair_losses = torch.cat(losses).tolist()  # for the error of the mean, and of its change
         return {
             "eval/loss": float(torch.cat(losses).mean()),
             "eval/rewards/chosen": float(r_c.mean()),

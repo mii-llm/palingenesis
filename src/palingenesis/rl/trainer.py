@@ -38,7 +38,7 @@ from typing import Any, Callable
 import torch
 from transformers import AutoTokenizer
 
-from palingenesis import multimodal, runlog
+from palingenesis import multimodal, runlog, runstats
 from palingenesis.accelerator import check_visible_devices
 from palingenesis.hooks import PolicyPlugins
 from palingenesis.kernels import (
@@ -79,6 +79,7 @@ from palingenesis.opd.trainer import (
     end_rows,
     kept_checkpoints,
     prunable_checkpoints,
+    reproduce_rows,
     resume_hint,
     step_time,
     student_stop_ids,
@@ -133,13 +134,48 @@ MISMATCH_K3_STEP0_WARN = 1e-2
 REPLICA_CHECK_EVERY = 50  # steps between checks that the replicas of a replicated base hold the same adapters
 
 # Step metrics with an alarm: the share of `pgs rollouts` whose limit and explanation they take
-ALARMS = {
-    "truncated": "length_share",
-    "turn_limit": "turns_share",
-    "tool_errors": "tool_error_rate",
-    "rollout_errors": "error_share",
+ALARMS = {  # over every finished group: a prompt whose rollouts are all cut is not among the groups that train
+    "outcome/truncated": "length_share",
+    "outcome/turn_limit": "turns_share",
+    "outcome/tool_errors": "tool_error_rate",
+    "outcome/rollout_errors": "error_share",
     "groups/zero_variance": "zero_variance_share",
     "behavior/text_loop": "loop_share",
+}
+
+# The numbers a decision is made on, at the start of the `step N |` line; the others follow by name
+FIRST = (
+    "outcome/reward_all",
+    "outcome/pass@",
+    "reward",
+    "loss",
+    "groups/zero_variance",
+    "outcome/all_fail",
+    "outcome/all_pass",
+    "outcome/truncated",
+    "outcome/completion_len",
+    "policy/kl_ref",
+    "policy/clipped",
+    "policy/mismatch_k3",
+    "policy/entropy",
+    "grad_norm",
+    "lr",
+    "time/step",
+)
+EVAL_FIRST = ("reward", "reward_se", "n", "pass@1", "reward_change", "reward_change_se")
+
+# Limits of the policy's own metrics. Both are choices, not laws: the alarm says the limit it used
+POLICY_ALARMS = {
+    "policy/clipped": (
+        0.3,
+        "the importance weights of many tokens are cut: the rollouts are older than the policy can move; lower the "
+        "learning rate or rollout.max_staleness",
+    ),
+    "policy/kl_ref": (
+        0.5,
+        "the policy is far from its reference (nats a token): check the held-out reward, lower the learning rate or "
+        "raise loss.kl_coef",
+    ),
 }
 
 # Statistics summed over data-parallel ranks (the rest are averaged)
@@ -154,6 +190,8 @@ _SUMMED = {
     "groups/kept",
     "groups/carried",
     "groups/verifier_failed",
+    "outcome/groups",
+    "outcome/rollouts",
     "prompts_retired",
     # the prompt sampler's cumulative counters: each rank's shard is disjoint, so the run's totals are sums
     "sampler/rows_tried",
@@ -739,6 +777,7 @@ class RLTrainer:
         # eval_tasks: `pgs eval` tasks on the rollout engine (inline), or in an evaluator of their own (async)
         self.async_eval = self._make_async_eval()
         self.task_eval = self._make_task_eval() if self.async_eval is None else None
+        self.held_out = runstats.HeldOut(Path(t.output_dir) / "held_out", resumed=bool(self.resume_path))
         self.dumps = None  # logging.dump_trajectories: the trajectories' writer (palingenesis.rollouts)
         if config.logging.dump_trajectories:
             self.dumps = RolloutSink(
@@ -1625,7 +1664,7 @@ class RLTrainer:
         self.orchestrator.start(end=t.steps)
         try:
             if t.eval_every and self.start_step == 0:
-                self._log("eval", self.evaluate(), 0)
+                self._log("eval", self.evaluate(0), 0)
             if self.start_step == 0:
                 self._eval_tasks(0)
             start_time = time.time()
@@ -1759,7 +1798,7 @@ class RLTrainer:
                         logger.warning(
                             "step %d: no informative group (every rollout of every prompt got the same "
                             "reward); raise rollout.max_refill or check the rewards",
-                            step,
+                            step + 1,
                         )
                     if step % config.logging.log_every == 0:
                         self._log("step", metrics, step + 1)
@@ -1774,14 +1813,14 @@ class RLTrainer:
                         failed = False
                         return
                     if will_eval:
-                        self._log("eval", self.evaluate(), step + 1)
+                        self._log("eval", self.evaluate(step + 1), step + 1)
                     if step + 1 < t.steps:
                         self._eval_tasks(step + 1)
                     if will_save:
                         self.save(f"step_{step + 1}", step + 1)
                         if self.async_eval is not None:
                             self.async_eval.saved(step + 1, Path(t.output_dir) / f"step_{step + 1}")
-            self._log("eval", self.evaluate(), t.steps)
+            self._log("eval", self.evaluate(t.steps), t.steps)
             self._eval_tasks(t.steps)
             self.plugins.on_train_end(self.model)
             if t.save_final:
@@ -1834,14 +1873,20 @@ class RLTrainer:
             *([("eval tasks", task_names(config.eval_tasks))] if config.eval_tasks.enabled else []),
             ("checkpoints", f"{saves}; SIGUSR1 or SIGTERM during training saves one and stops"),
             *([("ranks", str(self.parallel.world))] if self.parallel.world > 1 else []),
+            ("data", f"{config.data.dataset or 'rows given by the caller'}{runstats.file_fact(config.data.dataset)}"),
+            ("rewards", _reward_fact(config)),
+            ("loss", _loss_fact(config)),
+            ("sampling", f"temperature {r.temperature:g}, held out {t.eval_temperature:g}, seed {t.seed}"),
         ]
+        if main:
+            rows += reproduce_rows(config, t.output_dir, "rl_config.json", self.tracker)
         if main:
             runlog.summary(logger, "run", rows)
         from palingenesis.agent_tooling.rollouts import EXPLAIN, THRESHOLDS
 
-        limits = {name: (THRESHOLDS[share], EXPLAIN[share]) for name, share in ALARMS.items()}
+        limits = {name: (THRESHOLDS[share], EXPLAIN[share]) for name, share in ALARMS.items()} | POLICY_ALARMS
         pause = max(t.eval_every, t.save_steps)
-        return RunLog(logger, self.start_step, t.steps, limits, self.resume_path, main, pause)
+        return RunLog(logger, self.start_step, t.steps, limits, self.resume_path, main, pause, held_out=self.held_out)
 
     def _parity_check(self, metrics: dict[str, float]) -> None:
         """Step 0 of a fresh run: log the sampler/trainer mismatch before any update, and warn when it is large."""
@@ -1912,21 +1957,33 @@ class RLTrainer:
         per_rank = self.parallel.gather(metrics)
         combined = mean_stats(per_rank)
         for key in combined:
-            if key in _SUMMED or key == "pool/engines" or (key.startswith("role/") and key.endswith("/trained_tokens")):
+            family = key.startswith("family/") and key.endswith(("/n", "/groups"))
+            if (
+                key in _SUMMED
+                or family
+                or key == "pool/engines"
+                or (key.startswith("role/") and key.endswith("/trained_tokens"))
+            ):
                 combined[key] = sum(s.get(key, 0.0) for s in per_rank)
             elif key.startswith("role/") and "/policy/" in key:  # per-token means: weighted by each rank's tokens
                 count = key.split("/policy/")[0] + "/trained_tokens"
                 total = sum(s.get(count, 0.0) for s in per_rank if key in s)
                 if total > 0:
                     combined[key] = sum(s[key] * s.get(count, 0.0) for s in per_rank if key in s) / total
+        tokens = sum(s.get("trained_tokens", 0.0) for s in per_rank)
         for key in combined:
+            if key.startswith("policy/") and tokens > 0:  # per-token means: weighted by each rank's tokens
+                having = [(s[key], s.get("trained_tokens", 0.0)) for s in per_rank if key in s]
+                if total := sum(n for _, n in having):
+                    combined[key] = sum(v * n for v, n in having) / total
             if key.endswith("_max"):  # a maximum over the batch (policy/ratio_max, policy/kl_ref_max), not a rate
                 combined[key] = max(s[key] for s in per_rank if key in s)
         return combined
 
-    def evaluate(self) -> dict[str, float]:
+    def evaluate(self, step: int | None = None) -> dict[str, float]:
         """Mean rewards on the held-out prompts (every rank its shard), one rollout each at
-        train.eval_temperature."""
+        train.eval_temperature. With `step`, also what the mean is worth: its standard error and its change since the
+        first evaluation, prompt by prompt (runstats.HeldOut)."""
         if self.eval_rows and getattr(self, "run_log", None) is not None:
             self.run_log.evaluating(f"{self.eval_total} held-out prompts")
         self.model.eval()
@@ -1934,10 +1991,15 @@ class RLTrainer:
             stats = self.pipeline.evaluate(self.eval_rows, self.config.train.eval_temperature) if self.eval_rows else {}
         finally:
             self.model.train()
-        if self.parallel.world == 1:
-            return stats
-        gathered = self.parallel.gather((stats, len(self.eval_rows)))
-        return mean_stats([s for s, _ in gathered], [float(n) for _, n in gathered])
+        results = getattr(self.pipeline, "eval_results", []) if self.eval_rows else []
+        if self.parallel.world > 1:
+            gathered = self.parallel.gather((stats, len(self.eval_rows), results))
+            stats = mean_stats([s for s, _, _ in gathered], [float(n) for _, n, _ in gathered])
+            results = [row for _, _, rows in gathered for row in rows]
+        held_out = getattr(self, "held_out", None)
+        if step is not None and held_out is not None and self.parallel.main:
+            stats = {**stats, **held_out.add(step, results, self.config.data.success_threshold)}
+        return stats
 
     def _make_task_eval(self):
         """The eval_tasks: hook (palingenesis.eval.training), on the main rank; None when the section is empty."""
@@ -2065,7 +2127,7 @@ class RLTrainer:
     def _log(self, kind: str, metrics: dict[str, float], step: int) -> None:
         if not self.parallel.main or not metrics:
             return
-        logger.info("%s %d | %s", kind, step, " ".join(f"{k}={v:.4g}" for k, v in sorted(metrics.items())))
+        logger.info("%s %d | %s", kind, step, runlog.metric_line(metrics, EVAL_FIRST if kind == "eval" else FIRST))
         if kind == "eval" and getattr(self, "run_log", None) is not None:
             self.run_log.evaluated(step, metrics)
         self.tracker.log({(f"eval/{k}" if kind == "eval" else k): v for k, v in metrics.items()}, step)
@@ -2186,6 +2248,18 @@ class RLTrainer:
             self.sentinel.load_state_dict(state["sentinel"])
         logger.info("Resumed from %s at step %d", path, self.start_step)
         return state["wandb_id"]
+
+
+def _reward_fact(config: RLConfig) -> str:
+    named = ", ".join(f"{name} ({r.fn or name}, weight {r.weight:g})" for name, r in config.rewards.items())
+    return named or f"from the environment ({config.env.type}) or the caller"
+
+
+def _loss_fact(config: RLConfig) -> str:
+    loss = config.loss
+    reference = f", KL to {loss.kl_ref} (coefficient {loss.kl_coef:g})" if loss.kl_ref else ""
+    clip = f", gradients clipped at {config.train.max_grad_norm:g}" if config.train.max_grad_norm > 0 else ""
+    return f"{loss.type}{reference}, {config.train.optimizer}{clip}"
 
 
 def _progress(metrics: dict[str, float], recent: Callable[[str, float], str]) -> str:
