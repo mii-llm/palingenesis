@@ -84,7 +84,7 @@ AMD GPUs (ROCm): [Training on AMD GPUs](https://mii-llm.github.io/palingenesis/g
 - **Mixture-of-Experts models.** Routers are balanced in every trainer (load-balancing loss with the expert load measured
   over the global batch, router z-loss, DeepSeek-V3's selection-bias update), with per-layer load and entropy in the log;
   RL replays the experts the rollout engine chose. Gradients tested against the written-out losses on five families.
-- **Training you can inspect and profile.** wandb and trackio with grad norm, spike and clip counters, gradient noise scale, entropy and
+- **Training you can inspect and profile.** wandb and trackio with grad norm, spike and clip counters, loss noise, entropy and
   the generalisation gap on one step axis; best-checkpoint tracking on eval loss; `pgs rollouts` and `pgs audit` for rollout behavior and reward-hacking inspection; `pgs bench --profile` for per-kernel GPU time, sync points, peak memory by line, and `torch.compile` graph breaks.
 - **Evaluation that agrees with training.** `pgs eval --model X --suite core` runs tasks defined in YAML (GSM8K,
   MATH-500, MMLU, MMLU-Pro, IFEval, BBH, HumanEval, MBPP, function calling, Italian-language tasks (Belebele,

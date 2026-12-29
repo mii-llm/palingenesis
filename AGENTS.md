@@ -45,7 +45,10 @@ How a run went, from its log alone: `grep -E "run: |end: |alarm" <log>` (`end: f
 terminated`, with the step, the cause and the last complete checkpoint). `pgs rollouts --dir <dir> --show <id>` prints one
 trajectory.
 
-`monitor_run` and `check_loss` read the logs of `pgs train`, `pgs rl` and `pgs distill` alike.
+`monitor_run` and `check_loss` read the logs of `pgs train`, `pgs rl` and `pgs distill` alike. Every logged value is also in
+`<output_dir>/metrics.jsonl` (one JSON object per line, with `step`), and the resolved config in `<output_dir>/*_config.json`.
+In RL judge the policy by `outcome/reward_all` (every group), not `reward` (the groups that train); the score of each
+held-out prompt is in `<output_dir>/held_out/step_N.jsonl`, for `pgs compare`.
 
 ### 3. Post-Training Analysis
 
@@ -256,7 +259,8 @@ notebook" docs page.
 
 All tools return:
 - `0` = healthy / pass
-- `1` = issues found / fail
+- `1` = issues found / fail (`pgs monitor`, `pgs loss` and `pgs diagnose --mode post` include overfitting, a loss that left
+  its lowest level and a fallen RL reward)
 
 Use `--json` flag (where available) for structured output suitable for programmatic parsing.
 

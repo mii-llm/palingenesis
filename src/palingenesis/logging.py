@@ -297,8 +297,8 @@ class MetricsFile:
 
     @classmethod
     def of(cls, logging_config, output_dir: str, resuming: bool) -> "MetricsFile | None":
-        if not getattr(logging_config, "metrics_file", True):
-            return None
+        if not output_dir or not getattr(logging_config, "metrics_file", True):
+            return None  # without an output directory it would land in the current one
         try:
             return cls(Path(output_dir) / cls.NAME, resuming)
         except OSError as e:

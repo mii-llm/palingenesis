@@ -372,7 +372,7 @@ SeCO: chunk-by-chunk training with a cache gives the exact gradient, verified ag
 
 ### Training you can inspect
 
-wandb and trackio with grad norm, spike and clip counters, gradient noise scale, entropy and the generalisation gap on one step axis; best-checkpoint tracking on eval loss.
+wandb and trackio with grad norm, spike and clip counters, loss noise, entropy and the generalisation gap on one step axis; best-checkpoint tracking on eval loss.
 
 [Health monitoring](reference/health.md)
 

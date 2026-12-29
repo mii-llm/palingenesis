@@ -1194,7 +1194,9 @@ class OPDTrainer:
         tokens = stats[f"tokens/{teacher}"]
         metrics = {"dev_kl": stats[f"k1/{teacher}"] / tokens, "dev_len": tokens / len(batch.samples)}
         metrics["dev_n"] = float(len(batch.samples))
-        if (error := runstats.mean_error(units)[1]) is not None:
+        # The unit is the micro-batch: the losses return no sum per completion. They are sorted by length, which makes
+        # the error too large rather than too small; from a handful of them it would be a guess
+        if len(units) >= MIN_ERROR_UNITS and (error := runstats.mean_error(units)[1]) is not None:
             metrics["dev_kl_se"] = error
         if self.kinds[teacher] == "full_rkl":
             metrics["dev_kl_full"] = stats[f"kl/{teacher}"] / tokens
@@ -1305,6 +1307,7 @@ RISEN = (
     "the student moves away from this teacher: lower the learning rate, or check that the prompts and the teacher's "
     "context did not change"
 )
+MIN_ERROR_UNITS = 8  # scoring micro-batches, for dev_kl_se
 EVAL_SCORES = ("reward", "dev_kl", "dev_acc")  # what the end of a run compares: first evaluation and last
 PROGRESS_S = 30.0  # `progress:` lines are at least this far apart, whatever logging.log_every
 

@@ -26,6 +26,7 @@ def test_the_error_of_a_change_on_the_same_rows_is_that_of_the_differences():
     change, change_error = runstats.change_error(better, hard)
     assert mean == pytest.approx(sum(x for x, _ in hard) / 2000) and error > 0.1
     assert change == pytest.approx(-0.1, abs=0.01) and change_error < error / 50
+    assert runstats.mean_error([(0.4, 1)] * 12)[1] == 0.0  # not the 1e-17 of rounding
     assert runstats.change_error(better[:-1], hard) is None  # other rows: nothing to pair
 
 
@@ -82,6 +83,8 @@ def test_every_metric_is_on_disk_without_a_tracker(tmp_path):
     assert len(read(old)) == 2 and [r["step"] for r in read(tmp_path / "metrics.jsonl")] == [1]
     options.metrics_file = False
     assert Tracker.for_run(options, {}, str(tmp_path / "off"), None).file == ""
+    options.metrics_file = True
+    assert Tracker.for_run(options, {}, "", None).file == ""  # no output directory: not in the current one
 
 
 def test_pgs_loss_reads_the_metrics_file(tmp_path):

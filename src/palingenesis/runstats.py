@@ -22,7 +22,8 @@ def _ratio_error(residuals: Sequence[float], total: float) -> float | None:
     n = len(residuals)
     if n < 2 or total <= 0:
         return None
-    return math.sqrt(n / (n - 1) * sum(r * r for r in residuals)) / total
+    error = math.sqrt(n / (n - 1) * sum(r * r for r in residuals)) / total
+    return error if error > 1e-12 else 0.0  # units all alike, up to rounding
 
 
 def mean_error(units: Units) -> tuple[float, float | None]:

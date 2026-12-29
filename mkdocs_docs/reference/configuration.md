@@ -374,6 +374,7 @@ Images in the training data, for the Qwen-VL family (Qwen2-VL, Qwen2.5-VL, Qwen3
 | `use_wandb` | bool | `true` | Log to Weights & Biases. |
 | `use_trackio` | bool | `true` | Log to trackio. |
 | `trackers` | list | `[]` | Further metric backends, `module:Class` or `path/to/file.py:Class` ([Observability](../guides/observability.md#your-own-backend)). |
+| `metrics_file` | bool | `true` | Append every logged value to `<output_dir>/metrics.jsonl`, with or without a tracker ([Observability](../guides/observability.md#metricsjsonl)). |
 | `log_grad_norm` | bool | `true` | No effect: `train/grad_norm` is always logged. Still accepted so that older configs load; setting it logs a warning once. |
 | `health_tier2_every` | int | `10` | Steps between tier-2 health checks (grad cosine sim, GNS, CUDA memory). Should be a multiple of `train.logging_steps`. See [Health Metrics](health.md). |
 | `health_tier3_every` | int | `100` | Steps between tier-3 health checks (weight norms, stable rank, weight drift). Lower it for short runs: a run under 100 steps otherwise produces no tier-3 metrics. |
@@ -711,6 +712,7 @@ RL configs run multi-role episodes when they have a `scenario:` section ([Multi-
 | `behavior_metrics` | bool | `true` | `behavior/*` metrics every step: loops in text, reasoning and tool calls, calls without new information, the thinking share. |
 | `use_wandb`, `use_trackio` | bool | `false` | Mirror metrics to wandb / trackio. |
 | `trackers` | list | `[]` | Further metric backends ([Observability](../guides/observability.md#your-own-backend)). |
+| `metrics_file` | bool | `true` | Append every logged value to `<output_dir>/metrics.jsonl`, with or without a tracker ([Observability](../guides/observability.md#metricsjsonl)). |
 | `project` | str | `palingenesis-rl` | Tracker project. |
 | `run_name` | str | `""` | Run name (empty = automatic). |
 
@@ -897,6 +899,7 @@ A config in the first OPD format (`model.teacher`, `bridge:`, `data:`, `sampling
 | `use_wandb` | bool | `false` | Mirror metrics to wandb; failures degrade to console, never stop the run. |
 | `use_trackio` | bool | `false` | Mirror metrics to trackio. |
 | `trackers` | list | `[]` | Further metric backends, `module:Class` or `path/to/file.py:Class` ([Observability](../guides/observability.md#your-own-backend)). |
+| `metrics_file` | bool | `true` | Append every logged value to `<output_dir>/metrics.jsonl`, with or without a tracker ([Observability](../guides/observability.md#metricsjsonl)). |
 | `project` | str | `palingenesis-opd` | Tracker project. |
 | `run_name` | str | `""` | Run name (empty = automatic). |
 | `dump_trajectories` | int | `0` | Every N steps, write the batch's completions to `<output_dir>/rollouts/` (0 = never); read them with `pgs rollouts`. |

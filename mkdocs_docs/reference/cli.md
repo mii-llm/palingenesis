@@ -525,6 +525,11 @@ when the run is not healthy. The status is `HEALTHY`, `WARNING`, `CRASHED` (the 
 with `end: failed`) or `NO_DATA` (no step lines). A run that was interrupted or terminated is judged by its steps, and
 the report says how it ended.
 
+`WARNING` also covers a held-out loss or reward that is worse than its best by more than its error, in the last two
+evaluations (overfitting), a training loss that left its lowest level, and in `pgs rl` logs a fallen
+`outcome/reward_all`. The surrogate loss of RL is not judged: its level means nothing. `pgs loss` and
+`pgs diagnose --mode post` give the same verdict.
+
 ```bash
 pgs monitor --log_file outputs/train.log --brief
 pgs monitor --log_file outputs/train.log --max_steps 5000
@@ -535,7 +540,7 @@ expected steps, for progress), `--config` (takes `--max_steps` from `train.max_s
 
 ### loss
 
-Analyze a training loss curve. Exit code 1 when the curve is not healthy or nothing could be read.
+Analyze a training loss curve. Exit code 1 when the curve is not healthy (the rules of [`pgs monitor`](#monitor)) or nothing could be read.
 
 ```bash
 pgs loss --log_file outputs/train.log
@@ -545,7 +550,7 @@ pgs loss --wandb_run user/project/run_id            # needs wandb
 
 ### rollouts
 
-Read the trajectory dumps of `pgs rl` / `pgs distill` (`logging.dump_trajectories`): finish-reason shares (stop / length / turn limit), reward components, tool error rates and latency per tool, the loop share, the slowest turns and tool calls, the worst trajectories. Exit code 1 when an alarm fires (`--threshold name=value` moves one). See [Observability](../guides/observability.md#pgs-rollouts).
+Read the trajectory dumps of `pgs rl` / `pgs distill` (`logging.dump_trajectories`): finish-reason shares (stop / length / turn limit), reward components, tool error rates and latency per tool, the loop share, the slowest turns and tool calls, the worst trajectories. The last third of the dumped steps is judged on its own too, on the lower end of its 95% interval. Exit code 1 when an alarm fires (`--threshold name=value` moves one). See [Observability](../guides/observability.md#pgs-rollouts).
 
 ```bash
 pgs rollouts --dir outputs/rl --since 200 --json
@@ -651,11 +656,11 @@ pgs compare base.jsonl candidate.jsonl --k 1,4,8 --json       # paired on the co
 pgs compare base.jsonl candidate.jsonl --require not_worse --margin 0.02    # exit 1 unless met
 ```
 
-Per file: the mean score (per item, then over items) and the unbiased pass@k (Chen et al. 2021, `1 - C(n-c, k) / C(n, k)` per item) for every k up to the smallest sample count, each with a percentile bootstrap interval over items or clusters. For two files: B - A of each metric with a paired bootstrap interval and p-value, a sign-flip permutation p-value (exact up to 20 items or clusters), and the exact McNemar test when both have one 0 / 1 sample per item. Items in only one file are counted and left out (`--strict`: an error). `--require better` needs the interval of the mean-score difference above 0; `--require not_worse` its lower end above `-margin`. The statistics are in `palingenesis.evalstats` (standard library only) for use from scripts.
+Per file: the mean score (per item, then over items) and the unbiased pass@k (Chen et al. 2021, `1 - C(n-c, k) / C(n, k)` per item) for every k up to the smallest sample count, each with a percentile bootstrap interval over items or clusters. For two files: B - A of each metric with a paired bootstrap interval and p-value, a sign-flip permutation p-value (exact up to 20 items or clusters), and the exact McNemar test when both have one 0 / 1 sample per item. Items in only one file are counted and left out (`--strict`: an error). `--require better` needs the interval of the mean-score difference above 0; `--require not_worse` its lower end above `-margin`. The report also counts the items that moved up and down and gives the smallest difference the set would find 8 times out of 10 (`detectable_diff`). The statistics are in `palingenesis.evalstats` (standard library only) for use from scripts.
 
 ### diff-run
 
-Compare two checkpoint evaluation or rollout JSONL dumps (`before` vs `after`) on their shared items: runs paired bootstrap CI and exact McNemar test, isolates flipped episodes (`regressions` and `improvements`), pinpoints the earliest diverging assistant turn and tool calls in multi-turn conversations, and optionally exports length-checked regression-repair DPO pairs (`--mine-out`) directly ready for `pgs train` with `dpo.length_norm: true`.
+Compare two checkpoint evaluation or rollout JSONL dumps (`before` vs `after`) on their shared items: runs paired bootstrap CI and exact McNemar test, isolates flipped episodes (`regressions` and `improvements`), pinpoints the earliest diverging assistant turn and tool calls in multi-turn conversations, and optionally exports length-checked regression-repair DPO pairs (`--mine-out`) directly ready for `pgs train` with `dpo.length_norm: true`. With 2 or more 0 / 1 samples per item on both sides it says how many flips sampling alone would give.
 
 ```bash
 pgs diff-run eval/v4/items.jsonl eval/v5/items.jsonl --mine-out repairs.jsonl --max-len-ratio 2.5 --json
@@ -677,7 +682,7 @@ Options: `--config`, `--output` (required), `--k` (8), `--model` (default: the c
 
 ### pairs
 
-Contrastive twin pairs for preference training: prompts that differ by a small edit and need different answers, each pair's rejected side being the sibling's answer, in both directions. `check` reports identical sides, contradictions, duplicates, twin pairs and their direction balance in any DPO file. See [Contrastive twin pairs](../guides/dpo.md#contrastive-twin-pairs).
+Contrastive twin pairs for preference training: prompts that differ by a small edit and need different answers, each pair's rejected side being the sibling's answer, in both directions. `check` reports identical sides, contradictions, duplicates, twin pairs and their direction balance in any DPO file, and warns when the chosen answer is the longer (or the shorter) one in 65% of the pairs or more. See [Contrastive twin pairs](../guides/dpo.md#contrastive-twin-pairs).
 
 ```bash
 pgs pairs build twins.jsonl -o twin_pairs.jsonl [--prediction_field model_answer --only_misread]

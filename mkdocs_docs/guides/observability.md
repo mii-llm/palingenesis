@@ -31,6 +31,41 @@ gets an escape code. The metric lines are unchanged and none of
 these lines looks like one, so scripts that parse `step=N loss=...` or `step N | ...` keep working. `pgs monitor` shows
 how a run ended.
 
+### metrics.jsonl
+
+Every value a trainer logs goes to `<output_dir>/metrics.jsonl` too, one JSON object per line with its `step` and
+`time`, whether or not a tracker is on (`logging.metrics_file: false` turns it off). A resumed run appends; a new run in
+the same folder renames the old file to `metrics.until-<date>.jsonl`. The folder also holds the resolved configuration
+(`train_config.json`, `rl_config.json` or `opd_config.json`, without secrets), and the `run:` lines name the options that
+differ from the defaults and the versions.
+
+```python
+import pandas as pd
+df = pd.read_json("outputs/rl/metrics.jsonl", lines=True)
+df.dropna(subset=["outcome/reward_all"]).plot(x="step", y="outcome/reward_all")
+```
+
+### Is a change larger than its noise?
+
+| Where | What | Read it as |
+|---|---|---|
+| `pgs train`, step line at an evaluation | `eval_se`, `eval_change`, `eval_change_se` | the standard error of the held-out loss, its change since the evaluation before on the same batches, and that change's error, which is much smaller. A change under two of its errors is not a change |
+| `pgs rl`, evaluations | `reward_se`, `reward_change`, `reward_change_se`, `n` | the same for the held-out reward, against the first evaluation, prompt by prompt |
+| `pgs rl`, `<output_dir>/held_out/step_N.jsonl` | the score of every held-out prompt | `pgs compare held_out/step_0.jsonl held_out/step_200.jsonl` |
+| `pgs distill`, evaluations | `dev_kl_se`, `dev_acc_se`, `dev_n` | the prompts, and the errors of the held-out accuracy (over prompts) and KL (over scoring micro-batches, so on the large side; only with 8 of them or more: a larger `dev_size` or a smaller `train.score_micro_seqs`) |
+
+### RL: every group, or the groups that train
+
+`reward` is the mean over the groups that train. Groups whose rollouts all get one reward carry no gradient and are left
+out, so it stays near the middle while the policy gets better or worse. `outcome/*` counts every finished group:
+
+| Metric | Meaning |
+|---|---|
+| `outcome/reward_all`, `outcome/pass@k` | how good the policy is on the training prompts |
+| `outcome/all_fail`, `outcome/all_pass` | groups without a solved rollout, and without a failed one: prompts too hard, too easy |
+| `outcome/truncated`, `turn_limit`, `rollout_errors`, `tool_errors` | how rollouts end; the alarms of the log are on these |
+| `outcome/len_pass`, `len_fail`, `len_corr` | tokens of solved and failed rollouts, and the correlation of length and reward within a prompt |
+
 ## Trajectory dumps
 
 ```yaml
