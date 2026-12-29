@@ -199,6 +199,7 @@ RUN = "[rank 0] 10:00:00 | INFO | run: model  m"
 DONE = "[rank 0] 10:00:05 | INFO | Done. 4 steps in 4.0s"
 COMPLETED = "[rank 0] 10:00:09 | INFO | end: finished   2026-12-30 10:00:09, 9s in all"
 FAILED = "[rank 3] 10:00:09 | ERROR | end: failed  2026-12-30 10:00:09, while training: RuntimeError: x (no checkpoint)"
+TERMINATED = "[rank 0] 10:00:10 | ERROR | end: terminated  2026-12-30 10:00:10, while training: SIGTERM received (none)"
 
 
 @pytest.mark.parametrize(
@@ -208,6 +209,8 @@ FAILED = "[rank 3] 10:00:09 | ERROR | end: failed  2026-12-30 10:00:09, while tr
         ([RUN, STEP.format(1), DONE], False, None),  # still saving the final model
         ([RUN, STEP.format(1), DONE, COMPLETED], True, "finished"),
         ([RUN, STEP.format(1), FAILED, "Traceback"], True, "failed"),
+        ([RUN, STEP.format(1), FAILED, TERMINATED], True, "failed"),  # torchrun stops the other ranks
+        ([RUN, STEP.format(1), TERMINATED], True, "terminated"),
         ([RUN, STEP.format(1), FAILED, RUN, STEP.format(2)], False, None),  # resumed in the same file
         ([STEP.format(1)], False, None),
     ],
@@ -220,8 +223,15 @@ def test_monitor_knows_how_a_run_ended(tmp_path, capsys, lines, done, ended):
     with pytest.raises(SystemExit) as exit_:
         monitor_run.main(["--log_file", str(path)])
     shown = capsys.readouterr().out
-    assert exit_.value.code == 0 and ("Run ended" in shown) is bool(ended)
-    assert ("before its end" in shown) is (ended == "failed")
+    failed = ended == "failed"
+    assert exit_.value.code == failed and ("Run ended" in shown) is bool(ended)
+    assert ("HEALTHY" in shown) is not failed and ("CRASHED" in shown) is failed
+    assert shown.count("before its end") == (ended in ("failed", "terminated"))
+    assert ("progressing normally" in shown) is not failed
+    with pytest.raises(SystemExit) as exit_:
+        monitor_run.main(["--log_file", str(path), "--brief"])
+    brief = capsys.readouterr().out
+    assert exit_.value.code == failed and brief.startswith("[CRASHED] step=" if failed else "[HEALTHY] step=")
 
 
 def test_the_status_line_of_a_run_shows_on_a_terminal_only(config, on_cpu, monkeypatch, capsys):
@@ -250,7 +260,9 @@ def test_the_status_line_says_what_goes_on_and_for_how_long(monkeypatch):
     seen = []
     clock = [100.0]
     monkeypatch.setattr(runlog.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(runlog.terminal, "status", lambda console, parts: seen.append(parts) or contextlib.nullcontext())
+    monkeypatch.setattr(
+        runlog.terminal, "status", lambda console, parts: seen.append(parts) or contextlib.nullcontext()
+    )
     state = runlog.State("in step 1", 0, 10)
     with runlog.status(lambda: state):
         words = lambda: [str(text) for text, _, _ in seen[0]() if str(text)]  # noqa: E731

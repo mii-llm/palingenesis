@@ -34,7 +34,7 @@ from palingenesis import terminal
 from palingenesis.agent_tooling import _args
 from palingenesis.config import Config
 
-ASSUMED_GPU_GB = 80.0
+ASSUMED_GPU_GB = 80.0  # on a machine without a GPU
 MASKING_SAMPLES = 50
 
 # Called when a check has finished: its name, its entry in the report, and the full result of the tool behind it (None:
@@ -72,11 +72,15 @@ def _validate_masking(config: Config, console: Console) -> dict:
 
 def diagnose_pre(
     config: Config,
-    gpu_memory_gb: float = ASSUMED_GPU_GB,
+    gpu_memory_gb: float | None = None,
     on_check: OnCheck | None = None,
     console: Console | None = None,
 ) -> dict:
-    """Pre-training diagnostics — no GPU needed. `console` gets the progress lines (default: stderr)."""
+    """Pre-training diagnostics — no GPU needed. gpu_memory_gb: what the estimate must fit in (default: this machine's
+    GPU, ASSUMED_GPU_GB without one). `console` gets the progress lines (default: stderr)."""
+    if gpu_memory_gb is None:
+        this_gpu = _this_gpu()
+        gpu_memory_gb = this_gpu[0] if this_gpu else ASSUMED_GPU_GB
     console = console or terminal.make_console(sys.stderr)
     report = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": "pre", "checks": {}}
 
@@ -88,7 +92,7 @@ def diagnose_pre(
     check = {
         "status": "pass" if mem["fits"] else "fail",
         "estimated_gb": round(mem["total_estimated_gb"], 1),
-        "available_gb": mem["gpu_memory_gb"],
+        "available_gb": round(mem["gpu_memory_gb"], 2),
         "headroom_gb": round(mem["headroom_gb"], 1),
     }
     _add_check(report, on_check, "memory", check, mem)
@@ -162,11 +166,11 @@ def diagnose_post(
 
 def diagnose_full(
     config: Config,
-    gpu_memory_gb: float = ASSUMED_GPU_GB,
+    gpu_memory_gb: float | None = None,
     on_check: OnCheck | None = None,
     console: Console | None = None,
 ) -> dict:
-    """Full diagnostics — requires GPU. `console` gets the progress lines (default: stderr)."""
+    """Full diagnostics — requires GPU. The arguments are those of diagnose_pre."""
     console = console or terminal.make_console(sys.stderr)
     report = diagnose_pre(config, gpu_memory_gb, on_check, console)
     report["mode"] = "full"
@@ -251,19 +255,21 @@ def _gpu_text(asked: float | None, this_gpu: tuple[float, str] | None) -> str:
     here = f"this GPU has {this_gpu[0]:.1f} GiB ({this_gpu[1]})" if this_gpu else "no GPU here"
     if asked is not None:
         return f"{asked:g} GiB (--gpu)" + (f"; {here}" if this_gpu else "")
-    use = f"--gpu {this_gpu[0]:.1f} checks against it" if this_gpu else "--gpu sets the size"
-    return f"{ASSUMED_GPU_GB:g} GiB (assumed, the default); {here}: {use}"
+    if this_gpu:
+        return f"{this_gpu[0]:.1f} GiB ({this_gpu[1]}); --gpu checks another size"
+    return f"{ASSUMED_GPU_GB:g} GiB (assumed: {here}, --gpu sets it)"
 
 
 def _this_gpu() -> tuple[float, str] | None:
-    """The memory of this machine's GPU in GiB, and its name."""
+    """The memory a job can plan with on this machine's GPU, in GiB, and the GPU's name."""
     import torch
 
-    from palingenesis.accelerator import memory_budget_bytes
+    from palingenesis.accelerator import is_unified_memory, memory_budget_bytes
 
     if not torch.cuda.is_available():
         return None
-    return memory_budget_bytes(0) / 2**30, torch.cuda.get_device_name(0)
+    name = torch.cuda.get_device_name(0) + (", the host memory available now" if is_unified_memory() else "")
+    return memory_budget_bytes(0) / 2**30, name
 
 
 def _print_memory(console: Console, mem: dict, asked: float | None, this_gpu: tuple[float, str] | None) -> None:
@@ -298,8 +304,6 @@ def _print_memory(console: Console, mem: dict, asked: float | None, this_gpu: tu
         level, message = each.split(": ", 1)
         note = "The status of this check is for one GPU without sharding."
         issues.append(f"{'INFO' if level == 'OK' else 'WARNING'}: {message[:-1]}, {rank['dims']}. {note}")
-    elif asked is None and this_gpu and mem["fits"] and need > this_gpu[0]:
-        issues.append(f"WARNING: The estimate is more than this GPU has: {need:.1f} GiB of {this_gpu[0]:.1f} GiB.")
     terminal.issues(console, issues)
 
 
@@ -437,7 +441,7 @@ def main(argv: list[str] | None = None):
         type=float,
         default=None,
         dest="gpu_memory_gb",
-        help=f"GPU memory in GiB (default: {ASSUMED_GPU_GB:g}, whatever this machine has)",
+        help=f"GPU memory in GiB (default: this GPU's, {ASSUMED_GPU_GB:g} without one)",
     )
     parser.add_argument("--json", action="store_true", help="Output as JSON (for agent consumption)")
     args, config = _args.config_command(parser, argv)
@@ -448,11 +452,11 @@ def main(argv: list[str] | None = None):
         _args.read_text(parser, args.log_file)  # a path that cannot be read is a usage error, not a finding
 
     asked, words, raws = args.gpu_memory_gb, {}, {}
+    this_gpu = _this_gpu() if args.mode != "post" else None
     if args.json:
         console, on_check = terminal.make_console(sys.stderr), None
     else:
         console = terminal.make_console()
-        this_gpu = _this_gpu() if args.mode != "post" else None
         terminal.title(console, "pgs diagnose", config.model.name_or_path)
         subject = ("Log", args.log_file) if args.mode == "post" else ("Data", _args.data_name(config))
         terminal.facts(console, [terminal.job_fact(), ("Mode", args.mode), subject])
@@ -460,7 +464,7 @@ def main(argv: list[str] | None = None):
         def on_check(name: str, check: dict, raw: dict | None) -> None:
             words[name], raws[name] = _print_check(console, name, check, raw, asked, this_gpu), raw
 
-    gpu_gb = ASSUMED_GPU_GB if asked is None else asked
+    gpu_gb = asked if asked is not None else this_gpu[0] if this_gpu else ASSUMED_GPU_GB
     if args.mode == "pre":
         report = diagnose_pre(config, gpu_gb, on_check, console)
     elif args.mode == "post":

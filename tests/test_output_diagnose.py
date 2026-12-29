@@ -55,13 +55,18 @@ def run(tmp_path, monkeypatch, capsys):
     return go
 
 
-def test_the_assumed_gpu_is_named_and_compared_with_this_one(run):
+def test_the_estimate_is_checked_against_this_gpu(run):
     code, out, _ = run()
-    assert code == 0 and "80 GiB (assumed" in out and "WARNING: The estimate" not in out
-    code, out, _ = run(this_gpu=(11.63, "RTX 3060"))
-    assert code == 0  # the 80 GiB decide, as before
-    assert "RTX 3060" in out and "--gpu 11.6" in out and "WARNING: The estimate is more than this GPU has" in out
-    assert "Memory  WARNING" in out and "warnings in: memory" in out and "pgs fit" in out
+    assert code == 0 and "80 GiB (assumed: no GPU here" in out
+    gpu = (11.6289, "RTX 3060")
+    code, out, _ = run(this_gpu=gpu)
+    assert code == 1 and "11.6 GiB (RTX 3060)" in out and "assumed" not in out
+    assert "Memory  CRITICAL" in out and "pgs fit" in out and "--gpu 11" not in out
+    code, out, _ = run("--json", this_gpu=gpu)
+    memory = json.loads(out)["checks"]["memory"]
+    assert code == 1 and memory["status"] == "fail" and memory["available_gb"] == 11.63
+    code, out, _ = run("--gpu", "24", this_gpu=gpu)
+    assert code == 0 and "24 GiB (--gpu); this GPU has 11.6 GiB (RTX 3060)" in out
     code, out, _ = run("--gpu", "4")
     assert code == 1 and "Memory  CRITICAL" in out and "4 GiB (--gpu)" in out and "--gpu 4" in out
 

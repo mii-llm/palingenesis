@@ -59,7 +59,7 @@ Two readings are off as a result, and palingenesis corrects for both on GPUs tha
 
 What stays as it is:
 
-- **`pgs diagnose` assumes an 80 GiB GPU** unless told otherwise, and so does `pgs profile` on a machine without a GPU; with one, `pgs profile` uses its size. On a Spark pass a budget that leaves room for the host, for example `pgs profile --config my.yaml --gpu 100`.
+- **`pgs diagnose` and `pgs profile` check against the host memory available when they start**, like `pgs fit` (80 GiB is assumed only on a machine without a GPU). That is all of it: pass a budget that leaves room for the host, for example `pgs profile --config my.yaml --gpu 100`.
 - **Peaks are CUDA allocations.** `pgs fit`, `pgs profile --measure` and `health/cuda_peak_gb` report what torch allocated on the GPU. The process's host memory comes on top, from the same pool. Leave more headroom than on a discrete GPU.
 - **Running out of memory may not raise.** A discrete GPU fails an allocation with `torch.OutOfMemoryError`. On unified memory the kernel can swap or stall instead, and users report a machine that stops responding rather than an error ([NVIDIA forum](https://forums.developer.nvidia.com/t/dgx-spark-becomes-unresponsive-zombie-instead-of-throwing-cuda-oom/353752)). The out-of-memory candidates of `pgs fit` rely on that error: start it with a `--gpu` budget well under the pool the first time.
 - **vLLM's `gpu_memory_utilization`** (`rollout.gpu_memory_utilization`, a teacher's) is a share of the whole pool. Colocated with training, the trainer, the engine and the host must fit together: 0.3 is about 36 GiB.

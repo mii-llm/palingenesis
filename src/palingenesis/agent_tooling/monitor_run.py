@@ -62,8 +62,9 @@ def parse_training_log(text: str) -> list[StepInfo]:
     ]
 
 
-def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
-    """Analyze training run health from step data."""
+def analyze_run(steps: list[StepInfo], max_steps: int | None = None, ended: tuple[str, str] | None = None) -> dict:
+    """Analyze training run health from step data. ended: how the run ended, from log_state: good steps do not make a
+    run healthy that failed after them."""
     if not steps:
         return {
             "status": "NO_DATA",
@@ -91,6 +92,8 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
 
     # Health checks
     issues = []
+    if ended and ended[0] == "failed":
+        issues.append("CRITICAL: The run failed before its end; the numbers are of the steps it did.")
     if math.isnan(latest.loss) or math.isinf(latest.loss):
         issues.append("CRITICAL: Latest loss is NaN/Inf — training has crashed.")
     elif loss_trend > 0.1 and n > 20:
@@ -203,7 +206,9 @@ def log_state(path: str, text: str) -> dict:
     ended = None
     for line in lines:  # a log may hold several runs, one resumed from the other
         if m := _END.search(line):
-            ended = (m[1], m[2])
+            # when a rank fails, torchrun terminates the others, and rank 0 logs that after the failure
+            if not (ended and ended[0] == "failed" and m[1] in ("terminated", "interrupted")):
+                ended = (m[1], m[2])
         elif _RUNNING.search(line):
             ended = None
     # The trainers write "Done." before they save the final model; logs without `run:` lines have nothing later
@@ -303,7 +308,7 @@ def print_full(
     terminal.facts(console, rows)
     console.print()
     terminal.issues(console, [f"OK: {i}" if "normally" in i else i for i in result["issues"]])
-    if state.get("ended") and state["ended"][0] in ("failed", "interrupted", "terminated"):
+    if state.get("ended") and state["ended"][0] in ("interrupted", "terminated"):
         terminal.issues(
             console, [f"WARNING: the run {state['ended'][0]} before its end; the lines above judge its steps."]
         )
@@ -380,7 +385,8 @@ def main(argv: list[str] | None = None):
     if args.last and len(steps) > args.last:
         steps = steps[-args.last :]
 
-    result = analyze_run(steps, max_steps=args.max_steps)
+    state = log_state(args.log_file, text)
+    result = analyze_run(steps, max_steps=args.max_steps, ended=state["ended"])
     from palingenesis.agent_tooling._logparse import parse_evals, parse_steps
 
     evals = parse_evals(text)
@@ -393,7 +399,7 @@ def main(argv: list[str] | None = None):
         console = terminal.make_console()
         terminal.title(console, "pgs monitor", args.log_file)
         shown = parse_steps(text)[-len(steps) :] if steps else []
-        print_full(result, console, shown, evals, log_state(args.log_file, text), args.max_steps)
+        print_full(result, console, shown, evals, state, args.max_steps)
 
     sys.exit(0 if result["status"] == "HEALTHY" else 1)
 

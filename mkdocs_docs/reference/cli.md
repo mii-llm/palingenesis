@@ -410,7 +410,7 @@ pgs diagnose --config config.yaml --mode post --log_file outputs/train.log
 ```
 
 Options: `--config` (required), `--mode pre|post|full` (default `pre`), `--log_file` (`post` only), `--gpu` /
-`--gpu_memory_gb` (GiB, default 80 whatever this machine has), `--json`.
+`--gpu_memory_gb` (GiB, default: this GPU, 80 without one), `--json`.
 
 ### inspect
 
@@ -517,7 +517,9 @@ the names and lines it was compiled with.
 ### monitor
 
 Check status of a running training from its log file (`pgs train`, `pgs rl` and `pgs distill` logs alike). Exit code 1
-when the run is not healthy.
+when the run is not healthy. The status is `HEALTHY`, `WARNING`, `CRASHED` (the loss is NaN or infinite, or the log ends
+with `end: failed`) or `NO_DATA` (no step lines). A run that was interrupted or terminated is judged by its steps, and
+the report says how it ended.
 
 ```bash
 pgs monitor --log_file outputs/train.log --brief
