@@ -18,8 +18,14 @@ Usage:
     python -m palingenesis.agent_tooling.monitor_run --log_file outputs/train.log --brief
 """
 
+import math
+import os
+import re
+import statistics
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from rich.console import Console
 from rich.text import Text
@@ -68,13 +74,13 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
     first = steps[0]
     n = len(steps)
 
-    # Trends (last 10 steps vs previous 10)
+    # Trends (last 10 steps vs previous 10), relative to the size of the loss: an RL loss has any sign
     recent = steps[-10:] if n >= 10 else steps
     earlier = steps[-20:-10] if n >= 20 else steps[: max(n // 2, 1)]
 
     avg_recent_loss = sum(s.loss for s in recent) / len(recent)
     avg_earlier_loss = sum(s.loss for s in earlier) / len(earlier) if earlier else avg_recent_loss
-    loss_trend = (avg_recent_loss - avg_earlier_loss) / max(avg_earlier_loss, 1e-8)
+    loss_trend = (avg_recent_loss - avg_earlier_loss) / max(abs(avg_earlier_loss), 1e-8)
 
     avg_tok_s = sum(s.tokens_per_sec for s in recent) / len(recent)
     avg_step_time = sum(s.step_time for s in recent) / len(recent) if recent[0].step_time > 0 else 0
@@ -85,8 +91,6 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
 
     # Health checks
     issues = []
-    import math
-
     if math.isnan(latest.loss) or math.isinf(latest.loss):
         issues.append("CRITICAL: Latest loss is NaN/Inf — training has crashed.")
     elif loss_trend > 0.1 and n > 20:
@@ -95,7 +99,7 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
         # Plateau: judged on 50-step means (single steps are too noisy)
         last50 = sum(s.loss for s in steps[-50:]) / 50
         prev50 = sum(s.loss for s in steps[-100:-50]) / 50
-        if abs(last50 - prev50) / max(prev50, 1e-8) < 0.005:
+        if abs(last50 - prev50) / max(abs(prev50), 1e-8) < 0.005:
             issues.append("INFO: Loss has plateaued (mean of the last 50 steps within 0.5% of the 50 before).")
 
     # Gradient norms are logged before clipping and their scale depends on the model,
@@ -141,7 +145,7 @@ def analyze_run(steps: list[StepInfo], max_steps: int | None = None) -> dict:
         "loss_trend_pct": round(loss_trend * 100, 2),
         "total_steps_logged": n,
         "initial_loss": round(first.loss, 4),
-        "improvement_pct": round((first.loss - latest.loss) / max(first.loss, 1e-8) * 100, 1),
+        "improvement_pct": round((first.loss - latest.loss) / max(abs(first.loss), 1e-8) * 100, 1),
         "eta_steps": eta_steps,
         "eta_seconds": round(eta_seconds, 0) if eta_seconds else None,
         "eta_human": _format_time(eta_seconds) if eta_seconds else "unknown",
@@ -177,35 +181,167 @@ def print_brief(result: dict):
 STATUS_STYLES = {"HEALTHY": terminal.GOOD, "WARNING": terminal.WARN, "CRASHED": terminal.BAD, "NO_DATA": terminal.WARN}
 
 
-def print_full(result: dict, console: Console | None = None):
+# Metrics of the last step that say how it goes, per part of the run; a trainer logs some of them
+MORE = {
+    "Objective": ("ce", "kd", "gold_ce", "acc", "margin", "k1", "completion_len"),
+    "Rollouts": ("reward", "truncated", "rollout_errors", "groups/zero_variance"),
+    "Policy": ("policy/mismatch_k3", "policy/kl_ref"),
+}
+PARTS = {"rollout": "time/rollout", "train": "time/train", "waiting": "time/wait_batch"}  # of an RL / distillation step
+_TOTAL = re.compile(r"total_steps=(\d+)")
+_PROBLEM = re.compile(r"\| (?:WARNING|ERROR|CRITICAL) \| ?(.*)$|\bstep=\d+ (SPIKE SKIPPED.*)$")
+
+
+def log_state(path: str, text: str) -> dict:
+    """What the log says besides its steps: when it was last written, its last line, its warnings, the last step the
+    trainer announced, whether the run ended."""
+    lines = text.rstrip().splitlines()
+    problems = [next(filter(None, m.groups()), "") for line in lines if (m := _PROBLEM.search(line))]
+    totals = _TOTAL.findall(text)
+    return {
+        "written": os.path.getmtime(path),
+        "last_line": lines[-1].strip() if lines else "",
+        "problems": problems,
+        "total_steps": int(totals[-1]) if totals else None,
+        "done": any(re.search(r"\bDone\. \d+ steps in ", line) for line in lines[-20:]),
+    }
+
+
+def _log_rows(state: dict | None) -> list[tuple[str, str | Text]]:
+    if not state:
+        return []
+    age = max(time.time() - state["written"], 0)
+    return [
+        ("Last write", f"{datetime.fromtimestamp(state['written']):%Y-%m-%d %H:%M:%S}, {terminal.duration(age)} ago")
+    ]
+
+
+def _time_left(result: dict, last_step: int | None, done: bool) -> str:
+    if done:
+        return "none: the run ended"
+    if last_step is None:
+        return "unknown (--max_steps N or --config gives the last step)"
+    if result["current_step"] >= last_step:
+        return "none: the last step is reached"
+    if not result["step_time_s"]:
+        return "unknown: the log has no step times"
+    seconds = (last_step - result["current_step"]) * result["step_time_s"]
+    return f"{_format_time(seconds)}, without evaluations and checkpoints"
+
+
+def print_full(
+    result: dict,
+    console: Console | None = None,
+    records: list[dict] | None = None,
+    evals: list[dict] | None = None,
+    state: dict | None = None,
+    max_steps: int | None = None,
+):
+    """records: the logged metrics of the steps in `result`; evals: of the evaluations; state: see log_state."""
     console = console or terminal.make_console()
     status = Text(result["status"], STATUS_STYLES[result["status"]])
+    state = state or {}
     if result["status"] == "NO_DATA":
-        terminal.facts(console, [("Status", status)])
+        last = [("Last line", terminal.visible(state["last_line"]) or "(the log is empty)")] if state else []
+        terminal.facts(console, [("Status", status), *_log_rows(state), *last])
         console.print()
         terminal.issues(console, [f"WARNING: {result['issues'][0]}"])
         return
-    left = f", {result['eta_steps']:,} remaining" if result.get("eta_steps") is not None else ""
+    records, evals = records or [], evals or []
+    latest = records[-1] if records else {}
+    n, step = result["total_steps_logged"], result["current_step"]
+    last_step = max_steps or state.get("total_steps")
+    of = f" of {last_step:,} ({step / last_step:.0%}), {max(last_step - step, 0):,} remaining" if last_step else ""
+    earlier = "the 10 before" if n >= 20 else "the first half of them"
+    trend = f"last {min(n, 10)} logged steps against {earlier}" if n > 1 else "one logged step"
+    norms = [r["grad_norm"] for r in records[-50:] if math.isfinite(r.get("grad_norm", math.nan))]
+    usual = f" (median of the last {len(norms)}: {statistics.median(norms):.4g})" if len(norms) > 1 else ""
+    parts = ", ".join(f"{name} {latest[key]:.1f}s" for name, key in PARTS.items() if key in latest)
+    sampled = "rollout_tok_s" in latest and "tok/s" not in latest
     rows = [
         ("Status", status),
-        ("Step", f"{result['current_step']:,}{left}"),
-        ("Time left", result["eta_human"] if left else "unknown (--max_steps N or --config gives the last step)"),
+        *_log_rows(state),
+        ("Step", f"{step:,}{of}"),
+        ("Time left", _time_left(result, last_step, state.get("done", False))),
         (
             "Loss",
             f"{result['current_loss']} (first {result['initial_loss']}, improvement {result['improvement_pct']:.1f}%)",
         ),
-        ("Loss trend", f"{result['loss_trend_pct']:+.2f}% (last 10 steps against the 10 before)"),
+        ("Loss trend", f"{result['loss_trend_pct']:+.2f}% ({trend})"),
+        *_curves(records, console),
+        *_more(latest),
         ("Learning rate", f"{result['current_lr']:.2e}"),
-        ("Gradient norm", f"{result['current_grad_norm']}"),
-        ("Speed", f"{result['tokens_per_sec']:,.0f} tok/s, {result['step_time_s']:.2f}s per step"),
+        ("Gradient norm", f"{result['current_grad_norm']}{usual}"),
+        (
+            "Speed",
+            f"{result['tokens_per_sec']:,.0f} {'sampled ' * sampled}tok/s, {result['step_time_s']:.2f}s per step"
+            + (f" ({parts})" if parts else ""),
+        ),
     ]
     if "latest_eval" in result:
-        latest = result["latest_eval"]
-        shown = ", ".join(f"{k} {v:.4g}" for k, v in sorted(latest.items()) if k != "step")
-        rows.append(("Latest eval", f"step {latest['step']:,}: {shown}"))
+        shown = ", ".join(f"{k} {v:.4g}" for k, v in sorted(result["latest_eval"].items()) if k != "step")
+        rows.append(("Latest eval", f"step {result['latest_eval']['step']:,}: {shown}{_best(evals)}"))
+    if state.get("problems"):
+        rows.append(("Log warnings", f"{len(state['problems'])}, last: {terminal.visible(state['problems'][-1])}"))
+    if (
+        state
+        and not (state["problems"] and state["last_line"].endswith(state["problems"][-1]))
+        and not re.search(r"\bstep[= ]\d+", state["last_line"])
+    ):
+        rows.append(("Last line", terminal.visible(state["last_line"])))
     terminal.facts(console, rows)
     console.print()
     terminal.issues(console, [f"OK: {i}" if "normally" in i else i for i in result["issues"]])
+    quiet = max(300, 10 * result["step_time_s"])
+    if state and not state["done"] and (last_step is None or step < last_step):
+        age = time.time() - state["written"]
+        if age > quiet:
+            message = (
+                f"INFO: nothing was written to the log for {terminal.duration(age)}: the run may be over or stuck."
+            )
+            terminal.issues(console, [message])
+
+
+def _curves(records: list[dict], console: Console) -> list[tuple[str, str]]:
+    if console.options.ascii_only:
+        return []
+    rows = []
+    for key in ("loss", "reward"):
+        values = [r[key] for r in records if key in r]
+        if len(values) >= 2:
+            rows.append((f"{key.capitalize()} curve", terminal.sparkline(values)))
+    return rows
+
+
+def _more(latest: dict) -> list[tuple[str, str]]:
+    keys = {**MORE, "Distillation": tuple(k for k in latest if k.startswith(("kl/", "k1/")))}
+    rows = [(part, ", ".join(f"{k} {latest[k]:.4g}" for k in names if k in latest)) for part, names in keys.items()]
+    return [(part, shown) for part, shown in rows if shown]
+
+
+def _best(evals: list[dict]) -> str:
+    """The best evaluation so far, when it is not the latest: by reward where there is one, else by loss."""
+    key, pick = ("reward", max) if evals and "reward" in evals[-1] else ("loss", min)
+    found = [e for e in evals if math.isfinite(e.get(key, math.nan))]
+    if len(found) < 2:
+        return ""
+    best = pick(found, key=lambda e: e[key])
+    return "" if best is evals[-1] else f" (best {key} {best[key]:.4g}, step {best['step']:,})"
+
+
+def _last_step(parser, path: str) -> int | None:
+    """The number of steps a config asks for: train.max_steps, or train.steps of `pgs rl` and `pgs distill`."""
+    import yaml
+
+    from palingenesis.config import Config
+
+    def read():
+        with open(path, encoding="utf-8") as f:
+            train = (yaml.safe_load(f) or {}).get("train") or {}
+        return train["steps"] if "steps" in train else Config.from_yaml(path).train.max_steps
+
+    steps = _args.load(parser, read)
+    return steps if steps > 0 else None
 
 
 def main(argv: list[str] | None = None):
@@ -216,13 +352,12 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--last", type=int, help="Only analyze last N steps")
     parser.add_argument("--brief", action="store_true", help="One-line output")
     parser.add_argument("--max_steps", type=int, help="Total expected training steps")
-    parser.add_argument("--config", help="Training config: takes max_steps from train.max_steps")
+    parser.add_argument(
+        "--config", help="Training config: takes max_steps from train.max_steps (rl, distill: train.steps)"
+    )
     args = parser.parse_args(argv)
     if args.max_steps is None and args.config:
-        from palingenesis.config import Config
-
-        max_steps = _args.load(parser, lambda: Config.from_yaml(args.config)).train.max_steps
-        args.max_steps = max_steps if max_steps > 0 else None
+        args.max_steps = _last_step(parser, args.config)
 
     text = _args.read_text(parser, args.log_file)
 
@@ -231,7 +366,7 @@ def main(argv: list[str] | None = None):
         steps = steps[-args.last :]
 
     result = analyze_run(steps, max_steps=args.max_steps)
-    from palingenesis.agent_tooling._logparse import parse_evals
+    from palingenesis.agent_tooling._logparse import parse_evals, parse_steps
 
     evals = parse_evals(text)
     if evals and result["status"] != "NO_DATA":
@@ -242,7 +377,8 @@ def main(argv: list[str] | None = None):
     else:
         console = terminal.make_console()
         terminal.title(console, "pgs monitor", args.log_file)
-        print_full(result, console)
+        shown = parse_steps(text)[-len(steps) :] if steps else []
+        print_full(result, console, shown, evals, log_state(args.log_file, text), args.max_steps)
 
     sys.exit(0 if result["status"] == "HEALTHY" else 1)
 

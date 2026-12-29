@@ -3,6 +3,7 @@
 import io
 import os
 import re
+import sys
 
 import pytest
 
@@ -43,7 +44,8 @@ def test_a_log_has_no_redrawn_lines_even_when_colour_is_forced(monkeypatch, forc
         update(3)
         console.print("a line")
     lines = re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()).splitlines()  # colour at most, no cursor movement
-    assert re.fullmatch(r"  \d\d:\d\d:\d\d  1/2  running: working", lines[0]) and lines[1:] == ["a line"]
+    assert re.fullmatch(r"  \d\d:\d\d:\d\d  1/2  running: working", lines[0])
+    assert re.fullmatch(r"  \d\d:\d\d:\d\d  running: reading  3", lines[1]) and lines[2:] == ["a line"]
 
 
 def test_a_log_ignores_the_width_of_the_submitting_terminal():
@@ -307,7 +309,16 @@ def test_validate_report():
 
 
 def test_validate_report_without_samples():
-    text = _report(_results(total_samples=0, seq_lengths=[], train_ratios=[], issues=["CRITICAL: No samples."]))
+    text = _report(
+        _results(
+            total_samples=0,
+            total_tokens=0,
+            total_trained=0,
+            seq_lengths=[],
+            train_ratios=[],
+            issues=["CRITICAL: No samples."],
+        )
+    )
     assert "0 of 0 (0.0%)" in text and text.endswith("\n  CRITICAL: No samples.\n")
 
 
@@ -381,3 +392,113 @@ def test_inspect_segments_say_in_words_what_is_trained():
 
     x = IGNORE_INDEX
     assert segments([x, x, 5, 6, x]) == [(0, 2, False), (2, 4, True), (4, 5, False)] and segments([]) == []
+
+
+# ── progress, curves and what the log readers show ───────────────────────────
+
+
+def test_progress_in_a_log_is_a_few_timed_lines_with_the_time_left(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(terminal.time, "monotonic", lambda: clock[0])
+    out = io.StringIO()
+    with terminal.progress(terminal.make_console(out), "reading rows", 1000, "rows") as update:
+        for done in range(0, 1001, 10):
+            clock[0] = float(done)
+            update(done)
+    lines = out.getvalue().splitlines()
+    assert lines[0].endswith("running: reading rows  1,000 rows")
+    assert len(lines) == 1 + 33  # every 30 s at most, not one per count, and none at the end
+    assert "reading rows  30/1,000 rows (3%)  30s elapsed  about 16m 10s left" in lines[1]
+
+
+def test_a_curve_marks_spikes_and_values_that_are_not_finite():
+    assert terminal.sparkline([1.0, 2.0, float("nan"), 30.0, 3.0], spikes={3}) == "▁▅x!█"
+    assert terminal.sparkline([]) == ""
+
+
+def _run(tool, capsys, *argv):
+    with pytest.raises(SystemExit) as e:
+        tool.main([str(a) for a in argv])
+    return e.value.code, capsys.readouterr().out
+
+
+def test_loss_shows_where_it_broke_and_the_evaluations(tmp_path, capsys):
+    from palingenesis.agent_tooling import check_loss
+
+    log = tmp_path / "t.log"
+    loss = {40: "nan", 41: "inf", 50: "30.0"}
+    lines = [f"step={i} loss={loss.get(i, 3 - i / 50)} lr=2.00e-05 grad_norm=1.5" for i in range(1, 61)]
+    log.write_text("\n".join([*lines[:30], "step=30 eval=2.2", *lines[30:], "step=60 eval=2.5"]))
+    code, text = _run(check_loss, capsys, "--log_file", log)
+    assert code == 1 and "Status       UNHEALTHY" in text
+    rows = [line.split() for line in text.splitlines()]
+    assert ["40", "nan", "-", "1.5", "2.00e-05"] in rows and any(row[:2] == ["50", "30.0000"] for row in rows)
+    assert "2.2000 (step 30) -> 2.5000 (step 60), best 2.2000 (step 30)" in text
+
+
+def test_loss_from_wandb_keeps_nan_and_the_step_numbers(monkeypatch, capsys):
+    import types
+
+    from palingenesis.agent_tooling import check_loss
+
+    rows = [{"train/loss": "NaN" if i == 7 else 2.0 - i / 100, "_step": 10 * i} for i in range(20)]
+    run = types.SimpleNamespace(scan_history=lambda keys: iter([*rows, {"_step": 5, "train/loss": None}]))
+    monkeypatch.setitem(
+        sys.modules, "wandb", types.SimpleNamespace(Api=lambda: types.SimpleNamespace(run=lambda p: run))
+    )
+    code, text = _run(check_loss, capsys, "--wandb_run", "u/p/r")
+    assert code == 1 and "NaN loss at steps: [70]" in text
+
+
+def test_monitor_knows_the_last_step_and_the_state_of_the_log(tmp_path, capsys):
+    from palingenesis.agent_tooling import monitor_run
+
+    log = tmp_path / "t.log"
+    head = "[rank 0] 10:00:00 | INFO | LR schedule: total_steps=80 (from train.max_steps)\n"
+    steps = "".join(f"[rank 0] 10:00:00 | INFO | step={i} loss={3 - i / 50} dt=2.0s tok/s=10\n" for i in range(1, 41))
+    log.write_text(head + steps + "[rank 0] 10:00:00 | WARNING | disk almost full\n")
+    code, text = _run(monitor_run, capsys, "--log_file", log)
+    assert code == 0
+    assert "40 of 80 (50%), 40 remaining" in text and "1.3m, without evaluations" in text
+    assert "1, last: disk almost full" in text
+    _, brief = _run(monitor_run, capsys, "--log_file", log, "--brief")
+    assert brief.endswith("eta=unknown\n")  # agents parse this line: as it was
+    os.utime(log, (1, 1))
+    assert "INFO: nothing was written to the log for" in _run(monitor_run, capsys, "--log_file", log)[1]
+    log.write_text("Traceback\nValueError: no such model\n")
+    code, text = _run(monitor_run, capsys, "--log_file", log)
+    assert code == 1 and "Last line   ValueError: no such model" in text
+
+
+def test_monitor_reads_rl_logs_and_configs(tmp_path, capsys):
+    from palingenesis.agent_tooling import monitor_run
+
+    log, config = tmp_path / "t.log", tmp_path / "rl.yaml"
+    config.write_text("train:\n  steps: 50\nrollout:\n  group_size: 4\n")
+    log.write_text(
+        "".join(
+            f"step {i} | loss=-0.02 reward={i / 100} rollout_tok_s=900 time/step=3 time/train=1\n" for i in range(1, 26)
+        )
+    )
+    code, text = _run(monitor_run, capsys, "--log_file", log, "--config", config)
+    assert code == 0  # a constant negative loss is not a trend
+    assert "25 of 50 (50%)" in text and "900 sampled tok/s, 3.00s per step (train 1.0s)" in text
+    assert "reward 0.25" in text
+
+
+def test_row_counts_reach_every_source_and_count_a_row_once():
+    from collections import Counter
+
+    from torch.utils.data import IterableDataset
+
+    from palingenesis.agent_tooling._pipeline import row_counts
+
+    class Stage(IterableDataset):
+        def __init__(self, **held):
+            self.__dict__.update(held)
+
+        def __iter__(self):
+            return iter(())
+
+    a, b = Stage(stats=Counter(kept=2)), Stage(stats=Counter(kept=3, truncated=1))
+    assert row_counts(Stage(base=Stage(datasets=[a, Stage(base=b), a]))) == {"kept": 5, "truncated": 1}

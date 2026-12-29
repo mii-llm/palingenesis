@@ -11,11 +11,15 @@ Colour is never the only carrier of a meaning: states are words. NO_COLOR and TE
 """
 
 import io
+import math
 import os
 import re
 import socket
+import statistics
 import sys
-from collections.abc import Callable, Iterator, Sequence
+import threading
+import time
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from typing import IO
@@ -23,7 +27,15 @@ from typing import IO
 from rich.cells import cell_len
 from rich.console import Console
 from rich.padding import Padding
-from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 from rich.text import Text
 
@@ -98,14 +110,24 @@ def histogram(shares: list[float], bins: int = 10) -> str:
     return "".join(BARS[0] if not c else BARS[max(1, round(c / top * (len(BARS) - 1)))] for c in counts)
 
 
-def sparkline(values: Sequence[float], width: int = 48) -> str:
-    """The course of a series in at most `width` blocks, each the mean of its part, from its lowest to its highest."""
+def sparkline(values: Sequence[float], width: int = 48, spikes: Collection[int] = ()) -> str:
+    """The course of a series in at most `width` blocks, each the median of its part, from the lowest to the highest.
+    A part with a NaN or an infinity is an `x`, one that holds a position listed in `spikes` a `!`."""
     n = min(width, len(values))
-    parts = [values[i * len(values) // n : (i + 1) * len(values) // n] for i in range(n)]
-    means = [sum(part) / len(part) for part in parts]
-    low = min(means, default=0.0)
-    span = max(means, default=0.0) - low
-    return "".join(BARS[round((m - low) / span * (len(BARS) - 1)) if span else 0] for m in means)
+    parts = [range(i * len(values) // n, (i + 1) * len(values) // n) for i in range(n)]
+    marked = set(spikes)
+    blocks = [
+        "x" if not all(math.isfinite(values[i]) for i in part)
+        else "!" if marked.intersection(part)
+        else statistics.median(values[i] for i in part)
+        for part in parts
+    ]  # fmt: skip
+    levels = [b for b in blocks if not isinstance(b, str)]
+    low = min(levels, default=0.0)
+    span = max(levels, default=0.0) - low
+    return "".join(
+        b if isinstance(b, str) else BARS[round((b - low) / span * (len(BARS) - 1)) if span else 0] for b in blocks
+    )
 
 
 def visible(text: str) -> str:
@@ -166,7 +188,9 @@ def log_facts(console: Console) -> list[tuple[str, str]]:
 
 def paragraph(console: Console, text: str | Text, indent: int = 2, style: str = "") -> None:
     """Indented prose: wrapped on a terminal, one line in a log (so that grep finds the whole message)."""
-    if is_terminal(console):
+    if not text:
+        console.print()
+    elif is_terminal(console):
         console.print(Padding(Text(text, style) if isinstance(text, str) else text, (0, 0, 0, indent), expand=False))
     else:
         console.print(Text.assemble(" " * indent, (text, style) if isinstance(text, str) else text), soft_wrap=True)
@@ -241,7 +265,12 @@ def _grid_line(console: Console, cells: list, widths: list, sides: list) -> None
     console.print(Padding(grid, (0, 0, 0, 2), expand=False))
 
 
-# ── Work in progress: one live line on a terminal, nothing in a log ───────────
+# ── Work in progress: one live line on a terminal, timed lines in a log ───────
+
+
+def timed(console: Console, *parts: str) -> None:
+    """A line of a log that says when it was written: `  12:04:31  2/6  running: ...`."""
+    paragraph(console, "  ".join(p for p in (f"{datetime.now():%H:%M:%S}", *parts) if p), style=QUIET)
 
 
 @contextmanager
@@ -249,8 +278,7 @@ def activity(console: Console, position: str, what: str, note: str = "") -> Iter
     """A spinner with the time spent on `what`, removed at the end. In a log: a line with the time when it starts, so
     that the log of a job that hangs or is killed says what it was doing."""
     if not is_live(console):
-        now = f"{datetime.now():%H:%M:%S}"
-        paragraph(console, "  ".join(x for x in (now, position, f"running: {what}", note) if x), style=QUIET)
+        timed(console, position, f"running: {what}", note)
         yield
         return
     columns = (
@@ -267,18 +295,42 @@ def activity(console: Console, position: str, what: str, note: str = "") -> Iter
 
 
 @contextmanager
-def progress(console: Console, what: str, total: int) -> Iterator[Callable[[int], None]]:
-    """A progress bar, removed at the end; yields the function that takes the number done. It appears with the first
-    count: until then other libraries (dataset downloads) may be drawing bars of their own."""
+def progress(
+    console: Console, what: str, total: int, unit: str = "", every: float = 30.0
+) -> Iterator[Callable[[int], None]]:
+    """The progress of work whose size is known; yields the function that takes the number done, which threads may call.
+    On a terminal a bar with the time spent and the time left, removed at the end; it appears with the first count
+    (0 counts): until then other libraries (dataset downloads) may be drawing bars of their own. In a log: a line when
+    the work starts, then at most one every `every` seconds."""
     if not is_live(console):
-        yield lambda done: None
+        timed(console, f"running: {what}", f"{total:,} {unit}".strip())
+        start = last = time.monotonic()
+        lock = threading.Lock()
+
+        def log(done: int) -> None:
+            nonlocal last
+            with lock:
+                now = time.monotonic()
+                if now - last < every or not 0 < done < total:
+                    return
+                last = now
+                spent = now - start
+                left = f"about {duration(spent / done * (total - done))} left"
+                count = f"{done:,}/{total:,} {unit}".strip()
+                timed(console, what, f"{count} ({done / total:.0%})", f"{duration(spent)} elapsed", left)
+
+        yield log
         return
     columns = (
         TextColumn(" "),
         _spinner(console),
         TextColumn("{task.description}"),
-        BarColumn(30),
+        BarColumn(24),
         MofNCompleteColumn(),
+        TextColumn(unit, style=QUIET),
+        TimeElapsedColumn(),
+        TextColumn("left", style=QUIET),
+        TimeRemainingColumn(compact=True),
     )
     live = Progress(*columns, console=console, transient=True)
     task = live.add_task(what, total=total)

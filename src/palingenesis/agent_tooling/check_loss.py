@@ -22,6 +22,7 @@ Usage:
 
 import math
 import re
+import statistics
 import sys
 from dataclasses import dataclass, field
 
@@ -38,6 +39,7 @@ class LossAnalysis:
 
     total_steps: int = 0
     losses: list[float] = field(default_factory=list)
+    steps: list[int] = field(default_factory=list)  # of each loss
     nan_steps: list[int] = field(default_factory=list)
     inf_steps: list[int] = field(default_factory=list)
     spike_steps: list[int] = field(default_factory=list)  # >3x rolling avg
@@ -68,7 +70,9 @@ def parse_losses_from_text(text: str) -> list[tuple[int, float]]:
         return pairs
 
     # Try JSON-ish format
-    pattern2 = re.compile(r'"(?:train/)?loss":\s*([0-9.eE+\-]+).*?"(?:train/)?(?:global_)?step":\s*(\d+)')
+    pattern2 = re.compile(
+        r'"(?:train/)?loss":\s*(NaN|[+\-]?Infinity|[0-9.eE+\-]+).*?"(?:train/)?(?:global_)?step":\s*(\d+)'
+    )
     for match in pattern2.finditer(text):
         loss = float(match.group(1))
         step = int(match.group(2))
@@ -100,6 +104,7 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
     result = LossAnalysis()
     result.total_steps = len(losses)
     result.losses = losses
+    result.steps = list(steps) if steps is not None else list(range(len(losses)))
 
     if not losses:
         result.issues.append("CRITICAL: No loss values found.")
@@ -132,7 +137,9 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
         result.healthy = False
 
     if result.inf_steps:
-        result.issues.append(f"CRITICAL: Inf loss at steps: {result.inf_steps[:10]}")
+        result.issues.append(
+            f"CRITICAL: Inf loss at steps: {result.inf_steps[:10]}{'...' if len(result.inf_steps) > 10 else ''}"
+        )
         result.healthy = False
 
     # Filter finite losses for remaining analysis
@@ -222,28 +229,111 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
     return result
 
 
-def print_report(analysis: LossAnalysis, console: Console | None = None):
+WHERE = 10  # rows of the table of NaN, infinite and spiking steps
+EDGE = 20  # losses whose median is the start, and the end, of the curve
+JUDGED = 5  # finite losses analyze_losses needs to look for spikes, plateaus and divergence
+
+
+def print_report(analysis: LossAnalysis, console: Console | None = None, text: str = ""):
+    """text: the log the losses come from, for the evaluations and the other metrics of a step."""
     console = console or terminal.make_console()
+    healthy = Text("HEALTHY", terminal.GOOD) if analysis.healthy else Text("UNHEALTHY", terminal.BAD)
     if analysis.total_steps:
-        improvement = (analysis.initial_loss - analysis.final_loss) / max(analysis.initial_loss, 1e-8)
-        curve = [value for value in analysis.losses if math.isfinite(value)]
-        rows = [
-            ("Steps", f"{analysis.total_steps:,} logged"),
-            ("Loss", f"{analysis.initial_loss:.4f} -> {analysis.final_loss:.4f} (improvement {improvement:.2%})"),
-            ("Range", f"min {analysis.min_loss:.4f}, max {analysis.max_loss:.4f}"),
-            ("Curve", terminal.sparkline(curve)),
-            ("NaN", _count(len(analysis.nan_steps), terminal.BAD)),
-            ("Inf", _count(len(analysis.inf_steps), terminal.BAD)),
-            ("Spikes", _count(len(analysis.spike_steps), terminal.WARN)),
-            ("Plateaus", f"{len(analysis.plateau_ranges)}"),
-            ("Diverging", Text("yes", terminal.BAD) if analysis.is_diverging else "no"),
-        ]
-        if console.options.ascii_only or len(curve) < 2:
-            rows = [row for row in rows if row[0] != "Curve"]
-        terminal.facts(console, rows)
+        terminal.facts(console, [("Status", healthy), *_curve_facts(analysis, console), *_eval_facts(text)])
+        _print_where(console, analysis, text)
+        console.print()
+    else:
+        terminal.facts(console, [("Status", healthy)])
         console.print()
     terminal.issues(console, analysis.issues)
-    terminal.issues(console, ["OK: overall HEALTHY" if analysis.healthy else "CRITICAL: overall UNHEALTHY"])
+    finite = sum(math.isfinite(value) for value in analysis.losses)
+    if analysis.total_steps and finite < JUDGED:
+        terminal.issues(console, [f"INFO: too few finite losses to look for trends ({finite}, it takes {JUDGED})."])
+
+
+def _curve_facts(analysis: LossAnalysis, console: Console) -> list[tuple[str, str | Text]]:
+    first, last = analysis.initial_loss, analysis.final_loss
+    curve = [value for value in analysis.losses if math.isfinite(value)]
+    rows: list[tuple[str, str | Text]] = [
+        ("Steps", f"{analysis.total_steps:,} logged, {analysis.steps[0]:,} to {analysis.steps[-1]:,}")
+    ]
+    if len(curve) >= 2:
+        edge = min(EDGE, len(curve) // 2)
+        start, end = statistics.median(curve[:edge]), statistics.median(curve[-edge:])
+        change = f"{(end - start) / start:+.1%}" if start > 0 else f"{end - start:+.4f}"
+        rows.append(
+            ("Loss", f"{start:.4f} -> {end:.4f} ({change}), medians of the first and last {edge} finite losses")
+        )
+    improvement = (first - last) / max(first, 1e-8)
+    better = f"improvement {improvement:.2%}" if first > 0 else f"difference {last - first:+.4f}"  # RL losses: any sign
+    rows.append(("First, last", f"{first:.4f} -> {last:.4f} ({better}), single steps"))
+    if curve:
+        at = {name: analysis.steps[analysis.losses.index(pick(curve))] for name, pick in (("min", min), ("max", max))}
+        rows.append(
+            (
+                "Range",
+                f"min {analysis.min_loss:.4f} (step {at['min']:,}), max {analysis.max_loss:.4f} (step {at['max']:,})",
+            )
+        )
+    if len(curve) >= 2 and not console.options.ascii_only:
+        spikes = {i for i, step in enumerate(analysis.steps) if step in set(analysis.spike_steps)}
+        marks = [
+            m for m, shown in (("! a spike", spikes), ("x NaN or Inf", len(curve) < analysis.total_steps)) if shown
+        ]
+        rows.append(("Curve", terminal.sparkline(analysis.losses, spikes=spikes) + "".join(f"  {m}" for m in marks)))
+    ranges = ", ".join(f"steps {a:,} to {b:,}" for a, b in analysis.plateau_ranges)
+    return [
+        *rows,
+        ("NaN", _count(len(analysis.nan_steps), terminal.BAD)),
+        ("Inf", _count(len(analysis.inf_steps), terminal.BAD)),
+        ("Spikes", _count(len(analysis.spike_steps), terminal.WARN)),
+        ("Plateaus", f"{len(analysis.plateau_ranges)}" + (f" ({ranges})" if ranges else "")),
+        ("Diverging", Text("yes", terminal.BAD) if analysis.is_diverging else "no"),
+    ]
+
+
+def _eval_facts(text: str) -> list[tuple[str, str]]:
+    """The first, last and best evaluation in the log: the loss of `pgs train`, the reward of `pgs rl`."""
+    from palingenesis.agent_tooling._logparse import parse_evals
+
+    evals = parse_evals(text)
+    rows = []
+    for key, label, pick in (("loss", "Eval loss", min), ("reward", "Eval reward", max)):
+        found = [(e[key], e["step"]) for e in evals if key in e and math.isfinite(e[key])]
+        if not found:
+            continue
+        first, last = found[0], found[-1]
+        best = pick(found, key=lambda f: f[0])
+        course = f"{first[0]:.4f} (step {first[1]:,}) -> {last[0]:.4f} (step {last[1]:,})" if len(found) > 1 else ""
+        rows.append((label, f"{course}, best " * bool(course) + f"{best[0]:.4f} (step {best[1]:,})"))
+    return rows
+
+
+def _print_where(console: Console, analysis: LossAnalysis, text: str) -> None:
+    """The steps behind the counts of NaN, Inf and spikes, with what else the trainer logged there."""
+    from palingenesis.agent_tooling._logparse import parse_steps
+
+    wanted = {*analysis.nan_steps, *analysis.inf_steps, *analysis.spike_steps}
+    if not wanted:
+        return
+    logged = {fields["step"]: fields for fields in parse_steps(text)}
+    rows, before = [], []
+    for step, loss in zip(analysis.steps, analysis.losses):
+        if step in wanted:
+            mean = sum(before[-EDGE:]) / len(before[-EDGE:]) if before else 0
+            ratio = f"{loss / mean:.1f}x" if mean > 0 and math.isfinite(loss) else "-"
+            fields = logged.get(step, {})
+            others = [
+                f"{fields[key]:{spec}}" if key in fields else "-" for key, spec in (("grad_norm", ".4g"), ("lr", ".2e"))
+            ]
+            rows.append((f"{step:,}", f"{loss:.4f}", ratio, *others))
+        if math.isfinite(loss):
+            before.append(loss)
+    terminal.heading(console, "NaN, Inf and spikes")
+    columns = ["step", "loss", f"to the mean of {EDGE} before", "grad norm", "lr"]
+    terminal.table(console, [(name, "right") for name in columns], rows[:WHERE])
+    if len(rows) > WHERE:
+        terminal.paragraph(console, f"{len(rows) - WHERE} more of {len(rows)} not shown", style=terminal.QUIET)
 
 
 def _count(n: int, style: str) -> Text:
@@ -271,10 +361,12 @@ def main(argv: list[str] | None = None):
             import wandb
 
             api = wandb.Api()
-            run = api.run(args.wandb_run)
-            history = run.history(keys=["train/loss"])
-            losses = history["train/loss"].dropna().tolist()
-            analysis = analyze_losses(losses)
+            with terminal.activity(terminal.make_console(sys.stderr), "", f"reading {args.wandb_run} from wandb"):
+                # every logged step (history() samples 500), NaN included: wandb gives it as a float or as text
+                rows = list(api.run(args.wandb_run).scan_history(keys=["train/loss", "_step"]))
+            rows = [row for row in rows if row.get("train/loss") is not None]
+            losses = [float(row["train/loss"]) for row in rows]
+            analysis = analyze_losses(losses, steps=[int(row["_step"]) for row in rows])
             terminal.title(console, "pgs loss", args.wandb_run)
             print_report(analysis, console)
             sys.exit(0 if analysis.healthy else 1)
@@ -287,13 +379,17 @@ def main(argv: list[str] | None = None):
 
     pairs = parse_losses_from_text(text)
     if not pairs:
-        print("ERROR: Could not parse any loss values from input.", file=sys.stderr)
+        print(
+            f"ERROR: Could not parse any loss values from input ({args.log_file or 'stdin'}). It takes the step lines of "
+            'pgs train / rl / distill, {"train/loss": ..., "train/global_step": ...} records, or one number per line.',
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     pairs = sorted(pairs)
     analysis = analyze_losses([value for _, value in pairs], steps=[step for step, _ in pairs])
     terminal.title(console, "pgs loss", args.log_file or "stdin")
-    print_report(analysis, console)
+    print_report(analysis, console, text)
     sys.exit(0 if analysis.healthy else 1)
 
 

@@ -777,7 +777,7 @@ class ChatDataset(_Epochs, IterableDataset):
         )
         self.stats.clear()
         for example in dataset:
-            too_long = self.stats["dropped_too_long"]
+            dropped = self.stats["dropped_too_long"], self.stats["dropped_no_target"]
             result = self._process(example)
             if result is not None and self.teacher_views:
                 result = self._with_teacher_views(example, result)
@@ -787,7 +787,7 @@ class ChatDataset(_Epochs, IterableDataset):
             if result is not None:
                 self.stats["kept"] += 1
                 yield result
-            elif self.stats["dropped_too_long"] == too_long:
+            elif (self.stats["dropped_too_long"], self.stats["dropped_no_target"]) == dropped:  # not counted yet
                 self.stats["dropped_no_target"] += 1
         self._log_stats()
 
