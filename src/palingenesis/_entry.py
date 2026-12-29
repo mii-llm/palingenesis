@@ -4,6 +4,7 @@ error with PGS_TRACEBACK=1. Whatever happened, the last line is `pgs <command>: 
 
 import difflib
 import os
+import select
 import sys
 import traceback
 from collections.abc import Iterator, Sequence
@@ -12,6 +13,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
 HUB = {"transformers", "datasets", "huggingface_hub"}  # what loads models and datasets by name
+_original_excepthook = None
 
 
 def no_such_file(path: str) -> str:
@@ -46,27 +48,51 @@ def ending(command: str, argv: Sequence[str]) -> Iterator[None]:
             raise
         print(f"\n{command}: interrupted{_where(error)}", file=sys.stderr)
         sys.exit(130)
-    except BrokenPipeError:  # `pgs env list | head`
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except BrokenPipeError:  # `pgs env list | head` (only when stdout itself is the closed pipe)
+        if _wants_traceback() or not _stdout_is_broken():
+            _name_after_the_traceback(command, sys.exc_info()[1])
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
         sys.exit(141)
     except Exception as error:
         message, code = _mistake(error, argv)
         if not message or _wants_traceback():
-            _name_after_the_traceback(command)
+            _name_after_the_traceback(command, error)
             raise
         if "\n" in message or not getattr(error, "in_log", False):  # the log has the first line
             print(f"{command}: error: {message}", file=sys.stderr)
         sys.exit(code)
 
 
-def _name_after_the_traceback(command: str) -> None:
+def _stdout_is_broken() -> bool:
+    """True only when stdout's own pipe reader is gone, not when a worker subprocess or socket broke."""
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT)
+        return any(event & select.POLLERR for _, event in poller.poll(0))
+    return True
+
+
+def _name_after_the_traceback(command: str, target: BaseException | None) -> None:
     """The end of a log says what went wrong: `tail -1` and `grep error:` find it, not only who reads the frames."""
-    before = sys.excepthook
+    global _original_excepthook
+    if _original_excepthook is None:
+        _original_excepthook = sys.excepthook
+    base = _original_excepthook
 
     def hook(kind, error, trace) -> None:
-        before(kind, error, trace)
-        said = " ".join(str(error).split())
-        print(f"{command}: error: {kind.__name__}{': ' if said else ''}{said}", file=sys.stderr)
+        base(kind, error, trace)
+        if error is target:
+            said = " ".join(str(error).split())
+            print(f"{command}: error: {kind.__name__}{': ' if said else ''}{said}", file=sys.stderr)
 
     sys.excepthook = hook
 

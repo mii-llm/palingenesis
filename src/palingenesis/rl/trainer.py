@@ -803,7 +803,9 @@ class RLTrainer:
         # eval_tasks: `pgs eval` tasks on the rollout engine (inline), or in an evaluator of their own (async)
         self.async_eval = self._make_async_eval()
         self.task_eval = self._make_task_eval() if self.async_eval is None else None
-        self.held_out = runstats.HeldOut(Path(t.output_dir) / "held_out", resumed=bool(self.resume_path))
+        self.held_out = runstats.HeldOut(
+            Path(t.output_dir) / "held_out" if t.output_dir else None, resumed=bool(self.resume_path)
+        )
         self.dumps = None  # logging.dump_trajectories: the trajectories' writer (palingenesis.rollouts)
         if config.logging.dump_trajectories:
             self.dumps = RolloutSink(
@@ -2554,13 +2556,20 @@ def main():
     config, trainer = RLConfig.from_cli(), None
     if rank == 0:
         runlog.launched(logger, f"pgs rl {shlex.join(sys.argv[1:])}")
-    with runlog.status(lambda: trainer_state(trainer)) if rank == 0 else contextlib.nullcontext():
-        trainer = RLTrainer(config)
-        trainer.train()
+    try:
+        with runlog.status(lambda: trainer_state(trainer)) if rank == 0 else contextlib.nullcontext():
+            trainer = RLTrainer(config)
+            trainer.train()
+    except BaseException as error:
+        if not getattr(error, "in_log", False):
+            runlog.failed(logger, error, "during startup", None)
+        raise
 
 
 if __name__ == "__main__":  # torchrun
+    from palingenesis import terminal
     from palingenesis._entry import ending
 
+    sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
     with ending("pgs rl", sys.argv[1:]):
         main()

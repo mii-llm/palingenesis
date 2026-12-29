@@ -309,6 +309,8 @@ def _score_facts(text: str) -> list[tuple[str, str]]:
     name, _ = _verdict.score(steps)
     values = [s[name] for s in steps if math.isfinite(s.get(name, math.nan))]
     said = "Reward" if "reward" in name else "KL"
+    if not values:
+        return [(said, f"all non-finite [{name}]")]
     course = _verdict.describe_course(steps) or f"{values[0]:.4g} -> {values[-1]:.4g}, single steps"
     return [(said, f"{course} [{name}]"), *([(f"{said} curve", terminal.sparkline(values))] if len(values) > 1 else [])]
 
@@ -465,7 +467,12 @@ def _next_steps(analysis: LossAnalysis, text: str, path: str | None) -> list[tup
     command = re.findall(r"\| run: command +pgs train (?:--config )?(\S+\.ya?ml)", text)
     config = command[-1] if command else "CONFIG.yaml"
     if analysis.nan_steps or analysis.inf_steps:
-        return [("the gradients of one step (it needs a GPU):", f"pgs gradients {config}")]
+        if analysis.kind == "train":
+            return [("the gradients of one step (it needs a GPU):", f"pgs gradients {config}")]
+        steps = []
+        if path:
+            steps.append(("full run state and log warnings:", shlex.join(["pgs", "monitor", path])))
+        return steps
     if analysis.kind == "train":
         steps = [("what the loss is computed on:", f"pgs validate {config}")]
     else:

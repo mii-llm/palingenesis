@@ -96,17 +96,19 @@ class HeldOut:
     <folder>/step_<n>.jsonl (`pgs compare` reads two of them), and is compared with the first and the best prompt by
     prompt. `resumed`: the first is read back from the folder, so that the change is since the start of the run."""
 
-    def __init__(self, folder: Path, resumed: bool = False):
+    def __init__(self, folder: Path | None, resumed: bool = False):
         self.folder = folder
         self._runs: dict[int, dict[str, float]] = {}  # step -> prompt id -> its mean score: the first, best and last
         self.first = self.best = self.last = -1
-        if resumed:
+        if resumed and folder is not None:
             found = sorted((int(p.stem[5:]), p) for p in folder.glob("step_*.jsonl") if p.stem[5:].isdigit())
             for step, path in found[:1]:
                 try:
-                    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-                    self._keep(step, {row["id"]: sum(row["scores"]) / len(row["scores"]) for row in rows})
-                except (OSError, ValueError, KeyError):
+                    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    scores = {row["id"]: sum(row["scores"]) / len(row["scores"]) for row in rows if row.get("scores")}
+                    if scores:
+                        self._keep(step, scores)
+                except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
                     pass  # the change is then since the first evaluation of this process
 
     def _keep(self, step: int, scores: dict[str, float]) -> None:
@@ -136,12 +138,13 @@ class HeldOut:
         if not rows:
             return {}
         self._keep(step, {row["id"]: sum(row["scores"]) / len(row["scores"]) for row in rows})
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-            (self.folder / f"step_{step}.jsonl").write_text(text, encoding="utf-8")
-        except OSError:
-            pass  # the numbers are in the log; a full disk must not end the training
+        if self.folder is not None:
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+                (self.folder / f"step_{step}.jsonl").write_text(text, encoding="utf-8")
+            except OSError:
+                pass  # the numbers are in the log; a full disk must not end the training
         passed = [sum(s >= threshold for s in row["scores"]) / len(row["scores"]) for row in rows]
         out = {"n": float(len(rows)), "pass@1": sum(passed) / len(passed)}
         if (error := mean_error([(score, 1) for score in self._runs[step].values()])[1]) is not None:
@@ -163,8 +166,10 @@ class HeldOut:
 
     def compare(self) -> str:
         """The command that compares the last evaluation with the first in full; empty when there is one only."""
+        if self.folder is None or self.first == self.last:
+            return ""
         files = [str(self.folder / f"step_{step}.jsonl") for step in (self.first, self.last)]
-        return shlex.join(["pgs", "compare", *files]) if self.first != self.last else ""
+        return shlex.join(["pgs", "compare", *files])
 
 
 def describe_change(change: float, error: float, digits: int = 4) -> str:
@@ -256,9 +261,14 @@ class Updates:
         now = self.seen, self.clipped, self.skipped
         new = [a - b for a, b in zip(now, self._before)]
         self._before = now
-        recent = sorted(list(self._recent)[-new[0] :]) if new[0] else []
-        norm = f"norm median {recent[len(recent) // 2]:.3g}, 95% under {recent[int(0.95 * (len(recent) - 1))]:.3g}"
-        return ", ".join(filter(None, [self._text(*new), norm if recent else ""])) if recent or new[2] else ""
+        recent = sorted(self._recent)
+        self._recent.clear()
+        norm = (
+            f"norm median {recent[len(recent) // 2]:.3g}, 95% under {recent[int(0.95 * (len(recent) - 1))]:.3g}"
+            if recent
+            else ""
+        )
+        return ", ".join(filter(None, [self._text(*new), norm]))
 
     def total(self) -> str:
         return self._text(self.seen, self.clipped, self.skipped)
@@ -332,8 +342,15 @@ def changed_options(config: Any) -> list[str]:
     found = []
     for name, value in _flat(config).items():
         if value != default.get(name):
-            shown = "(hidden)" if _secret(name) else json.dumps(_plain(value), ensure_ascii=False, sort_keys=True)
-            found.append(f"{name}={shown.strip(chr(34)) if isinstance(value, str) else shown}")
+            if _secret(name):
+                shown = "(hidden)"
+            else:
+                shown = json.dumps(_plain(value), ensure_ascii=False, sort_keys=True)
+                if isinstance(value, str):
+                    shown = shown.strip('"')
+                if len(shown) > 200:
+                    shown = f"{shown[:90]} ... {shown[-40:]} ({len(shown):,} chars)"
+            found.append(f"{name}={shown}")
     return found
 
 
@@ -345,13 +362,16 @@ def save_config(config: Any, path: Path) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
-def config_facts(config: Any, path: Path) -> list[tuple[str, str]]:
+def config_facts(config: Any, path: Path | None) -> list[tuple[str, str]]:
     """The `run:` rows that name the config. A folder that cannot be written is said, not raised."""
     changed = changed_options(config)
-    try:
-        where = f"{path} (sha {save_config(config, path)})"
-    except OSError as error:
-        where = f"not written: {error}"
+    if path is None:
+        where = "not written (no output directory)"
+    else:
+        try:
+            where = f"{path} (sha {save_config(config, path)})"
+        except OSError as error:
+            where = f"not written: {error}"
     return [("config", where), ("options", f"{len(changed)} not the default: {', '.join(changed) or '-'}")]
 
 

@@ -630,7 +630,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     _new_run(run)
     facts = [("output", config.train.output_dir)]
     if rank == 0:
-        facts += runstats.config_facts(config, Path(config.train.output_dir) / "train_config.json")
+        config_path = Path(config.train.output_dir) / "train_config.json" if config.train.output_dir else None
+        facts += runstats.config_facts(config, config_path)
         facts.append(("versions", runstats.versions_fact()))
     runlog.launched(logger, run.get("command"), *facts)
 
@@ -2019,10 +2020,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 tokens=config.train.per_device_batch_size * config.data.max_seq_length,
             )
         if config.logging.train_probe_rows > 0:
+            probe_path = Path(config.train.output_dir) / "train_probe.pt" if config.train.output_dir else None
             train_probe = probes.TrainProbe(
                 config.logging.train_probe_rows,
                 row_scorer,
-                Path(config.train.output_dir) / "train_probe.pt",
+                probe_path,
                 resumed=start_step > 0,
             )
     source_every = config.logging.source_loss_every
@@ -2876,6 +2878,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         gn_val = float(grad_norm.item())
 
                 dt = time.perf_counter() - t_step
+                if gn_val is None and not torch.is_tensor(grad_norm):
+                    gn_val = float(grad_norm)
                 updates.add(gn_val, skipped=spike_detected)
                 pace.step(global_step)
                 run["step"] = global_step
@@ -3284,7 +3288,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         ended.append(("last eval", f"{last_eval[1]:.4f} at step {last_eval[0]:,}{note}"))
         if against := evaluations.last_against_best():
             ended.append(("last eval", against))
-    if peak_gb is not None:
+    if peak_gb is not None and device.type == "cuda":
         ended.append(("memory", _memory_fact(peak_gb, device)))
     if where_time := spent.describe(total_time, "steps"):
         ended.append(("time", where_time))
@@ -3925,7 +3929,9 @@ def main():
 
 
 if __name__ == "__main__":  # torchrun
+    from palingenesis import terminal
     from palingenesis._entry import ending
 
+    sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
     with ending("pgs train", sys.argv[1:]):
         main()

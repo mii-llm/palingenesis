@@ -191,9 +191,13 @@ def _row_facts(results: dict) -> list[tuple[str, str | Text]]:
         cut = rows.get("rejected_truncated" if pairs else "truncated", 0)
         facts.append(("Cut to max length", _count(cut, "rejected answer" if pairs else "row")))
     if skipped := rows.get("loop_recovery_skipped", 0):
-        facts.append(("Loop recovery", f"{_count(skipped, 'row')} left unaugmented (the pasted context would not fit)"))
+        facts.append(
+            ("Loop recovery", Text.assemble(_count(skipped, "row"), " left unaugmented (the pasted context would not fit)"))
+        )
     if untrained := rows.get("loop_recovery_untrained_turn", 0):
-        facts.append(("Loop recovery", f"{_count(untrained, 'turn')} without loss (copies not found in the render)"))
+        facts.append(
+            ("Loop recovery", Text.assemble(_count(untrained, "turn"), " without loss (copies not found in the render)"))
+        )
     if failed := results.get("offset_masker_failed", 0):
         what = "no repeat / stop targets and no reasoning loop recovery"
         facts.append(("Offset masker", Text.assemble("failed on ", _count(failed, "row"), f": {what}")))

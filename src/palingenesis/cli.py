@@ -129,11 +129,15 @@ def main():
     for stream in (sys.stdout, sys.stderr):  # with LC_ALL=C: an escape for what cannot be written, not an error
         if hasattr(stream, "reconfigure") and stream.errors == "strict":
             stream.reconfigure(errors="backslashreplace")
-    if sys.argv[1:2] == ["help"] and len(sys.argv) > 2 and sys.argv[2] not in _names():
-        _print_topic(" ".join(sys.argv[2:]))
-        sys.exit(0)
-    if sys.argv[1:2] == ["help"]:  # pgs help, pgs help <command>
-        sys.argv[1:] = [*sys.argv[2:3], "--help"]
+    if sys.argv[1:2] == ["help"]:  # pgs help, pgs help <command> [subcommand], pgs help <option>
+        rest = sys.argv[2:]
+        if not rest or rest[0] in ("-h", "--help"):
+            _print_help()
+            sys.exit(0)
+        if rest[0] not in _names():
+            _print_topic(" ".join(rest))
+            sys.exit(0)
+        sys.argv[1:] = [*rest, "--help"]
     if len(sys.argv) < 2 and terminal.is_terminal(terminal.make_console()):
         _print_start()
         sys.exit(0)

@@ -308,3 +308,116 @@ def test_distillation_metrics_are_over_all_ranks(tmp_path):
     while not context.join():
         pass
     assert found[0] == found[1] == {"train/kd_loss": 1.0, "train/gold_ce": 1.0, "train/kd_coverage": 0.25}
+
+
+# --------------------------------------------------------------- edge cases
+
+
+def test_updates_since_handles_empty_unclipped_and_non_finite_intervals():
+    assert runstats.Updates(0.0).since() == ""
+    u = runstats.Updates(1.0)
+    u.add(float("nan"), skipped=True)
+    assert u.since() == "0 of 1 updates clipped at 1, 1 skipped as spikes"
+    u.add(0.5)
+    assert "norm median 0.5" in u.since()
+    # A subsequent interval with only non-finite norms must not reuse norms from the prior interval
+    u.add(float("nan"), skipped=True)
+    text = u.since()
+    assert "norm median" not in text and "1 skipped as spikes" in text
+
+
+def test_held_out_handles_empty_resume_file_and_no_folder(tmp_path):
+    folder = tmp_path / "held_out"
+    folder.mkdir()
+    (folder / "step_0.jsonl").write_text("", encoding="utf-8")
+    resumed = runstats.HeldOut(folder, resumed=True)
+    assert resumed.first == -1
+    (folder / "step_0.jsonl").write_text(json.dumps({"id": "a", "scores": []}) + "\n", encoding="utf-8")
+    assert runstats.HeldOut(folder, resumed=True).first == -1
+    in_mem = runstats.HeldOut(None, resumed=True)
+    assert in_mem.add(0, [{"id": "a", "scores": [1.0]}, {"id": "b", "scores": [0.0]}], 0.5)["n"] == 2
+    assert in_mem.compare() == ""
+
+
+def test_config_facts_skips_disk_without_path_and_caps_huge_options():
+    from palingenesis.rl.config import RLConfig
+
+    config = RLConfig()
+    config.model.stop_tokens = [f"tok_{i}" for i in range(1000)]
+    rows = dict(runstats.config_facts(config, None))
+    assert "no output directory" in rows["config"] and "chars)" in rows["options"] and len(rows["options"]) < 400
+
+
+def test_verdict_handles_zero_baseline_and_zero_standard_error():
+    zero_to_half = [{"step": i, "loss": 0.1, "outcome/reward_all": 0.0 if i <= 10 else 0.5} for i in range(1, 31)]
+    course = _verdict.describe_course(zero_to_half)
+    assert "+0.5: a clear change" in course and "%" not in course
+    tiny_drop = [{"step": i, "loss": 0.1, "outcome/reward_all": 0.0 if i <= 20 else -0.001} for i in range(1, 31)]
+    assert _verdict.judge_course(tiny_drop) == []
+    zero_se = [
+        {"step": 10, "loss": 1.0, "change_se": 0.0},
+        {"step": 20, "loss": 1.00001, "change_se": 0.0},
+        {"step": 30, "loss": 1.00001, "change_se": 0.0},
+    ]
+    assert _verdict.judge_evals(zero_se, []) == []
+    zero_best = [{"step": 10, "reward": 0.0}, {"step": 20, "reward": -0.001}, {"step": 30, "reward": -0.001}]
+    assert _verdict.judge_evals(zero_best, []) == []
+
+
+def test_ansi_logs_rl_metrics_jsonl_and_all_nan_rewards(tmp_path, capsys):
+    from palingenesis.agent_tooling import check_loss, monitor_run
+
+    fmt = runlog.TerminalFormatter("[rank 0] %(asctime)s | %(levelname)s | %(message)s", "%H:%M:%S")
+    rec1 = logging.LogRecord("t", logging.INFO, "", 0, "step=1 loss=1.5 lr=1e-5 tok/s=10 grad_norm=1.0 dt=1.0s total=10 left=9s", (), None)
+    rec2 = logging.LogRecord("t", logging.ERROR, "", 0, "end: failed  2026-12-30 10:00:01, while training: OOM (no checkpoint)", (), None)
+    ansi_log = tmp_path / "ansi.log"
+    ansi_log.write_text(fmt.format(rec1) + "\n" + fmt.format(rec2) + "\n")
+    assert [s["step"] for s in parse_steps(ansi_log.read_text())] == [1]
+    assert monitor_run.log_state(str(ansi_log), ansi_log.read_text())["ended"][0] == "failed"
+
+    # Startup failure with 0 steps is CRASHED, not NO_DATA
+    startup_fail = tmp_path / "fail0.log"
+    startup_fail.write_text("[rank 0] 10:00:01 | ERROR | end: failed  2026-12-30 10:00:01, while loading: OOM (no checkpoint)\n")
+    with pytest.raises(SystemExit) as ended:
+        monitor_run.main(["--log_file", str(startup_fail), "--brief"])
+    assert ended.value.code == 1 and capsys.readouterr().out.startswith("[CRASHED]")
+
+    # `end: next` without a `| run: ` header and `train.steps: null` in config
+    tailed = tmp_path / "tailed.log"
+    tailed.write_text("[rank 0] 10:00:01 | INFO | step=1 loss=1.0 lr=1e-5 dt=1.0s total=10 left=9s\n[rank 0] 10:00:02 | INFO | end: next  pgs eval --model out/final\n")
+    assert monitor_run.log_state(str(tailed), tailed.read_text())["next"] == ["pgs eval --model out/final"]
+    cfg = tmp_path / "null_steps.yaml"
+    cfg.write_text("train:\n  steps: null\n")
+    assert monitor_run._last_step(monitor_run.Parser(), str(cfg)) is None
+
+    # RL metrics.jsonl is classified as RL, and all-NaN RL rewards do not crash check_loss
+    metrics = tmp_path / "metrics.jsonl"
+    metrics.write_text(
+        "\n".join(json.dumps({"step": i, "loss": i * 0.1, "outcome/reward_all": 0.5}) for i in range(1, 25)) + "\n"
+    )
+    assert check_loss.analyze_log(metrics.read_text()).kind == "rl"
+    assert check_loss._score_facts("step 1 | loss=0.1 outcome/reward_all=nan reward=nan\n") == [
+        ("Reward", "all non-finite [outcome/reward_all]")
+    ]
+
+
+def test_health_weight_norm_uses_local_shard():
+    import torch
+
+    from palingenesis.health import _weight_norm
+
+    class FakeDTensor:
+        def __init__(self, local):
+            self._local = local
+
+        def detach(self):
+            return self
+
+        def to_local(self):
+            return self._local
+
+        def float(self):
+            raise AssertionError("must not call .float() on DTensor directly")
+
+    t = torch.tensor([[3.0, 4.0]])
+    assert _weight_norm(FakeDTensor(t)) == pytest.approx(5.0)

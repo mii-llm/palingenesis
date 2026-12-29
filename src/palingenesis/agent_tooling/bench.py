@@ -66,7 +66,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
-from palingenesis._help import Parser
+from palingenesis.agent_tooling import _args
 
 RESULT_PREFIX = "BENCH_RESULT "
 
@@ -1198,8 +1198,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from palingenesis.config import Config
 
-    parser = Parser(prog="pgs bench", description=__doc__.split("\n")[0], epilog=__doc__)
-    parser.add_argument("--config", required=True, help="the training config (`pgs bench sft.yaml` is the same)")
+    parser = _args.config_parser("bench", __doc__.split("\n")[0], overrides=True)
+    parser.epilog = __doc__
     parser.add_argument("--variant", action="append", default=[], help="name:key=value,key=value (repeatable)")
     parser.add_argument("--warmup", type=int, default=10, help="optimizer steps before the timed ones (compilation)")
     parser.add_argument("--steps", type=int, default=15, help="timed optimizer steps")
@@ -1215,19 +1215,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-memory", action="store_true", help="skip the allocation history (memory at the peak)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--run-one", action="store_true", help=argparse.SUPPRESS)
-    args, rest = parser.parse_known_args(argv)
+    args, rest = _args.parse(parser, argv)
 
     if args.run_one:
-        config = Config.from_cli(["--config", args.config, *rest])
+        config = _args.load(parser, lambda: Config.from_cli(["--config", args.config, *rest]))
         result = run_one(config, args.warmup, args.steps, args.profile, args.worst_case, args.trace,
                          stacks=not args.no_stacks, memory=not args.no_memory)  # fmt: skip
         print(RESULT_PREFIX + json.dumps(result), flush=True)
         return 0
 
     variants = [parse_variant(v) for v in args.variant] or [Variant("config")]
-    config = Config.from_cli(["--config", args.config, *rest])  # fails here on a bad config, not in every child
+    config = _args.load(parser, lambda: Config.from_cli(["--config", args.config, *rest]))  # fails before children
     for v in variants:
-        Config.from_cli(["--config", args.config, *rest, *v.flags()])
+        _args.load(parser, lambda v=v: Config.from_cli(["--config", args.config, *rest, *v.flags()]))
     if not _has_gpu():  # every run would fail
         sys.exit("pgs bench: error: no GPU available, and it measures on one")
     console = terminal.make_console(sys.stderr if args.json else sys.stdout)

@@ -138,7 +138,7 @@ def status(read: Callable[[], State]) -> Iterator[None]:
     def parts() -> list[terminal.Part]:
         nonlocal now, since
         state = read()
-        doing = _phases[-1] if _phases else state.doing
+        doing = (_phases[-1:] or [state.doing])[0]
         if now != (doing, state.step):
             now, since = (doing, state.step), time.monotonic()
         spent = time.monotonic() - since

@@ -302,8 +302,7 @@ class Table:
         columns = [("policy", width, "left"), ("must", must, "left"), ("pass", counts, "right"), ("result", 6, "left")]
         columns += [("mean reward", 11, "right"), ("episodes/s", 10, "right"), ("steps/s", 7, "right")]
         self.rows = terminal.Rows(self.console, columns)
-        if names:
-            self.rows.header()
+        self._header_shown = False
 
     def _must(self, kind: str) -> str:
         if kind != "degenerate":
@@ -322,6 +321,9 @@ class Table:
         return Text("ok", terminal.GOOD) if s.get("scored", episodes) else Text("-", terminal.WARN)
 
     def policy(self, kind: str, name: str, s: dict[str, Any]) -> None:
+        if not self._header_shown:
+            self.rows.header()
+            self._header_shown = True
         mean = "-" if s.get("mean_reward") is None else f"{s['mean_reward']:.3f}"
         speeds = terminal.rate(s["episodes_per_s"]), terminal.rate(s["steps_per_s"])
         passed = f"{s['passed']}/{s['episodes']}"

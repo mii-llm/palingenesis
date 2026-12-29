@@ -311,19 +311,23 @@ class ResultWriter:
         self.total, self.label = total, label
         self.progress = Progress()
         self._flushed = self._logged = time.perf_counter()
+        self._lock = threading.Lock()
         self._closed = threading.Event()
         if total:
             threading.Thread(target=self._log_waiting, name="pgs-eval-progress", daemon=True).start()
 
     def write(self, row: dict, samples: list[dict]) -> None:
         now = time.perf_counter()
-        progress = self.progress
-        if progress.first_result is None:
-            progress.first_result = now - progress.started
-        progress.done += 1
-        progress.samples += len(row["finish"])
-        progress.truncated += row["finish"].count("length")
-        progress.unscored += len(row["finish"]) - len(row["scores"])
+        with self._lock:
+            progress = self.progress
+            if progress.first_result is None:
+                progress.first_result = now - progress.started
+            progress.done += 1
+            progress.samples += len(row["finish"])
+            progress.truncated += row["finish"].count("length")
+            progress.unscored += len(row["finish"]) - len(row["scores"])
+            should_log = now - self._logged > 15.0 and progress.done < self.total
+            snapshot = self._snapshot_locked(now) if should_log else None
         if self.results is not None and row["scores"]:  # `pgs compare` needs a score in every row
             self.results.write(dumps(row))
         if self.samples is not None:
@@ -335,25 +339,35 @@ class ResultWriter:
         if now - self._flushed > 1.0:
             self.flush()
             self._flushed = now
-        if now - self._logged > 15.0 and progress.done < self.total:
-            self._log(now)
+        if snapshot is not None:
+            self._emit(*snapshot)
 
     def _log(self, now: float) -> None:
+        with self._lock:
+            snapshot = self._snapshot_locked(now)
+        self._emit(*snapshot)
+
+    def _snapshot_locked(self, now: float) -> tuple[float, int, int, int, int]:
         self._logged = now
         p = self.progress
-        spent = now - p.started
-        left = f", about {terminal.duration(spent / p.done * (self.total - p.done))} left" if p.done else ""
+        return now - p.started, p.done, p.samples, p.truncated, p.unscored
+
+    def _emit(self, spent: float, done: int, samples: int, truncated: int, unscored: int) -> None:
+        left = f", about {terminal.duration(spent / done * (self.total - done))} left" if done else ""
         logger.info(
             "eval %s: %d / %d items (%.1f items/s), %.0f%%, %s elapsed%s; of %d samples %d truncated, %d unscored",
-            self.label, p.done, self.total, p.done / spent, 100 * p.done / self.total, terminal.duration(spent), left,
-            p.samples, p.truncated, p.unscored,
+            self.label, done, self.total, done / max(spent, 1e-9), 100 * done / self.total, terminal.duration(spent),
+            left, samples, truncated, unscored,
         )  # fmt: skip
 
     def _log_waiting(self) -> None:
         while not self._closed.wait(5.0):
             now = time.perf_counter()
-            if now - self._logged > 60.0 and self.progress.done < self.total:
-                self._log(now)
+            with self._lock:
+                if now - self._logged <= 60.0 or self.progress.done >= self.total:
+                    continue
+                snapshot = self._snapshot_locked(now)
+            self._emit(*snapshot)
 
     def flush(self) -> None:
         for handle in (self.results, self.samples):

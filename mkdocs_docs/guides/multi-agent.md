@@ -126,18 +126,18 @@ pgs scenario check --config rl.yaml          # 200 sampled rows; --n changes it
 
 ```text
 pgs scenario check  rl.yaml
-  Seed  0
-scenario    solve_check: roles solver, checker; outcome solver
-rewards     correct (math, x1)
-rows        7473 in data/gsm8k_train.jsonl; 200 checked, 200 fit the scenario
+  Seed      0
+  Scenario  solve_check: roles solver, checker; outcome solver
+  Rewards   correct (math, x1)
+  Rows      7,473 in data/gsm8k_train.jsonl; 200 checked, 200 fit the scenario
 
---- prompt of solver (en) ---  row 12
+  Prompt of solver (en), row 12
     [user] Natalia sold clips to 48 of her friends in April, ...
 
     End your reply with exactly one line of the form:
     ANSWER: <your final answer>
 
---- prompt of checker (en) ---  row 12
+  Prompt of checker (en), row 12
     [user] A colleague was given this task:
     ...
     Their final answer:
@@ -145,14 +145,16 @@ rows        7473 in data/gsm8k_train.jsonl; 200 checked, 200 fit the scenario
 
     Check the answer yourself. Reply with exactly one line `VERDICT: ACCEPT` if it is right, or `VERDICT: REJECT` ...
 
-mean reward per session, scripted partners:
-oracle      solver                   +1.000  needs >= 0.90  ok
-oracle      checker                  +1.000  needs >= 0.90  ok
-degenerate  solver/silent            +0.000  needs <= 0     ok
-degenerate  checker/always_accept    +0.000  needs <= 0     ok
-degenerate  checker/always_reject    -0.250  needs <= 0     ok
-...
-scenario check: passed (1800 episodes, 12s)
+  partner                           must      mean reward  result
+  oracle      solver                >= 0.90        +1.000  ok
+  oracle      checker               >= 0.90        +1.000  ok
+  degenerate  solver/silent         <= 0           +0.000  ok
+  degenerate  checker/always_accept <= 0           +0.000  ok
+  degenerate  checker/always_reject <= 0           -0.250  ok
+  ...
+  mean reward per session, scripted partners
+
+  OK: scenario check: passed (1,800 episodes, 12s)
 ```
 
 The audit lines are mean rewards per session: "always reject" earns −0.5 per episode, the sum of two checker

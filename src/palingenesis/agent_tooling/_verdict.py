@@ -12,6 +12,8 @@ BLOCK = 10  # logged steps whose mean is compared with another block's; a single
 LEAST = 0.05  # a change of the mean below 5% is not reported, however certain it is
 P_VALUE = 0.001  # small, because the best block is picked after seeing all of them
 WORSE = {"loss": 0.02, "reward": 0.10}  # relative, for an evaluation that is logged without its error
+MIN_EVAL_DELTA = 0.005  # minimum relative worsening even when reported SE is 0 (avoids rounding-noise warnings)
+ZERO = 1e-6  # baselines smaller than this are reported as absolute changes, not percentages
 
 
 @dataclass
@@ -24,12 +26,20 @@ class Move:
     p: float
 
     @property
+    def diff(self) -> float:
+        return self.after - self.before
+
+    @property
     def share(self) -> float:
-        return (self.after - self.before) / max(abs(self.before), 1e-8)
+        return self.diff / abs(self.before) if abs(self.before) >= ZERO else math.nan
 
     @property
     def clear(self) -> bool:
-        return self.p < P_VALUE and abs(self.share) >= LEAST
+        size = abs(self.share) if abs(self.before) >= ZERO else abs(self.diff)
+        return self.p < P_VALUE and size >= LEAST
+
+    def describe_delta(self) -> str:
+        return f"{self.share:+.0%}" if abs(self.before) >= ZERO else f"{self.diff:+.3g}"
 
 
 def kind(steps: list[dict]) -> str:
@@ -101,20 +111,23 @@ def judge_evals(evals: list[dict], steps: list[dict]) -> list[str]:
         return []
 
     def limit(e) -> tuple[float, str]:
+        floor = MIN_EVAL_DELTA * max(abs(best[1]), 1.0)
         if name == "loss":  # the same rows each time: the errors of the changes since the best add up to its error
             changes = [x.get("change_se", math.nan) for x in evals if best[0] < x["step"] <= e[0]]
             if changes and all(math.isfinite(c) for c in changes):
-                return 2 * math.sqrt(sum(c * c for c in changes)), "2 standard errors of the change on the same rows"
+                return max(2 * math.sqrt(sum(c * c for c in changes)), floor), "2 standard errors of the change on the same rows"
         if math.isfinite(e[2]) and math.isfinite(best[2]):
-            return 2 * math.hypot(e[2], best[2]), "2 standard errors of the difference"
+            return max(2 * math.hypot(e[2], best[2]), floor), "2 standard errors of the difference"
         share = WORSE["reward" if higher else "loss"]
-        return share * abs(best[1]), f"{share:.0%}, as the log has no standard error"
+        bound = share * abs(best[1]) if abs(best[1]) >= ZERO else share
+        return bound, f"{share:.0%}, as the log has no standard error"
 
     if not all(abs(e[1] - best[1]) > limit(e)[0] for e in later[-2:]):
         return []
     last = later[-1]
     side = "below" if higher else "above"
-    by = f"{abs(last[1] - best[1]) / max(abs(best[1]), 1e-8):.0%}"
+    delta = abs(last[1] - best[1])
+    by = f"{delta / abs(best[1]):.0%}" if abs(best[1]) >= ZERO else f"{delta:.3g}"
     text = (
         f"WARNING: the held-out {name} {last[1]:.4g} (step {last[0]:,}) is {by} {side} its best, {best[1]:.4g} at step "
         f"{best[0]:,}, {len(later)} evaluations ago (limit: {limit(last)[1]})"
@@ -147,7 +160,7 @@ def judge_course(steps: list[dict]) -> list[str]:
         verb, extreme = ("fell", "highest") if higher else ("rose", "lowest")
         return [
             f"WARNING: the training {said} {verb} from {best.before:.4g}, its {extreme} (step {best.at:,}), to "
-            f"{best.after:.4g} ({best.share:+.0%}; means of {BLOCK} logged steps, p {_p(best.p)})."
+            f"{best.after:.4g} ({best.describe_delta()}; means of {BLOCK} logged steps, p {_p(best.p)})."
         ]
     if start.p > 0.05 and len(steps) >= 5 * BLOCK:
         return [
@@ -164,8 +177,8 @@ def describe_course(steps: list[dict]) -> str:
     start = found[0]
     said = "a clear change" if start.clear else "not a clear change"
     return (
-        f"{start.before:.4g} -> {start.after:.4g} ({start.share:+.0%}: {said}; means of the first and last {BLOCK} "
-        f"logged steps, p {_p(start.p)})"
+        f"{start.before:.4g} -> {start.after:.4g} ({start.describe_delta()}: {said}; means of the first and last "
+        f"{BLOCK} logged steps, p {_p(start.p)})"
     )
 
 

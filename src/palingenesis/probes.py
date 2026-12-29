@@ -399,15 +399,19 @@ class TrainProbe:
 
     The rows are kept on the CPU and in `path`: a resumed run scores the same ones."""
 
-    def __init__(self, rows: int, scorer: RowScorer, path: Path, resumed: bool):
+    def __init__(self, rows: int, scorer: RowScorer, path: Path | None, resumed: bool):
         self.rows, self.scorer, self.path = rows, scorer, path
         self.share = math.ceil(rows / _world())  # of this rank
         self.docs: list[dict[str, Any]] = []
         self.full = False  # nothing more to take
         self.fixed = False  # every rank has the same rows
         self._evaluations = runstats.Evaluations()
-        found = [torch.load(path, weights_only=True) if resumed and _rank() == 0 and path.is_file() else None]
-        if resumed and _world() > 1:  # rank 0's file: the output folder may be on its node only
+        found = [
+            torch.load(path, weights_only=True)
+            if resumed and path is not None and _rank() == 0 and path.is_file()
+            else None
+        ]
+        if resumed and path is not None and _world() > 1:  # rank 0's file: the output folder may be on its node only
             dist.broadcast_object_list(found, src=0)
         if found[0] is not None:
             self.docs = found[0]
@@ -416,7 +420,7 @@ class TrainProbe:
                 logger.warning(
                     f"logging.train_probe_rows {rows}: the run goes on with the {len(self.docs)} rows of {path}"
                 )
-        elif resumed:
+        elif resumed and path is not None:
             logger.warning(f"logging.train_probe_rows: no {path}: the probe takes the first rows after the resume")
 
     def see(self, batch: dict[str, torch.Tensor]) -> None:
@@ -430,7 +434,7 @@ class TrainProbe:
         if not self.fixed:
             self.docs = self.scorer.gather(self.docs)[: self.rows]
             self.full = self.fixed = True
-            if _rank() == 0:
+            if self.path is not None and _rank() == 0:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(self.docs, self.path)
         units = self.scorer.score(self.docs)

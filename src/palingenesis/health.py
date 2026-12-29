@@ -96,7 +96,7 @@ class HealthMonitor:
     def start(self) -> None:
         """Before the first step (on every rank): the weight norms that health/weight_drift_* compares with."""
         self._init_weight_norms = {
-            name: p.data.float().norm().item()
+            name: _weight_norm(p)
             for name, p in self.model.named_parameters()
             if p.ndim >= 2 and p.numel() > 1000
         }
@@ -452,12 +452,12 @@ class HealthMonitor:
             self._init_weight_norms = {}
             for name, p in params.items():
                 if p.ndim >= 2 and p.numel() > 1000:
-                    self._init_weight_norms[name] = p.data.float().norm().item()
+                    self._init_weight_norms[name] = _weight_norm(p)
         else:
             drift_ratios = []
             for name, init_norm in self._init_weight_norms.items():
                 if name in params and init_norm > 0:
-                    current_norm = params[name].data.float().norm().item()
+                    current_norm = _weight_norm(params[name])
                     drift_ratios.append(abs(current_norm - init_norm) / init_norm)
             if drift_ratios:
                 metrics["health/weight_drift_mean"] = sum(drift_ratios) / len(drift_ratios)
@@ -513,6 +513,16 @@ def _scan_model_layers(model: nn.Module) -> dict[str, list[str]]:
         elif "lm_head" in name.lower():
             groups.setdefault("lm_head", []).append(name)
     return groups
+
+
+def _weight_norm(p: torch.Tensor) -> float:
+    """Frobenius norm of a parameter's local shard (never triggers an NCCL collective on CPU-offloaded DTensors)."""
+    w = p.detach()
+    if hasattr(w, "to_local"):
+        w = w.to_local()
+    elif hasattr(w, "_local_tensor"):
+        w = w._local_tensor
+    return w.float().norm().item()
 
 
 def _per_layer_weight_norms(

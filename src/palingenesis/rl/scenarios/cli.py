@@ -455,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--format", choices=("sft", "dpo", "traces"), default="sft", help="rows for SFT, preference pairs, or whole traces")
     e.add_argument("--out", required=True, help="the JSONL file to write")
     e.add_argument("--roles", nargs="*", default=None, help="only these roles (default: all)")
-    e.add_argument("--min-reward", type=float, default=1.0, help="sft, traces: only sessions with at least this reward")
+    e.add_argument("--min-reward", type=float, default=1.0, help="sft: only sessions with at least this reward")
     e.add_argument("--margin", type=float, default=0.5, help="dpo: the least reward gap between chosen and rejected")
     p = sub.add_parser("plan", help="a cluster and a config turned into a layout")
     p.add_argument("--config", required=True, help="the RL config with the scenario")

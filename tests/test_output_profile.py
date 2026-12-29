@@ -157,3 +157,13 @@ def test_the_trainer_logs_every_measured_step_and_its_start_is_announced(monkeyp
     assert result["measured_peak_gb"] == 1.0 and result["tokens_per_sec"] == 10.0
     built, trained = out.getvalue().splitlines()
     assert "running: build" in built and "running: the real trainer, 2 optimizer steps" in trained
+
+
+def test_per_rank_error_exits_1_even_when_single_gpu_fits(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "sft.yaml"
+    cfg.write_text("model: {name_or_path: m}\n")
+    est = _est(total=7.3, gpu=80.0, per_rank={"error": "world_size 3 is not divisible by tp_degree 2"})
+    monkeypatch.setattr(profile_memory, "estimate_memory", lambda *a, **kw: est)
+    with pytest.raises(SystemExit) as ended:
+        profile_memory.main([str(cfg), "--gpu", "80", "--world_size", "3"])
+    assert ended.value.code == 1 and "CRITICAL: No estimate per rank" in capsys.readouterr().out

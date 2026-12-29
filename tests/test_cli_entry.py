@@ -266,3 +266,48 @@ def test_the_line_yields_to_a_prompt_and_other_output():
     assert text.count("working") > 4 and "working" in text[asked:]
     assert "\x1b[2Ka log line\r\n" in text and "\x1b[2Kno line break yet, now\r\n" in text
     assert "got x\r\n" in text and text.endswith("\x1b[2K")
+
+
+def test_non_stdout_broken_pipe_is_not_swallowed(monkeypatch):
+    monkeypatch.delenv("PGS_TRACEBACK", raising=False)
+    with pytest.raises(BrokenPipeError), _entry.ending("pgs rl", []):
+        raise BrokenPipeError(32, "worker socket died")
+
+
+def test_excepthook_does_not_stack_across_caught_exceptions(monkeypatch, capsys):
+    monkeypatch.delenv("PGS_TRACEBACK", raising=False)
+    for cmd in ("pgs train", "pgs rl"):
+        with pytest.raises(RuntimeError), _entry.ending(cmd, []):
+            raise RuntimeError("caught")
+    other = ValueError("unrelated")
+    sys.excepthook(type(other), other, None)
+    err = capsys.readouterr().err
+    assert "pgs train: error:" not in err and "pgs rl: error:" not in err
+
+
+def test_pgs_help_handles_flags_and_subcommands(monkeypatch, capsys):
+    for argv in (["help", "-h"], ["help", "--help"]):
+        monkeypatch.setattr(sys, "argv", ["pgs", *argv])
+        with pytest.raises(SystemExit) as ended:
+            cli.main()
+        assert not ended.value.code and "Prepare data" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["pgs", "help", "env", "test"])
+    with pytest.raises(SystemExit) as ended:
+        cli.main()
+    assert not ended.value.code and "pgs env test" in capsys.readouterr().out
+
+
+def test_plain_flag_works_on_direct_module_invocations(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text("step=1 loss=1.0 lr=1e-5 dt=1.0s\n")
+    env = {**os.environ, "PGS_PLAIN": ""}
+    run = subprocess.run(
+        [sys.executable, "-m", "palingenesis.agent_tooling.monitor_run", "--log_file", str(log), "--plain"],
+        capture_output=True, text=True, env=env,
+    )
+    assert run.returncode == 0 and "\x1b[" not in run.stdout
+    bad = subprocess.run(
+        [sys.executable, "-m", "palingenesis.agent_tooling.bench", str(tmp_path / "missing.yaml"), "--plain"],
+        capture_output=True, text=True, env=env,
+    )
+    assert bad.returncode == 2 and "Traceback" not in bad.stderr

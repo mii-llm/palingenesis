@@ -171,6 +171,15 @@ class Parser(argparse.ArgumentParser):
         kwargs.setdefault("metavar", "COMMAND")
         return super().add_subparsers(**kwargs)
 
+    def parse_known_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        end = raw.index("--") if "--" in raw else len(raw)
+        if "--plain" in raw[:end]:  # direct `python -m` invocations: cli.py already took it
+            from palingenesis import terminal
+
+            raw = terminal.take_plain_flag(raw)
+        return super().parse_known_args(raw, namespace)
+
     def _line(self) -> str | None:
         """The usage line of a command with many options: the required ones and what has no option."""
         options = [a for a in self._actions if a.option_strings and a.help is not argparse.SUPPRESS]

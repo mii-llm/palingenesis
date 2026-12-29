@@ -52,7 +52,7 @@ df.dropna(subset=["outcome/reward_all"]).plot(x="step", y="outcome/reward_all")
 | `pgs train`, step line at an evaluation | `eval_se`, `eval_change`, `eval_change_se` | the standard error of the held-out loss, its change since the evaluation before on the same batches, and that change's error, which is much smaller. A change under two of its errors is not a change |
 | `pgs rl`, evaluations | `reward_se`, `reward_change`, `reward_change_se`, `n` | the same for the held-out reward, against the first evaluation, prompt by prompt |
 | `pgs rl`, `<output_dir>/held_out/step_N.jsonl` | the score of every held-out prompt | `pgs compare held_out/step_0.jsonl held_out/step_200.jsonl` |
-| `pgs distill`, evaluations (not of `agent_traces` sources) | `dev_kl_se`, `dev_acc_se`, `dev_n` | the prompts, and the errors of the held-out accuracy (over prompts) and KL (over scoring micro-batches, so on the large side; only with 8 of them or more: a larger `dev_size`, a smaller `train.score_micro_seqs`, or `logging.dev_kl_per_prompt`) |
+| `pgs distill`, evaluations | `dev_kl_se`, `dev_acc_se`, `dev_n` | the prompts, and the errors of the held-out accuracy (over prompts) and KL (over scoring micro-batches, so on the large side; only with 8 of them or more: a larger `dev_size`, a smaller `train.score_micro_seqs`, or `logging.dev_kl_per_prompt`, which also emits `dev_kl_se/<name>` for `agent_traces` sources) |
 
 ### Optional measurements
 
@@ -64,8 +64,8 @@ is logged whatever the logging interval.
 |---|---|---|---|
 | `update_kl_every: N` | `pgs rl` | `policy/update_kl`, `_se`, `_floor`, `_rollouts`: KL(policy before the update, after it) per token | 2 forwards of one micro-batch, a third every tenth time: 0.15 s on a 1.0 s training step (`time/update_kl`) |
 | `update_ratio_every: N` | all three | `update/ratio`, `update/ratio_embed`, `_first`, `_middle`, `_last`, `_head`: the update's norm over the weights' | 20 to 35 ms, up to 17 MB while the optimizer steps |
-| `source_loss_every: N` | `pgs train` | `source/<name>/loss`, `_se`, `tokens` for each `data.sources` entry | 1 forward of the step's rows: 0.14 s on a 0.33 s step |
-| `train_probe_rows: N` | `pgs train` | `train_probe/loss`, `_se`, `_change`, `_change_se`, `train_probe/gap` | 1 forward of N rows at each evaluation: 0.75 s for 64 rows |
+| `source_loss_every: N` | `pgs train` | `source/<name>/loss`, `source/<name>/loss_se`, `source/<name>/tokens` for each `data.sources` entry | 1 forward of the step's rows: 0.14 s on a 0.33 s step |
+| `train_probe_rows: N` | `pgs train` | `train_probe/loss`, `train_probe/loss_se`, `train_probe/loss_change`, `train_probe/loss_change_se`, `train_probe/gap` | 1 forward of N rows at each evaluation: 0.75 s for 64 rows |
 | `dev_kl_per_prompt: true` | `pgs distill` | `dev_kl_se` over completions | evaluations score one completion at a time |
 
 None of the first four raised the peak of allocated memory in these runs. Divide the cost by N: at `update_ratio_every: 10`

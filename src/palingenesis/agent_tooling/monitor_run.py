@@ -77,6 +77,11 @@ def analyze_run(
     when they get worse. The loss of `pgs rl` and `pgs distill` is a surrogate: their reward, and their distance to the
     teacher, are judged instead."""
     if not steps:
+        if ended and ended[0] == "failed":
+            return {
+                "status": "CRASHED",
+                "issues": ["CRITICAL: The run failed before logging any step."],
+            }
         return {
             "status": "NO_DATA",
             "issues": ["No training step lines (step=N loss=X ... or step N | loss=X ...) found in the log."],
@@ -196,8 +201,8 @@ def _format_time(seconds: float | None) -> str:
 
 def print_brief(result: dict):
     """One-line status for agent consumption."""
-    if result["status"] == "NO_DATA":
-        print(f"[NO_DATA] {result['issues'][0]}")
+    if result["status"] == "NO_DATA" or not result.get("total_steps_logged"):
+        print(f"[{result['status']}] {result['issues'][0]}")
         return
     print(
         f"[{result['status']}] step={result['current_step']} "
@@ -245,6 +250,9 @@ _PROBLEM = re.compile(r"\| (?:WARNING|ERROR|CRITICAL) \| ?(.*)$|\bstep=\d+ (SPIK
 def log_state(path: str, text: str) -> dict:
     """What the log says besides its steps: when it was last written, its last line, its warnings, the last step the
     trainer announced, whether the run ended and how."""
+    from palingenesis.agent_tooling._logparse import strip_ansi
+
+    text = strip_ansi(text)
     lines = text.rstrip().splitlines()
     problems = [next(filter(None, m.groups()), "") for line in lines if (m := _PROBLEM.search(line))]
     totals = _TOTAL.findall(text)
@@ -258,6 +266,7 @@ def log_state(path: str, text: str) -> dict:
             ended = None
     # The trainers write "Done." before they save the final model; logs without `run:` lines have nothing later
     old = not any("| run: " in line for line in lines)
+    since_run = text[max(text.rfind("| run: "), 0) :]
     return {
         "written": os.path.getmtime(path),
         "last_line": lines[-1].strip() if lines else "",
@@ -266,7 +275,7 @@ def log_state(path: str, text: str) -> dict:
         "done": bool(ended) or old and any(re.search(r"\bDone\. \d+ steps in ", line) for line in lines[-20:]),
         "ended": ended,
         "command": commands[-1].strip() if (commands := _COMMAND.findall(text)) else "",
-        "next": [command.strip() for command in _NEXT.findall(text[text.rfind("| run: ") :])],
+        "next": [command.strip() for command in _NEXT.findall(since_run)],
     }
 
 
@@ -339,11 +348,15 @@ def print_full(
     the log, for the commands to run next."""
     console = console or terminal.make_console()
     state = state or {}
-    if result["status"] == "NO_DATA":
+    if result["status"] == "NO_DATA" or not result.get("total_steps_logged"):
         last = [("Last line", terminal.visible(state["last_line"]) or "(the log is empty)")] if state else []
         status = Text(result["status"], STATUS_STYLES[result["status"]])
         terminal.facts(console, [("Status", status), *_log_rows(state), *last])
-        terminal.result(console, [f"WARNING: {result['issues'][0]}"])
+        issue = result["issues"][0]
+        verdict = issue if issue.partition(": ")[0] in terminal.LEVELS else f"WARNING: {issue}"
+        terminal.result(console, [verdict])
+        if path and result["status"] == "CRASHED":
+            terminal.next_steps(console, _next_steps(result, state, path))
         return
     records, evals = records or [], evals or []
     latest = records[-1] if records else {}
@@ -465,7 +478,7 @@ def _last_step(parser, path: str) -> int | None:
         return train["steps"] if "steps" in train else Config.from_yaml(path).train.max_steps
 
     steps = _args.load(parser, read)
-    return steps if steps > 0 else None
+    return steps if isinstance(steps, int) and steps > 0 else None
 
 
 def main(argv: list[str] | None = None):
@@ -493,7 +506,7 @@ def main(argv: list[str] | None = None):
 
     evals = parse_evals(text)
     result = analyze_run(steps, max_steps=args.max_steps, ended=state["ended"], evals=evals)
-    if evals and result["status"] != "NO_DATA":
+    if evals and result.get("total_steps_logged"):
         result["latest_eval"] = evals[-1]
 
     if args.brief:

@@ -607,3 +607,37 @@ def test_a_stream_that_knows_only_ascii_gets_a_readable_report():
     terminal.facts(console, [("Margin", "1 ± 2 → 中")])
     terminal.table(console, [("share", "left")], [[terminal.meter(0.5)]])
     assert b"Margin" in raw.getvalue() and b"\\u4e2d" in raw.getvalue()
+
+
+def test_nested_redirected_keeps_logging_handlers_wrapped(monkeypatch):
+    import logging
+
+    from palingenesis import _live
+
+    tty_out, tty_err = Tty(), Tty()
+    handler = logging.StreamHandler(tty_err)
+    logging.root.addHandler(handler)
+    monkeypatch.setattr(sys, "stdout", tty_out)
+    monkeypatch.setattr(sys, "stderr", tty_err)
+    try:
+        with _live._redirected():
+            assert isinstance(handler.stream, _live._Stream)
+            with _live._redirected():
+                assert isinstance(handler.stream, _live._Stream)
+            assert isinstance(handler.stream, _live._Stream)
+        assert handler.stream is tty_err
+    finally:
+        logging.root.removeHandler(handler)
+
+
+def test_input_eoferror_does_not_leave_live_line_suppressed(monkeypatch):
+    from palingenesis import _live
+
+    screen = _live._Screen()
+    screen.renders.append(lambda: "line")
+    screen.file = Tty()
+    sys.addaudithook(screen.on_event)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    with pytest.raises(EOFError):
+        input()
+    assert screen._is_free() is True and screen.asking is None

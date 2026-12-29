@@ -18,8 +18,10 @@ kind and the step:
     eval 12 | reward=0.41 rewards/correct=0.45
 """
 
+import json
 import re
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _STEP = re.compile(r"(?:^|[\s|])step=(\d+)\s")
 _KV = re.compile(r"(?<![\w/])([a-z_/]+)=([^\s,]+)")
 # RL / OPD: "<kind> <step> | k=v k=v ..." (the logger's own prefix may precede it); "eval_tasks step 50 | ..." is not one
@@ -28,6 +30,19 @@ _KIND = re.compile(r"(?:^|[\s|])(?<!eval_tasks )(step|train|eval) (\d+) \| (.*)$
 
 _LEFT = re.compile(r"\sleft=~?((?:\d+[hms])+)(?:\s|$)")  # left=1h03m: evaluations and checkpoints counted in
 _SECONDS = {"h": 3600, "m": 60, "s": 1}
+_JSON_STEP_KEYS = {
+    "train/loss": "loss",
+    "train/loss_avg": "loss_avg",
+    "train/lr": "lr",
+    "train/grad_norm": "grad_norm",
+    "train/tokens_per_sec": "tok/s",
+    "train/step_time_s": "dt",
+}
+
+
+def strip_ansi(text: str) -> str:
+    """Remove terminal escape sequences so logs captured from a PTY parse like plain files."""
+    return _ANSI.sub("", text) if "\x1b" in text else text
 
 
 def _number(value: str) -> float | None:
@@ -37,11 +52,45 @@ def _number(value: str) -> float | None:
         return None
 
 
+def _parse_json_line(line: str, steps: dict[int, dict], evals: dict[int, dict]) -> bool:
+    """Parse one `metrics.jsonl` object into `steps` / `evals`; False if `line` is not a metric row."""
+    stripped = line.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return False
+    try:
+        row = json.loads(stripped)
+    except ValueError:
+        return False
+    if not isinstance(row, dict):
+        return False
+    raw_step = row.get("step", row.get("train/global_step"))
+    if not isinstance(raw_step, int) or isinstance(raw_step, bool):
+        return False
+    nums = {k: float(v) for k, v in row.items() if isinstance(v, int | float) and not isinstance(v, bool)}
+    eval_fields: dict[str, float | int] = {}
+    for k, v in nums.items():
+        if k.startswith("eval/"):
+            sub = k[5:]
+            eval_fields["se" if sub == "loss_se" else "change" if sub == "loss_change" else "change_se" if sub == "loss_change_se" else sub] = v
+    if eval_fields:
+        evals[raw_step] = {**evals.get(raw_step, {}), "step": raw_step, **eval_fields}
+    step_fields: dict[str, float | int] = {k: v for k, v in nums.items() if not k.startswith("eval/")}
+    for src, dst in _JSON_STEP_KEYS.items():
+        if src in nums and dst not in step_fields:
+            step_fields[dst] = nums[src]
+    if "loss" in step_fields:
+        step_fields["step"] = raw_step
+        steps[raw_step] = step_fields
+    return True
+
+
 def _parse(text: str) -> tuple[dict[int, dict], dict[int, dict]]:
     """(steps, evaluations) by step. A step logged twice (a resumed run) keeps its last occurrence."""
     steps: dict[int, dict] = {}
     evals: dict[int, dict] = {}
-    for line in text.splitlines():
+    for line in strip_ansi(text).splitlines():
+        if _parse_json_line(line, steps, evals):
+            continue
         if m := _KIND.search(line):
             fields = {}
             for pair in m.group(3).split():  # names may hold digits, dots, dashes (k1/<teacher>)

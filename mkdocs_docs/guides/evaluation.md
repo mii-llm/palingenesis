@@ -22,7 +22,7 @@ pgs eval --list                      # the built-in tasks and suites
 
 The console prints two tables with one row per task and mode. The first has the scores: `task`, `mode`, `items`, `score`
 (the mean over items ± its standard error), `95% CI` and `pass@k` (`n/a` when some item has fewer than k scored samples).
-The second says how the samples ended and how fast they came: `unscored`, `trunc` (share of samples cut at
+The second says how the samples ended and how fast they came: `unscored`, `truncated` (share of samples cut at
 `max_tokens`), `loops`, `tokens`, `items/s`, `tok/s` and `time`. Warnings follow, for example when many samples were cut
 or could not be scored, then the `pgs compare` command for this run.
 

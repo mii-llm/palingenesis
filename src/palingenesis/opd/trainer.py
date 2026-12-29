@@ -901,12 +901,12 @@ class OPDTrainer:
                         self.update_ratio.before((n, p) for n, p in self.student.named_parameters() if p.requires_grad)
                     self.opt.step()
                     self.plugins.on_after_optimizer_step(self.student, self.opt, step + 1)
-                    ratio = self.update_ratio.after() if measure_ratio else {}
                     moe_stats = {}
                     if self.router_balancer is not None:
                         moe_stats = self.router_balancer.metrics()
                         self.router_balancer.step()
                     cmr_stats = self.cmr.post_step() if self.cmr is not None else {}
+                    ratio = self.update_ratio.after() if measure_ratio else {}
                     self.opt.zero_grad(set_to_none=True)
                     if self.device == "cuda":
                         torch.cuda.synchronize()
@@ -1467,7 +1467,7 @@ def _spoken(metric: str) -> str:
 
 def reproduce_rows(config, output_dir, name: str, tracker) -> list[tuple[str, str]]:
     """The `run:` rows from which the run can be repeated, and where its numbers are."""
-    path = Path(output_dir) / name
+    path = Path(output_dir) / name if output_dir else None
     metrics = [("metrics", f"{tracker.file} (every metric of every logged step)")] if tracker.file else []
     return [*runstats.config_facts(config, path), ("versions", runstats.versions_fact()), *metrics]
 
@@ -1633,14 +1633,19 @@ def main():
     setup_logging(rank=0)
     config, trainer = OPDConfig.from_cli(), None
     runlog.launched(logger, f"pgs distill {shlex.join(sys.argv[1:])}")
-    with runlog.status(lambda: trainer_state(trainer)):
-        if any(source.format == "agent_traces" for source in config.sources.values()):
-            from palingenesis.opd.trace_trainer import TraceTrainer
+    try:
+        with runlog.status(lambda: trainer_state(trainer)):
+            if any(source.format == "agent_traces" for source in config.sources.values()):
+                from palingenesis.opd.trace_trainer import TraceTrainer
 
-            trainer = TraceTrainer(config)
-        else:
-            trainer = OPDTrainer(config)
-        trainer.train()
+                trainer = TraceTrainer(config)
+            else:
+                trainer = OPDTrainer(config)
+            trainer.train()
+    except BaseException as error:
+        if not getattr(error, "in_log", False):
+            runlog.failed(logger, error, "during startup", None)
+        raise
 
 
 def trainer_state(trainer) -> runlog.State:
@@ -1660,7 +1665,9 @@ def _dump_record(tok, content: bool, item: dict) -> dict:
 
 
 if __name__ == "__main__":  # torchrun
+    from palingenesis import terminal
     from palingenesis._entry import ending
 
+    sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
     with ending("pgs distill", sys.argv[1:]):
         main()

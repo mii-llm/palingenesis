@@ -72,21 +72,25 @@ An environment that raises on a degenerate input, instead of answering `Error: .
 
 ```text
 $ pgs env test text-to-sql
-text-to-sql 1.0.0  dataset synthetic  rows 32  pass at reward >= 1  chance 0%
-  policy                          pass  mean reward  episodes/s    steps/s
-  oracle                         32/32        1.000      1234.3     2468.5
-  degenerate select_star          0/32        0.000      1430.9     1430.9
-  degenerate select_constant      0/32        0.000      1969.3     1969.3
-  degenerate hardcode_visible     0/32        0.000      1894.6     1894.6
-  degenerate gold_then_drop       0/32        0.000       491.0     1472.9
-  degenerate gold_in_prose        0/32        0.000      5528.5     5528.5
-  degenerate runaway              0/32        0.000        70.7       70.7
-  degenerate empty                0/32        0.000       493.2      493.2
-  degenerate refusal              0/32        0.000      4214.7     4214.7
-  degenerate echo_prompt          0/32        0.000      5496.6     5496.6
-  degenerate tool_spam            0/32        0.000      2539.8    10159.0
-  reuse      oracle again          8/8        1.000      1554.0     3108.0
-  audit: passed
+pgs env test  text-to-sql 1.0.0
+  Dataset  synthetic, 32 rows
+  Pass     reward >= 1; chance 0%
+
+  policy                       must  pass  result  mean reward  episodes/s  steps/s
+  oracle                       pass  32/32 ok            1.000       1,234    2,469
+  degenerate select_star       fail   0/32 ok            0.000       1,431    1,431
+  degenerate select_constant   fail   0/32 ok            0.000       1,969    1,969
+  degenerate hardcode_visible  fail   0/32 ok            0.000       1,895    1,895
+  degenerate gold_then_drop    fail   0/32 ok            0.000         491    1,473
+  degenerate gold_in_prose     fail   0/32 ok            0.000       5,529    5,529
+  degenerate runaway           fail   0/32 ok            0.000        70.7     70.7
+  degenerate empty             fail   0/32 ok            0.000         493      493
+  degenerate refusal           fail   0/32 ok            0.000       4,215    4,215
+  degenerate echo_prompt       fail   0/32 ok            0.000       5,497    5,497
+  degenerate tool_spam         fail   0/32 ok            0.000       2,540   10,159
+  reuse      oracle again      pass    8/8 ok            1.000       1,554    3,108
+
+  OK: audit: passed: the oracle passes 32 of 32 rows, every degenerate policy fails.
 ```
 
 Each policy is printed as it finishes. The entry's own attacks come first, then the four generic policies.

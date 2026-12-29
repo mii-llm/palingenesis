@@ -15,6 +15,7 @@ pgs internals score --probe P --data rows.jsonl --out scored.jsonl [--column kno
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 import sys
@@ -595,7 +596,10 @@ def _print_patch(res: dict) -> None:
     terminal.table(console, [("layer", "right"), ("mixer", "left"), *offsets], rows)
     terminal.note(console, "columns: the patched token, counted from the prompt's end (-1 = last)")
     terminal.note(console, "cells: 0 = base margin, 1 = source margin")
-    best = max(((v, r, o) for r, vals in res["layers"].items() for o, v in zip(res["offsets"], vals)), default=None)
+    best = max(
+        ((v, r, o) for r, vals in res["layers"].items() for o, v in zip(res["offsets"], vals) if math.isfinite(v)),
+        default=None,
+    )
     if best:
         terminal.result(console, [f"INFO: the most is restored at layer {best[1]}, token {best[2]}: {best[0]:.3f}"])
 

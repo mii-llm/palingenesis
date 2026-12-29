@@ -1046,7 +1046,7 @@ def _pair_specs(specs: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
 # what an error calls an argument of the Python API -> the option of the subcommands that have it
 OPTIONS = {
     "overwrite=True": ("overwrite", "--overwrite"),
-    "missing='template'": ("template", "--missing template"),
+    "missing='template'": ("missing", "--missing template"),
     "missing='intersect'": ("missing", "--missing intersect"),
     "unnormalized=True": ("unnormalized", "--unnormalized"),
     "pass group_size": ("group_size", "pass --group-size"),

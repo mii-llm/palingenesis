@@ -662,7 +662,8 @@ def main(argv: list[str] | None = None):
     if args.measure:
         sys.exit(_measure(console, config, est, args.config, args.gpu_memory_gb))
     _next_steps(console, est, args.config)
-    fits = est["per_rank"]["fits"] if est.get("per_rank") and "fits" in est["per_rank"] else est["fits"]
+    rank = est.get("per_rank")
+    fits = False if rank and "error" in rank else (rank["fits"] if rank and "fits" in rank else est["fits"])
     sys.exit(0 if fits else 1)
 
 

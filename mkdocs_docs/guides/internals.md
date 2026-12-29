@@ -133,8 +133,9 @@ Per residual, on the train store's grouped split (70 / 10 / 20 % of groups by de
   ...
    * 18  linear_attention  0.921  0.917 [0.903, 0.930]  0.902    0.496      0.421  0.928  0.922
   ...
-  * best layer (validation): 18   test 0.917 [0.903, 0.930], control 0.496
-  length-only AUROC: test 0.541, popqa 0.522, it 0.515
+  Length only  AUROC test 0.541, popqa 0.522, it 0.515
+
+  OK: best layer (validation): 18, test 0.917 [0.903, 0.930], control 0.496
 ```
 
 (Illustrative numbers.) Each probe is saved as `layer_<r>.safetensors` and the validation pick as `best.safetensors`,
@@ -230,13 +231,16 @@ pgs internals causal --model runs/sft/final --probe probes/sft/best.safetensors 
 ```
 
 ```
-  layer 18, 400 prompts, base margin -6.214
+  Layer        18, 400 prompts
+  Base margin  -6.214
+
   steering     margin
   alpha -2.00  -7.902
   ...
   alpha +2.00  -2.117
-  slope 1.446 vs random 0.031 ± 0.052 (z 27.2)
-  ablation: margin change -0.884 vs random 0.004 ± 0.011
+
+  INFO: steering: slope 1.446 vs random 0.031 ± 0.052 (z 27.2)
+  INFO: ablation: margin change -0.884 vs random 0.004 ± 0.011
 ```
 
 (Illustrative numbers.) The probe's diff-of-means vector is added at its residual with each `alpha`: the residual

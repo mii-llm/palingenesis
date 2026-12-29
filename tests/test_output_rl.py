@@ -298,6 +298,7 @@ def test_rl_progress_counters_can_be_read_while_a_batch_is_collected(tmp_path):
     def watch():
         while not done.is_set():
             read.add(reader())
+            time.sleep(0.001)
 
     thread = threading.Thread(target=watch)
     thread.start()

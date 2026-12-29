@@ -61,7 +61,7 @@ class _Screen:
         self.line = ""  # as last rendered
         self.drawn = False
         self.fresh = True  # the last write ended a line
-        self.asking = False  # input() waits for an answer
+        self.asking: tuple[int, object, int] | None = None  # (thread, frame, lasti) while input() waits for an answer
         self.stop = threading.Event()
         self.since = 0.0  # when the first of the lines was asked for
         self.seen = 0.0  # when a line was last on the screen
@@ -118,8 +118,15 @@ class _Screen:
 
     def _is_free(self) -> bool:
         """Whether nobody else needs the bottom of the terminal now: a prompt, or the shell this process left."""
-        if self.asking:
-            return False
+        if self.asking is not None:
+            tid, frame, lasti = self.asking
+            if frame is not None:
+                # input() only emits builtins.input/result on normal return, not on EOFError / KeyboardInterrupt
+                cur = sys._current_frames().get(tid)
+                if cur is not frame or cur.f_lasti != lasti:
+                    self.asking = None
+            if self.asking is not None:
+                return False
         try:
             fd = self.file.fileno()
             # readline and getpass switch the echo off while they wait
@@ -129,11 +136,16 @@ class _Screen:
 
     def on_event(self, event: str, _args) -> None:
         if event == "builtins.input" and self.renders:
+            try:
+                frame = sys._getframe(1)
+                where = (threading.get_ident(), frame, frame.f_lasti)
+            except ValueError:
+                where = (threading.get_ident(), None, -1)
             with self.lock:
                 self._erase()
-                self.asking = True
+                self.asking = where
         elif event == "builtins.input/result":
-            self.asking = False
+            self.asking = None
 
     def push(self, render: Callable[[], str], file: IO[str]) -> None:
         with self.lock:
@@ -141,7 +153,7 @@ class _Screen:
             self.renders.append(render)
             if first:
                 self.since = time.monotonic()
-                self.file, self.fresh, self.asking, self.stop = file, True, False, threading.Event()
+                self.file, self.fresh, self.asking, self.stop = file, True, None, threading.Event()
         if first:
             _watch_input()
             threading.Thread(target=self._run, args=(self.stop,), name="live-line", daemon=True).start()
@@ -213,18 +225,18 @@ def _redirected() -> Iterator[None]:
     before = sys.stdout, sys.stderr
     through = {id(file): stream(file) for file in before}
     sys.stdout, sys.stderr = (through[id(file)] for file in before)
-    handlers = [
-        handler
+    saved = [
+        (handler, handler.stream)
         for log in [logging.root, *logging.root.manager.loggerDict.values()]
         for handler in getattr(log, "handlers", [])
         if isinstance(handler, logging.StreamHandler) and id(handler.stream) in through
     ]
-    for handler in handlers:
-        handler.setStream(through[id(handler.stream)])
+    for handler, orig in saved:
+        handler.setStream(through[id(orig)])
     try:
         yield
     finally:
         sys.stdout, sys.stderr = before
-        for handler in handlers:
-            if isinstance(handler.stream, _Stream):
-                handler.setStream(handler.stream._file)
+        for handler, orig in saved:
+            if handler.stream is through[id(orig)]:
+                handler.setStream(orig)
