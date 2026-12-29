@@ -187,8 +187,8 @@ def main(argv=None):
 
                 with terminal.activity(console, "", f"read the {len(result.cases)} cases again"):
                     trajectories = selected_trajectories(result)
-            terminal.timed(console, f"running: log the audit to {tracker}")
-            report[tracker] = export(trajectories)
+            with terminal.activity(console, "", f"log the audit to {tracker}"):
+                report[tracker] = export(trajectories)
         except Exception as e:  # noqa: BLE001 — auth, network, a full disk: the report still prints, then exit 2
             report[f"{tracker}_error"] = f"{type(e).__name__}: {e}"
     if args.json:

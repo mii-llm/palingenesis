@@ -213,7 +213,10 @@ def no_gpu_message() -> str:
             "build) of torch. See docs: Installation."
         )
     if (hidden := os.environ.get("CUDA_VISIBLE_DEVICES")) in ("", "-1"):
-        return f"No usable CUDA GPU: CUDA_VISIBLE_DEVICES={hidden!r} hides every GPU from this process. Unset it."
+        return (
+            f"No usable CUDA GPU: CUDA_VISIBLE_DEVICES={hidden!r} hides every GPU from this process (torch "
+            f"{torch.__version__}, built for CUDA {torch.version.cuda}). Unset it."
+        )
     return (
         f"No usable CUDA GPU (torch {torch.__version__}, built for CUDA {torch.version.cuda}). If `nvidia-smi` "
         "works, this torch build needs a newer NVIDIA driver than the machine has: reinstall torch from a CUDA "

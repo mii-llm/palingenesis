@@ -16,6 +16,7 @@ Training itself is `pgs rl --config <a config with a scenario: section>`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -23,6 +24,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
 from rich.text import Text
 
@@ -190,10 +192,12 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     from palingenesis.rl.data import load_rows
     from palingenesis.rl.formats import convert
 
-    if not Path(config.data.dataset).exists():  # a dataset of the Hub, with download bars of its own
-        terminal.timed(live, f"running: load {config.data.dataset}")
+    loading: Any = contextlib.nullcontext()
+    if not Path(config.data.dataset).exists():  # a dataset of the Hub
+        loading = terminal.activity(live, "", f"load {config.data.dataset}")
     try:
-        rows = convert(load_rows(config.data.dataset, config.data.split), config.data.format)
+        with loading:
+            rows = convert(load_rows(config.data.dataset, config.data.split), config.data.format)
     except Exception as error:  # noqa: BLE001 — a missing file, an unreadable dataset
         failures.append(f"data.dataset {config.data.dataset!r}: {type(error).__name__}: {error}")
         return done()

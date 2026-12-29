@@ -290,19 +290,18 @@ def main(argv: list[str] | None = None):
     )  # fmt: skip
     console.print()
 
-    with ExitStack() as work:
+    with terminal.stages(console) as stage, ExitStack() as work:
         bar: list[Callable[[int], None]] = []
 
         def on_sample(done: int) -> None:
-            if not bar:  # only now: the tokenizer and the data may be downloaded before, with bars of their own
+            if not bar:  # only now: the tokenizer and the data are read before
+                stage("")
                 bar.append(
                     work.enter_context(terminal.progress(console, "reading samples", args.num_samples, "samples"))
                 )
             bar[0](done)
 
-        results = validate(
-            config, args.num_samples, on_sample, lambda what: terminal.timed(console, f"running: {what}")
-        )
+        results = validate(config, args.num_samples, on_sample, stage)
     console.print()
     print_report(results, console, args.num_samples)
     # Exit 1 if critical issues

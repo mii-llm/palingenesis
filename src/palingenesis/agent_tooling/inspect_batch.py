@@ -71,10 +71,10 @@ def loss_states(sample: dict) -> list[str]:
 def inspect(config: Config, num_samples: int = 3, console: Console | None = None, full: bool = False) -> list[str]:
     """Print the samples and the summary; returns the issues found (empty = healthy)."""
     console = console or terminal.make_console()
-    terminal.timed(console, "running: loading the tokenizer and the data")
-    tokenizer = load_tokenizer(config)
-    added = {*tokenizer.all_special_ids, *tokenizer.get_added_vocab().values()}
-    dataset = training_dataset(config, tokenizer)  # exactly what the trainer consumes
+    with terminal.activity(console, "", "loading the tokenizer and the data"):
+        tokenizer = load_tokenizer(config)
+        added = {*tokenizer.all_special_ids, *tokenizer.get_added_vocab().values()}
+        dataset = training_dataset(config, tokenizer)  # exactly what the trainer consumes
     samples = islice(iterate(config, dataset), max(num_samples, 0))
     note = "packing reads rows ahead" if config.data.packing and not config.dpo.enabled else ""
     with terminal.activity(console, "", "reading the first sample", note):

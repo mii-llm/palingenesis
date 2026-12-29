@@ -251,8 +251,8 @@ def _audit(spec, args, console, position: str) -> dict:
     what = f"audit of {spec.name}"
     if args.json:
         _say_downloading(spec, args.dataset)
-        terminal.timed(terminal.make_console(sys.stderr), position, f"running: {what}")
-        return audit(spec, **options)
+        with terminal.activity(terminal.make_console(sys.stderr), position, what):
+            return audit(spec, **options)
     table = Table(console)
     running: Any = contextlib.nullcontext()
     if spec.audit is not None:  # the environment's own: no callbacks, and a container per task for Harbor
@@ -502,8 +502,8 @@ def _run_engine(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, lis
         from palingenesis.opd.rollout import Sampling
 
         temperature = Sampling(args.temperature, args.top_p, args.top_k)
-    terminal.timed(terminal.make_console(sys.stderr), f"running: loading {args.model} ({args.backend})")
-    engine = _engine(config, args.model, stop_ids, pad_id)
+    with terminal.activity(terminal.make_console(sys.stderr), "", f"loading {args.model} ({args.backend})"):
+        engine = _engine(config, args.model, stop_ids, pad_id)
     with _episode_progress(spec, len(rows), args.k) as on_done:
         summary, records = evaluate(
             spec,

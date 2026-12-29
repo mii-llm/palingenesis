@@ -328,9 +328,9 @@ def main(argv: list[str] | None = None) -> int:
     ]
     terminal.title(console, "pgs quantize")
     terminal.facts(console, [*terminal.log_facts(console), *facts])
-    terminal.timed(console, f"running: load the model on {args.device}")
-    tok = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(args.device)
+    with terminal.activity(console, "", f"load the model on {args.device}"):
+        tok = AutoTokenizer.from_pretrained(args.model)
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(args.device)
     plugin = FloatQAT(
         format=args.format,
         activations=args.activations,
@@ -351,20 +351,20 @@ def main(argv: list[str] | None = None) -> int:
                 model(input_ids=ids)
                 done(number)
         model.eval()
-    terminal.timed(console, "running: quantise the weights")
-    state = plugin.export_state_dict(dict(model.state_dict()), model, ctx)
+    with terminal.activity(console, "", "quantise the weights"):
+        state = plugin.export_state_dict(dict(model.state_dict()), model, ctx)
     out = Path(args.out)
     out.resolve().parent.mkdir(parents=True, exist_ok=True)
-    terminal.timed(console, "running: write the checkpoint")
-    if args.dequantized:
-        save_hf_model(model, tok, Path(args.dequantized), state=state, source_layout=True)
-        write_checkpoint(Path(args.dequantized), out, plugin._pending, plugin.scheme, plugin._report)
-        before = _weight_bytes(Path(args.dequantized))
-    else:  # the dequantized model only as the packed one's source (same layout and files), then removed
-        with tempfile.TemporaryDirectory(dir=out.resolve().parent) as tmp:
-            save_hf_model(model, tok, Path(tmp) / "dequantized", state=state, source_layout=True)
-            write_checkpoint(Path(tmp) / "dequantized", out, plugin._pending, plugin.scheme, plugin._report)
-            before = _weight_bytes(Path(tmp) / "dequantized")
+    with terminal.activity(console, "", "write the checkpoint"):
+        if args.dequantized:
+            save_hf_model(model, tok, Path(args.dequantized), state=state, source_layout=True)
+            write_checkpoint(Path(args.dequantized), out, plugin._pending, plugin.scheme, plugin._report)
+            before = _weight_bytes(Path(args.dequantized))
+        else:  # the dequantized model only as the packed one's source (same layout and files), then removed
+            with tempfile.TemporaryDirectory(dir=out.resolve().parent) as tmp:
+                save_hf_model(model, tok, Path(tmp) / "dequantized", state=state, source_layout=True)
+                write_checkpoint(Path(tmp) / "dequantized", out, plugin._pending, plugin.scheme, plugin._report)
+                before = _weight_bytes(Path(tmp) / "dequantized")
     errors = [r["relative_error"] for r in plugin._report.values()]
     summary = {
         "out": str(out),

@@ -173,6 +173,7 @@ def test_no_gpu(gpu):
 
 def test_no_gpu_message_is_platform_specific(gpu, monkeypatch):
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     gpu(None, hip="7.2.0", cuda=None)
     rocm = accelerator.no_gpu_message()
     assert "AMD" in rocm and "amd-smi" in rocm and "nvidia" not in rocm.lower()
@@ -180,6 +181,8 @@ def test_no_gpu_message_is_platform_specific(gpu, monkeypatch):
     gpu(None, hip=None, cuda="12.9")
     cuda = accelerator.no_gpu_message()
     assert "nvidia-smi" in cuda and "CUDA 12.9" in cuda and "ROCm" not in cuda
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert "CUDA_VISIBLE_DEVICES='' hides every GPU" in accelerator.no_gpu_message()
     gpu(None, hip=None, cuda=None)
     assert "CPU-only" in accelerator.no_gpu_message()
 

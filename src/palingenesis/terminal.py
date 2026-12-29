@@ -2,7 +2,7 @@
 
 A report is the same lines in both: every line is printed once and flushed at once, so `tail -f` on a cluster job's
 output follows it and a job that is killed keeps what it had printed. A terminal adds colour and one live line for
-the work in progress (`activity`, `progress`). A log (a file, a pipe, Slurm, CI, a notebook's `!pgs ...`) gets no
+the work in progress (`activity`, `progress`, `status`). A log (a file, a pipe, Slurm, CI, a notebook's `!pgs ...`) gets no
 escape codes, no redrawn lines and a fixed width, whatever the width of the terminal the job was submitted from.
 
 Plain output (`pgs <command> --plain`, or PGS_PLAIN=1 for every command) is what a log gets, on a terminal too.
@@ -20,24 +20,17 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from typing import IO
 
 from rich.cells import cell_len
 from rich.console import Console
 from rich.padding import Padding
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeElapsedColumn,
-    TimeRemainingColumn,
-)
 from rich.table import Table
 from rich.text import Text
+
+from palingenesis import _live
 
 LOG_WIDTH = 120  # columns of a report that does not go to a terminal
 GOOD, WARN, BAD, QUIET, NAME = "green", "yellow", "bold red", "dim", "bold"
@@ -72,7 +65,7 @@ def take_plain_flag(argv: list[str]) -> list[str]:
 def make_console(file: IO[str] | None = None) -> Console:
     """The console of a report on `file` (default: stdout). Strings are printed as they are: a model name or an error
     message with [brackets] is text, not rich markup."""
-    file = file or sys.stdout
+    file = _live.stream(file or sys.stdout)
     if plain():  # whatever FORCE_COLOR says
         return Console(
             file=file, width=LOG_WIDTH, color_system=None, force_interactive=False, highlight=False, markup=False,
@@ -281,17 +274,28 @@ def activity(console: Console, position: str, what: str, note: str = "") -> Iter
         timed(console, position, f"running: {what}", note)
         yield
         return
-    columns = (
-        TextColumn(" "),
-        _spinner(console),
-        TextColumn("{task.fields[position]}", style=QUIET),
-        TextColumn("{task.description}"),
-        TimeElapsedColumn(),
-        TextColumn("{task.fields[note]}", style=QUIET),
-    )
-    with Progress(*columns, console=console, transient=True) as live:
-        live.add_task(what, total=None, position=position, note=note)
+    start = time.monotonic()
+
+    def parts() -> list[Part]:
+        spent = duration(time.monotonic() - start)
+        return [(position, QUIET, 1), (what, "", 0), (spent, "cyan", 2), (note, QUIET, 3)]
+
+    with _bottom_line(console, parts):
         yield
+
+
+@contextmanager
+def stages(console: Console) -> Iterator[Callable[[str], None]]:
+    """Yields `stage(what)`, for work that says from the inside what it does next: each call is an `activity` that ends
+    the one before. `stage("")` only ends it."""
+    with ExitStack() as running:
+
+        def stage(what: str) -> None:
+            running.close()
+            if what:
+                running.enter_context(activity(console, "", what))
+
+        yield stage
 
 
 @contextmanager
@@ -299,9 +303,8 @@ def progress(
     console: Console, what: str, total: int, unit: str = "", every: float = 30.0
 ) -> Iterator[Callable[[int], None]]:
     """The progress of work whose size is known; yields the function that takes the number done, which threads may call.
-    On a terminal a bar with the time spent and the time left, removed at the end; it appears with the first count
-    (0 counts): until then other libraries (dataset downloads) may be drawing bars of their own. In a log: a line when
-    the work starts, then at most one every `every` seconds."""
+    On a terminal a bar with the time spent and the time left, removed at the end. In a log: a line when the work starts,
+    then at most one every `every` seconds."""
     if not is_live(console):
         timed(console, f"running: {what}", f"{total:,} {unit}".strip())
         start = last = time.monotonic()
@@ -321,29 +324,61 @@ def progress(
 
         yield log
         return
-    columns = (
-        TextColumn(" "),
-        _spinner(console),
-        TextColumn("{task.description}"),
-        BarColumn(24),
-        MofNCompleteColumn(),
-        TextColumn(unit, style=QUIET),
-        TimeElapsedColumn(),
-        TextColumn("left", style=QUIET),
-        TimeRemainingColumn(compact=True),
-    )
-    live = Progress(*columns, console=console, transient=True)
-    task = live.add_task(what, total=total)
+    start, done = time.monotonic(), 0
 
-    def update(done: int) -> None:
-        live.start()
-        live.update(task, completed=done)
+    def parts() -> list[Part]:
+        spent = time.monotonic() - start
+        left = f"{duration(spent / done * (total - done))} left" if 0 < done < total else ""
+        count = f"{done:,}/{total:,} {unit}".strip()
+        return [(what, "", 0), (bar(done / max(total, 1), console), "", 3), (count, "", 1), (duration(spent), "cyan", 4),
+                (left, "cyan", 2)]  # fmt: skip
 
-    try:
+    def update(count: int) -> None:
+        nonlocal done
+        done = count
+
+    with _bottom_line(console, parts):
         yield update
-    finally:
-        live.stop()
 
 
-def _spinner(console: Console) -> SpinnerColumn:
-    return SpinnerColumn("line" if console.options.ascii_only else "dots", style="cyan")
+# A piece of the bottom line: text, style, and its rank (the highest ones go first where the window is narrow)
+Part = tuple[str | Text, str, int]
+
+
+@contextmanager
+def status(console: Console, parts: Callable[[], list[Part]]) -> Iterator[None]:
+    """The bottom line of a long run, under its log: `parts` is asked ten times a second, from another thread, what to
+    show, so it only reads what the run has computed. Nothing in a log."""
+    if not is_live(console):
+        yield
+        return
+    with _bottom_line(console, parts):
+        yield
+
+
+def bar(share: float, console: Console, width: int = 20) -> Text:
+    full, half, rest = ("#", "", "-") if console.options.ascii_only else ("━", "╸", "━")
+    halves = round(min(max(share, 0.0), 1.0) * width * (2 if half else 1))
+    filled = full * (halves // 2) + half * (halves % 2) if half else full * halves
+    return Text.assemble((filled, "cyan"), (rest * (width - len(filled)), "bright_black"))
+
+
+def _bottom_line(console: Console, parts: Callable[[], list[Part]]):
+    frames = "|/-\\" if console.options.ascii_only else "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def render() -> str:
+        spinner = Text(frames[int(time.monotonic() / _live.INTERVAL_S) % len(frames)], "cyan")
+        shown = [
+            (text if isinstance(text, Text) else Text(visible(text), style), rank) for text, style, rank in parts()
+        ]
+        shown = [(text, rank) for text, rank in shown if text.plain]
+        room = console.width - 1  # a full last column would wrap
+        while len(shown) > 1 and 4 + sum(text.cell_len + 2 for text, _ in shown) - 2 > room:
+            shown.remove(max(shown, key=lambda part: part[1]))
+        line = Text("  ").join([Text.assemble("  ", spinner), *(text for text, _ in shown)])
+        line.truncate(room, overflow="ellipsis")
+        with console.capture() as captured:
+            console.print(line, end="", soft_wrap=True)
+        return captured.get()
+
+    return _live.line(render, console.file)

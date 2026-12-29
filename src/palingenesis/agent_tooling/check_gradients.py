@@ -40,13 +40,13 @@ def check_gradients(config: Config, console: Console | None = None) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # One batch of exactly what the trainer consumes, read first: data without a sample is known before the model loads
-    terminal.timed(console, "running: reading the tokenizer and 2 rows of the data")
-    tokenizer = load_tokenizer(config)
-    samples = []
-    for s in training_samples(config, tokenizer):
-        samples.append({k: v for k, v in s.items() if k != "side"})
-        if len(samples) >= 2:
-            break
+    with terminal.activity(console, "", "reading the tokenizer and 2 rows of the data"):
+        tokenizer = load_tokenizer(config)
+        samples = []
+        for s in training_samples(config, tokenizer):
+            samples.append({k: v for k, v in s.items() if k != "side"})
+            if len(samples) >= 2:
+                break
     if not samples:
         return _empty_result()
 
@@ -54,24 +54,26 @@ def check_gradients(config: Config, console: Console | None = None) -> dict:
     model_dtype = dtype_map[config.model.torch_dtype]
 
     how = "initialising at random" if config.model.init == "random" else "loading"
-    terminal.timed(console, f"running: {how} the model {config.model.name_or_path} ({model_dtype})")
     began = time.perf_counter()
-    if config.model.init == "random":  # training from scratch: the gradients of the initialisation the run starts from
-        from palingenesis import model_init
+    with terminal.activity(console, "", f"{how} the model {config.model.name_or_path} ({model_dtype})"):
+        if (
+            config.model.init == "random"
+        ):  # training from scratch: the gradients of the initialisation the run starts from
+            from palingenesis import model_init
 
-        model = model_init.random_init(
-            config.model.name_or_path,
-            seed=model_init.init_seed(config),
-            dtype=model_dtype,
-            trust_remote_code=config.model.trust_remote_code,
-            tokenizer=tokenizer,
-        ).to(device)
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            config.model.name_or_path,
-            dtype=model_dtype,
-            trust_remote_code=config.model.trust_remote_code,
-        ).to(device)
+            model = model_init.random_init(
+                config.model.name_or_path,
+                seed=model_init.init_seed(config),
+                dtype=model_dtype,
+                trust_remote_code=config.model.trust_remote_code,
+                tokenizer=tokenizer,
+            ).to(device)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                config.model.name_or_path,
+                dtype=model_dtype,
+                trust_remote_code=config.model.trust_remote_code,
+            ).to(device)
     where = device.type if device.type == "cuda" else "cpu (no GPU found)"
     terminal.timed(console, f"model on {where} after {terminal.duration(time.perf_counter() - began)}")
     model.config.use_cache = False

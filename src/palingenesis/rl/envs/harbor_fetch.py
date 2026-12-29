@@ -248,7 +248,9 @@ def _extract(archive: Path, prefix: str | None, staging: Path, licenses: Path | 
         names = [m.name.removeprefix("./") for m in members]
         prefix = (prefix or "").strip("/")
         if not prefix or not any(n == f"{prefix}/task.toml" or n.startswith(prefix + "/") for n in names):
-            tops = {n.split("/")[0] for n in names if "/" in n and n.split("/", 1)[1] in ("task.toml", "instruction.md")}
+            tops = {
+                n.split("/")[0] for n in names if "/" in n and n.split("/", 1)[1] in ("task.toml", "instruction.md")
+            }
             if len(tops) != 1:
                 raise ValueError(f"cannot find the task in {archive.name} (looked for {prefix or 'a single task'})")
             prefix = tops.pop()
@@ -436,7 +438,7 @@ def resolve_source(a: argparse.Namespace) -> tuple[list[dict], str | None, str, 
         if a.registry_path and a.registry_url:
             raise SystemExit("pgs harbor fetch: --registry-path and --registry-url are alternatives")
         entries, base = sources.load_registry(Path(a.registry_path) if a.registry_path else None, a.registry_url)
-        rows, info = sources.registry_rows(spec[len("registry:"):], entries, base)
+        rows, info = sources.registry_rows(spec[len("registry:") :], entries, base)
         return rows, None, f"{info['dataset']}@{info['version']}", info
     if spec.startswith("git:"):
         rows, info = sources.git_rows(spec[4:], a.path, a.name, a.registry_path)
@@ -450,9 +452,7 @@ def resolve_source(a: argparse.Namespace) -> tuple[list[dict], str | None, str, 
 
 def _fetch_reported(console: Console, selected: list[dict], a: argparse.Namespace, *args) -> list[Fetched]:
     """fetch, with its progress on `console` and, unless --json, each failure on stdout when it is known."""
-    # huggingface_hub draws bars of its own for the files of an inventory's rows
-    own_bars = terminal.is_live(console) and any(not r.get("harbor_source") for r in selected)
-    if own_bars or not selected:
+    if not selected:
         terminal.timed(console, f"running: fetching {len(selected)} tasks into {a.out}")
         bar = contextlib.nullcontext(lambda done: None)
     else:
@@ -474,9 +474,9 @@ def _fetch_reported(console: Console, selected: list[dict], a: argparse.Namespac
 
 def run(a: argparse.Namespace) -> int:
     console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
-    terminal.timed(console, f"running: reading the list of tasks of {a.dataset}")
     try:
-        rows, inventory, revision, info = resolve_source(a)
+        with terminal.activity(console, "", f"reading the list of tasks of {a.dataset}"):
+            rows, inventory, revision, info = resolve_source(a)
     except sources.SourceError as e:
         print(f"pgs harbor fetch: {e}")
         return 1

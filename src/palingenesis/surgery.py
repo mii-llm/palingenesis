@@ -1651,11 +1651,11 @@ def main(argv: list[str] | None = None) -> int:
                 _print_margins_head(console, a, device, dtype)
             rows = []
             for i, path in enumerate(a.model, 1):
-                terminal.timed(console, f"{i}/{len(a.model)}", f"running: loading {path}")
-                tok = AutoTokenizer.from_pretrained(path)
-                ids, dropped = load_sides(tok, a.twins, a.side, max_side_tokens=a.max_side_tokens)
-                ids = ids[: a.limit] if a.limit else ids
-                model = _load(path, dtype, device)
+                with terminal.activity(console, f"{i}/{len(a.model)}", f"loading {path}"):
+                    tok = AutoTokenizer.from_pretrained(path)
+                    ids, dropped = load_sides(tok, a.twins, a.side, max_side_tokens=a.max_side_tokens)
+                    ids = ids[: a.limit] if a.limit else ids
+                    model = _load(path, dtype, device)
                 sets = {"m": {"side": a.side, "ids": ids, "token_ids": decision_ids(tok, a.decision)}}
                 total = len(ids) * (2 if a.side == "both" else 1)
                 with terminal.progress(console, f"measuring model {i}/{len(a.model)}", total, "prompts") as on_done:
@@ -1699,8 +1699,8 @@ def main(argv: list[str] | None = None) -> int:
             asked = ", ".join(str(k) for k in ks if k > n_groups)
             text = f"WARNING: K = {asked} asked, the sides make {n_groups} groups: measured at K = {n_groups}"
             terminal.issues(console, [text])
-        terminal.timed(console, f"running: loading {a.model}")
-        model = _load(a.model, dtype, device)
+        with terminal.activity(console, "", f"loading {a.model}"):
+            model = _load(a.model, dtype, device)
         passes = gram_passes(a.gram, n_groups + 1)
         with terminal.progress(console, "gradients of the groups and the target", passes, "gradients") as on_done:
             res = span_coverage(model, tok, groups, target, ks, mode=a.gram, micro_batch=a.micro_batch, on_done=on_done)

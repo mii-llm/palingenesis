@@ -564,9 +564,10 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
 
+    engine = None
     if todo:
-        terminal.timed(console, f"running: loading {model} ({config.rollout.backend})")
-    engine = _engine(config, model, stop_ids, pad_id) if todo else None
+        with terminal.activity(console, "", f"loading {model} ({config.rollout.backend})"):
+            engine = _engine(config, model, stop_ids, pad_id)
     threshold = config.data.success_threshold
     pipeline = None
     try:

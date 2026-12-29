@@ -51,11 +51,12 @@ def _add_check(report: dict, on_check: OnCheck | None, name: str, check: dict, r
 def _validate_masking(config: Config, console: Console) -> dict:
     from palingenesis.agent_tooling.validate_masking import validate
 
-    with ExitStack() as work:
+    with terminal.stages(console) as stage, ExitStack() as work:
         bar: list[Callable[[int], None]] = []
 
         def on_sample(done: int) -> None:
-            if not bar:  # only now: the tokenizer and the data may be downloaded before, with bars of their own
+            if not bar:  # only now: the tokenizer and the data are read before
+                stage("")
                 bar.append(
                     work.enter_context(
                         terminal.progress(console, "masking validation", MASKING_SAMPLES, "samples at most")
@@ -64,7 +65,7 @@ def _validate_masking(config: Config, console: Console) -> dict:
             bar[0](done)
 
         def on_stage(what: str) -> None:
-            terminal.timed(console, f"running: masking validation, {what}")
+            stage(f"masking validation, {what}")
 
         return validate(config, MASKING_SAMPLES, on_sample, on_stage)
 

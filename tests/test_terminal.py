@@ -82,14 +82,14 @@ def test_a_terminal_shows_the_work_in_progress_and_removes_it():
         pass
     text = out.getvalue()
     assert "full checkpointing" in text and "about 2m left" in text
-    assert text.count("\x1b[?25l") == text.count("\x1b[?25h") == 1  # the cursor is given back
+    assert text.endswith("\x1b[2K") and "\n" not in text and "\x1b[?25l" not in text  # gone, the cursor never hidden
 
 
 def test_the_live_line_is_removed_when_the_work_raises():
     out = Tty()
     with pytest.raises(KeyboardInterrupt), terminal.activity(terminal.make_console(out), "1/2", "x"):
         raise KeyboardInterrupt
-    assert out.getvalue().count("\x1b[?25h") == 1
+    assert out.getvalue().endswith("\x1b[2K") and "\n" not in out.getvalue()
 
 
 def test_a_dumb_terminal_gets_a_log(monkeypatch):
