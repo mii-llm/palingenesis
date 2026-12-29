@@ -847,7 +847,7 @@ def test_training_eval_hook(tmp_path, qwen):
     metrics = hook.run(before, 0)
     assert not hook.due(0, 25)  # once per step
     assert set(metrics) == {f"tasks/sums/{mode}/{name}" for mode in ("plain", "think")
-                            for name in ("score", "truncated", "loops", "tokens")}  # fmt: skip
+                            for name in ("score", "lo", "hi", "items", "truncated", "loops", "tokens")}  # fmt: skip
     assert metrics["tasks/sums/plain/score"] == pytest.approx(1 / 3)
     assert hook.run(after, 10)["tasks/sums/think/score"] == 1.0
     files = sorted(p.name for p in (tmp_path / "run" / "eval_tasks" / "step_10").iterdir())

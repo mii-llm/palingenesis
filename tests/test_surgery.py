@@ -374,8 +374,10 @@ def test_cli_run_margins_span(setup, tmp_path, capsys):
     argv = ["run", "--config", str(path), "--set", "iterations=1", "--set", "gram=cpu", "--set", "master=cpu"]
     assert surgery.main(argv + ["--set", "gradient_checkpointing=true"]) == 0
     out = capsys.readouterr().out
-    assert "surgery: 1 step(s)" in out
     report = json.loads((tmp_path / "cli_out" / "surgery_report.json").read_text())
+    first, last = report["iterations"][0]["gap_mean"], report["iterations"][-1]["gap_mean"]
+    assert f"1 step, gap {first:.3f} -> {last:.3f}" in " ".join(out.split())
+    assert f"edit {report['edit']['norm']:.4g}" in " ".join(out.split()) and str(tmp_path / "cli_out") in out
     assert ("WARNING: not converged" in out) == (report["stop_reason"] == "max_iterations")
     assert str(tmp_path / "cli_out" / "dose_1") in out and "Margins on eval.dev" in out
     assert (tmp_path / "cli_out" / "dose_1" / "config.json").exists()

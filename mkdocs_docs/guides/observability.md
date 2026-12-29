@@ -52,7 +52,7 @@ df.dropna(subset=["outcome/reward_all"]).plot(x="step", y="outcome/reward_all")
 | `pgs train`, step line at an evaluation | `eval_se`, `eval_change`, `eval_change_se` | the standard error of the held-out loss, its change since the evaluation before on the same batches, and that change's error, which is much smaller. A change under two of its errors is not a change |
 | `pgs rl`, evaluations | `reward_se`, `reward_change`, `reward_change_se`, `n` | the same for the held-out reward, against the first evaluation, prompt by prompt |
 | `pgs rl`, `<output_dir>/held_out/step_N.jsonl` | the score of every held-out prompt | `pgs compare held_out/step_0.jsonl held_out/step_200.jsonl` |
-| `pgs distill`, evaluations | `dev_kl_se`, `dev_acc_se`, `dev_n` | the prompts, and the errors of the held-out accuracy (over prompts) and KL (over scoring micro-batches, so on the large side; only with 8 of them or more: a larger `dev_size` or a smaller `train.score_micro_seqs`) |
+| `pgs distill`, evaluations (not of `agent_traces` sources) | `dev_kl_se`, `dev_acc_se`, `dev_n` | the prompts, and the errors of the held-out accuracy (over prompts) and KL (over scoring micro-batches, so on the large side; only with 8 of them or more: a larger `dev_size` or a smaller `train.score_micro_seqs`) |
 
 ### RL: every group, or the groups that train
 

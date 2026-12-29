@@ -253,7 +253,7 @@ def test_the_log_of_an_rl_run(tmp_path, caplog):
         "evaluating on 3 held-out prompts after step 0 (it may first wait",
         "progress: step 3 of 3 (100%)",
         "checkpoint to resume from written in",
-        "end: held-out  step 0 -> step 3: reward ",
+        "step 0 -> step 3: reward ",
         f"pgs rollouts --dir {tmp_path / 'run'}",
         f"pgs eval --model {tmp_path / 'run' / 'final'}",
     ):

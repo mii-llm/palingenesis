@@ -1181,7 +1181,7 @@ def test_opd_trainer_balances_a_moe_student(tmp_path):
     logged = []
     trainer._log = lambda kind, metrics, step: logged.append((kind, metrics))
     scores, micro_batches = trainer._scores, []
-    trainer._scores = lambda batch, train: (
+    trainer._scores = lambda batch, train, units=None: (
         scores(batch, train),
         micro_batches.append(trainer._moe_micro_batches) if train else None,
     )[0]
