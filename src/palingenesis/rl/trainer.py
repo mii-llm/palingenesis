@@ -1696,6 +1696,11 @@ class RLTrainer:
     # ------------------------------------------------------------------- train
 
     def train(self) -> None:
+        for _ in self.train_steps(None):
+            pass
+
+    def train_steps(self, step_ctrl=None):
+        """Two-phase steppable RL training generator: update -> pause/yield (before publish) -> publish/eval/save."""
         config = self.config
         t = config.train
         failed = True  # until the run ends normally (a stop request included)
@@ -1736,7 +1741,8 @@ class RLTrainer:
                 waited = time.perf_counter() - t0
                 run.at = f"in step {step + 1}"
                 groups = self._fresh(batch.samples)
-                lr = self._lr_at(step) * getattr(getattr(self, "sentinel", None), "lr_scale", 1.0)
+                user_lr_scale = step_ctrl.lr_scale if step_ctrl is not None else 1.0
+                lr = self._lr_at(step) * getattr(getattr(self, "sentinel", None), "lr_scale", 1.0) * user_lr_scale
                 for i, group in enumerate(self.opt.param_groups):
                     group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                 t1 = time.perf_counter()
@@ -1813,6 +1819,36 @@ class RLTrainer:
                 train_time = time.perf_counter() - t1 - kl_time
                 if measure_kl:
                     metrics["time/update_kl"] = kl_time
+                if step_ctrl is not None:
+                    # Two-phase RL step boundary (Section 5.5): pause AFTER update and BEFORE publishing
+                    # weights so the background rollout thread does not race ahead into the next batch.
+                    from palingenesis.sdk.run import Step as _Step
+                    from palingenesis.sdk.run import sample_model_completions
+
+                    def _rl_sample(prompts, **kw):
+                        with self._pause_colocated_engine():
+                            return sample_model_completions(
+                                self.model,
+                                self.tok,
+                                prompts,
+                                device=self.device,
+                                is_parallel=(self.parallel.fsdp or self.parallel.world > 1),
+                                **kw,
+                            )
+
+                    step_ctrl.evaluate_fn = lambda s=step + 1: self.evaluate(s)
+                    step_ctrl.save_fn = lambda name=None, s=step + 1: self.save(name or f"step_{s}", s)
+                    step_ctrl.sample_fn = _rl_sample
+                    yield _Step(
+                        n=step + 1,
+                        logged=step % config.logging.log_every == 0,
+                        metrics={k: float(v) for k, v in {**batch.stats, **metrics}.items() if isinstance(v, (int, float))},
+                        skipped=not bool(trained),
+                        lr=float(lr),
+                        grad_norm=float(grad_norm),
+                    )
+                    if step_ctrl.stop_requested:
+                        self._stop = True
                 stopping = self._should_stop()
                 if stopping:
                     # Stop the producer before publishing so an on-policy (max_staleness == 0)

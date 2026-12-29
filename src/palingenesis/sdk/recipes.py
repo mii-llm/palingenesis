@@ -25,6 +25,7 @@ from palingenesis.eval.config import EvalConfig, EvalConfigError
 from palingenesis.opd.config import OPDConfig, OPDConfigError
 from palingenesis.rl.config import RLConfig, RLConfigError
 from palingenesis.sdk.result import Report, Result, open_run
+from palingenesis.sdk.run import Run
 from palingenesis.sdk.scope import RunScope, check_irreversible_conflict
 
 
@@ -178,6 +179,54 @@ class _TrainRecipe:
             config=self.config.to_dict(),
         )
 
+    def start(self, *, scope: bool = True) -> Run:
+        """Start a steppable `Run` context manager (`with recipe.start() as run: for step in run: ...`)."""
+        from palingenesis.train import train_steps
+
+        if not self.config.model.use_liger_kernel:
+            check_irreversible_conflict(
+                "liger_kernel",
+                False,
+                hint="Liger patches HuggingFace model classes globally.",
+            )
+        cfg_copy = copy.deepcopy(self.config)
+        cfg_dict = cfg_copy.to_dict()
+
+        def _make_gen(ctrl):
+            return train_steps(
+                cfg_copy,
+                plugins=self.plugins or None,
+                data=self.data,
+                eval_data=self.eval_data,
+                tokenizer=self.tokenizer,
+                step_control=ctrl,
+            )
+
+        def _make_result(tr):
+            if tr is None:
+                out_dir = Path(cfg_copy.train.output_dir)
+                return open_run(out_dir) if out_dir.is_dir() else Result(output_dir=out_dir, recipe=self._recipe_name)
+            return Result(
+                output_dir=Path(tr.output_dir),
+                recipe=self._recipe_name,
+                global_step=tr.global_step,
+                steps_this_run=tr.steps_this_run,
+                total_time_s=tr.total_time_s,
+                tokens_total=tr.tokens_total,
+                metrics=dict(tr.metrics),
+                best_eval_loss=tr.best_eval_loss,
+                best_step=tr.best_step,
+                config=cfg_dict,
+            )
+
+        return Run(
+            recipe=self._recipe_name,
+            output_dir=Path(cfg_copy.train.output_dir),
+            gen_factory=_make_gen,
+            result_builder=_make_result,
+            use_scope=scope,
+        )
+
 
 class SFT(_TrainRecipe):
     """Supervised fine-tuning recipe."""
@@ -324,6 +373,38 @@ class RL:
         result.config = self.config.to_dict()
         return result
 
+    def start(self, *, scope: bool = True) -> Run:
+        """Start a steppable two-phase `Run` over `RLTrainer`."""
+        cfg_copy = copy.deepcopy(self.config)
+        cfg_dict = cfg_copy.to_dict()
+        out_dir = Path(cfg_copy.train.output_dir)
+
+        def _make_gen(ctrl):
+            from palingenesis.rl.trainer import RLTrainer
+
+            trainer = RLTrainer(
+                cfg_copy,
+                rewards=self.rewards,
+                env=self.env,
+                dataset=self.data,
+                eval_dataset=self.eval_data,
+            )
+            return trainer.train_steps(ctrl)
+
+        def _make_result(_val):
+            res = open_run(out_dir) if out_dir.is_dir() else Result(output_dir=out_dir, recipe="RL")
+            res.recipe = "RL"
+            res.config = cfg_dict
+            return res
+
+        return Run(
+            recipe="RL",
+            output_dir=out_dir,
+            gen_factory=_make_gen,
+            result_builder=_make_result,
+            use_scope=scope,
+        )
+
 
 class OPD:
     """On-policy distillation recipe; automatically selects `TraceTrainer` for `agent_traces` sources (N8)."""
@@ -396,6 +477,37 @@ class OPD:
         result.recipe = "OPD"
         result.config = self.config.to_dict()
         return result
+
+    def start(self, *, scope: bool = True) -> Run:
+        """Start a steppable two-phase `Run` over `OPDTrainer` (or `TraceTrainer`)."""
+        cfg_copy = copy.deepcopy(self.config)
+        cfg_dict = cfg_copy.to_dict()
+        out_dir = Path(cfg_copy.train.output_dir)
+
+        def _make_gen(ctrl):
+            if self.uses_trace_trainer:
+                from palingenesis.opd.trace_trainer import TraceTrainer
+
+                trainer = TraceTrainer(cfg_copy)
+            else:
+                from palingenesis.opd.trainer import OPDTrainer
+
+                trainer = OPDTrainer(cfg_copy)
+            return trainer.train_steps(ctrl)
+
+        def _make_result(_val):
+            res = open_run(out_dir) if out_dir.is_dir() else Result(output_dir=out_dir, recipe="OPD")
+            res.recipe = "OPD"
+            res.config = cfg_dict
+            return res
+
+        return Run(
+            recipe="OPD",
+            output_dir=out_dir,
+            gen_factory=_make_gen,
+            result_builder=_make_result,
+            use_scope=scope,
+        )
 
 
 class Eval:

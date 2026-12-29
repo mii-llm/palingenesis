@@ -848,9 +848,11 @@ class OPDTrainer:
 
     def train(self) -> None:
         with flush_on_signal(self.dumps):  # SIGTERM writes the queued dumps before the process ends
-            self._train()
+            for _ in self.train_steps(None):
+                pass
 
-    def _train(self) -> None:
+    def train_steps(self, step_ctrl=None):
+        """Two-phase steppable OPD training generator: update -> pause/yield (before publish) -> publish/eval/save."""
         config = self.config
         stop_at = config.train.stop_at
         end = stop_at if 0 < stop_at < config.train.steps else config.train.steps
@@ -884,7 +886,7 @@ class OPDTrainer:
                     self.weights.publish()  # the producer waits for this step's version
                     run.done = step + 1
                     continue
-                lr = self._lr_at(step)
+                lr = self._lr_at(step) * (step_ctrl.lr_scale if step_ctrl is not None else 1.0)
                 for i, group in enumerate(self.opt.param_groups):
                     group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                 t1 = time.perf_counter()
@@ -915,6 +917,36 @@ class OPDTrainer:
                         torch.cuda.synchronize()
                 train_time = time.perf_counter() - t1
                 staleness = self.weights.version - batch.version
+                if step_ctrl is not None:
+                    # Two-phase OPD step boundary (Section 5.5): pause BEFORE publishing weights so the
+                    # background producer does not start the next batch ahead of user save()/evaluate().
+                    from palingenesis.sdk.run import Step as _Step
+                    from palingenesis.sdk.run import sample_model_completions
+
+                    step_ctrl.evaluate_fn = self.evaluate
+                    step_ctrl.save_fn = lambda name=None, s=step + 1: self.save(name or f"step_{s}", s)
+                    step_ctrl.sample_fn = lambda prompts, **kw: sample_model_completions(
+                        self.student, self.tok, prompts, device=self.device, is_parallel=False, **kw
+                    )
+                    preview = self._summarize(stats, batch)
+                    preview.update(cmr_stats)
+                    preview.update(moe_stats)
+                    preview.update(ratio)
+                    yield _Step(
+                        n=step + 1,
+                        logged=step % config.logging.log_every == 0 or bool(ratio),
+                        metrics={k: float(v) for k, v in preview.items() if isinstance(v, (int, float))},
+                        skipped=False,
+                        lr=float(lr),
+                        grad_norm=float(grad_norm),
+                    )
+                    if step_ctrl.stop_requested:
+                        self.orchestrator.stop_event.set()
+                        self.weights.notify()
+                        self.save(f"step_{step + 1}", step + 1)
+                        run.end("stopped", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
+                        failed = False
+                        return
                 self.weights.publish()
                 metrics = self._summarize(stats, batch)
                 metrics.update(cmr_stats)

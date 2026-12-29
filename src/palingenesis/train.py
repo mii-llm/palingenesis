@@ -569,6 +569,58 @@ def train(
     return _run(config, {"plugins": plugins, "data": data, "eval_data": eval_data, "tokenizer": tokenizer})
 
 
+def train_steps(
+    config: Config,
+    plugins: list | None = None,
+    *,
+    data=None,
+    eval_data=None,
+    tokenizer=None,
+    step_control=None,
+):
+    """Generator form of `train()` yielding one `Step` per optimizer step and returning `TrainResult`."""
+    return _run_iter(
+        config,
+        {
+            "plugins": plugins,
+            "data": data,
+            "eval_data": eval_data,
+            "tokenizer": tokenizer,
+            "step_control": step_control,
+        },
+    )
+
+
+def _run_iter(config: Config, run: dict):
+    """Generator backbone of `_run()`: yields `Step`s when `run['step_control']` is set and returns `TrainResult`."""
+    _new_run(run)
+    ok = False
+    interrupted = False
+    main = os.environ.get("RANK", "0") == "0"
+    try:
+        with runlog.status(lambda: _state(run)) if main else contextlib.nullcontext():
+            result = yield from _train_iter(config, run)
+        ok = True
+        return result
+    except GeneratorExit:
+        interrupted = True
+        logger.warning("end: interrupted (run closed early %s)", _where(run))
+        raise
+    except BaseException as error:  # now: closing the trackers and the process group can take minutes, or hang
+        runlog.failed(logger, error, _where(run), run["checkpoint"])
+        raise
+    finally:
+        if run["gc_ctrl"] is not None:  # restore auto GC even on KeyboardInterrupt or error
+            run["gc_ctrl"].cleanup()
+        if run["offloader"] is not None:  # its hooks on the model's layers, its pinned host memory
+            run["offloader"].close()
+        if run["async_eval"] is not None:  # the push sender; a started evaluator ends by itself
+            run["async_eval"].close(wait=False)
+        if run["tracker"] is not None:
+            run["tracker"].finish(exit_code=0 if (ok or interrupted) else 1)
+        cleanup_distributed()
+
+
 def _run(config: Config, run: dict) -> TrainResult:
     """train() with the state of the run in the caller's hands (see _new_run)."""
     _new_run(run)
@@ -628,11 +680,8 @@ def _phase(run: dict, what: str, prefix: str = "startup", spent: str = ""):
     run["phase"] = before
 
 
-def _train(config: Config, run: dict) -> TrainResult:
-    # ── CUDA allocator: expandable segments + GC threshold ────────────────
-    # Variable-length batches fragment the caching allocator (tens of GB
-    # "reserved but unallocated" → spurious OOM despite free memory).
-    # Set env and also apply dynamically for script/notebook callers that imported torch first.
+def _train_iter(config: Config, run: dict):
+    """Generator form of `_train()`."""
     if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ and "PYTORCH_ALLOC_CONF" not in os.environ:
         _alloc_conf = "expandable_segments:True,garbage_collection_threshold:0.8"
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = _alloc_conf
@@ -641,10 +690,9 @@ def _train(config: Config, run: dict) -> TrainResult:
         except Exception:  # noqa: BLE001 — older PyTorch or already initialized with incompatible backend
             pass
 
-    # ── Distributed ───────────────────────────────────────────────────────
     rank, local_rank, world_size = setup_distributed()
     if world_size == 1 and config.parallel.cpu_offload:
-        init_single_process_group()  # FSDP2's CPU offload on one GPU needs a (one-rank) process group
+        init_single_process_group()
     setup_logging(rank)
     if not torch.cuda.is_available():
         raise accelerator.NoGPUError(accelerator.no_gpu_message())
@@ -653,17 +701,34 @@ def _train(config: Config, run: dict) -> TrainResult:
 
     logger.info(f"rank={rank} local_rank={local_rank} world_size={world_size}")
     if world_size > 1 and not config.parallel.fsdp and config.parallel.strategy == "auto":
-        # With parallel.strategy: auto, parallel.fsdp: false refuses multi-rank (use parallel.strategy: ddp
-        # or parallel.fsdp: true to exchange gradients across ranks).
         raise ConfigError(
             f"{world_size} ranks with parallel.fsdp: false would train {world_size} separate models: "
             "set parallel.fsdp: true, parallel.strategy: ddp, or run one process."
         )
-    return _train_on(config, run, run.get("plugins"), rank, world_size, device)
+    return (yield from _train_on_iter(config, run, run.get("plugins"), rank, world_size, device))
+
+
+def _train(config: Config, run: dict) -> TrainResult:
+    gen = _train_iter(config, run)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as done:
+        return done.value
 
 
 def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: int, device) -> TrainResult:
     """The training run proper on `device`: a CUDA device in training, the CPU in the library's tests."""
+    gen = _train_on_iter(config, run, extra_plugins, rank, world_size, device)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as done:
+        return done.value
+
+
+def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_size: int, device):
+    """Generator backbone of `_train_on`: yields `Step` when `run['step_control']` is set, returns `TrainResult`."""
     _new_run(run)
     facts = [("output", config.train.output_dir)]
     if rank == 0:
@@ -2278,6 +2343,101 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     _lockstep_group = (
         dist.new_group(backend="gloo") if world_size > 1 and dist.is_available() and dist.is_initialized() else None
     )
+    step_ctrl = run.get("step_control")
+    orig_base_lrs = list(scheduler.base_lrs) if scheduler is not None else None
+    prev_lr_scale = 1.0
+    stopped_by_user = False
+
+    def _apply_lr_scale() -> None:
+        nonlocal prev_lr_scale
+        if step_ctrl is None or step_ctrl.lr_scale == prev_lr_scale:
+            return
+        if scheduler is not None and orig_base_lrs is not None:
+            scheduler.base_lrs = [b * step_ctrl.lr_scale for b in orig_base_lrs]
+        factor = step_ctrl.lr_scale / prev_lr_scale if prev_lr_scale > 0 else step_ctrl.lr_scale
+        for group in optimizer.param_groups:
+            group["lr"] = (
+                group["lr"] * factor
+                if prev_lr_scale > 0
+                else config.train.learning_rate * step_ctrl.lr_scale
+            )
+        prev_lr_scale = step_ctrl.lr_scale
+
+    if step_ctrl is not None:
+        from palingenesis.sdk.run import Step as _Step
+        from palingenesis.sdk.run import forward_backward_window, sample_model_completions
+
+        def _sdk_save(name: str | None = None):
+            if name:
+                target = Path(config.train.output_dir) / name
+                with _averaged_weights():
+                    save_final(model, tokenizer, str(target), is_fsdp, export=_export_to(target))
+                return target
+            with _averaged_weights():
+                save_checkpoint(
+                    model,
+                    tokenizer,
+                    optimizer,
+                    scheduler,
+                    global_step,
+                    config.train.output_dir,
+                    is_fsdp,
+                    epoch=start_epoch,
+                    micro_step=0,
+                    keep_latest_k=config.train.keep_checkpoints,
+                    data_ranks=data_world,
+                    layout=tp.layout() if tp is not None else None,
+                )
+            ckpt = Path(config.train.output_dir) / f"step-{global_step}"
+            run["checkpoint"] = str(ckpt)
+            return ckpt
+
+        def _sdk_fb(window, *, loss_fn=None):
+            refuse = ""
+            if config.memory.gradient_release:
+                refuse = "run.forward_backward() is not supported with memory.gradient_release=true."
+            elif pipe is not None:
+                refuse = "run.forward_backward() is not supported with pipeline parallelism."
+            elif config.memory.seco and loss_fn is not None:
+                refuse = "run.forward_backward(loss_fn=...) is not supported with memory.seco=true."
+            return forward_backward_window(
+                model,
+                window,
+                device=device,
+                compute_dtype=compute_dtype,
+                bf16=config.train.bf16,
+                loss_fn=loss_fn,
+                refuse_reason=refuse,
+            )
+
+        def _sdk_optim_step():
+            nonlocal global_step
+            if config.memory.gradient_release:
+                raise ConfigError("run.optim_step() is not supported with memory.gradient_release=true.")
+            _apply_lr_scale()
+            gn = clip_or_measure_grad_norm_(model.parameters(), config.train.max_grad_norm)
+            gn_f = float(gn.full_tensor().item() if hasattr(gn, "full_tensor") else gn.item())
+            optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            global_step += 1
+            cur_lr = float(optimizer.param_groups[0]["lr"])
+            return _Step(n=global_step, logged=False, metrics={"grad_norm": gn_f}, lr=cur_lr, grad_norm=gn_f)
+
+        step_ctrl.evaluate_fn = lambda: _evaluate(global_step)
+        step_ctrl.save_fn = _sdk_save
+        step_ctrl.sample_fn = lambda prompts, **kw: sample_model_completions(
+            model,
+            tokenizer,
+            prompts,
+            device=device,
+            is_parallel=(is_fsdp or tp is not None or pipe is not None or world_size > 1),
+            **kw,
+        )
+        step_ctrl.forward_backward_fn = _sdk_fb
+        step_ctrl.optim_step_fn = _sdk_optim_step
+
     if config.train.max_steps > 0 and global_step >= config.train.max_steps:
         logger.warning(
             "Resumed at step %d, which already reaches train.max_steps=%d — 0 steps will run "
@@ -3301,6 +3461,31 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 t_step = time.perf_counter()  # after the checkpoint: its time is not the next step's
                 if _profiler is not None:
                     _profiler.step()
+                if step_ctrl is not None:
+                    gc_ctrl.cleanup()
+                    step_metrics = dict(tracker.latest)
+                    step_lr = float(optimizer.param_groups[0]["lr"])
+                    step_gn = float(gn_val) if _grad_release is None and gn_val is not None else None
+                    yield _Step(
+                        n=global_step,
+                        logged=bool(is_log_step),
+                        metrics=step_metrics,
+                        skipped=bool(spike_detected) if _grad_release is None else False,
+                        lr=step_lr,
+                        grad_norm=step_gn,
+                    )
+                    _apply_lr_scale()
+                    gc_ctrl.disable_auto_gc()
+                    t_step = time.perf_counter()
+                    if step_ctrl.stop_requested:
+                        stop_now = True
+                        if _lockstep_group is not None:
+                            flag = torch.tensor([1], dtype=torch.int64)
+                            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=_lockstep_group)
+                            stop_now = bool(flag.item())
+                        if stop_now:
+                            stopped_by_user = True
+                            break
                 if config.train.max_steps > 0 and global_step >= config.train.max_steps:
                     break
 
@@ -3325,7 +3510,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 "token count exceeds one packed block (data.max_seq_length)."
             )
 
-        if config.train.max_steps > 0 and global_step >= config.train.max_steps:
+        if stopped_by_user or (config.train.max_steps > 0 and global_step >= config.train.max_steps):
             break
 
     # ── Finish ────────────────────────────────────────────────────────────

@@ -34,9 +34,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RL": ("palingenesis.sdk.recipes", "RL"),
     "OPD": ("palingenesis.sdk.recipes", "OPD"),
     "Eval": ("palingenesis.sdk.recipes", "Eval"),
-    # Results & scoping
+    # Results, runs & scoping
     "Report": ("palingenesis.sdk.result", "Report"),
     "Result": ("palingenesis.sdk.result", "Result"),
+    "Run": ("palingenesis.sdk.run", "Run"),
+    "Step": ("palingenesis.sdk.run", "Step"),
     "open": ("palingenesis.sdk.result", "open_run"),
     "RunScope": ("palingenesis.sdk.scope", "RunScope"),
     # Configs
@@ -81,8 +83,10 @@ __all__ = [
     "Ramp",
     "Report",
     "Result",
+    "Run",
     "RunScope",
     "SFT",
+    "Step",
     "TrainerPlugin",
     "__version__",
     "list_components",
@@ -103,6 +107,7 @@ if TYPE_CHECKING:
     from palingenesis.sdk.recipes import DPO, KD, OPD, RL, SFT, Eval
     from palingenesis.sdk.result import Report, Result
     from palingenesis.sdk.result import open_run as open
+    from palingenesis.sdk.run import Run, Step
     from palingenesis.sdk.scope import RunScope
 
 
