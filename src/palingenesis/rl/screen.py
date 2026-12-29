@@ -43,6 +43,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from palingenesis import terminal
 from palingenesis.evalstats import wilson_interval
 
 logger = logging.getLogger(__name__)
@@ -454,16 +455,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
-        print(
-            f"{summary['rows']} rows, k = {args.k}: unsolved {summary['unsolved']}, partial {summary['partial']}, "
-            f"solved {summary['solved']}, failed {summary['failed']}; kept {summary['kept']} "
-            f"({summary['kept_share']:.1%}) -> {kept_path}"
-        )
-        for edges, n in summary["histogram"].items():
-            print(f"  pass rate {edges:<14} {n}")
-        for name, s in summary.get("families", {}).items():
-            print(f"  {name}: {s['rows']} rows, kept {s['kept']} ({s['kept_share']:.1%}), mean pass rate "
-                  f"{s['mean_pass_rate'] if s['mean_pass_rate'] is None else round(s['mean_pass_rate'], 3)}")  # fmt: skip
+        console = terminal.make_console()
+        terminal.title(console, "pgs screen", str(args.config))
+        kept = f"{summary['kept']:,} rows ({summary['kept_share']:.1%}) -> {kept_path}"
+        counts = ", ".join(f"{summary[k]:,} {k}" for k in ("unsolved", "partial", "solved", "failed"))
+        terminal.facts(console, [("Screened", f"{summary['rows']:,} rows, k = {args.k}: {counts}"), ("Kept", kept)])
+        console.print()
+        rows = [(edges, f"{n:,}") for edges, n in summary["histogram"].items()]
+        terminal.table(console, [("pass rate", "left"), ("rows", "right")], rows)
+        if summary.get("families"):
+            console.print()
+            rows = [
+                (name, f"{s['rows']:,}", f"{s['kept']:,}", f"{s['kept_share']:.1%}",
+                 "-" if s["mean_pass_rate"] is None else f"{s['mean_pass_rate']:.3f}")
+                for name, s in summary["families"].items()
+            ]  # fmt: skip
+            names = ("rows", "kept", "share", "mean pass rate")
+            terminal.table(console, [("family", "left"), *((name, "right") for name in names)], rows)
     return 0 if summary["kept"] else 1
 
 

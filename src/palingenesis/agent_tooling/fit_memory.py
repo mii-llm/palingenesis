@@ -243,6 +243,8 @@ class Report:
         reason = ""
         if c.skipped:
             state, reason = Text("skipped", terminal.QUIET), c.skipped
+        elif c.result is None:
+            state = Text("not measured", terminal.QUIET)
         elif result.get("oom"):
             state = Text("out of memory", terminal.BAD)
         elif result.get("error"):
@@ -381,9 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         ("GPU", gpu),
         ("Limit", f"{limit_gb:.1f} GiB ({args.headroom:.0%} of {budget_gb:.1f} GiB)"),
     ]
-    if not terminal.is_live(console):
-        facts.insert(0, terminal.job_fact())
-    terminal.facts(console, facts)
+    terminal.facts(console, [*terminal.log_facts(console), *facts])
     if unified and not args.gpu_memory_gb:
         terminal.paragraph(
             console,
@@ -437,6 +437,7 @@ def _measure_all(report: Report, args, overrides: list[str]) -> bool:
     start = time.perf_counter()
     report.rows.header()
     interrupted = stopped = False
+    left_out: list[Candidate] = []
     for i, c in enumerate(cands, 1):
         position = f"{i}/{len(cands)}"
         if c.skipped:
@@ -450,12 +451,17 @@ def _measure_all(report: Report, args, overrides: list[str]) -> bool:
                 c.result = measure_in_subprocess(args.config, overrides, c, args.steps)
         except KeyboardInterrupt:
             interrupted = True
+            left_out = cands[i - 1 :]
             break
         times.append(time.perf_counter() - began)
         report.add(position, c, times[-1])
         if args.first_fit and c.fits(report.limit_gb):
             stopped = True
+            left_out = cands[i:]
             break
+    for i, c in enumerate(cands, 1):
+        if any(c is other for other in left_out):
+            report.add(f"{i}/{len(cands)}", c)
     done = f"{len(times)} of {todo} settings run in {terminal.duration(time.perf_counter() - start)}"
     ending = ": interrupted" if interrupted else " (--first-fit)" if stopped else ""
     console.print()

@@ -1,6 +1,7 @@
 """palingenesis.terminal and the reports of pgs fit / pgs validate: the same lines on a terminal and in a log."""
 
 import io
+import os
 import re
 
 import pytest
@@ -9,6 +10,7 @@ from palingenesis import terminal
 from palingenesis.agent_tooling import _args, fit_memory, validate_masking
 from palingenesis.agent_tooling.fit_memory import Candidate, Report, balanced, describe, smallest
 from palingenesis.config import Config
+from palingenesis.data import IGNORE_INDEX
 
 
 class Tty(io.StringIO):
@@ -40,7 +42,8 @@ def test_a_log_has_no_redrawn_lines_even_when_colour_is_forced(monkeypatch, forc
     with terminal.activity(console, "1/2", "working"), terminal.progress(console, "reading", 3) as update:
         update(3)
         console.print("a line")
-    assert re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()) == "a line\n"  # colour at most, no cursor movement
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()).splitlines()  # colour at most, no cursor movement
+    assert re.fullmatch(r"  \d\d:\d\d:\d\d  1/2  running: working", lines[0]) and lines[1:] == ["a line"]
 
 
 def test_a_log_ignores_the_width_of_the_submitting_terminal():
@@ -298,23 +301,83 @@ def _report(results, **kwargs):
 def test_validate_report():
     text = _report(_results(), num_samples=100)
     assert "2 (all there are; 100 asked for)" in text and "150 of 300 (50.0%)" in text
-    assert "150 tokens on average, 200 at most" in text and "OK  Masking looks healthy." in text
+    assert "150 tokens on average, 200 at most" in text and "OK: Masking looks healthy." in text
     text = _report(_results(issues=["WARNING: a: b", "BUG: c"], samples_all_masked=1))
-    assert "WARNING  a: b" in text and "ERROR  c" in text and re.search(r"Nothing trained +1 sample\n", text)
+    assert "WARNING: a: b" in text and "BUG: c" in text and re.search(r"Nothing trained +1 sample\n", text)
 
 
 def test_validate_report_without_samples():
     text = _report(_results(total_samples=0, seq_lengths=[], train_ratios=[], issues=["CRITICAL: No samples."]))
-    assert text == "  ERROR  No samples.\n"
+    assert "0 of 0 (0.0%)" in text and text.endswith("\n  CRITICAL: No samples.\n")
 
 
 @pytest.mark.parametrize("issue, code", [("OK: fine", 0), ("WARNING: look", 0), ("BUG: bad", 1), ("CRITICAL: no", 1)])
 def test_validate_exit_code(tmp_path, monkeypatch, capsys, issue, code):
     path = tmp_path / "c.yaml"
     path.write_text("data:\n  dataset: rows.jsonl\n")
-    monkeypatch.setattr(terminal, "quiet_progress_bars", lambda: None)  # a process-wide switch
     monkeypatch.setattr(validate_masking, "validate", lambda *a: _results(issues=[issue]))
     with pytest.raises(SystemExit) as e:
         validate_masking.main([str(path)])
     assert e.value.code == code
     assert ("pgs fit" in capsys.readouterr().out) is (code == 0)
+
+
+# ── plain output, and nothing left out ───────────────────────────────────────
+
+
+class _Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+@pytest.fixture
+def no_library_switches(monkeypatch):
+    for name in (terminal.PLAIN, "NO_COLOR", "TQDM_MININTERVAL"):
+        monkeypatch.setenv(name, "")  # restored after the test, whatever the code sets
+        monkeypatch.delenv(name)
+
+
+def test_the_plain_flag_works_anywhere_and_is_inherited(monkeypatch, no_library_switches):
+    assert terminal.take_plain_flag(["fit", "--plain", "sft.yaml"]) == ["fit", "sft.yaml"]
+    assert os.environ[terminal.PLAIN] == "1" and os.environ["NO_COLOR"] == "1"
+    assert terminal.take_plain_flag(["env", "run", "--", "--plain"]) == ["env", "run", "--", "--plain"]
+
+
+@pytest.mark.parametrize("value, plain", [("1", True), ("true", True), ("0", False), ("", False), ("off", False)])
+def test_plain_output_on_a_terminal_is_what_a_log_gets(monkeypatch, value, plain):
+    monkeypatch.setenv(terminal.PLAIN, value)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    out = _Terminal()
+    console = terminal.make_console(out)
+    with terminal.activity(console, "1/2", "working"):
+        terminal.issues(console, ["CRITICAL: no"])
+    assert ("\x1b" not in out.getvalue()) is plain and terminal.is_terminal(console) is not plain
+
+
+def test_levels_are_printed_as_they_are():
+    out = io.StringIO()
+    found = ["OK: a", "INFO: b", "WARNING: c: d", "BUG: e", "CRITICAL: f", "no level: g"]
+    terminal.issues(terminal.make_console(out), found)
+    assert [line.strip() for line in out.getvalue().splitlines()] == [*found[:-1], "INFO: no level: g"]
+
+
+def test_text_of_a_dataset_cannot_control_the_terminal():
+    assert terminal.visible("a\x1b[2Jb\nc\td") == "a\\x1b[2Jb\\nc\\td"
+
+
+def test_table_rows_are_one_line_in_a_log_and_folded_on_a_terminal(monkeypatch):
+    rows = [("a", "word " * 60), ("bbb", "x")]
+    log, tty = io.StringIO(), _Terminal()
+    monkeypatch.setenv("TERM", "dumb")
+    terminal.table(terminal.make_console(log), [("k", "right"), ("text", "left")], rows)
+    terminal.table(terminal.make_console(tty), [("k", "right"), ("text", "left")], rows)
+    assert len(log.getvalue().splitlines()) == 3 and log.getvalue().splitlines()[2] == "  bbb  x"
+    assert all(len(line) <= 80 for line in tty.getvalue().splitlines()) and len(tty.getvalue().splitlines()) > 5
+
+
+def test_inspect_segments_say_in_words_what_is_trained():
+    from palingenesis.agent_tooling.inspect_batch import segments
+
+    x = IGNORE_INDEX
+    assert segments([x, x, 5, 6, x]) == [(0, 2, False), (2, 4, True), (4, 5, False)] and segments([]) == []

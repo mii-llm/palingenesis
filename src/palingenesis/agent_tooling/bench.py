@@ -61,6 +61,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+
 RESULT_PREFIX = "BENCH_RESULT "
 
 # GPU kernels by kind: the first rule whose words appear in the (lower-cased) kernel name wins
@@ -903,132 +908,138 @@ def _fmt(value, spec: str, missing: str = "-") -> str:
 
 
 def report(summaries: list[dict]) -> str:
+    """The report as text."""
+    return terminal.rendered(lambda console: print_report(summaries, console))
+
+
+def print_report(summaries: list[dict], console: Console) -> None:
     base = summaries[0]
-    lines = [f"  {'variant':<22} {'tok/s':>9} {'range':>15} {'vs first':>9} {'step ms':>8} {'p90':>7} "
-             f"{'alloc GiB':>10} {'process GiB':>12} {'slow':>5}"]  # fmt: skip
+    several = any(s.get("runs", 1) > 1 for s in summaries)
+    columns = [("variant", "left"), ("tok/s", "right"), *([("range", "right")] if several else []),
+               ("vs first", "right"), ("step ms", "right"), ("p90 ms", "right"), ("allocated GiB", "right"),
+               ("process GiB", "right"), ("slow steps", "right"), ("result", "left")]  # fmt: skip
+    rows: list[list[str | Text]] = []
     for s in summaries:
         if not s["ok"]:
-            lines.append(f"  {s['name']:<22} failed: {s.get('failure', 'no result')}")
+            failure = Text(f"failed: {s.get('failure', 'no result')}", terminal.BAD)
+            rows.append([s["name"], *["-"] * (len(columns) - 2), failure])
             continue
         lo, hi = s["tokens_per_s_range"]
-        rng = f"{lo:,.0f}-{hi:,.0f}" if s["runs"] > 1 else ""
-        vs = (
-            ""
-            if s is base or not base.get("tokens_per_s")
-            else f"{100 * (s['tokens_per_s'] / base['tokens_per_s'] - 1):+.1f}%"
-        )
-        lines.append(
-            f"  {s['name']:<22} {s['tokens_per_s']:>9,.0f} {rng:>15} {vs:>9} {_fmt(s['step_ms_median'], '.0f'):>8} "
-            f"{_fmt(s['step_ms_p90'], '.0f'):>7} {_fmt(s['peak_allocated_gib'], '.1f'):>10} "
-            f"{_fmt(s['peak_process_gib'], '.1f'):>12} {s['slow_steps']:>5}"
-        )
+        same = s is base or not base.get("tokens_per_s")
+        spread = [f"{lo:,.0f}-{hi:,.0f}" if s["runs"] > 1 else "-"] if several else []
+        partly = "" if s["ok"] == s["runs"] else f"{s['ok']} of {s['runs']} runs ok"
+        rows.append(
+            [s["name"], f"{s['tokens_per_s']:,.0f}", *spread,
+             "-" if same else f"{100 * (s['tokens_per_s'] / base['tokens_per_s'] - 1):+.1f}%",
+             _fmt(s["step_ms_median"], ".0f"), _fmt(s["step_ms_p90"], ".0f"), _fmt(s["peak_allocated_gib"], ".1f"),
+             _fmt(s["peak_process_gib"], ".1f"), str(s["slow_steps"]), partly or Text("ok", terminal.GOOD)]
+        )  # fmt: skip
+    terminal.table(console, columns, rows)
+    for s in summaries:
         if s.get("note"):
-            lines.append(f"  {'':<22} note: {s['note']}")
+            terminal.paragraph(console, f"{s['name']}: {s['note']}")
     profiled = [s for s in summaries if s.get("profile")]
     if profiled:
-        kinds = []
-        for s in profiled:
-            kinds += [k for k in s["profile"]["kinds_ms_per_step"] if k not in kinds]
-        lines += [
-            "",
-            "  GPU time per step (ms), by kind:",
-            "  " + f"{'':<22}" + "".join(f"{s['name'][:12]:>13}" for s in profiled),
-        ]
-        rows = [("wall", "wall_ms_per_step"), ("GPU busy", "gpu_busy_ms_per_step")]
-        for label, key in rows:
-            lines.append("  " + f"{label:<22}" + "".join(f"{s['profile'][key]:>13.1f}" for s in profiled))
-        lines.append(
-            "  " + f"{'GPU busy share':<22}" + "".join(f"{s['profile']['gpu_busy_share']:>12.0%} " for s in profiled)
-        )
-        for kind in kinds:
-            lines.append(
-                "  "
-                + f"{kind:<22}"
-                + "".join(f"{s['profile']['kinds_ms_per_step'].get(kind, 0.0):>13.1f}" for s in profiled)
-            )
-        names = []
-        for s in profiled:
-            names += [n for n in s["profile"]["ranges"] if n not in names]
-        if names:
-            lines += ["", "  Named ranges, wall ms per step (calls per step), the GPU work they wait for included:"]
-            for n in names:
-                cells = []
-                for s in profiled:
-                    r = s["profile"]["ranges"].get(n)
-                    cells.append(f"{r['cpu_ms_per_step']:>8.1f} ({r['calls_per_step']:.0f})" if r else f"{'-':>13}")
-                lines.append("  " + f"{n:<22}" + "".join(f"{c:>13}" for c in cells))
-        for s in profiled:
-            lines += ["", f"  Top kernels, {s['name']} (ms per step, calls per step, kind):"]
-            for k in s["profile"]["top_kernels"][:8]:
-                lines.append(
-                    f"    {k['ms_per_step']:>8.1f} {k['calls_per_step']:>6.0f}  {k['kind']:<20} {k['name'][:70]}"
-                )
+        _print_profiles(console, profiled)
     for s in summaries:
-        lines += _code_sections(s)
-    return "\n".join(lines)
+        _print_code(console, s)
 
 
-def _code_sections(s: dict) -> list[str]:
-    """The report's sections in the code's terms for one variant: GPU time by code site and by phase, the
-    palingenesis call sites, the sync points, the memory at the peak, compile, findings."""
-    lines: list[str] = []
+def _print_profiles(console: Console, profiled: list[dict]) -> None:
+    """GPU time per step by kind and by named range, one column per variant; then each variant's top kernels."""
+    kinds = list(dict.fromkeys(k for s in profiled for k in s["profile"]["kinds_ms_per_step"]))
+    variants = [(s["name"], "right") for s in profiled]
+    terminal.heading(console, "GPU time per step (ms), by kind")
+    rows = [
+        ["wall", *(f"{s['profile']['wall_ms_per_step']:.1f}" for s in profiled)],
+        ["GPU busy", *(f"{s['profile']['gpu_busy_ms_per_step']:.1f}" for s in profiled)],
+        ["GPU busy share", *(f"{s['profile']['gpu_busy_share']:.0%}" for s in profiled)],
+        *([k, *(f"{s['profile']['kinds_ms_per_step'].get(k, 0.0):.1f}" for s in profiled)] for k in kinds),
+    ]
+    terminal.table(console, [("", "left"), *variants], rows)
+    names = list(dict.fromkeys(n for s in profiled for n in s["profile"]["ranges"]))
+    if names:
+        terminal.heading(console, "Named ranges: wall ms per step (calls per step), with the GPU work they wait for")
+        rows = []
+        for n in names:
+            ranges = [s["profile"]["ranges"].get(n) for s in profiled]
+            rows.append([n, *(f"{r['cpu_ms_per_step']:.1f} ({r['calls_per_step']:.0f})" if r else "-" for r in ranges)])
+        terminal.table(console, [("range", "left"), *variants], rows)
+    for s in profiled:
+        terminal.heading(console, f"Top kernels, {s['name']}")
+        rows = [
+            [f"{k['ms_per_step']:.1f}", f"{k['calls_per_step']:.0f}", k["kind"], k["name"][:70]]
+            for k in s["profile"]["top_kernels"][:8]
+        ]
+        terminal.table(console, [("ms", "right"), ("calls", "right"), ("kind", "left"), ("kernel", "left")], rows)
+
+
+def _print_code(console: Console, s: dict) -> None:
+    """The sections in the code's terms for one variant: GPU time by code site and by phase, the palingenesis call
+    sites, the sync points, the memory at the peak, compile, findings."""
     attr, sync, mem, comp = (s.get(k) for k in ("attribution", "sync", "memory", "compile"))
-    if not any((attr, sync, mem, comp, s.get("findings"))):
-        return lines
-    lines += ["", f"  ── {s['name']}: where the time and the memory go in the code"]
+    sites = [("ms", "right"), ("share", "right"), ("function", "left")]
     if attr:
         phases = ", ".join(f"{k} {v:.1f}" for k, v in attr["phases_ms_per_step"].items())
-        lines += [
-            f"  GPU time per step by phase (ms): {phases}",
-            "  GPU time per step by function (file:line where it starts; ms, share, phases):",
-        ]
+        terminal.heading(console, f"{s['name']}: GPU time per step by function")
+        terminal.paragraph(console, f"by phase (ms): {phases}")
+        rows = []
         for i, site in enumerate(attr["sites"]):
-            ph = " ".join(f"{k[:3]} {v:.1f}" for k, v in site["phases_ms_per_step"].items())
-            lines.append(f"    {site['ms_per_step']:>8.1f} {site['share']:>5.0%}  {site['site'][:78]}  [{ph}]")
-            if i < 6:  # the operations inside the largest functions
-                ops = site.get("ops_ms_per_step") or {}
-                lines.append("             " + "; ".join(f"{k} {v:.0f}" for k, v in list(ops.items())[:5]))
-        lines.append("  by the palingenesis function that asked for it:")
-        for c in attr["callers"][:8]:
-            lines.append(f"    {c['ms_per_step']:>8.1f} {c['share']:>5.0%}  {c['site'][:90]}")
+            by_phase = " ".join(f"{k[:3]} {v:.1f}" for k, v in site["phases_ms_per_step"].items())
+            rows.append([f"{site['ms_per_step']:.1f}", f"{site['share']:.0%}", f"{site['site'][:78]}  [{by_phase}]"])
+            ops = list((site.get("ops_ms_per_step") or {}).items())[:5]
+            if i < 6 and ops:  # the operations inside the largest functions
+                rows.append(["", "", Text("  " + "; ".join(f"{k} {v:.0f}" for k, v in ops), terminal.QUIET)])
+        terminal.table(console, sites, rows)
+        terminal.heading(console, f"{s['name']}: GPU time by the palingenesis function that asked for it")
+        rows = [[f"{c['ms_per_step']:.1f}", f"{c['share']:.0%}", c["site"][:90]] for c in attr["callers"][:8]]
+        terminal.table(console, sites, rows)
         total = attr["gpu_ms_per_step"] or 1.0
-        lines.append(
-            "  the functions behind each kind of GPU work (not matmul or attention; over 3% of GPU time; ms per step):"
-        )
-        for kind, sites in attr.get("kinds_by_site", {}).items():
-            ms = sum(x["ms_per_step"] for x in sites)
-            if ms / total < 0.03 or kind in ("matmul", "attention", "linear attention"):
-                continue
-            lines.append(f"    {kind}: " + "; ".join(f"{x['site'][:60]} {x['ms_per_step']:.0f}" for x in sites[:3]))
+        rows = []
+        for kind, where in attr.get("kinds_by_site", {}).items():
+            ms = sum(x["ms_per_step"] for x in where)
+            if ms / total >= 0.03 and kind not in ("matmul", "attention", "linear attention"):
+                rows.append([kind, "; ".join(f"{x['site'][:60]} {x['ms_per_step']:.0f}" for x in where[:3])])
+        if rows:
+            terminal.heading(console, f"{s['name']}: the functions behind each kind of GPU work (ms per step)")
+            terminal.paragraph(console, "without matmul and attention; kinds over 3% of the GPU time", style="dim")
+            terminal.table(console, [("kind", "left"), ("functions", "left")], rows)
     if sync:
-        lines.append(f"  Sync points (the CPU waits for the GPU), by calling function: {sync['per_step']:.0f} per step, "
-                     f"{sync['cpu_ms_per_step']:.1f} ms per step")  # fmt: skip
-        for x in sync["sites"][:8]:
-            lines.append(
-                f"    {x['per_step']:>6.0f}/step {x['cpu_ms_per_step']:>7.1f} ms  {x['op']:<26} {x['site'][:70]}"
-            )
+        waits = f"{sync['per_step']:.0f} per step, {sync['cpu_ms_per_step']:.1f} ms per step"
+        terminal.heading(console, f"{s['name']}: sync points, where the CPU waits for the GPU: {waits}")
+        rows = [
+            [f"{x['per_step']:.0f}", f"{x['cpu_ms_per_step']:.1f}", x["op"], x["site"][:70]] for x in sync["sites"][:8]
+        ]
+        columns = [("per step", "right"), ("ms", "right"), ("operation", "left"), ("called by", "left")]
+        terminal.table(console, columns, rows)
     if mem:
         before = ", ".join(f"{k} {v:.1f}" for k, v in (mem.get("before_step") or {}).items())
-        lines.append(f"  Memory at the peak of a step: {mem['peak_gib']:.1f} GiB = {mem['before_recording_gib']:.1f} held "
-                     f"between steps ({before}) + {mem['during_run_gib']:.1f} allocated during the step, by the code "
-                     "that allocated it:")  # fmt: skip
+        terminal.heading(console, f"{s['name']}: memory at the peak of a step: {mem['peak_gib']:.1f} GiB")
+        held = f"{mem['before_recording_gib']:.1f} GiB held between steps ({before})"
+        during = f"{mem['during_run_gib']:.1f} GiB allocated during the step, by this code:"
+        terminal.paragraph(console, f"{held}, {during}")
+        rows = []
         for x in mem["sites"]:
-            caller = f"  (from {x['caller']})" if x.get("caller") else ""
-            lines.append(f"    {x['gib']:>7.2f} GiB {x['blocks']:>6} blocks  {x['site'][:70]}{caller[:60]}")
+            caller = f"  (from {x['caller'][:52]})" if x.get("caller") else ""
+            rows.append([f"{x['gib']:.2f}", f"{x['blocks']:,}", x["site"][:70] + caller])
+        terminal.table(console, [("GiB", "right"), ("blocks", "right"), ("allocated by", "left")], rows)
         if mem.get("truncated"):
-            lines.append("    (the allocation history filled its buffer: the peak may be later than recorded)")
+            text = "WARNING: the allocation history filled its buffer: the peak may be later than recorded"
+            terminal.issues(console, [text])
         if mem.get("snapshot"):
-            lines.append(f"    snapshot: {mem['snapshot']} (open it at https://pytorch.org/memory_viz)")
+            terminal.paragraph(console, f"snapshot: {mem['snapshot']} (open it at https://pytorch.org/memory_viz)")
     if comp:
-        st = comp["stats"]
-        lines.append(f"  torch.compile: {comp['graph_breaks']} graph breaks, {st.get('unique_graphs', 0)} graphs"
-                     + (f", {st.get('calls_captured', 0)} calls captured" if st.get("calls_captured") else ""))  # fmt: skip
-        for r in comp["graph_break_reasons"][:4]:
-            lines.append(f"    {r['count']:>4}x  {r['reason'][:110]}")
+        stats = comp["stats"]
+        captured = f", {stats.get('calls_captured', 0)} calls captured" if stats.get("calls_captured") else ""
+        breaks = f"{comp['graph_breaks']} graph breaks, {stats.get('unique_graphs', 0)} graphs{captured}"
+        terminal.heading(console, f"{s['name']}: torch.compile: {breaks}")
+        rows = [[f"{r['count']}x", r["reason"][:110]] for r in comp["graph_break_reasons"][:4]]
+        if rows:
+            terminal.table(console, [("", "right"), ("reason", "left")], rows)
     if s.get("findings"):
-        lines.append("  Findings:")
-        lines += [f"    - {f}" for f in s["findings"]]
-    return lines
+        terminal.heading(console, f"{s['name']}: findings")
+        for finding in s["findings"]:
+            terminal.paragraph(console, f"- {finding}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1036,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from palingenesis.config import Config
 
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog=__doc__,
+    parser = argparse.ArgumentParser(prog="pgs bench", description=__doc__.split("\n")[0], epilog=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
     parser.add_argument("--config", required=True)
     parser.add_argument("--variant", action="append", default=[], help="name:key=value,key=value (repeatable)")
@@ -1067,22 +1078,31 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.from_cli(["--config", args.config, *rest])  # fails here on a bad config, not in every child
     for v in variants:
         Config.from_cli(["--config", args.config, *rest, *v.flags()])
-    progress = sys.stderr if args.json else sys.stdout
-    print(f"{config.model.name_or_path} | {config.train.per_device_batch_size} x {config.data.max_seq_length} tokens "
-          f"per micro-batch x {config.train.gradient_accumulation_steps} | {args.warmup} warm-up steps, "
-          f"{args.steps} timed" + (f", {args.profile} profiled" if args.profile else "")
-          + (f", {args.repeat} runs each" if args.repeat > 1 else ""), file=progress)  # fmt: skip
-    for r in range(args.repeat):
+    console = terminal.make_console(sys.stderr if args.json else sys.stdout)
+    terminal.title(console, "pgs bench", config.model.name_or_path)
+    rows = f"{config.train.per_device_batch_size} x {config.data.max_seq_length:,} tokens per micro-batch"
+    steps = f"{args.warmup} warm-up, {args.steps} timed" + (f", {args.profile} profiled" if args.profile else "")
+    terminal.facts(
+        console,
+        [*terminal.log_facts(console), ("Rows", f"{rows}, {config.train.gradient_accumulation_steps} micro-batches per step"),
+         ("Steps", steps + (f"; {args.repeat} runs of each variant" if args.repeat > 1 else ""))],
+    )  # fmt: skip
+    console.print()
+    todo, n = len(variants) * args.repeat, 0
+    for _ in range(args.repeat):
         for v in variants:
-            label = f" (run {r + 1})" if args.repeat > 1 else ""
-            print(f"  running: {v.name}{label} ...", file=progress, flush=True)
-            v.results.append(measure_in_subprocess(args.config, rest, v, args))
+            n += 1
+            began = time.perf_counter()
+            with terminal.activity(console, f"{n}/{todo}", v.name):
+                v.results.append(measure_in_subprocess(args.config, rest, v, args))
+            took = terminal.duration(time.perf_counter() - began)
+            terminal.paragraph(console, f"{n}/{todo}  {v.name}: done in {took}", style=terminal.QUIET)
     summaries = [summary(v) for v in variants]
     if args.json:
         print(json.dumps({"variants": summaries, "runs": {v.name: v.results for v in variants}}, indent=2))
     else:
-        print()
-        print(report(summaries))
+        console.print()
+        print_report(summaries, console)
     return 0 if all(s["ok"] == s["runs"] for s in summaries) else 1
 
 

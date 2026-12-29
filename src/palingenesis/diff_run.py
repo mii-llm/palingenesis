@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from palingenesis import terminal
 from palingenesis.evalstats import mcnemar_exact, paired_bootstrap
 from palingenesis.pairs import _expand_jsonl_inputs, _load, text_of
 
@@ -242,15 +243,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(
-            f"matched={report['matched_items']} before={report['before_mean']} after={report['after_mean']} "
-            f"delta={report['delta']} (+{report['improvements']} / -{report['regressions']}, mcnemar_p={report['mcnemar_p']})"
-        )
+        console = terminal.make_console()
+        terminal.title(console, "pgs diff-run")
+        rows = [
+            ("Matched", f"{report['matched_items']} items"),
+            ("Score", f"{report['before_mean']} -> {report['after_mean']} (delta {report['delta']})"),
+            (
+                "Flipped",
+                f"{report['improvements']} better, {report['regressions']} worse (McNemar p {report['mcnemar_p']})",
+            ),
+        ]
         if args.mine_out:
-            print(f"mined {report['mined_regression_pairs']} regression-repair DPO pairs -> {args.mine_out}")
-        for ex in report["regression_examples"][:5]:
-            div = ex.get("divergence") or {}
-            print(f"  REGRESSION {ex['id']}: {ex['before_score']} -> {ex['after_score']} (turn={div.get('turn')})")
+            rows.append(("Mined", f"{report['mined_regression_pairs']} regression-repair DPO pairs -> {args.mine_out}"))
+        terminal.facts(console, rows)
+        examples = report["regression_examples"][:5]
+        if examples:
+            terminal.heading(console, "Regressions")
+            rows = [
+                (
+                    str(e["id"]),
+                    str(e["before_score"]),
+                    str(e["after_score"]),
+                    str((e.get("divergence") or {}).get("turn", "-")),
+                )
+                for e in examples
+            ]
+            columns = [("item", "left"), ("before", "right"), ("after", "right"), ("diverges at turn", "right")]
+            terminal.table(console, columns, rows)
     return 0
 
 

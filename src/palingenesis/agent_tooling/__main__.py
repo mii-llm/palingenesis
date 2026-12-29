@@ -42,6 +42,9 @@ Examples:
 
 
 def main():
+    from palingenesis import terminal
+
+    sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(HELP)
         sys.exit(0)

@@ -26,6 +26,8 @@ import logging
 import sys
 from pathlib import Path
 
+from palingenesis import terminal
+
 logger = logging.getLogger(__name__)
 
 
@@ -77,16 +79,19 @@ def _list_tasks() -> int:
 
     tasks = builtin_tasks()
     if not tasks:
-        print("no built-in tasks found")
+        print("pgs eval: no built-in tasks found", file=sys.stderr)
         return 1
-    print("Built-in tasks (pgs eval --tasks <name>,...):")
+    console = terminal.make_console()
+    terminal.title(console, "Built-in tasks", "(pgs eval --tasks <name>,...)")
+    rows = []
     for name in tasks:
         task = load_task(name)
         kind = "loglikelihood" if task.output == "choices" else f"scorer {task.scorer or ', '.join(task.rewards)}"
-        print(f"  {name:<16} {task.dataset} [{task.split}]  {kind}  {task.description}")
-    print("Suites (pgs eval --suite <name>):")
-    for name in builtin_suites():
-        print(f"  {name:<16} {', '.join(t.name for t in load_suite(name))}")
+        rows.append([name, f"{task.dataset} [{task.split}]", kind, task.description])
+    terminal.table(console, [("task", "left"), ("dataset", "left"), ("scoring", "left"), ("", "left")], rows)
+    console.print()
+    terminal.title(console, "Suites", "(pgs eval --suite <name>)")
+    terminal.facts(console, [(name, ", ".join(t.name for t in load_suite(name))) for name in builtin_suites()])
     return 0
 
 
@@ -330,13 +335,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        from palingenesis.eval.report import table
+        from palingenesis.eval.report import print_results
 
-        print(table(report["results"], categories=args.categories))
-        print(
-            f"results in {report['output_dir']} (summary.json, report.md; compare runs with "
-            "`pgs compare a.jsonl b.jsonl`)" + (f"; pushed to {report['hub']}" if report.get("hub") else "")
-        )
+        console = terminal.make_console()
+        terminal.title(console, "pgs eval", str(report["model"]))
+        print_results(console, report["results"], categories=args.categories)
+        console.print()
+        where = [("Results", f"{report['output_dir']} (summary.json, report.md)")]
+        if report.get("hub"):
+            where.append(("Pushed to", str(report["hub"])))
+        terminal.facts(console, where)
+        terminal.paragraph(console, "To compare two runs: pgs compare a.jsonl b.jsonl", style=terminal.QUIET)
     return 0 if any(s["items"] for s in report["results"]) else 1
 
 

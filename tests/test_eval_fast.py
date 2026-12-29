@@ -182,15 +182,15 @@ def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
         results = [evaluator.run(task, mode, k=2, sampling=SamplingConfig(temperature=0.7)) for mode in ("plain", "think")]
     text = report.table(results, categories=True)
     lines = text.splitlines()
-    assert lines[0].startswith("┌") and "task" in lines[1] and "pass@k" in lines[1]
-    assert len({len(line) for line in lines[:-1]}) == 1  # aligned
+    assert lines[0].startswith("  task ") and "pass@k" in lines[0]
+    assert len({line.index(" plain ") for line in lines if " plain " in line}) == 1  # aligned
     assert "0.6250 ± " in text and "(k=2)" in text and "mean of tasks" in text and "  alpha" in text
-    assert lines[-1].startswith("8 items in ") and "first result after" in lines[-1]
+    assert lines[-1].startswith("  8 items in ") and "first result after" in lines[-1]
     total = report.overall(results)
     assert total["macro_mean"]["plain"] == pytest.approx(0.625) and total["items"] == 8
     md = report.markdown({"model": "m", "results": results})
     assert md.startswith("# Evaluation of `m`") and "| sums | plain | 4 |" in md and "| category | items | score | stderr |" in md
-    assert report.table([]).splitlines()[-1].startswith("0 items")
+    assert report.table([]).splitlines()[-1].startswith("  0 items")
 
 
 def test_contamination(tmp_path):
@@ -299,7 +299,7 @@ def test_cli_suite_glob_and_report_files(tmp_path, qwen, monkeypatch, capsys):  
             "--backend", "hf", "--run.resamples", "100", "--contamination", str(train), "--run.contamination_ngram", "5"]  # fmt: skip
     assert cli.main(argv) == 0
     printed = capsys.readouterr().out
-    assert "┌" in printed and "mean of tasks" in printed and "report.md" in printed
+    assert "mean of tasks" in printed and "report.md" in printed
     report = json.loads((out / "summary.json").read_text())
     assert [(r["task"], r["items"]) for r in report["results"]] == [("one", 4), ("two", 2)]
     assert report["overall"]["items"] == 6 and report["engine"]["engines"] == 1 and report["wall_seconds"] > 0

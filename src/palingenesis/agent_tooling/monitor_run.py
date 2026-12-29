@@ -21,6 +21,12 @@ Usage:
 import sys
 from dataclasses import dataclass
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
+
 
 @dataclass
 class StepInfo:
@@ -168,53 +174,57 @@ def print_brief(result: dict):
     )
 
 
-def print_full(result: dict):
-    print("=" * 70)
-    print("TRAINING RUN MONITOR")
-    print("=" * 70)
-    print(f"  Status: {result['status']}")
+STATUS_STYLES = {"HEALTHY": terminal.GOOD, "WARNING": terminal.WARN, "CRASHED": terminal.BAD, "NO_DATA": terminal.WARN}
+
+
+def print_full(result: dict, console: Console | None = None):
+    console = console or terminal.make_console()
+    status = Text(result["status"], STATUS_STYLES[result["status"]])
     if result["status"] == "NO_DATA":
-        print(f"  {result['issues'][0]}\n")
+        terminal.facts(console, [("Status", status)])
+        console.print()
+        terminal.issues(console, [f"WARNING: {result['issues'][0]}"])
         return
-    remaining = f", {result['eta_steps']} remaining" if result.get("eta_steps") is not None else ""
-    print(f"  Step: {result['current_step']}{remaining}")
-    print(
-        f"  Loss: {result['current_loss']} (initial: {result['initial_loss']}, improvement: {result['improvement_pct']:.1f}%)"
-    )
-    print(f"  Loss trend: {result['loss_trend_pct']:+.2f}% (last 20 steps)")
-    print(f"  Learning rate: {result['current_lr']:.2e}")
-    print(f"  Gradient norm: {result['current_grad_norm']}")
-    print(f"  Throughput: {result['tokens_per_sec']:.0f} tok/s ({result['step_time_s']:.2f}s/step)")
-    print(f"  ETA: {result['eta_human']}")
+    left = f", {result['eta_steps']:,} remaining" if result.get("eta_steps") is not None else ""
+    rows = [
+        ("Status", status),
+        ("Step", f"{result['current_step']:,}{left}"),
+        ("Time left", result["eta_human"] if left else "unknown (--max_steps N or --config gives the last step)"),
+        (
+            "Loss",
+            f"{result['current_loss']} (first {result['initial_loss']}, improvement {result['improvement_pct']:.1f}%)",
+        ),
+        ("Loss trend", f"{result['loss_trend_pct']:+.2f}% (last 10 steps against the 10 before)"),
+        ("Learning rate", f"{result['current_lr']:.2e}"),
+        ("Gradient norm", f"{result['current_grad_norm']}"),
+        ("Speed", f"{result['tokens_per_sec']:,.0f} tok/s, {result['step_time_s']:.2f}s per step"),
+    ]
     if "latest_eval" in result:
         latest = result["latest_eval"]
-        shown = " ".join(f"{k}={v:.4g}" for k, v in sorted(latest.items()) if k != "step")
-        print(f"  Latest eval (step {latest['step']}): {shown}")
-    print()
-    for issue in result["issues"]:
-        prefix = "  ✓" if "normally" in issue else "  ⚠"
-        print(f"{prefix} {issue}")
-    print()
+        shown = ", ".join(f"{k} {v:.4g}" for k, v in sorted(latest.items()) if k != "step")
+        rows.append(("Latest eval", f"step {latest['step']:,}: {shown}"))
+    terminal.facts(console, rows)
+    console.print()
+    terminal.issues(console, [f"OK: {i}" if "normally" in i else i for i in result["issues"]])
 
 
-def main():
+def main(argv: list[str] | None = None):
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="pgs monitor", description=__doc__.split("\n")[0])
     parser.add_argument("--log_file", required=True)
     parser.add_argument("--last", type=int, help="Only analyze last N steps")
     parser.add_argument("--brief", action="store_true", help="One-line output")
     parser.add_argument("--max_steps", type=int, help="Total expected training steps")
     parser.add_argument("--config", help="Training config: takes max_steps from train.max_steps")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.max_steps is None and args.config:
         from palingenesis.config import Config
 
-        max_steps = Config.from_yaml(args.config).train.max_steps
+        max_steps = _args.load(parser, lambda: Config.from_yaml(args.config)).train.max_steps
         args.max_steps = max_steps if max_steps > 0 else None
 
-    with open(args.log_file) as f:
-        text = f.read()
+    text = _args.read_text(parser, args.log_file)
 
     steps = parse_training_log(text)
     if args.last and len(steps) > args.last:
@@ -230,7 +240,9 @@ def main():
     if args.brief:
         print_brief(result)
     else:
-        print_full(result)
+        console = terminal.make_console()
+        terminal.title(console, "pgs monitor", args.log_file)
+        print_full(result, console)
 
     sys.exit(0 if result["status"] == "HEALTHY" else 1)
 

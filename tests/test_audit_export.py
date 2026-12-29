@@ -437,12 +437,12 @@ def test_trackio_failures_exit_2_after_the_report(monkeypatch, tmp_path, capsys)
     monkeypatch.setitem(sys.modules, "trackio", None)  # not installed: refused before the audit runs
     assert main([str(run), "--trackio", "p"]) == 2
     out = capsys.readouterr()
-    assert "pip install trackio" in out.err and "TRAJECTORY AUDIT" not in out.out
+    assert "pip install trackio" in out.err and "pgs audit  " not in out.out
 
     monkeypatch.setitem(sys.modules, "trackio", _Trackio(fail=OSError("disk full")))
     assert main([str(run), "--trackio", "p"]) == 2
     out = capsys.readouterr()
-    assert "TRAJECTORY AUDIT" in out.out and "the trackio export failed: OSError: disk full" in out.err
+    assert "pgs audit  " in out.out and "the trackio export failed: OSError: disk full" in out.err
 
     # trackio reports data it dropped as a warning, not an exception: still a failed export
     dropping = _Trackio(warn="trackio.log() failed to process metrics: boom")

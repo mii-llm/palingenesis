@@ -13,6 +13,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+
 COLUMNS = ("task", "mode", "items", "score", "95% CI", "pass@k", "tokens", "trunc", "loops", "items/s", "tok/s", "time")
 
 
@@ -63,34 +68,21 @@ def overall(results: list[dict]) -> dict[str, Any]:
 
 
 def table(results: list[dict], categories: bool = False) -> str:
-    """The results as an aligned text table (box-drawing rules), with a line of means per mode."""
-    rows = [_cells(r) for r in results]
-    extra: list[tuple[int, list[str]]] = []
-    if categories:
-        for index, r in enumerate(results):
-            for name, c in (r.get("categories") or {}).items():
-                extra.append((index, ["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", *[""] * 8]))
+    """The results as an aligned text table, with a line of means per mode and the run's totals."""
+    return terminal.rendered(lambda console: print_results(console, results, categories))
+
+
+def print_results(console: Console, results: list[dict], categories: bool = False) -> None:
+    """One line per task and mode (and per category), the mean of the tasks per mode, the run's totals."""
+    rows: list[list[str | Text]] = []
+    for r in results:
+        rows.append(list(_cells(r)))
+        for name, c in (r.get("categories") or {}).items() if categories else ():
+            rows.append(["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", *[""] * 8])
     total = overall(results)
-    footer = [
-        ["mean of tasks", mode, "", f"{value:.4f}", *[""] * 8] for mode, value in total["macro_mean"].items()
-    ]
-    everything = [list(COLUMNS), *rows, *(cells for _, cells in extra), *footer]
-    widths = [max(len(row[i]) for row in everything) for i in range(len(COLUMNS))]
-
-    def line(cells: list[str]) -> str:
-        return "│ " + " │ ".join(c.ljust(w) if i < 2 else c.rjust(w) for i, (c, w) in enumerate(zip(cells, widths))) + " │"
-
-    def rule(left: str, mid: str, right: str) -> str:
-        return left + mid.join("─" * (w + 2) for w in widths) + right
-
-    out = [rule("┌", "┬", "┐"), line(list(COLUMNS)), rule("├", "┼", "┤")]
-    for index, cells in enumerate(rows):
-        out.append(line(cells))
-        out += [line(c) for i, c in extra if i == index]
-    if footer:
-        out.append(rule("├", "┼", "┤"))
-        out += [line(c) for c in footer]
-    out.append(rule("└", "┴", "┘"))
+    for mode, value in total["macro_mean"].items():
+        rows.append([Text("mean of tasks", terminal.NAME), mode, "", Text(f"{value:.4f}", terminal.NAME), *[""] * 8])
+    terminal.table(console, [(name, "left" if i < 2 else "right") for i, name in enumerate(COLUMNS)], rows)
     speed = f"{total['items']} items in {total['seconds']:.1f}s"
     if total["generated_tokens"]:
         speed += f", {total['tokens_per_second']:.0f} generated tokens/s"
@@ -98,8 +90,7 @@ def table(results: list[dict], categories: bool = False) -> str:
         speed += f", first result after {total['time_to_first_result']:.2f}s"
     if "gpu_util_mean" in total:
         speed += f", GPU {total['gpu_util_mean']:.0f}% busy"
-    out.append(speed)
-    return "\n".join(out)
+    terminal.paragraph(console, speed, style=terminal.QUIET)
 
 
 def markdown(report: dict) -> str:

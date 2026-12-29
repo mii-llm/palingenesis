@@ -23,11 +23,16 @@ import json
 import sys
 import time
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
 from palingenesis.config import Config
 
 
 def _progress(message: str) -> None:
-    print(message, file=sys.stderr)
+    print(message, file=sys.stderr, flush=True)
 
 
 def diagnose_pre(config: Config, gpu_memory_gb: float = 80.0) -> dict:
@@ -180,48 +185,55 @@ def _check_config_sanity(config: Config) -> list[str]:
     return issues
 
 
-def print_report(report: dict):
-    print("\n" + "=" * 70)
-    print(f"TRAINING DIAGNOSTIC REPORT ({report['mode'].upper()} mode)")
-    print(f"Time: {report['timestamp']}")
-    print("=" * 70)
+STATUS = {  # of a check: the word printed for it, and its colour
+    "pass": ("OK", terminal.GOOD),
+    "warn": ("WARNING", terminal.WARN),
+    "fail": ("ERROR", terminal.BAD),
+    "skip": ("SKIPPED", terminal.QUIET),
+}
 
+
+def print_report(report: dict, console: Console | None = None):
+    """One section per check: its status, its numbers, its issues; then the overall verdict."""
+    console = console or terminal.make_console()
     for name, check in report["checks"].items():
-        status_icon = {"pass": "✓", "fail": "✗", "warn": "⚠", "skip": "○"}[check["status"]]
-        print(f"\n  [{status_icon}] {name.upper()}")
-        for k, v in check.items():
-            if k in ("status", "issues"):
-                continue
-            print(f"      {k}: {v}")
-        if "issues" in check:
-            for issue in check["issues"]:
-                print(f"      → {issue}")
+        word, style = STATUS[check["status"]]
+        console.print()
+        terminal.paragraph(console, Text.assemble((name.capitalize(), terminal.NAME), "  ", (word, style)))
+        numbers = [(k.replace("_", " "), str(v)) for k, v in check.items() if k not in ("status", "issues")]
+        if numbers:
+            terminal.facts(console, numbers)
+        terminal.issues(console, check.get("issues", ()))
+    failed = [name for name, check in report["checks"].items() if check["status"] == "fail"]
+    console.print()
+    if report["overall"] == "HEALTHY":
+        warned = any(check["status"] == "warn" for check in report["checks"].values())
+        verdict = "OK: overall HEALTHY, no check failed" + (" (see the warnings above)." if warned else ".")
+    else:
+        verdict = f"CRITICAL: overall ISSUES_FOUND in {', '.join(failed)}."
+    terminal.issues(console, [verdict])
 
-    print(f"\n{'=' * 70}")
-    overall_icon = "✓" if report["overall"] == "HEALTHY" else "✗"
-    print(f"  [{overall_icon}] OVERALL: {report['overall']}")
-    print("=" * 70 + "\n")
 
-
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser(description="All-in-one training diagnostic")
-    parser.add_argument("--config", required=True)
+def main(argv: list[str] | None = None):
+    parser = _args.config_parser("diagnose", "All-in-one training diagnostic")
     parser.add_argument("--mode", choices=["pre", "post", "full"], default="pre")
     parser.add_argument("--log_file", help="Training log file (for post mode)")
-    parser.add_argument("--gpu_memory_gb", type=float, default=80.0)
+    parser.add_argument("--gpu_memory_gb", "--gpu", type=float, default=80.0, dest="gpu_memory_gb")
     parser.add_argument("--json", action="store_true", help="Output as JSON (for agent consumption)")
-    args = parser.parse_args()
+    args, config = _args.config_command(parser, argv)
+    if args.mode == "post" and not args.log_file:
+        parser.error("--mode post needs --log_file")
+    if args.mode == "post":
+        _args.read_text(parser, args.log_file)  # a path that cannot be read is a usage error, not a finding
 
-    config = Config.from_yaml(args.config)
-
+    console = terminal.make_console(sys.stderr if args.json else sys.stdout)
+    if not args.json:
+        terminal.title(console, "pgs diagnose", config.model.name_or_path)
+        subject = ("Log", args.log_file) if args.mode == "post" else ("Data", _args.data_name(config))
+        terminal.facts(console, [terminal.job_fact(), ("Mode", args.mode), subject])
     if args.mode == "pre":
         report = diagnose_pre(config, args.gpu_memory_gb)
     elif args.mode == "post":
-        if not args.log_file:
-            print("ERROR: --log_file required for post mode", file=sys.stderr)
-            sys.exit(1)
         report = diagnose_post(config, args.log_file)
     else:  # full
         report = diagnose_full(config, args.gpu_memory_gb)
@@ -229,7 +241,7 @@ def main():
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        print_report(report)
+        print_report(report, console)
 
     sys.exit(0 if report["overall"] == "HEALTHY" else 1)
 

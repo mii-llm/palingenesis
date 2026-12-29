@@ -21,6 +21,8 @@ import json
 import sys
 from pathlib import Path
 
+from palingenesis import terminal
+
 
 def _settings(items: list[str]) -> list[tuple[str, str, str]]:
     out = []
@@ -169,7 +171,7 @@ def main(argv=None):
         print_report(report, str(packet) if packet else None)
         for tracker in exports:
             if report.get(tracker):
-                print(f"  {tracker}: {report[tracker]}\n")
+                terminal.paragraph(terminal.make_console(), f"{tracker}: {report[tracker]}")
     failed = [tracker for tracker in exports if report.get(f"{tracker}_error")]
     for tracker in failed:
         print(f"pgs audit: the {tracker} export failed: {report[f'{tracker}_error']}", file=sys.stderr)

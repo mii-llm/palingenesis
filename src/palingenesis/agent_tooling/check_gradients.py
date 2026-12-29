@@ -17,8 +17,11 @@ Requires 1 GPU. Loads model, runs 1 forward-backward, reports norms.
 import sys
 
 import torch
+from rich.console import Console
 from transformers import AutoModelForCausalLM
 
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
 from palingenesis.agent_tooling._pipeline import load_tokenizer, training_samples
 from palingenesis.config import Config
 from palingenesis.data import collate_fn
@@ -184,50 +187,46 @@ def check_gradients(config: Config) -> dict:
     }
 
 
-def print_report(result: dict):
-    print("=" * 70)
-    print("GRADIENT HEALTH REPORT")
-    print("=" * 70)
-    print(f"  Loss value: {result['loss']:.4f}")
-    print(f"  Total grad norm: {result['total_grad_norm']:.4f}")
-    print(f"  Parameters: {result['total_params']:,} total, {result['params_with_grad']:,} with grad")
-    print(f"  Zero-grad params: {result['zero_grad_params']:,}")
-    print(
-        f"  Layer norms: min={result['min_norm']:.2e} median={result['median_norm']:.2e} max={result['max_norm']:.2e}"
+def print_report(result: dict, console: Console | None = None):
+    console = console or terminal.make_console()
+    norms = f"min {result['min_norm']:.2e}, median {result['median_norm']:.2e}, max {result['max_norm']:.2e}"
+    terminal.facts(
+        console,
+        [
+            ("Loss", f"{result['loss']:.4f}"),
+            ("Gradient norm", f"{result['total_grad_norm']:.4f} in total"),
+            ("Parameters", f"{result['total_params']:,} in total, {result['params_with_grad']:,} with a gradient"),
+            ("Zero gradient", f"{result['zero_grad_params']:,} parameters"),
+            ("Layer norms", norms),
+        ],
     )
-    print()
-
     if result["top_layers"]:
-        print("  Top 10 layers by gradient norm:")
-        for name, norm in result["top_layers"][:10]:
-            short_name = name.replace("model.", "").replace("self_attn.", "attn.")
-            print(f"    {norm:.4e}  {short_name}")
-        print()
-
-    if result["dead_layers"]:
-        print(f"  Dead layers (zero grad): {result['dead_layers'][:5]}")
-    if result["tiny_grad_layers"]:
-        print(f"  Vanishing layers (<1e-7): {result['tiny_grad_layers']}")
-    if result["huge_grad_layers"]:
-        print(f"  Exploding layers (>100): {result['huge_grad_layers']}")
-
-    print()
-    for issue in result["issues"]:
-        prefix = "  ✓" if issue.startswith("OK") else "  ⚠"
-        print(f"{prefix} {issue}")
-    print()
+        terminal.heading(console, "Largest gradient norms")
+        rows = [(f"{norm:.4e}", name.replace("model.", "")) for name, norm in result["top_layers"][:10]]
+        terminal.table(console, [("norm", "right"), ("parameter", "left")], rows)
+    for text, names in (
+        ("Dead: no gradient at all", result["dead_layers"][:5]),
+        ("Vanishing: norm below 1e-7", result["tiny_grad_layers"]),
+        ("Exploding: norm above 100", result["huge_grad_layers"]),
+    ):
+        if names:
+            terminal.heading(console, text)
+            for entry in names:
+                name, norm = entry if isinstance(entry, (tuple, list)) else (entry, None)
+                terminal.paragraph(console, name if norm is None else f"{name}  {norm:.2e}", indent=4)
+    console.print()
+    terminal.issues(console, result["issues"])
 
 
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
-    args = parser.parse_args()
-
-    config = Config.from_yaml(args.config)
+def main(argv: list[str] | None = None):
+    parser = _args.config_parser("gradients", __doc__.split("\n")[0])
+    _, config = _args.config_command(parser, argv)
+    console = terminal.make_console()
+    terminal.title(console, "pgs gradients", config.model.name_or_path)
+    terminal.facts(console, [*terminal.log_facts(console), ("Data", _args.data_name(config))])
+    console.print()
     result = check_gradients(config)
-    print_report(result)
+    print_report(result, console)
     sys.exit(0 if all("OK" in i for i in result["issues"]) else 1)
 
 

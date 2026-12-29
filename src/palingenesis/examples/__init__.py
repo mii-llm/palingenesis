@@ -12,6 +12,8 @@ import sys
 from importlib import resources
 from pathlib import Path
 
+from palingenesis import terminal
+
 EXAMPLES = {
     "sft": ("pgs train", "supervised fine-tuning on chat data (any GPU with 24+ GB)"),
     "dpo": ("pgs train", "preference optimization (DPO) on top of an SFT checkpoint"),
@@ -47,14 +49,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true", help="overwrite an existing file")
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
     if a.list or a.name is None:
-        print("Example configs (pgs init <name> [dest]):")
-        for name, (cmd, what) in EXAMPLES.items():
-            print(f"  {name:<8} {what}  ->  {cmd} --config {name}.yaml")
+        console = terminal.make_console()
+        terminal.title(console, "Example configs", "(pgs init <name> [dest])")
+        rows = [(name, what, f"{cmd} --config {name}.yaml") for name, (cmd, what) in EXAMPLES.items()]
+        terminal.table(console, [("name", "left"), ("", "left"), ("then run", "left")], rows)
         return 0
     try:
         path = write_example(a.name, a.dest, a.force)
     except FileExistsError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    print(f"Wrote {path}. Edit the model and the data, then run: {EXAMPLES[a.name][0]} --config {path}")
+    console = terminal.make_console()
+    terminal.paragraph(console, f"Wrote {path}. Edit the model and the data, then check them and train:")
+    if EXAMPLES[a.name][0] == "pgs train":
+        terminal.command_line(console, f"pgs validate {path}")
+    terminal.command_line(console, f"{EXAMPLES[a.name][0]} --config {path}")
     return 0

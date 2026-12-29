@@ -21,6 +21,9 @@ import re
 import sys
 
 import torch
+from rich.text import Text
+
+from palingenesis import terminal
 
 
 def _kwargs(text: str | None) -> dict:
@@ -63,28 +66,43 @@ def _fmt(v, width: int = 6) -> str:
     return f"{v:{width}.3f}" if isinstance(v, (int, float)) and v == v else " " * (width - 3) + "nan"
 
 
+def _say(text: str) -> None:
+    """Lines already laid out, on stdout."""
+    terminal.echo(terminal.make_console(), text)
+
+
 def print_sweep(report: dict) -> None:
+    console = terminal.make_console()
     first = next(iter(report["layers"].values()))
     tests = [k for k, v in first.items() if isinstance(v, dict) and k != "test"]  # the extra test sets
-    head = f"{'r':>3s} {'mixer':17s} {'val':>6s} {'test [95% CI]':>22s} {'dmean':>6s} {'ctrl':>6s} {'sel':>6s}"
-    print(head + "".join(f" {t[:12]:>12s}" for t in tests))
+    rows = []
     for r, e in report["layers"].items():
         t = e["test"]
-        ci = f"{_fmt(t['auroc'])} [{_fmt(t['lo'], 5)},{_fmt(t['hi'], 5)}]"
-        line = f"{int(r):3d} {str(e.get('mixer') or ''):17s} {_fmt(e['val_auroc'])} {ci:>22s} {_fmt(e.get('diffmean_test_auroc'))} "
-        line += f"{_fmt(e.get('control_test_auroc'))} {_fmt(e.get('selectivity'))}"
-        line += "".join(f" {_fmt(e[name]['auroc'], 12)}" for name in tests)
-        print(line)
+        numbers = [
+            e["val_auroc"],
+            None,
+            e.get("diffmean_test_auroc"),
+            e.get("control_test_auroc"),
+            e.get("selectivity"),
+        ]
+        cells = [_fmt(v).strip() for v in [*numbers, *(e[name]["auroc"] for name in tests)]]
+        cells[1] = " ".join(_fmt(t["auroc"]).split()) + f" [{_fmt(t['lo']).strip()}, {_fmt(t['hi']).strip()}]"
+        best = Text(str(r), terminal.GOOD if str(r) == str(report["best_layer"]) else "")
+        rows.append([best, str(e.get("mixer") or ""), *cells])
+    names = ("val", "test [95% CI]", "dmean", "ctrl", "sel", *tests)
+    terminal.table(console, [("r", "right"), ("mixer", "left"), *((name, "right") for name in names)], rows)
     length = report.get("length_auroc", {})
-    print(
+    terminal.paragraph(
+        console,
         f"best layer (validation): {report['best_layer']}   length-only AUROC: "
-        + ", ".join(f"{k} {_fmt(v).strip()}" for k, v in length.items())
+        + ", ".join(f"{k} {_fmt(v).strip()}" for k, v in length.items()),
     )
     excluded = {k: v for k, v in report.get("excluded_seen_groups", {}).items() if v}
     if excluded:
-        print(
+        terminal.paragraph(
+            console,
             "left out of the test sets (rows of a group in the probe's train / validation split): "
-            + ", ".join(f"{k} {v}" for k, v in excluded.items())
+            + ", ".join(f"{k} {v}" for k, v in excluded.items()),
         )
 
 
@@ -219,12 +237,12 @@ def _dispatch(a) -> int:
             cfg.overwrite = True
         report = run_internals(cfg)
         for name, res in report["sweeps"].items():
-            print(f"\n== {name}")
+            _say(f"\n== {name}")
             print_sweep(res)
         for pair, res in report["compare"].items():
-            print(f"\n== compare {pair}")
+            _say(f"\n== compare {pair}")
             _print_compare(res)
-        print(f"\nreport: {cfg.output_dir}/report.json")
+        _say(f"\nreport: {cfg.output_dir}/report.json")
         return 0
 
     if a.cmd == "probe":
@@ -284,7 +302,7 @@ def _dispatch(a) -> int:
             for row in rows:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         scored = [r[a.column] for r in rows if r[a.column] is not None]
-        print(f"scored {len(scored)}/{len(rows)} rows -> {a.out} (mean {sum(scored) / max(len(scored), 1):.3f})")
+        _say(f"scored {len(scored)}/{len(rows)} rows -> {a.out} (mean {sum(scored) / max(len(scored), 1):.3f})")
         return 0
 
     model, tok = load_model(a.model, a.dtype, a.device)
@@ -305,7 +323,7 @@ def _dispatch(a) -> int:
             overwrite=a.overwrite,
             extra_meta={"source": a.data},
         )
-        print(f"{len(store)} rows x {len(store.layers)} residuals -> {a.out} (dropped {store.meta['dropped']})")
+        _say(f"{len(store)} rows x {len(store.layers)} residuals -> {a.out} (dropped {store.meta['dropped']})")
         return 0
 
     if a.cmd in ("lens", "tuned-lens"):
@@ -326,7 +344,7 @@ def _dispatch(a) -> int:
                 max_tokens=a.max_tokens,
             )
             lens.save(a.out)
-            print(f"tuned lens ({lens.n_layers} translators) -> {a.out}")
+            _say(f"tuned lens ({lens.n_layers} translators) -> {a.out}")
             return 0
         tuned = TunedLens.load(a.tuned).to(next(model.parameters()).device) if a.tuned else None
         res = lens_report(
@@ -344,14 +362,14 @@ def _dispatch(a) -> int:
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            print(
+            _say(
                 f"{'r':>3s} {'mixer':17s} {'KL':>8s} {'top1':>6s} {'CE':>7s}"
                 + (f" {'margin':>7s}" if a.decision else "")
             )
             for r, e in res["layers"].items():
                 line = f"{int(r):3d} {e['mixer']:17s} {_fmt(e['kl'], 8)} {_fmt(e['top1'])} {_fmt(e['ce'], 7)}"
-                print(line + (f" {_fmt(e['margin'], 7)}" if a.decision else ""))
-            print(f"{res['positions']} positions ({'tuned' if res['tuned'] else 'logit'} lens)")
+                _say(line + (f" {_fmt(e['margin'], 7)}" if a.decision else ""))
+            _say(f"{res['positions']} positions ({'tuned' if res['tuned'] else 'logit'} lens)")
         return 0
 
     from palingenesis.internals.probes import Probe
@@ -376,15 +394,15 @@ def _dispatch(a) -> int:
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"layer {res['layer']}, {res['n']} prompts, base margin {res['base_margin']:.3f}")
+            _say(f"layer {res['layer']}, {res['n']} prompts, base margin {res['base_margin']:.3f}")
             for al, m in zip(res["alphas"], res["margins"]):
-                print(f"  alpha {al:+.2f}: margin {m:.3f}")
+                _say(f"  alpha {al:+.2f}: margin {m:.3f}")
             rs = torch.tensor(res["random_slopes"])
             z = "n/a" if res["z"] is None else f"{res['z']:.1f}"
-            print(f"slope {res['slope']:.3f} vs random {float(rs.mean()):.3f} ± {float(rs.std()):.3f} (z {z})")
+            _say(f"slope {res['slope']:.3f} vs random {float(rs.mean()):.3f} ± {float(rs.std()):.3f} (z {z})")
             if "ablation" in res:
                 ra = torch.tensor(res["ablation"]["random_deltas"])
-                print(
+                _say(
                     f"ablation: margin change {res['ablation']['delta']:.3f} vs random {float(ra.mean()):.3f} ± {float(ra.std()):.3f}"
                 )
         return 0
@@ -409,12 +427,10 @@ def _dispatch(a) -> int:
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            print(
-                f"{a.mode}: source margin {res['source_margin']:.3f}, base {res['base_margin']:.3f}, {res['n']} twins"
-            )
-            print(f"{'r':>3s} {'mixer':17s}" + "".join(f" {o:>7d}" for o in res["offsets"]))
+            _say(f"{a.mode}: source margin {res['source_margin']:.3f}, base {res['base_margin']:.3f}, {res['n']} twins")
+            _say(f"{'r':>3s} {'mixer':17s}" + "".join(f" {o:>7d}" for o in res["offsets"]))
             for r, vals in res["layers"].items():
-                print(f"{int(r):3d} {res['mixers'][r]:17s}" + "".join(f" {_fmt(v, 7)}" for v in vals))
+                _say(f"{int(r):3d} {res['mixers'][r]:17s}" + "".join(f" {_fmt(v, 7)}" for v in vals))
         return 0
 
     if a.cmd == "steer":
@@ -434,7 +450,7 @@ def _dispatch(a) -> int:
                 chat_template_kwargs=kw,
                 max_new_tokens=a.max_new_tokens,
             )
-            print(f"--- alpha {alpha:+g} (layer {probe.layer})\n{text}\n")
+            _say(f"--- alpha {alpha:+g} (layer {probe.layer})\n{text}\n")
         return 0
     raise ValueError(f"unknown command {a.cmd}")
 
@@ -442,9 +458,9 @@ def _dispatch(a) -> int:
 def _print_compare(res: dict) -> None:
     from palingenesis.internals.similarity import summarise_transfer
 
-    print(f"{res['a']}  vs  {res['b']}  ({res['n']} rows, {res['position']})")
+    _say(f"{res['a']}  vs  {res['b']}  ({res['n']} rows, {res['position']})")
     for r, e in res["layers"].items():
-        print(f"{int(r):3d}  {summarise_transfer(e)}")
+        _say(f"{int(r):3d}  {summarise_transfer(e)}")
 
 
 if __name__ == "__main__":

@@ -5,17 +5,22 @@ output follows it and a job that is killed keeps what it had printed. A terminal
 the work in progress (`activity`, `progress`). A log (a file, a pipe, Slurm, CI, a notebook's `!pgs ...`) gets no
 escape codes, no redrawn lines and a fixed width, whatever the width of the terminal the job was submitted from.
 
+Plain output (`pgs <command> --plain`, or PGS_PLAIN=1 for every command) is what a log gets, on a terminal too.
+
 Colour is never the only carrier of a meaning: states are words. NO_COLOR and TERM=dumb are honoured (rich).
 """
 
+import io
 import os
+import re
 import socket
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from typing import IO
 
+from rich.cells import cell_len
 from rich.console import Console
 from rich.padding import Padding
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
@@ -25,20 +30,55 @@ from rich.text import Text
 LOG_WIDTH = 120  # columns of a report that does not go to a terminal
 GOOD, WARN, BAD, QUIET, NAME = "green", "yellow", "bold red", "dim", "bold"
 BARS = "▁▂▃▄▅▆▇█"
+PLAIN = "PGS_PLAIN"  # the environment variable, so that the processes a command starts are plain too
+
+# An issue of a diagnostic starts with its level ("OK: ..."); a report prints that same word, in this colour, so that a
+# search for CRITICAL in a log finds what the tools return
+LEVELS = {"OK": GOOD, "INFO": NAME, "WARNING": WARN, "BUG": BAD, "CRITICAL": BAD}
+
+
+def plain() -> bool:
+    """Whether plain output was asked for."""
+    return os.environ.get(PLAIN, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def take_plain_flag(argv: list[str]) -> list[str]:
+    """The arguments without `--plain`, which every command takes: it sets PGS_PLAIN. Also tells the libraries a command
+    uses (vLLM, datasets, transformers) where their output goes, through their own environment variables unless these
+    are set already: no colour in plain output, and a progress bar refreshed every 30 seconds, not ten times a second,
+    where each refresh is one more line. To be called before those libraries are imported."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    if "--plain" in argv[:end]:
+        os.environ[PLAIN] = "1"
+    if plain():
+        os.environ.setdefault("NO_COLOR", "1")
+    if plain() or not sys.stderr.isatty():
+        os.environ.setdefault("TQDM_MININTERVAL", "30")
+    return [arg for arg in argv[:end] if arg != "--plain"] + argv[end:]
 
 
 def make_console(file: IO[str] | None = None) -> Console:
     """The console of a report on `file` (default: stdout). Strings are printed as they are: a model name or an error
     message with [brackets] is text, not rich markup."""
     file = file or sys.stdout
+    if plain():  # whatever FORCE_COLOR says
+        return Console(
+            file=file, width=LOG_WIDTH, color_system=None, force_interactive=False, highlight=False, markup=False,
+            emoji=False,
+        )  # fmt: skip
     width = None if file.isatty() else LOG_WIDTH
     return Console(file=file, width=width, highlight=False, markup=False, emoji=False)
+
+
+def is_terminal(console: Console) -> bool:
+    """Whether a person reads the lines as they come, in a window of some width; False: a log, or plain output."""
+    return console.file.isatty() and not plain()
 
 
 def is_live(console: Console) -> bool:
     """Whether lines can be redrawn. FORCE_COLOR and TTY_COMPATIBLE make rich treat a file as a terminal: they may
     colour a log, but a spinner in it would be thousands of escape codes."""
-    return console.file.isatty() and console.is_interactive
+    return is_terminal(console) and console.is_interactive
 
 
 def duration(seconds: float) -> str:
@@ -58,6 +98,30 @@ def histogram(shares: list[float], bins: int = 10) -> str:
     return "".join(BARS[0] if not c else BARS[max(1, round(c / top * (len(BARS) - 1)))] for c in counts)
 
 
+def sparkline(values: Sequence[float], width: int = 48) -> str:
+    """The course of a series in at most `width` blocks, each the mean of its part, from its lowest to its highest."""
+    n = min(width, len(values))
+    parts = [values[i * len(values) // n : (i + 1) * len(values) // n] for i in range(n)]
+    means = [sum(part) / len(part) for part in parts]
+    low = min(means, default=0.0)
+    span = max(means, default=0.0) - low
+    return "".join(BARS[round((m - low) / span * (len(BARS) - 1)) if span else 0] for m in means)
+
+
+def visible(text: str) -> str:
+    """Text of a model or a dataset on one line: line breaks and control characters (which could move the cursor or
+    recolour the terminal) are shown as escapes."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def shorten(text: str, limit: int) -> str:
+    """The start and the end of a text longer than `limit` characters."""
+    if len(text) <= limit:
+        return text
+    half = (limit - 5) // 2
+    return f"{text[:half]} ... {text[-half:]}"
+
+
 # ── Printing ──────────────────────────────────────────────────────────────────
 
 
@@ -73,6 +137,21 @@ def facts(console: Console, rows: list[tuple[str, str | Text]]) -> None:
         _grid_line(console, [Text(label, QUIET), value], [width, None], ["left", "left"])
 
 
+def heading(console: Console, text: str) -> None:
+    """The first line of a section, after an empty line."""
+    console.print()
+    paragraph(console, text, style=NAME)
+
+
+def issues(console: Console, found: Sequence[str]) -> None:
+    """The verdict of a diagnostic: its issues, "LEVEL: message" each (see LEVELS)."""
+    for issue in found:
+        level, colon, message = issue.partition(": ")
+        if not colon or level not in LEVELS:
+            level, message = "INFO", issue
+        paragraph(console, Text.assemble((level, LEVELS[level]), ": ", message))
+
+
 def job_fact() -> tuple[str, str]:
     """When and where a report was made, for a log read later: start time, host and Slurm job."""
     where = f"{datetime.now():%Y-%m-%d %H:%M:%S} on {socket.gethostname()}"
@@ -80,12 +159,33 @@ def job_fact() -> tuple[str, str]:
     return "Started", f"{where}, Slurm job {job}" if job else where
 
 
+def log_facts(console: Console) -> list[tuple[str, str]]:
+    """The facts only a log needs, to put before the others."""
+    return [] if is_live(console) else [job_fact()]
+
+
 def paragraph(console: Console, text: str | Text, indent: int = 2, style: str = "") -> None:
     """Indented prose: wrapped on a terminal, one line in a log (so that grep finds the whole message)."""
-    if console.file.isatty():
-        console.print(Padding(Text(text, style) if isinstance(text, str) else text, (0, 0, 0, indent)))
+    if is_terminal(console):
+        console.print(Padding(Text(text, style) if isinstance(text, str) else text, (0, 0, 0, indent), expand=False))
     else:
         console.print(Text.assemble(" " * indent, (text, style) if isinstance(text, str) else text), soft_wrap=True)
+
+
+def echo(console: Console, text: str) -> None:
+    """Lines that are already laid out, as they are; a WARN / FAIL / ERROR at the start of one is coloured."""
+    for line in text.split("\n"):
+        shown = Text(line)
+        if match := re.match(r"\s*(WARN|FAIL|FAILED|ERROR)\b", line):
+            shown.stylize(WARN if match[1] == "WARN" else BAD, match.start(1), match.end(1))
+        console.print(shown, soft_wrap=True)
+
+
+def rendered(show: Callable[[Console], None]) -> str:
+    """What `show` prints, as the text a log gets."""
+    out = io.StringIO()
+    show(Console(file=out, width=LOG_WIDTH, color_system=None, highlight=False, markup=False, emoji=False))
+    return out.getvalue().rstrip("\n")
 
 
 def command_line(console: Console, command: str, indent: int = 4) -> None:
@@ -108,7 +208,32 @@ class Rows:
         _grid_line(self.console, list(cells), self.widths, self.sides)
 
 
+def table(console: Console, columns: list[tuple[str, str]], rows: Sequence[Sequence[str | Text]]) -> None:
+    """A table whose rows are all known: columns are (heading, "left" or "right"), as wide as what they hold."""
+    cells = [[cell if isinstance(cell, Text) else Text(cell) for cell in row] for row in rows]
+    widths = [max([cell_len(name), *(row[i].cell_len for row in cells)]) for i, (name, _) in enumerate(columns)]
+    last = None if columns[-1][1] == "left" else widths[-1]  # text at the end of the row takes the rest of the line
+    out = Rows(console, [(name, w, side) for (name, side), w in zip(columns, [*widths[:-1], last])])
+    if any(name for name, _ in columns):
+        out.header()
+    for row in cells:
+        out.row(*row)
+
+
 def _grid_line(console: Console, cells: list, widths: list, sides: list) -> None:
+    """One row. A cell longer than its column is folded on a terminal; in a log, and in a window too narrow for the
+    columns, the row stays one line."""
+    fixed = sum(w + 2 for w in widths if w is not None) + 2
+    room = 0 if None not in widths else 16
+    if not is_terminal(console) or fixed + room > console.width:
+        line = Text("  ")
+        for i, (cell, width, side) in enumerate(zip(cells, widths, sides)):
+            cell = cell if isinstance(cell, Text) else Text(cell)
+            space = " " * max((width or 0) - cell.cell_len, 0)
+            line.append_text(Text.assemble("  " if i else "", *((space, cell) if side == "right" else (cell, space))))
+        line.rstrip()
+        console.print(line, soft_wrap=True)
+        return
     grid = Table.grid(padding=(0, 2, 0, 0))
     for width, side in zip(widths, sides):
         grid.add_column(width=width, justify=side, overflow="fold")
@@ -121,8 +246,11 @@ def _grid_line(console: Console, cells: list, widths: list, sides: list) -> None
 
 @contextmanager
 def activity(console: Console, position: str, what: str, note: str = "") -> Iterator[None]:
-    """A spinner with the time spent on `what`, removed at the end."""
+    """A spinner with the time spent on `what`, removed at the end. In a log: a line with the time when it starts, so
+    that the log of a job that hangs or is killed says what it was doing."""
     if not is_live(console):
+        now = f"{datetime.now():%H:%M:%S}"
+        paragraph(console, "  ".join(x for x in (now, position, f"running: {what}", note) if x), style=QUIET)
         yield
         return
     columns = (
@@ -167,18 +295,3 @@ def progress(console: Console, what: str, total: int) -> Iterator[Callable[[int]
 
 def _spinner(console: Console) -> SpinnerColumn:
     return SpinnerColumn("line" if console.options.ascii_only else "dots", style="cyan")
-
-
-def quiet_progress_bars() -> None:
-    """In a log, turn off the bars datasets and huggingface_hub draw: each refresh would be another line.
-    Their own environment variables still decide when they are set."""
-    if sys.stderr.isatty():
-        return
-    if "HF_DATASETS_DISABLE_PROGRESS_BARS" not in os.environ:
-        import datasets
-
-        datasets.disable_progress_bars()
-    if "HF_HUB_DISABLE_PROGRESS_BARS" not in os.environ:
-        from huggingface_hub.utils import disable_progress_bars
-
-        disable_progress_bars()

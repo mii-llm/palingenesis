@@ -2581,21 +2581,26 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         print(json.dumps(results, indent=1))
     else:
+        from rich.text import Text
+
+        from palingenesis import terminal
+
+        console = terminal.make_console()
+        rows = []
         for res in results:
-            status = "skip" if res.get("skipped") else ("ok  " if res["valid"] else "BAD ")
-            print(
-                f"{status} oracle={res.get('oracle')} nop={res.get('nop')}  {res['task']}"
-                + (f"  nop_reply={res.get('nop_reply')}" if "nop_reply" in res else "")
-                + (f"  {res['skipped']}" if res.get("skipped") else "")
-                + (
-                    f"  {res.get('oracle_error') or res.get('nop_error') or res.get('nop_reply_error') or ''}"
-                    if res["valid"] is False
-                    else ""
-                )
-            )
+            word, style = ("BAD", terminal.BAD) if res["valid"] is False else ("ok", terminal.GOOD)
+            word, style = ("skip", terminal.QUIET) if res.get("skipped") else (word, style)
+            why = res.get("skipped") or ""
+            if res["valid"] is False:
+                why = res.get("oracle_error") or res.get("nop_error") or res.get("nop_reply_error") or ""
+            rows.append([Text(word, style), *(str(res.get(k, "-")) for k in ("oracle", "nop", "nop_reply")),
+                         str(res["task"]), str(why)])  # fmt: skip
+        columns = [("", "left"), ("oracle", "right"), ("nop", "right"), ("nop reply", "right"), ("task", "left"), ("", "left")]
+        terminal.table(console, columns, rows)
         skipped = sum(bool(x.get("skipped")) for x in results)
-        print(f"{sum(x['valid'] is True for x in results)}/{len(results) - skipped} valid" +
-              (f", {skipped} skipped" if skipped else ""))  # fmt: skip
+        console.print()
+        valid = f"{sum(x['valid'] is True for x in results)}/{len(results) - skipped} valid"
+        terminal.paragraph(console, valid + (f", {skipped} skipped" if skipped else ""))
     return 0 if all(x["valid"] is not False for x in results) else 1
 
 

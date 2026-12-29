@@ -46,3 +46,29 @@ def load(parser: argparse.ArgumentParser, read: Callable[[], Config]) -> Config:
     except (ConfigError, OSError, yaml.YAMLError) as e:
         message = str(e)
     parser.exit(2, f"{parser.prog}: error: {message}\n")
+
+
+def config_command(parser: argparse.ArgumentParser, argv: list[str] | None) -> tuple[argparse.Namespace, Config]:
+    """The options and the config of a command that takes no config overrides."""
+    args, rest = parse(parser, argv)
+    if rest:
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    return args, load(parser, lambda: Config.from_yaml(args.config))
+
+
+def data_name(config: Config) -> str:
+    """What the config trains on, for the first lines of a report."""
+    from palingenesis.agent_tooling._pipeline import dataset_id
+
+    sources = config.data.sources
+    return f"{len(sources)} sources (data.sources)" if sources and not config.dpo.enabled else dataset_id(config)
+
+
+def read_text(parser: argparse.ArgumentParser, path: str) -> str:
+    """The text of a log file, or why it cannot be read in one line. Bytes that are not UTF-8 are replaced: a log can
+    hold the output of any program."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as e:
+        parser.exit(2, f"{parser.prog}: error: {e.strerror}: {path}\n")

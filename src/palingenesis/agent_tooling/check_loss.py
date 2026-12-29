@@ -25,6 +25,12 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
+
 
 @dataclass
 class LossAnalysis:
@@ -216,46 +222,50 @@ def analyze_losses(losses: list[float], window: int = 20, steps: list[int] | Non
     return result
 
 
-def print_report(analysis: LossAnalysis):
-    print("=" * 70)
-    print("LOSS HEALTH REPORT")
-    print("=" * 70)
-    print(f"  Steps analyzed: {analysis.total_steps}")
-    print(f"  Initial loss: {analysis.initial_loss:.4f}")
-    print(f"  Final loss: {analysis.final_loss:.4f}")
-    print(f"  Min loss: {analysis.min_loss:.4f}")
-    print(f"  Max loss: {analysis.max_loss:.4f}")
-    improvement = (analysis.initial_loss - analysis.final_loss) / max(analysis.initial_loss, 1e-8)
-    print(f"  Improvement: {improvement:.2%}")
-    print(f"  NaN occurrences: {len(analysis.nan_steps)}")
-    print(f"  Inf occurrences: {len(analysis.inf_steps)}")
-    print(f"  Spikes: {len(analysis.spike_steps)}")
-    print(f"  Plateaus: {len(analysis.plateau_ranges)}")
-    print(f"  Diverging: {'YES' if analysis.is_diverging else 'no'}")
-    print()
-    for issue in analysis.issues:
-        prefix = "  ✓" if issue.startswith("OK") else "  ⚠"
-        print(f"{prefix} {issue}")
-    print()
-    print(f"  Overall: {'HEALTHY ✓' if analysis.healthy else 'UNHEALTHY ✗'}")
-    print()
+def print_report(analysis: LossAnalysis, console: Console | None = None):
+    console = console or terminal.make_console()
+    if analysis.total_steps:
+        improvement = (analysis.initial_loss - analysis.final_loss) / max(analysis.initial_loss, 1e-8)
+        curve = [value for value in analysis.losses if math.isfinite(value)]
+        rows = [
+            ("Steps", f"{analysis.total_steps:,} logged"),
+            ("Loss", f"{analysis.initial_loss:.4f} -> {analysis.final_loss:.4f} (improvement {improvement:.2%})"),
+            ("Range", f"min {analysis.min_loss:.4f}, max {analysis.max_loss:.4f}"),
+            ("Curve", terminal.sparkline(curve)),
+            ("NaN", _count(len(analysis.nan_steps), terminal.BAD)),
+            ("Inf", _count(len(analysis.inf_steps), terminal.BAD)),
+            ("Spikes", _count(len(analysis.spike_steps), terminal.WARN)),
+            ("Plateaus", f"{len(analysis.plateau_ranges)}"),
+            ("Diverging", Text("yes", terminal.BAD) if analysis.is_diverging else "no"),
+        ]
+        if console.options.ascii_only or len(curve) < 2:
+            rows = [row for row in rows if row[0] != "Curve"]
+        terminal.facts(console, rows)
+        console.print()
+    terminal.issues(console, analysis.issues)
+    terminal.issues(console, ["OK: overall HEALTHY" if analysis.healthy else "CRITICAL: overall UNHEALTHY"])
 
 
-def main():
+def _count(n: int, style: str) -> Text:
+    """A count that should be 0."""
+    return Text(str(n), style if n else "")
+
+
+def main(argv: list[str] | None = None):
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="pgs loss", description=__doc__.split("\n")[0])
     parser.add_argument("--log_file", help="Path to training log file")
     parser.add_argument("--stdin", action="store_true", help="Read from stdin")
     parser.add_argument("--wandb_run", help="wandb run path (user/project/run_id)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    console = terminal.make_console()
 
     text = ""
     if args.stdin:
         text = sys.stdin.read()
     elif args.log_file:
-        with open(args.log_file) as f:
-            text = f.read()
+        text = _args.read_text(parser, args.log_file)
     elif args.wandb_run:
         try:
             import wandb
@@ -265,7 +275,8 @@ def main():
             history = run.history(keys=["train/loss"])
             losses = history["train/loss"].dropna().tolist()
             analysis = analyze_losses(losses)
-            print_report(analysis)
+            terminal.title(console, "pgs loss", args.wandb_run)
+            print_report(analysis, console)
             sys.exit(0 if analysis.healthy else 1)
         except Exception as e:
             print(f"Error fetching wandb run: {e}", file=sys.stderr)
@@ -281,7 +292,8 @@ def main():
 
     pairs = sorted(pairs)
     analysis = analyze_losses([value for _, value in pairs], steps=[step for step, _ in pairs])
-    print_report(analysis)
+    terminal.title(console, "pgs loss", args.log_file or "stdin")
+    print_report(analysis, console)
     sys.exit(0 if analysis.healthy else 1)
 
 

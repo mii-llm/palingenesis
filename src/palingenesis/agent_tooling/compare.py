@@ -29,6 +29,10 @@ import json
 import math
 import sys
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
 from palingenesis.evalstats import (
     bootstrap_ci,
     mcnemar_exact,
@@ -146,37 +150,45 @@ def compare(a: dict[str, dict], b: dict[str, dict], ks: list[int], threshold: fl
     return out
 
 
-def _fmt(ci: dict) -> str:
-    return f"{ci['estimate']:.4f}  [{ci['lo']:.4f}, {ci['hi']:.4f}]"
-
-
-def _print(report: dict, confidence: float) -> None:
-    pct = f"{confidence:.0%}"
+def print_report(report: dict, confidence: float, console: Console | None = None) -> None:
+    console = console or terminal.make_console()
+    interval = f"{confidence:.0%} interval"
     for name in ("a", "b"):
         s = report.get(name)
         if s is None:
             continue
-        print(f"== {report['files'][name]}")
-        print(f"   items {s['items']}  clusters {s['clusters']}  samples/item {s['samples_min']}-{s['samples_max']}")
-        for key, value in s.items():
-            if isinstance(value, dict):
-                print(f"   {key:<12} {_fmt(value)}  ({pct})")
+        terminal.heading(console, f"{name.upper()}  {report['files'][name]}")
+        samples = f"{s['samples_min']}-{s['samples_max']} samples per item"
+        terminal.paragraph(console, f"{s['items']:,} items, {s['clusters']:,} clusters, {samples}")
+        rows = [
+            (key, f"{v['estimate']:.4f}", f"[{v['lo']:.4f}, {v['hi']:.4f}]")
+            for key, v in s.items() if isinstance(v, dict)
+        ]  # fmt: skip
+        terminal.table(console, [("metric", "left"), ("score", "right"), (interval, "left")], rows)
     c = report.get("comparison")
     if c:
-        print(f"== B - A over {c['paired_items']} paired items (only in A: {c['only_a']}, only in B: {c['only_b']})")
-        for key, value in c.items():
-            if isinstance(value, dict) and "diff" in value:
-                print(
-                    f"   {key:<12} {value['a']:.4f} -> {value['b']:.4f}  diff {value['diff']:+.4f} "
-                    f"[{value['lo']:+.4f}, {value['hi']:+.4f}]  p_boot {value['p_bootstrap']:.4g}  "
-                    f"p_perm {value['p_permutation']:.4g}"
-                )
+        terminal.heading(console, f"B - A over {c['paired_items']:,} paired items")
+        terminal.paragraph(console, f"left out: {c['only_a']:,} items only in A, {c['only_b']:,} only in B")
+        rows = []
+        for key, v in c.items():
+            if isinstance(v, dict) and "diff" in v:
+                # what the interval says: a difference only when 0 is outside it
+                says = Text("B better", terminal.GOOD) if v["lo"] > 0 else Text("B worse", terminal.BAD)
+                says = says if v["lo"] > 0 or v["hi"] < 0 else Text("no clear difference", terminal.QUIET)
+                rows.append((key, f"{v['a']:.4f}", f"{v['b']:.4f}", f"{v['diff']:+.4f}", f"[{v['lo']:+.4f}, {v['hi']:+.4f}]",
+                             f"{v['p_bootstrap']:.4g}", f"{v['p_permutation']:.4g}", says))  # fmt: skip
+        columns = [("metric", "left"), ("A", "right"), ("B", "right"), ("diff", "right"), (interval, "left"),
+                   ("p_boot", "right"), ("p_perm", "right"), ("", "left")]  # fmt: skip
+        terminal.table(console, columns, rows)
         if "mcnemar" in c:
             m = c["mcnemar"]
-            print(f"   McNemar      B-only {m['b_only']:.0f}  A-only {m['a_only']:.0f}  p {m['p']:.4g}")
+            only = f"solved only by B {m['b_only']:.0f}, only by A {m['a_only']:.0f}, p {m['p']:.4g}"
+            terminal.paragraph(console, f"McNemar: {only}")
     if "requirement" in report:
         r = report["requirement"]
-        print(f"== require {r['require']}: {'met' if r['met'] else 'NOT met'} ({r['reason']})")
+        console.print()
+        level, word = ("OK", "met") if r["met"] else ("CRITICAL", "NOT met")
+        terminal.issues(console, [f"{level}: --require {r['require']}: {word} ({r['reason']})"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -234,7 +246,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        _print(report, args.confidence)
+        console = terminal.make_console()
+        terminal.title(console, "pgs compare")
+        print_report(report, args.confidence, console)
     return code
 
 

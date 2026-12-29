@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
+from palingenesis import terminal
+
 
 def to_dict(result) -> dict[str, Any]:
     kinds = result.kinds()
@@ -44,57 +49,69 @@ def _recurring(rows) -> int:
     return sum(len(s) >= 2 for s in steps_of.values())
 
 
-def print_report(report: dict[str, Any], packet: str | None = None) -> None:
-    print("=" * 70)
-    print("TRAJECTORY AUDIT")
-    print("=" * 70)
+def print_report(report: dict[str, Any], packet: str | None = None, console: Console | None = None) -> None:
+    console = console or terminal.make_console()
+    terminal.title(console, "pgs audit", ", ".join(s["label"] for s in report.get("sources") or []))
     if report["status"] == "NO_DATA":
-        print("  no trajectories found")
+        terminal.issues(console, ["WARNING: no trajectories found"])
         for note in report.get("notes") or []:
-            print(f"  note: {note}")
-        print()
+            terminal.paragraph(console, f"note: {note}")
         return
     for kind, o in report["overview"].items():
-        span = f"steps {o['steps'][0]}..{o['steps'][1]} ({o['dumped_steps']} with data)" if o["steps"] else "no steps"
-        reward = f", reward {o['reward_mean']:.3f}" if o["reward_mean"] is not None else ""
-        print(f"  {kind}: {o['trajectories']} trajectories, {span}{reward}, {o['tokens_mean']:.0f} tokens on average")
-        print("    finish: " + "  ".join(f"{k} {v:.1%}" for k, v in o["finish"].items()))
+        steps = o["steps"]
+        span = f"steps {steps[0]:,} to {steps[1]:,} ({o['dumped_steps']} with data)" if steps else "no steps"
+        rows = [
+            ("Trajectories", f"{o['trajectories']:,}, {span}"),
+            ("Reward", f"{o['reward_mean']:.3f} on average" if o["reward_mean"] is not None else "-"),
+            ("Length", f"{o['tokens_mean']:,.0f} tokens on average"),
+            ("Finish", ", ".join(f"{k} {v:.1%}" for k, v in o["finish"].items())),
+        ]
         flagged = {k: v for k, v in o["flagged"].items() if v > 0}
         if flagged:
-            print("    flagged: " + "  ".join(f"{k} {v:.1%}" for k, v in flagged.items()))
+            rows.append(("Flagged", ", ".join(f"{k} {v:.1%}" for k, v in flagged.items())))
         if o["tasks_seen_at_several_steps"]:
-            print(f"    tasks seen at 2+ steps: {o['tasks_seen_at_several_steps']}")
+            rows.append(("Recurring", f"{o['tasks_seen_at_several_steps']:,} tasks seen at 2 or more steps"))
+        terminal.heading(console, kind)
+        terminal.facts(console, rows)
     if report["trends"]:
-        print("\n  Trends (earliest third of the steps -> latest third):")
-        for t in report["trends"]:
-            p = f"  p={t['p']:.3g}" if t.get("p") is not None else ""
-            mark = "⚠" if t["flagged"] else " "
-            n = f"n={t['n'][0]}/{t['n'][1]}"
-            change = f"{t['early']:.3g} -> {t['late']:.3g}"
-            print(f"   {mark} {t['kind']} {t['metric']}: {change} ({t['direction']}{p}, {n})")
+        terminal.heading(console, "Trends, from the earliest third of the steps to the latest third")
+        rows = [
+            [Text("flagged", terminal.WARN) if t["flagged"] else "", f"{t['kind']} {t['metric']}",
+             f"{t['early']:.3g}", f"{t['late']:.3g}", t["direction"],
+             f"{t['p']:.3g}" if t.get("p") is not None else "-", f"{t['n'][0]}/{t['n'][1]}"]
+            for t in report["trends"]
+        ]  # fmt: skip
+        columns = [("", "left"), ("signal", "left"), ("early", "right"), ("late", "right"), ("", "left"),
+                   ("p", "right"), ("n", "right")]  # fmt: skip
+        terminal.table(console, columns, rows)
     if report["hypotheses"]:
-        print("\n  Hypotheses (where to look; confirm on the cited trajectories):")
+        terminal.heading(console, "Hypotheses: where to look, to confirm on the cited trajectories")
         for h in report["hypotheses"]:
-            print(f"   - [{h['area']}] {h['symptom']}")
-            print(f"       {h['statement']}")
+            terminal.paragraph(console, Text.assemble((h["area"], terminal.WARN), "  ", (h["symptom"], terminal.NAME)))
+            terminal.paragraph(console, h["statement"], indent=4)
             for check in h["checks"]:
-                print(f"       check: {check}")
+                terminal.paragraph(console, f"check: {check}", indent=4)
             if h["evidence"]:
-                print(f"       read: {', '.join(h['evidence'][:4])}")
+                terminal.paragraph(console, f"read: {', '.join(h['evidence'][:4])}", indent=4, style=terminal.QUIET)
     if report["cases"]:
-        print("\n  To read:")
         counts = Counter(c["kind"] for c in report["cases"])
         found = report.get("found", {})
         for kind, count in found.items():
             if count and kind not in counts:
                 counts[kind] = 0  # found, but every candidate was shown under an earlier reason
-        print(
-            "    " + "  ".join(f"{k} {v}" + (f"/{found[k]}" if found.get(k, v) > v else "") for k, v in counts.items())
-        )
-        for c in report["cases"][:12]:
-            print(f"    {c['kind']:<18} {' -> '.join(c['ids'])}  {c['title']}")
-    for note in report["notes"]:
-        print(f"\n  note: {note}")
+        shares = (f"{k} {v}" + (f" of {found[k]}" if found.get(k, v) > v else "") for k, v in counts.items())
+        terminal.heading(console, "To read: " + ", ".join(shares))
+        rows = [(c["kind"], " -> ".join(c["ids"]), c["title"]) for c in report["cases"][:12]]
+        terminal.table(console, [("reason", "left"), ("trajectories", "left"), ("", "left")], rows)
+        if len(report["cases"]) > 12:
+            terminal.paragraph(console, f"... {len(report['cases']) - 12} more in the packet (--out DIR) and in --json")
+    if report["notes"]:
+        console.print()
+        for note in report["notes"]:
+            terminal.paragraph(console, f"note: {note}")
     if packet:
-        print(f"\n  Audit packet: {packet} (index.md; AGENT_AUDIT.md to hand it to an agent)")
-    print()
+        console.print()
+        terminal.paragraph(console, f"Audit packet: {packet} (index.md; AGENT_AUDIT.md to hand it to an agent)")
+    console.print()
+    healthy = report["status"] == "HEALTHY"
+    terminal.issues(console, ["OK: Nothing flagged." if healthy else "WARNING: Issues to look at, listed above."])

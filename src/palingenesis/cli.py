@@ -8,10 +8,12 @@ Usage:
     palingenesis version
 """
 
+import difflib
 import os
+import re
 import sys
 
-from palingenesis import __version__
+from palingenesis import __version__, terminal
 
 BANNER = rf"""
              _ _                           _
@@ -69,6 +71,8 @@ Commands:
   dpo         DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)
   version     Show version info
 
+Every command takes --plain: no colour, no progress bars, one fixed width, as in a log file (PGS_PLAIN=1: always)
+
 Usage:
   pgs init sft && pgs train --config sft.yaml
   pgs train --config configs/quickstart.yaml
@@ -90,6 +94,7 @@ For multi-GPU training, use torchrun:
 
 
 def main():
+    sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(HELP)
         sys.exit(0)
@@ -270,16 +275,19 @@ def main():
             _run_agent_tool("palingenesis.agent_tooling.check_gradients")
 
         case "version":
-            print(f"palingenesis {__version__}")
-            print(f"  PyTorch: {_torch_version()}")
-            print(f"  Transformers: {_transformers_version()}")
-            print(f"  GPU: {_gpu_info()}")
-            print(f"  Liger Kernel: {_liger_version()}")
+            console = terminal.make_console()
+            terminal.title(console, "palingenesis", __version__)
+            terminal.facts(
+                console,
+                [("PyTorch", _torch_version()), ("Transformers", _transformers_version()), ("GPU", _gpu_info()),
+                 ("Liger Kernel", _liger_version())],
+            )  # fmt: skip
 
         case _:
-            print(f"Unknown command: {cmd}")
-            print("Run 'palingenesis --help' for usage.")
-            sys.exit(1)
+            near = difflib.get_close_matches(cmd, re.findall(r"^  ([a-z][a-z0-9-]*) {2,}", HELP, re.M), n=1)
+            hint = f" Did you mean pgs {near[0]}?" if near else ""
+            print(f"pgs: error: unknown command {cmd!r}.{hint} See pgs --help.", file=sys.stderr)
+            sys.exit(2)
 
 
 def _run_agent_tool(module_name: str):

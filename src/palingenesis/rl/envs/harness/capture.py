@@ -32,6 +32,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from palingenesis import terminal
+
 
 class Stub:
     """The scripted endpoint's state: the script, the request log, the served model name."""
@@ -292,8 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "profiles":
         from palingenesis.rl.envs.harness import available, get_profile
 
-        for key in available():
-            print(f"{key:32s} {get_profile(key).emulates[:100]}")
+        rows = [(key, get_profile(key).emulates) for key in available()]
+        terminal.table(terminal.make_console(), [("profile", "left"), ("emulates", "left")], rows)
         return 0
     script = json.loads(Path(a.script).read_text())
     if a.cmd == "serve":

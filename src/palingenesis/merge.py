@@ -68,6 +68,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from palingenesis import terminal
 from palingenesis.precision import ROUNDINGS, SR_DTYPES, SurvivalMeter, cast_tensor
 
 logger = logging.getLogger(__name__)
@@ -1001,28 +1002,36 @@ def _pair_specs(specs: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
     return pairs, labels
 
 
-def _format_geometry(res: dict) -> str:
-    lines = [f"geometry: {res['changed_tensors']}/{res['tensors']} changed tensors (eps={res['eps']:g})"]
-    for d in res["deltas"]:
-        lines.append(
-            f"  {d['label']:<12} l2={d['l2_norm']:.4f}  rms={d['rms']:.6f}  active={100 * d['active_share']:5.2f}%"
-            f"  ({d['start']} -> {d['end']})"
+def _print_geometry(res: dict) -> None:
+    console = terminal.make_console()
+    changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})"
+    terminal.title(console, "pgs merge geometry", changed)
+    columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right"), ("from -> to", "left")]
+    rows = [
+        (
+            d["label"],
+            f"{d['l2_norm']:.4f}",
+            f"{d['rms']:.6f}",
+            f"{d['active_share']:.2%}",
+            f"{d['start']} -> {d['end']}",
         )
+        for d in res["deltas"]
+    ]
+    terminal.table(console, columns, rows)
     labels = [d["label"] for d in res["deltas"]]
-    lines.append("cosine:")
-    lines.append("  " + " " * 12 + "".join(f"{lb:>10}" for lb in labels))
-    for i, lb in enumerate(labels):
-        lines.append("  " + f"{lb:<12}" + "".join(f"{res['cosine'][i][j]:>10.4f}" for j in range(len(labels))))
+    terminal.heading(console, "cosine:")
+    rows = [[label, *(f"{x:.4f}" for x in res["cosine"][i])] for i, label in enumerate(labels)]
+    terminal.table(console, [("", "left"), *((label, "right") for label in labels)], rows)
     if "by_module" in res:
-        lines.append("by_module:")
-        for mtype, info in res["by_module"].items():
-            lines.append(f"  [{mtype}] ({info['elements']:,} params)")
-            for d in info["deltas"]:
-                lines.append(
-                    f"    {d['label']:<12} l2={d['l2_norm']:.4f} ({100 * d['energy_share']:5.1f}%)"
-                    f"  rms={d['rms']:.6f}  active={100 * d['active_share']:5.2f}%"
-                )
-    return "\n".join(lines)
+        terminal.heading(console, "by_module:")
+        rows = [
+            (kind, f"{info['elements']:,}", d["label"], f"{d['l2_norm']:.4f}", f"{d['energy_share']:.1%}",
+             f"{d['rms']:.6f}", f"{d['active_share']:.2%}")
+            for kind, info in res["by_module"].items() for d in info["deltas"]
+        ]  # fmt: skip
+        names = [("module", "left"), ("parameters", "right"), ("delta", "left")]
+        names += [(name, "right") for name in ("l2", "energy", "rms", "active")]
+        terminal.table(console, names, rows)
 
 
 def _ternary_main(a) -> int:
@@ -1480,10 +1489,13 @@ def main(argv: list[str] | None = None) -> int:
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"winner: {res['winner']} ({res['primary_metric']}={res['winner_score']:.4f})")
-            for c in res["candidates"]:
-                star = " *" if c.get("pareto") else ""
-                print(f"  {c['name']:<32} {res['primary_metric']}={c['primary_score']:.4f}{star}")
+            console = terminal.make_console()
+            terminal.title(console, "winner", f"{res['winner']} ({res['primary_metric']} {res['winner_score']:.4f})")
+            rows = [
+                (c["name"], f"{c['primary_score']:.4f}", "on the Pareto front" if c.get("pareto") else "")
+                for c in res["candidates"]
+            ]
+            terminal.table(console, [("candidate", "left"), (res["primary_metric"], "right"), ("", "left")], rows)
         return 0
     if a.cmd == "geometry":
         try:
@@ -1492,7 +1504,10 @@ def main(argv: list[str] | None = None) -> int:
         except MergeError as e:
             print(f"pgs merge: {e}", file=sys.stderr)
             return 1
-        print(json.dumps(res, indent=2) if a.json else _format_geometry(res))
+        if a.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_geometry(res)
         return 0
     kw = {"dtype": a.dtype, "overwrite": a.overwrite, "rounding": a.rounding, "seed": a.seed}
     if a.cmd != "materialize":

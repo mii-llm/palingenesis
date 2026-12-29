@@ -44,6 +44,8 @@ from itertools import permutations
 from pathlib import Path
 from typing import Any
 
+from palingenesis import terminal
+
 _WORD = re.compile(r"\w+|[^\w\s]")
 # check: rows whose chosen answer equals a row's rejected one, compared with it for a near-identical prompt (a common
 # short answer, "Yes" or "4", can be the chosen side of thousands of rows: the scan stops after these many)
@@ -634,12 +636,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        for key, value in report.items():
-            if key != "examples":
-                print(f"{key:<26} {value}")
-        for key, value in report.get("examples", {}).items():
-            if value:
-                print(f"{key:<26} rows {value}")
+        rows = [(key, str(value)) for key, value in report.items() if key != "examples"]
+        rows += [(key, f"rows {value}") for key, value in report.get("examples", {}).items() if value]
+        terminal.facts(terminal.make_console(), rows)
     return code
 
 

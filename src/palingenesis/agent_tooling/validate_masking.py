@@ -27,7 +27,7 @@ from rich.text import Text
 
 from palingenesis import terminal
 from palingenesis.agent_tooling import _args
-from palingenesis.agent_tooling._pipeline import dataset_id, load_tokenizer, training_samples
+from palingenesis.agent_tooling._pipeline import load_tokenizer, training_samples
 from palingenesis.config import Config
 from palingenesis.data import IGNORE_INDEX
 
@@ -127,41 +127,29 @@ def validate(config: Config, num_samples: int = 100, on_sample: Callable[[int], 
     return results
 
 
-# An issue starts with its level ("OK: ...", see validate): the word the report prints for it, and its colour
-LEVELS = {
-    "OK": ("OK", terminal.GOOD),
-    "WARNING": ("WARNING", terminal.WARN),
-    "BUG": ("ERROR", terminal.BAD),
-    "CRITICAL": ("ERROR", terminal.BAD),
-}
-
-
 def print_report(results: dict, console: Console | None = None, num_samples: int | None = None):
     """The statistics, then the verdict. num_samples: how many samples were asked for."""
     console = console or terminal.make_console()
     total = results["total_samples"]
-    if total:
-        lengths, ratios = results["seq_lengths"], results["train_ratios"]
-        share = results["total_trained"] / max(results["total_tokens"], 1)
-        fewer = f" (all there are; {num_samples:,} asked for)" if num_samples and total < num_samples else ""
-        spread = f"min {min(ratios):.1%}, median {sorted(ratios)[total // 2]:.1%}, max {max(ratios):.1%}"
+    lengths, ratios = results["seq_lengths"], results["train_ratios"]
+    share = results["total_trained"] / max(results["total_tokens"], 1)
+    fewer = f" (all there are; {num_samples:,} asked for)" if num_samples and total < num_samples else ""
+    rows: list[tuple[str, str | Text]] = [
+        ("Samples", f"{total:,}{fewer}"),
+        ("Length", f"{sum(lengths) / max(total, 1):,.0f} tokens on average, {max(lengths, default=0):,} at most"),
+        ("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"),
+        ("Nothing trained", _count(results["samples_all_masked"], "sample")),
+        ("Everything trained", _count(results["samples_all_trained"], "sample")),
+        ("Padding trained", _count(results["pad_tokens_trained"], "token")),
+    ]
+    if ratios:
+        spread = f"min {min(ratios):.1%}, median {sorted(ratios)[len(ratios) // 2]:.1%}, max {max(ratios):.1%}"
         if not console.options.ascii_only:
             spread += f"   0% {terminal.histogram(ratios)} 100%"
-        rows: list[tuple[str, str | Text]] = [
-            ("Samples", f"{total:,}{fewer}"),
-            ("Length", f"{sum(lengths) / total:,.0f} tokens on average, {max(lengths):,} at most"),
-            ("Trained tokens", f"{results['total_trained']:,} of {results['total_tokens']:,} ({share:.1%})"),
-            ("Per sample", spread),
-            ("Nothing trained", _count(results["samples_all_masked"], "sample")),
-            ("Everything trained", _count(results["samples_all_trained"], "sample")),
-            ("Padding trained", _count(results["pad_tokens_trained"], "token")),
-        ]
-        terminal.facts(console, rows)
-        console.print()
-    for issue in results["issues"]:
-        level, _, message = issue.partition(": ")
-        word, style = LEVELS[level]
-        terminal.paragraph(console, Text.assemble((word, style), "  ", message))
+        rows.insert(3, ("Per sample", spread))
+    terminal.facts(console, rows)
+    console.print()
+    terminal.issues(console, results["issues"])
 
 
 def _count(n: int, what: str) -> Text:
@@ -172,23 +160,15 @@ def _count(n: int, what: str) -> Text:
 def main(argv: list[str] | None = None):
     parser = _args.config_parser("validate", __doc__.split("\n")[0])
     parser.add_argument("--num_samples", type=int, default=100, metavar="N", help="samples to read (default 100)")
-    args, rest = _args.parse(parser, argv)
-    if rest:
-        parser.error(f"unrecognized arguments: {' '.join(rest)}")
-    config = _args.load(parser, lambda: Config.from_yaml(args.config))
+    args, config = _args.config_command(parser, argv)
 
     console = terminal.make_console()
-    terminal.quiet_progress_bars()
     terminal.title(console, "pgs validate", config.model.name_or_path)
-    sources = config.data.sources
-    data = f"{len(sources)} sources (data.sources)" if sources and not config.dpo.enabled else dataset_id(config)
-    facts: list[tuple[str, str | Text]] = [
-        ("Data", data),
-        ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)"),
-    ]
-    if not terminal.is_live(console):
-        facts.insert(0, terminal.job_fact())
-    terminal.facts(console, facts)
+    terminal.facts(
+        console,
+        [*terminal.log_facts(console), ("Data", _args.data_name(config)),
+         ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)")],
+    )  # fmt: skip
     console.print()
 
     with terminal.progress(console, "reading samples", args.num_samples) as on_sample:

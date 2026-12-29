@@ -1018,7 +1018,7 @@ def test_wandb_failures_exit_2(tmp_path, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=down))
     assert main([str(run), "--wandb", "p"]) == 2
     out = capsys.readouterr()
-    assert "TRAJECTORY AUDIT" in out.out and "wandb is unreachable" in out.err  # the report still printed
+    assert "pgs audit  " in out.out and "wandb is unreachable" in out.err  # the report still printed
 
 
 def test_a_pair_already_shown_is_listed_as_also():

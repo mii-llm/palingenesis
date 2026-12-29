@@ -27,10 +27,15 @@ parallelism) and held for the micro-batches a pipeline stage keeps in flight (1F
 GPipe: all); one layer's gathered weights for FSDP's all-gather. Rough, like the activations above.
 """
 
+import shlex
 import sys
 
 import torch
+from rich.console import Console
+from rich.text import Text
 
+from palingenesis import terminal
+from palingenesis.agent_tooling import _args
 from palingenesis.config import Config
 
 _DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
@@ -421,71 +426,79 @@ def measure_memory(config: Config, steps: int = 2) -> dict:
     }
 
 
-def print_report(est: dict):
-    print("=" * 70)
-    print("MEMORY PROFILE ESTIMATE")
-    print("=" * 70)
-    print(
-        f"  Model: {est['model']} ({est['total_params_B']:.2f}B params, {est['weight_dtype']} weights, "
-        f"{est['trainable_ratio']:.0%} trainable)"
+def _gib(value: float) -> str:
+    return f"{value:.1f}"
+
+
+def print_report(est: dict, console: Console | None = None):
+    """Where the memory goes, one part per row, and whether the total fits."""
+    console = console or terminal.make_console()
+    terminal.facts(
+        console,
+        [
+            (
+                "Model",
+                f"{est['total_params_B']:.2f}B parameters, {est['weight_dtype']} weights, "
+                f"{est['trainable_ratio']:.0%} trainable",
+            ),
+            ("Shape", f"hidden {est['hidden_size']:,}, {est['num_layers']} layers, vocabulary {est['vocab_size']:,}"),
+            ("Rows", f"{est['batch_size']} x {est['seq_len']:,} tokens per micro-batch"),
+        ],
     )
-    print(f"  Sequence length: {est['seq_len']:,} | Batch size: {est['batch_size']}")
-    print(f"  Hidden: {est['hidden_size']} | Layers: {est['num_layers']} | Vocab: {est['vocab_size']:,}")
-    print()
-    print("  Exact (single GPU, before any FSDP sharding):")
-    print(f"    Model parameters:     {est['params_memory_gb']:6.1f} GiB")
-    print(f"    Optimizer states:     {est['optimizer_memory_gb']:6.1f} GiB  [{est['optimizer_label']}]")
-    print(f"    Gradients:            {est['grad_memory_gb']:6.1f} GiB")
-    if est["reference_memory_gb"]:
-        print(f"    DPO reference model:  {est['reference_memory_gb']:6.1f} GiB")
-    if est.get("teacher_memory_gb"):
-        print(f"    Online teachers:      {est['teacher_memory_gb']:6.1f} GiB  [frozen, distill.teachers]")
-    print("  Estimated:")
-    print(f"    Logits (one chunk):   {est['ce_peak_gb']:6.1f} GiB")
-    if est["kv_memory_gb"]:
-        print(f"    SeCO K/V cache:       {est['kv_memory_gb']:6.1f} GiB")
-    if est.get("teacher_buffers_gb"):
-        print(f"    Teacher targets:      {est['teacher_buffers_gb']:6.1f} GiB  [per micro-batch]")
-    if est.get("vision_memory_gb"):
-        print(
-            f"    Vision tower (rough): {est['vision_memory_gb']:6.1f} GiB  [pixels + activations if every token "
-            f"were an image; its {est['vision_params_B'] * 1e3:.0f}M parameters are in the weights above]"
-        )
-    print(f"    Activations (rough):  {est['activation_memory_gb']:6.1f} GiB  [checkpointing: {est['ac_mode']}]")
+    vision = (
+        f"activations if every token were an image; {est.get('vision_params_B', 0) * 1e3:.0f}M parameters in weights"
+    )
+    parts = [  # (part, GiB, exact or estimate, note); a part of 0 GiB is left out below unless it always counts
+        ("weights", est["params_memory_gb"], "exact", ""),
+        ("optimizer", est["optimizer_memory_gb"], "exact", est["optimizer_label"]),
+        ("gradients", est["grad_memory_gb"], "exact", ""),
+        ("DPO reference model", est["reference_memory_gb"], "exact", ""),
+        ("teachers", est.get("teacher_memory_gb"), "exact", "frozen (distill.teachers)"),
+        ("logits", est["ce_peak_gb"], "estimate", "one chunk"),
+        ("SeCO K/V cache", est["kv_memory_gb"], "estimate", ""),
+        ("teacher targets", est.get("teacher_buffers_gb"), "estimate", "per micro-batch"),
+        ("vision tower", est.get("vision_memory_gb"), "rough", vision),
+        ("activations", est["activation_memory_gb"], "rough", f"gradient checkpointing: {est['ac_mode']}"),
+    ]
+    always = ("weights", "optimizer", "gradients", "logits", "activations")
+    rows = [(name, _gib(gb), basis, note) for name, gb, basis, note in parts if gb or name in always]
+    style = terminal.GOOD if est["fits"] else terminal.BAD
+    rows.append((Text("total", terminal.NAME), Text(_gib(est["total_estimated_gb"]), style), "", "10% overhead added"))
+    terminal.heading(console, "Memory on one GPU, before any FSDP sharding")
+    terminal.table(console, [("part", "left"), ("GiB", "right"), ("basis", "left"), ("", "left")], rows)
     if est.get("activation_offload_host_gb"):
-        print(
-            f"    Offloaded activations: {est['activation_offload_host_gb']:5.1f} GiB  [host memory, pinned; "
-            "memory.activation_offload]"
-        )
-    print(f"    {'─' * 50}")
-    print(
-        f"    Total (+10% overhead): {est['total_estimated_gb']:5.1f} GiB of {est['gpu_memory_gb']:.0f} GiB "
-        f"({est['headroom_gb']:+.1f} GiB)"
-    )
+        host = f"Host memory, pinned: {est['activation_offload_host_gb']:.1f} GiB (memory.activation_offload)"
+        terminal.paragraph(console, host)
     rank = est.get("per_rank")
     if rank and "error" in rank:
-        print(f"  Per rank: {rank['error']}")
+        terminal.heading(console, "Memory per rank")
+        terminal.issues(console, [f"WARNING: {rank['error']}"])
     elif rank:
-        print(f"  Per rank ({rank['dims']}):")
-        print(f"    Weights, optimizer, gradients: {rank['weights_optimizer_grads_gb']:6.1f} GiB")
-        print(f"    FSDP gathered layer:           {rank['fsdp_gather_gb']:6.1f} GiB")
-        print(f"    Activations (rough):           {rank['activations_gb']:6.1f} GiB")
-        print(f"    Logits (one chunk):            {rank['logits_gb']:6.1f} GiB")
-        print(f"    Total (+10%):                  {rank['total_gb']:6.1f} GiB of {rank['gpu_memory_gb']:.0f} GiB")
-    print()
-    verdict = "should fit" if est["fits"] else "likely does NOT fit"
-    print(
-        f"  {'✓' if est['fits'] else '✗'} Estimate: {verdict}. Activations are approximate; "
-        "`--measure` runs a real step for the exact peak."
-    )
-    print()
+        terminal.heading(console, f"Memory per rank ({rank['dims']})")
+        rows = [
+            ("weights, optimizer, gradients", _gib(rank["weights_optimizer_grads_gb"])),
+            ("FSDP gathered layer", _gib(rank["fsdp_gather_gb"])),
+            ("activations (rough)", _gib(rank["activations_gb"])),
+            ("logits (one chunk)", _gib(rank["logits_gb"])),
+            (Text("total (+10%)", terminal.NAME), f"{_gib(rank['total_gb'])}"),
+        ]
+        terminal.table(console, [("part", "left"), ("GiB", "right")], rows)
+    console.print()
+    verdicts = [_verdict("One GPU", est["total_estimated_gb"], est["gpu_memory_gb"], est["fits"])]
+    if rank and "fits" in rank:  # the run is sharded: its ranks decide (and the exit code)
+        if not est["fits"]:
+            verdicts[0] = verdicts[0].replace("CRITICAL: ", "INFO: ")
+        verdicts.append(_verdict("Each rank", rank["total_gb"], rank["gpu_memory_gb"], rank["fits"]))
+    terminal.issues(console, verdicts)
 
 
-def main():
-    import argparse
+def _verdict(what: str, need: float, have: float, fits: bool) -> str:
+    level, word = ("OK", "should fit") if fits else ("CRITICAL", "likely does not fit")
+    return f"{level}: {what} {word}: {need:.1f} GiB of {have:.0f} GiB ({have - need:+.1f} GiB)."
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
+
+def main(argv: list[str] | None = None):
+    parser = _args.config_parser("profile", __doc__.split("\n")[0])
     parser.add_argument(
         "--gpu_memory_gb",
         "--gpu",
@@ -501,7 +514,7 @@ def main():
         default=None,
         help="processes of the run: adds one rank's share under parallel.tp_degree / pp_degree / FSDP",
     )
-    args = parser.parse_args()
+    args, config = _args.config_command(parser, argv)
 
     from palingenesis.accelerator import memory_budget_bytes
 
@@ -509,17 +522,25 @@ def main():
     if gpu_gb is None:
         gpu_gb = memory_budget_bytes(0) / 2**30 if torch.cuda.is_available() else 80.0
 
-    config = Config.from_yaml(args.config)
-    est = estimate_memory(config, gpu_gb, world_size=args.world_size)
-    print_report(est)
+    console = terminal.make_console()
+    terminal.title(console, "pgs profile", config.model.name_or_path)
     if args.measure:
+        terminal.facts(console, terminal.log_facts(console) or [("Mode", "estimate, then two real optimizer steps")])
+    est = estimate_memory(config, gpu_gb, world_size=args.world_size)
+    print_report(est, console)
+    if args.measure:
+        terminal.heading(console, "Measured")
         m = measure_memory(config)
-        print(
-            f"  Measured peak: {m['measured_peak_gb']:.1f} GiB of {m['gpu_total_gb']:.0f} GiB "
-            f"(real trainer: 2 optimizer steps x {m['micro_batches']} micro-batches of {m['rows']} x "
-            f"{m['seq_len']} tokens{', plus one evaluation' if m['evaluated'] else ''})\n"
-        )
-        sys.exit(0 if m["measured_peak_gb"] < m["gpu_total_gb"] else 1)
+        steps = f"2 optimizer steps x {m['micro_batches']} micro-batches of {m['rows']} x {m['seq_len']:,} tokens"
+        fits = m["measured_peak_gb"] < m["gpu_total_gb"]
+        terminal.facts(console, [("Run", steps + (", and one evaluation" if m["evaluated"] else ""))])
+        terminal.issues(console, [_verdict("The real trainer", m["measured_peak_gb"], m["gpu_total_gb"], fits)
+                                  .replace("should fit", "fits").replace("likely does not", "does not")])  # fmt: skip
+        sys.exit(0 if fits else 1)
+    console.print()
+    command = shlex.join(["pgs", "profile", args.config, "--measure"])
+    terminal.paragraph(console, "Activations are approximate. For the exact peak on this GPU:", style=terminal.QUIET)
+    terminal.command_line(console, command)
     fits = est["per_rank"]["fits"] if est.get("per_rank") and "fits" in est["per_rank"] else est["fits"]
     sys.exit(0 if fits else 1)
 

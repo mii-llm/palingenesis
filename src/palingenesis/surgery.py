@@ -93,6 +93,7 @@ from pathlib import Path
 
 import torch
 
+from palingenesis import terminal
 from palingenesis.margins import MarginReader, decision_ids, load_twins, log_odds
 from palingenesis.precision import SurvivalMeter, cast_tensor, simulate_cast
 
@@ -1577,11 +1578,12 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.overwrite = True
             report = run_surgery(cfg)
             first, last = report["iterations"][0], report["iterations"][-1]
-            print(
+            terminal.echo(
+                terminal.make_console(),
                 f"surgery: {len(report['iterations']) - 1} step(s), gap {first['gap_mean']:.3f} -> "
                 f"{last['gap_mean']:.3f} ({report['stop_reason']}), edit {report['edit']['norm']:.4g}"
                 + (f" = {report['edit']['rel_reference']:.4f} of |θ0 - ref|" if report["edit"]["rel_reference"] else "")
-                + f" -> {cfg.output_dir}"
+                + f" -> {cfg.output_dir}",
             )
             return 0
         from transformers import AutoTokenizer
@@ -1625,9 +1627,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"group cosine (mean) {res['group_cos_mean']:.3f}")
-            for k, v in res["coverage"].items():
-                print(f"K={k:<4d} coverage {v:.3f}")
+            console = terminal.make_console()
+            terminal.facts(console, [("group cosine (mean)", f"{res['group_cos_mean']:.3f}")])
+            rows = [(str(k), f"{v:.3f}") for k, v in res["coverage"].items()]
+            terminal.table(console, [("K", "right"), ("coverage", "right")], rows)
         return 0
     except (SurgeryConfigError, ValueError) as e:
         print(f"pgs surgery: {e}", file=sys.stderr)
@@ -1635,20 +1638,18 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _print_margins(rows: list[dict], side: str) -> None:
+    console = terminal.make_console()
     if side == "both":
-        print(
-            f"{'model':40s} {'n':>5s} {'pos':>16s} {'neg':>16s} {'common':>8s} {'diff':>8s} {'greedy+':>7s} {'greedy-':>7s}"
-        )
+        cells = []
         for r in rows:
             p, n = r["pos"], r["neg"]
-            print(
-                f"{r['model'][-40:]:40s} {p['n']:5d} {p['mean']:8.3f} ±{p['se']:6.3f} {n['mean']:8.3f} ±{n['se']:6.3f} "
-                f"{r['common']:8.3f} {r['differential']:8.3f} {p['greedy']:7.3f} {n['greedy']:7.3f}"
-            )
+            cells.append([r["model"], str(p["n"]), f"{p['mean']:.3f} ± {p['se']:.3f}", f"{n['mean']:.3f} ± {n['se']:.3f}",
+                          f"{r['common']:.3f}", f"{r['differential']:.3f}", f"{p['greedy']:.3f}", f"{n['greedy']:.3f}"])  # fmt: skip
+        names = ("n", "pos", "neg", "common", "diff", "greedy+", "greedy-")
     else:
-        print(f"{'model':40s} {'n':>5s} {'mean':>8s} {'se':>7s} {'greedy':>7s}")
-        for r in rows:
-            print(f"{r['model'][-40:]:40s} {r['n']:5d} {r['mean']:8.3f} {r['se']:7.3f} {r['greedy']:7.3f}")
+        cells = [[r["model"], str(r["n"]), f"{r['mean']:.3f}", f"{r['se']:.3f}", f"{r['greedy']:.3f}"] for r in rows]
+        names = ("n", "mean", "se", "greedy")
+    terminal.table(console, [("model", "left"), *((name, "right") for name in names)], cells)
 
 
 if __name__ == "__main__":

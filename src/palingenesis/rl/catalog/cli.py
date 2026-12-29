@@ -33,6 +33,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
+
+from palingenesis import terminal
+
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False, default=str))
@@ -73,21 +77,27 @@ def cmd_list(args) -> int:
     if args.json:
         _print_json({"environments": [spec.describe() for spec in found], "errors": errors})
         return 0
+    console = terminal.make_console()
     if not found:
-        print("no environments match")
+        terminal.paragraph(console, "no environments match")
     width = max((len(spec.name) for spec in found), default=4)
-    family = ""
-    for spec in found:
-        if spec.family != family:
-            family = spec.family
-            print(f"\n{family}")
-        flags = [spec.sandbox if spec.sandbox != "none" else "", "eval-only" if spec.eval_only else "",
-                 "" if spec.permissive else f"licence {spec.license}", spec.source if spec.source != "builtin" else ""]  # fmt: skip
-        tail = f"  [{', '.join(f for f in flags if f)}]" if any(flags) else ""
-        print(f"  {spec.name:<{width}}  {spec.version:<7} {spec.summary}{tail}")
+    for family in dict.fromkeys(spec.family for spec in found):
+        terminal.heading(console, family)
+        rows = []
+        for spec in (s for s in found if s.family == family):
+            flags = [spec.sandbox if spec.sandbox != "none" else "", "eval-only" if spec.eval_only else "",
+                     "" if spec.permissive else f"licence {spec.license}", spec.source if spec.source != "builtin" else ""]  # fmt: skip
+            tail = f"  [{', '.join(f for f in flags if f)}]" if any(flags) else ""
+            rows.append(
+                [f"{spec.name:<{width}}", f"{spec.version:<7}", Text.assemble(spec.summary, (tail, terminal.QUIET))]
+            )
+        terminal.table(console, [("", "left")] * 3, rows)
+    console.print()
     for error in errors:
-        print(f"\nWARN  not loaded: {error}")
-    print(f"\n{len(found)} environments. pgs env info <name> for the entry, pgs env test <name> for its audit.")
+        terminal.issues(console, [f"WARNING: not loaded: {error}"])
+    terminal.paragraph(
+        console, f"{len(found)} environments. pgs env info <name> for the entry, pgs env test <name> for its audit."
+    )
     return 0
 
 
@@ -124,24 +134,30 @@ def cmd_info(args) -> int:
     if args.json:
         _print_json({**entry, "tools": tools, "example_row": row, "rl_config": rl_config(spec), "problem": problem})
         return 0
-    print(f"{spec.name} {spec.version}  ({spec.family})")
-    print(f"  {spec.summary}")
-    print(f"\n  environment   {entry['env']}")
-    print(f"  verifier      {spec.verifier}")
-    print(f"  sandbox       {spec.sandbox}")
-    print(f"  use           {'evaluation only' if spec.eval_only else 'training and evaluation'}")
-    print(f"  licence       {spec.license}{'' if spec.permissive else '  (not permissive, or a dataset is not)'}")
-    print(
-        f"  limits        max_turns {spec.max_turns}, max_new_tokens {spec.max_new_tokens}, pass at reward >= {spec.success_threshold:g}"
-    )
-    if spec.difficulty:
-        print(f"  difficulty    {json.dumps(spec.difficulty)}")
-    if spec.citation:
-        print(f"  citation      {spec.citation}")
-    if spec.requires:
-        missing = spec.missing_requirements()
-        print(f"  requires      {', '.join(spec.requires)}" + (f"  (missing: {', '.join(missing)})" if missing else ""))
-    print("\n  datasets")
+    console = terminal.make_console()
+    terminal.title(console, spec.name, f"{spec.version}  ({spec.family})")
+    terminal.paragraph(console, spec.summary)
+    console.print()
+    missing = spec.missing_requirements() if spec.requires else []
+    policies = entry["policies"]
+    limits = f"max_turns {spec.max_turns}, max_new_tokens {spec.max_new_tokens}, pass at reward >= {spec.success_threshold:g}"
+    facts = [
+        ("environment", entry["env"]),
+        ("verifier", spec.verifier),
+        ("sandbox", spec.sandbox),
+        ("use", "evaluation only" if spec.eval_only else "training and evaluation"),
+        ("licence", spec.license + ("" if spec.permissive else "  (not permissive, or a dataset is not)")),
+        ("limits", limits),
+        ("difficulty", json.dumps(spec.difficulty) if spec.difficulty else ""),
+        ("citation", spec.citation or ""),
+        ("requires", ", ".join(spec.requires or ()) + (f"  (missing: {', '.join(missing)})" if missing else "")),
+        ("audit", f"oracle: {'yes' if policies['oracle'] else 'none'}; degenerate: {', '.join(policies['degenerate']) or '-'} "
+                  f"(+ empty, refusal, echo_prompt, tool_spam); chance {spec.chance:g}"),
+        ("notes", spec.notes or ""),
+    ]  # fmt: skip
+    terminal.facts(console, [(name, value) for name, value in facts if value])
+    terminal.heading(console, "datasets")
+    rows = []
     for key, dataset in spec.datasets.items():
         where = (
             dataset.hub_id
@@ -150,41 +166,43 @@ def cmd_info(args) -> int:
         where = where or (
             "generated" if dataset.kind == "generator" else dataset.path or "your rows (--dataset <path>)"
         )
-        print(f"    {key:<12} {where}; licence {dataset.license or '-'}")
-        if dataset.description:
-            print(f"                 {dataset.description}")
-        if dataset.citation:
-            print(f"                 {dataset.citation}")
-    print("\n  tools         " + (", ".join(t["function"]["name"] for t in tools) or "none (the reply is the answer)"))
-    for tool in tools:
-        function = tool["function"]
-        parameters = ", ".join((function.get("parameters") or {}).get("properties") or {})
-        print(
-            f"    {function['name']}({parameters})  {(function.get('description') or '').splitlines()[0] if function.get('description') else ''}"
-        )
-    policies = entry["policies"]
-    print(f"\n  audit         oracle: {'yes' if policies['oracle'] else 'none'}; degenerate: "
-          f"{', '.join(policies['degenerate']) or '-'} (+ empty, refusal, echo_prompt, tool_spam); chance {spec.chance:g}")  # fmt: skip
-    if spec.reference:
-        print("\n  reference results")
-        for model, metrics in spec.reference.items():
-            print(f"    {model}: " + ", ".join(f"{k} {v:g}" for k, v in metrics.items()))
+        rows.append([key, f"{where}; licence {dataset.license or '-'}"])
+        rows += [["", Text(line, terminal.QUIET)] for line in (dataset.description, dataset.citation) if line]
+    terminal.table(console, [("", "left")] * 2, rows)
+    if tools:
+        terminal.heading(console, "tools")
+        rows = []
+        for tool in tools:
+            function = tool["function"]
+            parameters = ", ".join((function.get("parameters") or {}).get("properties") or {})
+            what = (function.get("description") or "").splitlines()
+            rows.append([f"{function['name']}({parameters})", what[0] if what else ""])
+        terminal.table(console, [("", "left")] * 2, rows)
     else:
-        print("\n  reference results: none recorded (scripts/gpu_checks/envs.sh measures them)")
-    if spec.notes:
-        print(f"\n  notes         {spec.notes}")
+        terminal.heading(console, "tools: none (the reply is the answer)")
+    if spec.reference:
+        terminal.heading(console, "reference results")
+        rows = [(model, ", ".join(f"{k} {v:g}" for k, v in m.items())) for model, m in spec.reference.items()]
+        terminal.facts(console, rows)
+    else:
+        terminal.heading(console, "reference results: none recorded (scripts/gpu_checks/envs.sh measures them)")
     if row is not None:
         from palingenesis.rl.data import prompt_messages
 
-        print("\n  example prompt")
+        terminal.heading(console, "example prompt")
         for message in prompt_messages(row):
             text = str(message.get("content"))
-            print("    " + (text if len(text) <= 900 else text[:900] + " ...").replace("\n", "\n    "))
+            for line in (text if len(text) <= 900 else text[:900] + " ...").splitlines():
+                terminal.paragraph(console, terminal.visible(line), indent=4)
     if problem:
-        print(f"\n  WARN  could not build an example row: {problem}")
+        console.print()
+        terminal.issues(console, [f"WARNING: could not build an example row: {problem}"])
     if spec.trainable:
-        print(f"\n  train on it (pgs env rows {spec.name} --n 2000 --output rows.jsonl):\n")
-        print("    " + rl_config(spec).replace("\n", "\n    "))
+        terminal.heading(console, "to train on it")
+        terminal.command_line(console, f"pgs env rows {spec.name} --n 2000 --output rows.jsonl")
+        terminal.paragraph(console, "and in the RL config:")
+        for line in rl_config(spec).splitlines():
+            terminal.command_line(console, line)
     return 0
 
 
@@ -198,6 +216,7 @@ def cmd_test(args) -> int:
     names = registry.names() if args.all else args.names
     if not names:
         raise SystemExit("pgs env test: name an environment or pass --all")
+    console = terminal.make_console()
     reports, skipped = [], []
     for name in names:
         spec = _spec(name)
@@ -207,17 +226,18 @@ def cmd_test(args) -> int:
         report = audit(spec, n=args.n, seed=args.seed, dataset=args.dataset, concurrency=args.concurrency)
         reports.append(report)
         if not args.json:
-            print(render(report))
+            terminal.echo(console, render(report))
     if args.json:
         _print_json(reports if len(reports) != 1 else reports[0])
     else:
         for name in skipped:
-            print(f"{name}: skipped (no built-in rows; pgs env test {name} --dataset <path>)")
+            terminal.echo(console, f"{name}: skipped (no built-in rows; pgs env test {name} --dataset <path>)")
         if len(reports) > 1:
             failed = [r["env"] for r in reports if not r["ok"]]
-            print(
+            terminal.echo(
+                console,
                 f"\n{len(reports) - len(failed)} of {len(reports)} audits passed"
-                + (f"; FAILED: {', '.join(failed)}" if failed else "")
+                + (f"; FAILED: {', '.join(failed)}" if failed else ""),
             )
     return 0 if all(r["ok"] for r in reports) else 1
 
@@ -238,8 +258,9 @@ def cmd_rows(args) -> int:
     with open(args.output, "w") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-    print(f"{len(rows)} rows -> {args.output}\n")
-    print(rl_config(spec, args.output))
+    console = terminal.make_console()
+    terminal.echo(console, f"{len(rows)} rows -> {args.output}\n")
+    terminal.echo(console, rl_config(spec, args.output))
     return 0
 
 

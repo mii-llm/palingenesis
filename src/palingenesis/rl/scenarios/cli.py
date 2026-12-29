@@ -20,6 +20,8 @@ import json
 import sys
 from pathlib import Path
 
+from palingenesis import terminal
+
 
 def describe_patterns() -> list[dict]:
     """The patterns (scenarios over a dataset you bring): roles, row fields, options and scripted partners."""
@@ -75,18 +77,19 @@ def check(path: str, n: int | None = None, seed: int = 0, as_json: bool = False)
     from palingenesis.rl.scenarios.base import build_scenario
     from palingenesis.rl.scenarios.runtime import play
 
+    console = terminal.make_console()
     report: dict = {"config": path, "failures": [], "warnings": [], "prompts": [], "audit": None}
-    failures, say = report["failures"], (lambda *a: None) if as_json else print
+    failures, say = report["failures"], (lambda text: None) if as_json else (lambda text: terminal.echo(console, text))
 
     def done() -> int:
         if as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         else:
             for warning in report["warnings"]:
-                print(f"WARN  {warning}")
+                terminal.echo(console, f"WARN  {warning}")
             for failure in failures:
-                print(f"FAIL  {failure}")
-            print("scenario check:", "FAILED" if failures else "passed")
+                terminal.echo(console, f"FAIL  {failure}")
+            terminal.echo(console, f"scenario check: {'FAILED' if failures else 'passed'}")
         return 1 if failures else 0
 
     config = RLConfig.from_yaml(path)
@@ -242,14 +245,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hosts", default="", help="comma-separated node names, in order")
     p.add_argument("--link-gbps", type=float, default=25.0, help="the network between nodes")
     args = parser.parse_args(argv)
+    console = terminal.make_console()
 
     if args.command == "list":
         for name in BUILTIN:
             scenario = build_scenario(name)
             kind = "generator" if name in GENERATED else "pattern over your dataset"
-            print(f"{name} ({kind}): roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
+            terminal.echo(console, f"{name} ({kind}): roles {', '.join(scenario.roles)}; outcome {scenario.outcome}")
             for role, table in scenario.partners().items():
-                print(f"    {role} partners: {', '.join(table)}")
+                terminal.echo(console, f"    {role} partners: {', '.join(table)}")
         return 0
     if args.command == "patterns":
         patterns = describe_patterns()
@@ -257,31 +261,36 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(patterns, indent=2))
             return 0
         for p in patterns:
-            print(f"{p['pattern']}: {p['summary']}")
-            print(f"    roles       {', '.join(p['roles'])} (outcome: {p['outcome']}); scored by {p['scored_by']}")
-            print("    row fields")
+            terminal.title(console, p["pattern"], p["summary"])
+            terminal.echo(
+                console,
+                f"    roles       {', '.join(p['roles'])} (outcome: {p['outcome']}); scored by {p['scored_by']}",
+            )
+            terminal.echo(console, "    row fields")
             for name, what in p["fields"].items():
-                print(f"        {name:<40} {what}")
-            print("    options     " + ", ".join(f"{k}={v!r}" for k, v in p["options"].items()))
+                terminal.echo(console, f"        {name:<40} {what}")
+            terminal.echo(console, "    options     " + ", ".join(f"{k}={v!r}" for k, v in p["options"].items()))
             for role, names in p["partners"].items():
-                print(f"    partners    {role}: {', '.join(names)}")
-        print(
-            "\nUse one with scenario: {type: <pattern>, args: {...}} in an RL config, then pgs scenario check --config."
+                terminal.echo(console, f"    partners    {role}: {', '.join(names)}")
+        terminal.echo(
+            console,
+            "\nUse one with scenario: {type: <pattern>, args: {...}} in an RL config, then pgs scenario check --config.",
         )
         return 0
     if args.command == "check":
         return check(args.config, args.n, args.seed, args.json)
     if args.command in ("audit", "generate") and args.scenario in PATTERNS:
-        print(
+        terminal.echo(
+            console,
             f"{args.scenario} is a pattern over your own dataset: it has no generator, and it is audited on your "
-            "rows with `pgs scenario check --config <rl.yaml>`."
+            "rows with `pgs scenario check --config <rl.yaml>`.",
         )
         return 1
     if args.command == "generate":
         rows = build_scenario(args.scenario).generate(args.n, args.seed, **json.loads(args.params))
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
-        print(f"{len(rows)} rows of {args.scenario} (seed {args.seed}) -> {args.out}")
+        terminal.echo(console, f"{len(rows)} rows of {args.scenario} (seed {args.seed}) -> {args.out}")
         return 0
     if args.command == "audit":
         report = build_scenario(args.scenario, json.loads(args.args)).audit(args.n, args.seed)
@@ -289,12 +298,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
         else:
             for role, value in report["oracle"].items():
-                print(f"oracle      {role:<24} {value:+.3f}")
+                terminal.echo(console, f"oracle      {role:<24} {value:+.3f}")
             for name, value in report["degenerate"].items():
-                print(f"degenerate  {name:<24} {value:+.3f}")
+                terminal.echo(console, f"degenerate  {name:<24} {value:+.3f}")
             for failure in report["failures"]:
-                print(f"FAIL  {failure}")
-            print("verifier audit:", "FAILED" if report["failures"] else "passed")
+                terminal.echo(console, f"FAIL  {failure}")
+            terminal.echo(console, f"verifier audit: {'FAILED' if report['failures'] else 'passed'}")
         return 1 if report["failures"] else 0
     if args.command == "export":
         from palingenesis.rl.scenarios.export import dpo_rows, sft_rows
@@ -311,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             for row in rows:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
-        print(f"{count} {args.format} rows -> {args.out}")
+        terminal.echo(console, f"{count} {args.format} rows -> {args.out}")
         return 0 if count else 1
     from palingenesis.rl.config import RLConfig
     from palingenesis.rl.scenarios.placement import Cluster, plan, workload_of

@@ -18,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from palingenesis import terminal
 from palingenesis.pairs import _expand_jsonl_inputs, _load, text_of
 
 MODES = ("think_to_plain", "compress_think", "best_of_k")
@@ -234,8 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        for k, v in report.items():
-            print(f"{k:<24} {v}")
+        terminal.facts(terminal.make_console(), [(k, str(v)) for k, v in report.items()])
     return 0 if out else 1
 
 
