@@ -19,6 +19,8 @@ import yaml
 
 from palingenesis.cmr import CMRConfig
 from palingenesis.config import MoEConfig
+from palingenesis.config_base import ConfigBase
+from palingenesis.errors import PalingenesisError
 from palingenesis.eval.config import EvalTasksConfig
 from palingenesis.hooks import PolicyPluginsConfig
 
@@ -729,8 +731,8 @@ class RLLoggingConfig:
     run_name: str = ""
 
 
-@dataclass(slots=True)
-class RLConfig:
+@dataclass(slots=True, repr=False)
+class RLConfig(ConfigBase):
     model: RLModelConfig = field(default_factory=RLModelConfig)
     data: RLDataConfig = field(default_factory=RLDataConfig)
     rollout: RLRolloutConfig = field(default_factory=RLRolloutConfig)
@@ -811,6 +813,9 @@ class RLConfig:
         from palingenesis.config import ConfigError, _section, _set_option
 
         parts = key.split(".")
+        if parts[0] == "rewards" and len(parts) == 2 and isinstance(value, str):
+            self.rewards.setdefault(parts[1], RewardConfig()).fn = value
+            return
         if parts[0] in ("rewards", "roles"):
             if len(parts) != 3:
                 raise ConfigError(f"{where}: {key}: use {parts[0]}.<name>.<option> (names cannot contain dots).")
@@ -832,9 +837,6 @@ class RLConfig:
         if option in names and isinstance(getattr(section, option), (dict, list)) and isinstance(value, str):
             value = yaml.safe_load(value)  # mappings/lists given on the command line
         _set_option(section, section_name, option, value, where=where)
-
-    def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
 
     # --------------------------------------------------------------- validation
 
@@ -1589,7 +1591,7 @@ def _concurrency_errors(r: RLRolloutConfig) -> list[str]:
     return errors
 
 
-class RLConfigError(Exception):
+class RLConfigError(PalingenesisError):
     """Raised when the RL config has settings that would train wrongly or not at all."""
 
 

@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from palingenesis.errors import PalingenesisError
+
 if TYPE_CHECKING:
     import torch
     from torch import nn
@@ -305,7 +307,7 @@ class Ramp:
 # ─────────────────────────────────────────────────────────────── loading
 
 
-class PluginError(Exception):
+class PluginError(PalingenesisError):
     """A plugin cannot be loaded or used with this configuration."""
 
 

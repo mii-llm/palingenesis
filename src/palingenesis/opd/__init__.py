@@ -25,8 +25,6 @@ Entry points:
 """
 
 from palingenesis.opd.config import OPDConfig, OPDConfigError
-from palingenesis.opd.sources import ChatMessagesSource, McqaPoolSource, MixedSource, PromptSource
-from palingenesis.opd.token_bridge import TokenBridge, TokenBridgeError, check_compatible
 
 __all__ = [
     "ChatMessagesSource",
@@ -41,12 +39,26 @@ __all__ = [
     "check_compatible",
 ]
 
+_LAZY = {
+    "ChatMessagesSource": ("palingenesis.opd.sources", "ChatMessagesSource"),
+    "McqaPoolSource": ("palingenesis.opd.sources", "McqaPoolSource"),
+    "MixedSource": ("palingenesis.opd.sources", "MixedSource"),
+    "PromptSource": ("palingenesis.opd.sources", "PromptSource"),
+    "TokenBridge": ("palingenesis.opd.token_bridge", "TokenBridge"),
+    "TokenBridgeError": ("palingenesis.opd.token_bridge", "TokenBridgeError"),
+    "check_compatible": ("palingenesis.opd.token_bridge", "check_compatible"),
+    "OPDTrainer": ("palingenesis.opd.trainer", "OPDTrainer"),
+}
+
 
 def __getattr__(name):
-    # OPDTrainer pulls in torch/transformers; keep config/sources/bridge importable
-    # in torch-free contexts (data prep, tests, tooling).
-    if name == "OPDTrainer":
-        from palingenesis.opd.trainer import OPDTrainer
+    # Keep `palingenesis.opd` / `OPDConfig` importable without pulling in torch/transformers.
+    target = _LAZY.get(name)
+    if target is not None:
+        import importlib
 
-        return OPDTrainer
+        mod_name, attr = target
+        val = getattr(importlib.import_module(mod_name), attr)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

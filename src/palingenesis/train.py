@@ -479,6 +479,7 @@ class TrainResult:
 
     output_dir: str
     global_step: int = 0
+    steps_this_run: int = 0
     total_time_s: float = 0.0
     tokens_total: int = 0
     metrics: dict[str, float] = field(default_factory=dict)
@@ -523,15 +524,49 @@ def _folds_clipping(config: Config, optimizer, world_size: int, stepped_by_wrapp
     )
 
 
-def train(config: Config, plugins: list | None = None) -> TrainResult:
+def _materialize_in_memory_dataset(data, label: str = "data"):
+    """Normalize an in-memory Python list/tuple or HF Dataset for SFT/DPO training; refuse one-shot generators."""
+    import collections.abc
+    import inspect
+
+    if inspect.isgenerator(data) or isinstance(data, collections.abc.Iterator):
+        raise ConfigError(
+            f"{label}= cannot be a one-shot generator or iterator (epochs and sharding need a sequence or Dataset); "
+            "materialize it with list(...) first."
+        )
+    if hasattr(data, "shard") and hasattr(data, "shuffle") and hasattr(data, "__len__"):
+        if len(data) == 0:
+            raise ConfigError(f"{label}= dataset is empty.")
+        return data
+    if isinstance(data, (list, tuple)):
+        if not data:
+            raise ConfigError(f"{label}= list is empty.")
+        from datasets import Dataset
+
+        return Dataset.from_list(list(data))
+    raise ConfigError(
+        f"{label}= must be a list of dicts or a HuggingFace Dataset, got {type(data).__name__}."
+    )
+
+
+def train(
+    config: Config,
+    plugins: list | None = None,
+    *,
+    data=None,
+    eval_data=None,
+    tokenizer=None,
+) -> TrainResult:
     """Run SFT / DPO / off-policy distillation training to completion and return a TrainResult.
 
     Callable in-process (a script or a notebook, one GPU) or under torchrun. Whatever happens (an error, a
     KeyboardInterrupt), the experiment trackers are closed and the process group is torn down.
 
     plugins: palingenesis.hooks.TrainerPlugin objects (or "module:Class" strings), run after the ones the
-    config lists in `plugins.custom`."""
-    return _run(config, {"plugins": plugins})
+    config lists in `plugins.custom`.
+    data / eval_data: optional in-memory list of row dicts or HuggingFace Dataset (instead of loading from disk/Hub).
+    tokenizer: optional pre-loaded tokenizer to reuse instead of loading from `config.model.name_or_path`."""
+    return _run(config, {"plugins": plugins, "data": data, "eval_data": eval_data, "tokenizer": tokenizer})
 
 
 def _run(config: Config, run: dict) -> TrainResult:
@@ -670,13 +705,20 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         logger.info("Liger Kernel not applied: parallel.tp_degree > 1 (use model.compile to fuse the same ops)")
     elif config.model.use_liger_kernel:
         liger_applied = apply_liger_kernel(model_type_of(config.model.name_or_path, config.model.trust_remote_code))
+        if liger_applied:
+            from palingenesis.sdk.scope import record_irreversible
+
+            record_irreversible("liger_kernel", True)
 
     # ── Tokenizer ─────────────────────────────────────────────────────────
-    tokenizer = AutoTokenizer.from_pretrained(
-        config.model.name_or_path,
-        trust_remote_code=config.model.trust_remote_code,
-        padding_side="right",
-    )
+    if run.get("tokenizer") is not None:
+        tokenizer = run["tokenizer"]
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model.name_or_path,
+            trust_remote_code=config.model.trust_remote_code,
+            padding_side="right",
+        )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -1221,7 +1263,63 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     probe_only = () if not row_probes or kd_data.get("tag_sources") else ("source_ids",)
     if row_probes and config.data.sources:
         kd_data["tag_sources"] = True
-    if config.data.pretokenize:
+    in_memory_data = run.get("data")
+    if in_memory_data is not None:
+        if config.preprocess.enabled:
+            raise ConfigError("data= cannot be combined with preprocess.enabled (preprocess replaces the dataset).")
+        if config.data.pretokenize:
+            raise ConfigError("data= cannot be combined with data.pretokenize; disable data.pretokenize for in-memory data.")
+        if config.data.sources:
+            raise ConfigError("data= cannot be combined with data.sources; clear data.sources or pass a single dataset.")
+        dataset = _materialize_in_memory_dataset(in_memory_data, "data")
+        dataset_id = "<python>"
+        streaming_shuffle_buffer = 0
+        shuffle_rows = True
+        logger.info(f"  In-memory dataset: {len(dataset):,} rows")
+        if dpo is not None:
+
+            def _make_dataloader():
+                return build_preference_dataloader(
+                    dataset,
+                    tokenizer,
+                    config.data,
+                    dpo,
+                    data_rank,
+                    data_world,
+                    config.train.per_device_batch_size,
+                    streaming_shuffle_buffer=0,
+                    shuffle_seed=config.train.seed,
+                    shuffle=True,
+                )
+
+            def _estimate():
+                from palingenesis.dpo import estimate_preferences
+
+                return estimate_preferences(dataset_id, dataset, tokenizer, config.data, dpo, data_world, bs)
+
+            if dpo.packing != "padded" and dpo.micro_tokens > 0:
+                _estimate = None
+        else:
+
+            def _make_dataloader():
+                return build_dataloader(
+                    dataset,
+                    tokenizer,
+                    config.data,
+                    data_rank,
+                    data_world,
+                    config.train.per_device_batch_size,
+                    streaming_shuffle_buffer=0,
+                    shuffle=True,
+                    batch_transform=kd_transform,
+                    **kd_data,
+                )
+
+            def _estimate():
+                return estimate_run(config.data, tokenizer, data_world, bs, dataset=dataset, dataset_id=dataset_id)
+
+        dataloader = _make_dataloader()
+    elif config.data.pretokenize:
         # Materialize the fully-assembled (tokenized → masked → mixed → packed)
         # stream once, then load tensors directly. Cache is fingerprinted, so any
         # change to tokenizer/template/seqlen/sources/masking rebuilds it.
@@ -1758,10 +1856,16 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # Skipped when eval_sources is configured (the multi-evaluator takes over).
     eval_batches: list | None = None
     _pref_evaluator = None
-    if dpo is not None and config.data.eval_dataset:
-        logger.info(f"Loading preference eval set: {config.data.eval_dataset} (split={config.data.eval_split})")
+    in_memory_eval = run.get("eval_data")
+    if dpo is not None and (in_memory_eval is not None or config.data.eval_dataset):
+        if in_memory_eval is not None:
+            raw_eval_pairs = _materialize_in_memory_dataset(in_memory_eval, "eval_data")
+            logger.info(f"Loading in-memory preference eval set: {len(raw_eval_pairs):,} rows")
+        else:
+            logger.info(f"Loading preference eval set: {config.data.eval_dataset} (split={config.data.eval_split})")
+            raw_eval_pairs = _load_dataset_source(config.data.eval_dataset, config.data.eval_split, streaming=True)
         eval_pairs_ds = PreferenceDataset(
-            _load_dataset_source(config.data.eval_dataset, config.data.eval_split, streaming=True),
+            raw_eval_pairs,
             tokenizer,
             config.data.max_seq_length,
             prompt_field=dpo.prompt_field,
@@ -1800,9 +1904,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             logger.info(f"  Preference eval set: {len(eval_pairs)} pairs ({eval_pairs_ds.stats})")
         else:
             logger.warning("  Preference eval set empty, disabling validation")
-    elif config.data.eval_dataset and not config.data.eval_sources:
-        logger.info(f"Loading eval dataset: {config.data.eval_dataset} (split={config.data.eval_split})")
-        eval_ds = _load_dataset_source(config.data.eval_dataset, config.data.eval_split, streaming=True)
+    elif (in_memory_eval is not None or config.data.eval_dataset) and not config.data.eval_sources:
+        if in_memory_eval is not None:
+            eval_ds = _materialize_in_memory_dataset(in_memory_eval, "eval_data")
+            logger.info(f"Loading in-memory eval dataset: {len(eval_ds):,} rows")
+        else:
+            logger.info(f"Loading eval dataset: {config.data.eval_dataset} (split={config.data.eval_split})")
+            eval_ds = _load_dataset_source(config.data.eval_dataset, config.data.eval_split, streaming=True)
         from palingenesis.data import _collate_fn
 
         eval_chat = eval_reader(config, tokenizer, eval_ds)
@@ -2170,7 +2278,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     _lockstep_group = (
         dist.new_group(backend="gloo") if world_size > 1 and dist.is_available() and dist.is_initialized() else None
     )
-    for epoch in range(start_epoch, config.train.epochs):
+    if config.train.max_steps > 0 and global_step >= config.train.max_steps:
+        logger.warning(
+            "Resumed at step %d, which already reaches train.max_steps=%d — 0 steps will run "
+            "(raise train.max_steps or choose a new train.output_dir).",
+            global_step,
+            config.train.max_steps,
+        )
+        epoch_range = range(0)
+    else:
+        epoch_range = range(start_epoch, config.train.epochs)
+    for epoch in epoch_range:
         logger.info(f"Epoch {epoch + 1}/{config.train.epochs}")
         if hasattr(dataloader.dataset, "set_epoch"):  # a new data order every epoch
             dataloader.dataset.set_epoch(epoch)
@@ -3299,6 +3417,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     return TrainResult(
         output_dir=config.train.output_dir,
         global_step=global_step,
+        steps_this_run=max(0, global_step - start_step),
         total_time_s=total_time,
         tokens_total=int(tokens_total),
         metrics=dict(tracker.latest),

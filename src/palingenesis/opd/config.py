@@ -17,6 +17,8 @@ import yaml
 
 from palingenesis.cmr import CMRConfig
 from palingenesis.config import MoEConfig
+from palingenesis.config_base import ConfigBase
+from palingenesis.errors import PalingenesisError
 from palingenesis.eval.config import EvalTasksConfig
 from palingenesis.hooks import PolicyPluginsConfig
 from palingenesis.validate_data import valid_think_tags
@@ -431,8 +433,8 @@ _MOVED = {
 }
 
 
-@dataclass(slots=True)
-class OPDConfig:
+@dataclass(slots=True, repr=False)
+class OPDConfig(ConfigBase):
     model: OPDModelConfig = field(default_factory=OPDModelConfig)
     teachers: dict = field(default_factory=dict)  # name -> TeacherConfig
     sources: dict = field(default_factory=dict)  # name -> SourceConfig
@@ -492,7 +494,7 @@ class OPDConfig:
             config.set(key, value, where="command line")
         return config
 
-    def set(self, key: str, value, where: str) -> None:
+    def set(self, key: str, value, where: str = "code") -> None:
         """Set one option by dotted key: section.option, or teachers/sources.<name>.option."""
         from palingenesis.config import ConfigError, _section, _set_option
 
@@ -965,7 +967,7 @@ def privileged_errors(source, where: str) -> list[str]:
     return errors
 
 
-class OPDConfigError(Exception):
+class OPDConfigError(PalingenesisError):
     """Raised when the OPD config has hard incompatibilities that prevent safe training."""
 
 

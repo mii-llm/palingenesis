@@ -2,9 +2,20 @@
 palingenesis: post-train LLMs from one config.
 
 SFT, Agentic RL, on-policy distillation, DPO/ProD, QAT, and merging.
+
+Public Python API (lazy-loaded so `import palingenesis` never imports `torch` eagerly):
+    Recipes:  SFT, DPO, KD, RL, OPD, Eval
+    Configs:  Config, RLConfig, OPDConfig, EvalConfig
+    Runs:     Report, Result, RunScope, open
+    Plugins:  TrainerPlugin, Ramp
+    Errors:   PalingenesisError, ConfigError, RLConfigError, OPDConfigError, EvalConfigError, PluginError
 """
 
+from __future__ import annotations
+
+import importlib
 import os
+from typing import TYPE_CHECKING
 
 # Keep Triton autotuning results on disk (read when a kernel's autotuner is created, so before
 # flash-linear-attention or Liger load): otherwise every run re-benchmarks every kernel config
@@ -12,3 +23,87 @@ import os
 os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
 
 __version__ = "0.3.7"
+
+# NOTE: Never export functions named `train`, `distill`, `eval`, or `merge` here — those are
+# submodule/subpackage names, and importing them would shadow a top-level function of the same name.
+_EXPORTS: dict[str, tuple[str, str]] = {
+    # Recipes
+    "SFT": ("palingenesis.sdk.recipes", "SFT"),
+    "DPO": ("palingenesis.sdk.recipes", "DPO"),
+    "KD": ("palingenesis.sdk.recipes", "KD"),
+    "RL": ("palingenesis.sdk.recipes", "RL"),
+    "OPD": ("palingenesis.sdk.recipes", "OPD"),
+    "Eval": ("palingenesis.sdk.recipes", "Eval"),
+    # Results & scoping
+    "Report": ("palingenesis.sdk.result", "Report"),
+    "Result": ("palingenesis.sdk.result", "Result"),
+    "open": ("palingenesis.sdk.result", "open_run"),
+    "RunScope": ("palingenesis.sdk.scope", "RunScope"),
+    # Configs
+    "Config": ("palingenesis.config", "Config"),
+    "RLConfig": ("palingenesis.rl.config", "RLConfig"),
+    "OPDConfig": ("palingenesis.opd.config", "OPDConfig"),
+    "EvalConfig": ("palingenesis.eval.config", "EvalConfig"),
+    # Plugins
+    "TrainerPlugin": ("palingenesis.hooks", "TrainerPlugin"),
+    "Ramp": ("palingenesis.hooks", "Ramp"),
+    # Errors
+    "PalingenesisError": ("palingenesis.errors", "PalingenesisError"),
+    "ConfigError": ("palingenesis.config", "ConfigError"),
+    "RLConfigError": ("palingenesis.rl.config", "RLConfigError"),
+    "OPDConfigError": ("palingenesis.opd.config", "OPDConfigError"),
+    "EvalConfigError": ("palingenesis.eval.config", "EvalConfigError"),
+    "PluginError": ("palingenesis.hooks", "PluginError"),
+}
+
+__all__ = [
+    "Config",
+    "ConfigError",
+    "DPO",
+    "Eval",
+    "EvalConfig",
+    "EvalConfigError",
+    "KD",
+    "OPD",
+    "OPDConfig",
+    "OPDConfigError",
+    "PalingenesisError",
+    "PluginError",
+    "RL",
+    "RLConfig",
+    "RLConfigError",
+    "Ramp",
+    "Report",
+    "Result",
+    "RunScope",
+    "SFT",
+    "TrainerPlugin",
+    "__version__",
+    "open",
+]
+
+if TYPE_CHECKING:
+    from palingenesis.config import Config, ConfigError
+    from palingenesis.errors import PalingenesisError
+    from palingenesis.eval.config import EvalConfig, EvalConfigError
+    from palingenesis.hooks import PluginError, Ramp, TrainerPlugin
+    from palingenesis.opd.config import OPDConfig, OPDConfigError
+    from palingenesis.rl.config import RLConfig, RLConfigError
+    from palingenesis.sdk.recipes import DPO, KD, OPD, RL, SFT, Eval
+    from palingenesis.sdk.result import Report, Result
+    from palingenesis.sdk.result import open_run as open
+    from palingenesis.sdk.scope import RunScope
+
+
+def __getattr__(name: str):
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'palingenesis' has no attribute {name!r}")
+    mod_name, attr = target
+    value = getattr(importlib.import_module(mod_name), attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

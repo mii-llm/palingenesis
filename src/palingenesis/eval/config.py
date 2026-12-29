@@ -36,8 +36,11 @@ from typing import Any
 
 import yaml
 
+from palingenesis.config_base import ConfigBase
+from palingenesis.errors import PalingenesisError
 
-class EvalConfigError(ValueError):
+
+class EvalConfigError(PalingenesisError, ValueError):
     """An evaluation config that cannot run as written."""
 
 
@@ -344,8 +347,8 @@ class EvalTasksConfig:
         return out
 
 
-@dataclass(slots=True)
-class EvalConfig:
+@dataclass(slots=True, repr=False)
+class EvalConfig(ConfigBase):
     model: ModelSection = field(default_factory=ModelSection)
     # The rollout engine: the RL config's rollout.* engine options (backend vllm | sglang | hf, max_model_len,
     # gpu_memory_utilization, max_num_seqs, vllm_args, ...).
@@ -383,19 +386,23 @@ class EvalConfig:
         return config
 
     def set(self, key: str, value: Any, where: str = "command line") -> None:
-        """One option by dotted key: model.path, run.k, sampling.temperature, engine.<rollout option>."""
+        """One option by dotted key: model.path, run.k, sampling.temperature, engine.<rollout option>, modes.<name>, or tasks."""
+        if key == "tasks":
+            if not isinstance(value, list):
+                raise EvalConfigError(f"{where}: `tasks` must be a list of task names, files, or TaskConfig objects.")
+            self.tasks = [t if isinstance(t, TaskConfig) else load_task(t) for t in value]
+            return
         section, _, option = key.partition(".")
         if section == "engine" and option:
             self.engine[option] = yaml.safe_load(value) if isinstance(value, str) else value
+        elif section == "modes" and option:
+            self.modes[option] = value
         elif section in ("model", "run", "sampling") and option and "." not in option:
             _apply(getattr(self, section), section, {option: value}, where)
         else:
             raise EvalConfigError(
-                f"{where}: {key}: use model.<option>, run.<option>, sampling.<option> or engine.<option>."
+                f"{where}: {key}: use model.<option>, run.<option>, sampling.<option>, engine.<option> or modes.<name>."
             )
-
-    def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
 
     # --------------------------------------------------------------- validation
 

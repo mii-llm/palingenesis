@@ -16,7 +16,9 @@ from typing import Literal
 
 import yaml
 
+from palingenesis.config_base import ConfigBase
 from palingenesis.distill.config import DistillConfig
+from palingenesis.errors import PalingenesisError
 from palingenesis.eval.config import EvalTasksConfig
 
 
@@ -697,8 +699,8 @@ def cli_arguments(args: list[str]) -> tuple[str | None, list[tuple[str, str]]]:
     return path, overrides
 
 
-@dataclass(slots=True)
-class Config:
+@dataclass(slots=True, repr=False)
+class Config(ConfigBase):
     model: ModelConfig = field(default_factory=ModelConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
@@ -1752,7 +1754,7 @@ def source_label(src: dict, index: int) -> str:
 DATA_STREAM_VERSION = 2
 
 
-class ConfigError(Exception):
+class ConfigError(PalingenesisError):
     """Raised when config has hard incompatibilities that prevent safe training."""
 
     pass
