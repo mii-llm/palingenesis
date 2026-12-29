@@ -9,5 +9,7 @@
 # The built-in evaluation tasks: the wheel force-includes them (pyproject: tool.hatch...force-include).
 !configs/eval/
 !configs/eval/**
+# The text of `pgs help <option>`, force-included too.
+!mkdocs_docs/reference/configuration.md
 **/__pycache__/
 **/*.pyc

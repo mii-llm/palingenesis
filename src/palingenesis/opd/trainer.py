@@ -27,6 +27,7 @@ import shutil
 import sys
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -1305,11 +1306,15 @@ class RunLog:
         self.evals: list[tuple[int, dict]] = []
         self.figure: runlog.Course | None = None  # the reward, or the distance to the first teacher
         self.figures = ""
+        self.rollouts: Callable[[], str] | None = None  # what the batch waited for has done so far
         self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
         self._began, self._shown = time.monotonic(), None
 
     def state(self) -> runlog.State:
-        return runlog.State(self.at, self.done, self.total, self.pace.left(), self.figures)
+        doing = self.at
+        if self.rollouts is not None and doing.startswith("waiting for the rollouts"):
+            doing += f": {self.rollouts()}"
+        return runlog.State(doing, self.done, self.total, self.pace.left(), self.figures)
 
     def say(self, text: str) -> None:
         if self.main:

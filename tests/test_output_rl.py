@@ -1,6 +1,7 @@
 """What `pgs rl` and `pgs distill` say about a run next to their metric lines: the wait for a batch, progress, alarms and
 the three ways a run ends. The metric lines stay the only ones the step parser reads."""
 
+import contextlib
 import json
 import logging
 import sys
@@ -112,6 +113,52 @@ def test_progress_lines_are_throttled_but_alarms_see_every_step(caplog):
     assert (
         alarm.startswith("alarm at step 10: truncated 0.3 > 0.2") and "truncated (since step 10)" in run.alarms.seen()
     )
+
+
+def test_the_status_of_a_run_has_its_figure_and_the_rollouts_it_waits_for():
+    run = RunLog(logging.getLogger("t"), 0, 100, {})
+    run.rollouts = lambda: "2 groups finished, 9 rollouts running"
+    run.at = "waiting for the rollouts of step 1"
+    assert run.state().doing == "waiting for the rollouts of step 1: 2 groups finished, 9 rollouts running"
+    for step, reward in enumerate((0.1, 0.2, 0.4), 1):
+        run.step(step, opd_metrics(reward=reward), _progress, logged=False)
+    run.at = "in step 4"
+    state = run.state()
+    assert (state.doing, state.step, state.total, state.figures) == ("in step 4", 3, 100, "reward 0.4 ▁▃█")
+    distilling = RunLog(logging.getLogger("t"), 0, 100, {})
+    distilling.step(1, opd_metrics(), _progress, logged=False)
+    assert distilling.figures.startswith("kl to ")
+
+
+@pytest.mark.parametrize("command", ["rl", "distill"])
+def test_the_command_shows_the_status_from_before_the_trainer_exists(command, monkeypatch):
+    """main() of both trainers, with a trainer that only looks at what the status line would show."""
+    from palingenesis import runlog
+    from palingenesis.opd import trainer as opd
+    from palingenesis.rl import trainer as rl
+
+    module, name = (rl, "RLTrainer") if command == "rl" else (opd, "OPDTrainer")
+    config, reads, seen = "RLConfig" if command == "rl" else "OPDConfig", [], []
+
+    @contextlib.contextmanager
+    def status(read):
+        reads.append(read)
+        yield
+
+    class Trainer:
+        def __init__(self, config):
+            seen.append(reads[0]().doing)
+            self.run_log = RunLog(logging.getLogger("t"), 0, 7, {})
+
+        def train(self):
+            seen.append(reads[0]().total)
+
+    monkeypatch.setattr(runlog, "status", status)
+    monkeypatch.setattr(module, name, Trainer)
+    monkeypatch.setattr(getattr(module, config), "from_cli", lambda *a: SimpleNamespace(sources={}))
+    monkeypatch.setattr("palingenesis.logging.setup_logging", lambda rank: None)
+    module.main()
+    assert seen == ["starting", 7]
 
 
 def test_other_ranks_only_say_that_they_failed(caplog):

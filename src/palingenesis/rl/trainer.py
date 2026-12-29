@@ -1619,6 +1619,7 @@ class RLTrainer:
         if self.parallel.fsdp and self.engine.version < self.weights.version:
             self._push_weights(self.weights.version)  # resumed: the engine holds the initial weights
         previous = {sig: signal.signal(sig, self._request_stop) for sig in (signal.SIGUSR1, signal.SIGTERM)}
+        run.rollouts = self.pipeline.in_progress
         self.orchestrator.on_wait = lambda seconds: run.waiting(seconds, f", {self.pipeline.in_progress()}")
         self.orchestrator.start(end=t.steps)
         try:
