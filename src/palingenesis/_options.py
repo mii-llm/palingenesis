@@ -200,30 +200,40 @@ def _named(topic: str, known: dict[str, Option]) -> Option | None:
 
 
 def _print_option(console, found: dict[str, Option]) -> None:
-    """One option; configs that describe it differently one after the other."""
+    """One option: its default in every command that reads it, what it does, how to set it."""
     from palingenesis import terminal
 
-    groups: dict[tuple, list[str]] = {}
-    for command, option in found.items():
-        groups.setdefault((option.type, option.default, option.doc), []).append(f"pgs {command}")
-    name = next(iter(found.values())).name
+    first = next(iter(found.values()))
+    name = first.name
     terminal.title(console, name)
-    for i, ((of, default, doc), commands) in enumerate(groups.items()):
-        if i:
-            console.print()
-        terminal.facts(console, [("Read by", ", ".join(commands)), ("Type", of), ("Default", default)])
+    rows = [(f"pgs {command}", option.type, option.default) for command, option in found.items()]
+    terminal.table(console, [("read by", "left"), ("type", "left"), ("default", "left")], rows)
+    docs: dict[str, list[str]] = {}
+    for command, option in found.items():
+        docs.setdefault(option.doc or "No description yet.", []).append(f"pgs {command}")
+    for doc, commands in docs.items():
         console.print()
-        for paragraph in (doc or "No description yet.").split("\n"):
+        if len(docs) > 1:
+            terminal.paragraph(console, ", ".join(commands), style=terminal.NAME)
+        for paragraph in doc.split("\n"):
             terminal.paragraph(console, paragraph)
     section, _, key = name.rpartition(".")
-    console.print()
-    unset = default in ('""', "null", "[]", "{}", "required") or "(" in default
-    value = {"true": "false", "false": "true"}.get(default, "VALUE" if unset else default)
-    terminal.facts(
-        console,
-        [("Command line", f"--{name} {value}"), ("Config file", f"{section.replace('.', ': {')}: {{{key}: {value}}}"
-          + "}" * section.count("."))],
-    )  # fmt: skip
+    value = _example(first)
+    in_file = f"{section.replace('.', ': {')}: {{{key}: {value}}}" + "}" * section.count(".")
+    terminal.heading(console, "To set it")
+    terminal.facts(console, [("Command line", f"--{name} {value}"), ("Config file", in_file)])
+
+
+def _example(option: Option) -> str:
+    """A value that is not the default: the other boolean, a number twice as large; VALUE where there is no telling."""
+    if option.default in ("true", "false"):
+        return {"true": "false", "false": "true"}[option.default]
+    try:
+        number = float(option.default)
+    except ValueError:
+        return "VALUE"
+    whole = "." not in option.default and "e" not in option.default
+    return str(int(number) * 2 or 1) if whole else f"{number * 2 or 0.1:g}"
 
 
 def _print_list(console, title: str, command: str, listed: list[Option]) -> None:

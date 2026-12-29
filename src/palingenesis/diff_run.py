@@ -25,6 +25,7 @@ from rich.console import Console
 
 from palingenesis import terminal
 from palingenesis._entry import describe
+from palingenesis._help import Parser
 from palingenesis.evalstats import mcnemar_exact, paired_bootstrap
 from palingenesis.pairs import _expand_jsonl_inputs, _load, text_of
 
@@ -385,7 +386,7 @@ def _answer(report: dict[str, Any]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs diff-run",
         description="Compare two checkpoint eval/rollout dumps, isolate flipped episodes, and optionally export regression-repair DPO pairs.",
     )

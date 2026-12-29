@@ -1544,6 +1544,7 @@ def main():
 
     setup_logging(rank=0)
     config, trainer = OPDConfig.from_cli(), None
+    runlog.launched(logger, f"pgs distill {shlex.join(sys.argv[1:])}")
     with runlog.status(lambda: trainer_state(trainer)):
         if any(source.format == "agent_traces" for source in config.sources.values()):
             from palingenesis.opd.trace_trainer import TraceTrainer

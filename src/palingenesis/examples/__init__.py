@@ -7,13 +7,13 @@ pgs init rl my_rl.yaml     another file name
 
 from __future__ import annotations
 
-import argparse
 import shlex
 import sys
 from importlib import resources
 from pathlib import Path
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 EXAMPLES = {
     "sft": ("pgs train", "supervised fine-tuning on chat data (any GPU with 24+ GB)"),
@@ -43,7 +43,7 @@ def write_example(name: str, dest: str | Path | None = None, force: bool = False
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pgs init", description="Write an example config to start from.")
+    ap = Parser(prog="pgs init", description="Write an example config to start from.")
     ap.add_argument("name", nargs="?", choices=sorted(EXAMPLES), help="the example to write")
     ap.add_argument("dest", nargs="?", help="output file (default: ./<name>.yaml)")
     ap.add_argument("--list", action="store_true", help="list the examples")

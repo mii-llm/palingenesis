@@ -7,13 +7,14 @@ from collections.abc import Callable
 import yaml
 
 from palingenesis._entry import no_such_file
+from palingenesis._help import Parser
 from palingenesis.config import Config, ConfigError
 
 
 def config_parser(command: str, description: str, overrides: bool = False) -> argparse.ArgumentParser:
     """A parser for `pgs <command> CONFIG [options]`; overrides: it also takes --section.option value."""
     usage = f"pgs {command} CONFIG [options]" + (" [--section.option value ...]" if overrides else "")
-    parser = argparse.ArgumentParser(prog=f"pgs {command}", usage=usage, description=description)
+    parser = Parser(prog=f"pgs {command}", usage=usage, description=description)
     parser.add_argument("--config", metavar="CONFIG", help="the training config (`--config` itself can be left out)")
     return parser
 

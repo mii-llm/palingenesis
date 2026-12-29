@@ -23,6 +23,7 @@ import torch
 from transformers import AutoTokenizer
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 from palingenesis.autopilot.adaptive_sweep import (
     TrialResult,
     adaptive_lr_sweep,
@@ -622,19 +623,18 @@ def _save_state(state: dict, path: Path):
 
 def main():
     """CLI entry point for autopilot."""
-    import argparse
 
-    parser = argparse.ArgumentParser(description="Autopilot: autonomous training optimization")
-    parser.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct")
-    parser.add_argument("--dataset", required=True)
-    parser.add_argument("--dataset_split", default="train_sft")
-    parser.add_argument("--val_dataset", default=None)
-    parser.add_argument("--val_split", default="test_sft")
-    parser.add_argument("--output", default="./autopilot-output")
-    parser.add_argument("--max_steps", type=int, default=5000)
-    parser.add_argument("--seq_length", type=int, default=4096)
-    parser.add_argument("--lr_sweep_steps", type=int, default=100)
-    parser.add_argument("--ablate", action="store_true")
+    parser = Parser(prog="pgs autopilot", description="Autopilot: autonomous training optimization")
+    parser.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct", help="the model to train: a Hugging Face id or a local path")
+    parser.add_argument("--dataset", required=True, help="the training data: a Hugging Face dataset or a file")
+    parser.add_argument("--dataset_split", default="train_sft", help="its split")
+    parser.add_argument("--val_dataset", default=None, help="what the trials are compared on (default: the training split, whose losses are optimistic)")
+    parser.add_argument("--val_split", default="test_sft", help="the split of the validation data")
+    parser.add_argument("--output", default="./autopilot-output", help="the run's folder; the same command resumes from it")
+    parser.add_argument("--max_steps", type=int, default=5000, help="optimizer steps of the full training")
+    parser.add_argument("--seq_length", type=int, default=4096, help="tokens per row")
+    parser.add_argument("--lr_sweep_steps", type=int, default=100, help="optimizer steps of each learning rate trial")
+    parser.add_argument("--ablate", action="store_true", help="also try variants of the data settings before the full training")
     args = parser.parse_args()
     _foreign.show_info()
 

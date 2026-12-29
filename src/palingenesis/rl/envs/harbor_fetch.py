@@ -421,10 +421,10 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                         "marked in their record so that training refuses them")  # fmt: skip
     p.add_argument("--include-restricted", action="store_true", help="the same as --for eval")
     p.add_argument("--require-image", action="store_true", help="only rows with a docker_image")
-    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--limit", type=int, default=None, help="only this many tasks, after the filters")
     p.add_argument("--per-pool", type=int, default=None, help="a random sample of this many rows per pool")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=4, help="downloads at the same time")
     p.add_argument("--json", action="store_true", help="print the per-task results as JSON")
 
 

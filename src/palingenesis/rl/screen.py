@@ -35,7 +35,6 @@ of unsolved rows.
 
 from __future__ import annotations
 
-import argparse
 import itertools
 import json
 import logging
@@ -50,6 +49,7 @@ from typing import Any
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.evalstats import wilson_interval
 
 logger = logging.getLogger(__name__)
@@ -465,7 +465,7 @@ def _rows(config, split: str) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     from palingenesis.logging import setup_logging
 
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs screen",
         description="RL pool difficulty screening: k rollouts per row, keep rows with min_rate < pass rate < max_rate. "
         "Other --section.option arguments override the RL config.",
@@ -477,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--temperature", type=float, default=None, help="default: rollout.temperature")
     parser.add_argument("--min_rate", type=float, default=0.0, help="keep rows with pass rate > this")
     parser.add_argument("--max_rate", type=float, default=1.0, help="keep rows with pass rate < this")
-    parser.add_argument("--split", choices=("train", "eval", "all"), default="train")
+    parser.add_argument("--split", choices=("train", "eval", "all"), default="train", help="which rows: those the run would train on, its held-out rows, or both")
     parser.add_argument("--rows", type=int, default=0, help="screen the first N rows only (0 = all)")
     parser.add_argument("--chunk", type=int, default=256, help="rows per batch of rollouts (and per write)")
     parser.add_argument(

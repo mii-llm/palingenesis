@@ -31,6 +31,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.agent_tooling import _args
 
 
@@ -345,9 +346,8 @@ def _count(n: int, style: str) -> Text:
 
 
 def main(argv: list[str] | None = None):
-    import argparse
 
-    parser = argparse.ArgumentParser(prog="pgs loss", description=__doc__.split("\n")[0])
+    parser = Parser(prog="pgs loss", description=__doc__.split("\n")[0])
     parser.add_argument("--log_file", help="Path to training log file (`pgs loss train.log` is the same)")
     parser.add_argument("--stdin", action="store_true", help="Read from stdin")
     parser.add_argument("--wandb_run", help="wandb run path (user/project/run_id)")

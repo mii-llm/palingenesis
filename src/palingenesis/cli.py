@@ -1,14 +1,9 @@
 """CLI — the command interface for palingenesis.
 
-Usage:
-    palingenesis train --config configs/llama3_8b.yaml
-    palingenesis diagnose --config configs/llama3_8b.yaml --mode pre
-    palingenesis inspect --config configs/llama3_8b.yaml
-    palingenesis profile --config configs/llama3_8b.yaml --gpu 80
-    palingenesis version
+`pgs` lists the commands (COMMANDS), `_run` starts one. Its options are parsed where it is implemented, by the parser of
+palingenesis._help.
 """
 
-import argparse
 import difflib
 import importlib
 import json
@@ -23,6 +18,7 @@ from rich.text import Text
 
 from palingenesis import __version__, _foreign, terminal
 from palingenesis._entry import ending
+from palingenesis._help import DETAILS, Parser
 
 BANNER = rf"""
              _ _                           _
@@ -40,70 +36,63 @@ INTRO = """\
   Alias: pgs (short form)
 """
 
-# What `pgs --help` lists, by what the user wants to do
+# What `pgs --help` lists, by what the user wants to do; `pgs <command> --help` says more (_help.DETAILS)
 COMMANDS = {
     "Start": {
-        "init": "Write an example config to start from (pgs init --list)",
-        "autopilot": "Autonomous training: profile, sweep LR, train, monitor, stop",
+        "init": "write an example config to start from",
+        "autopilot": "profile, sweep the learning rate, train, report",
     },
     "Train": {
-        "train": "Start training (use with torchrun for multi-GPU); off-policy distillation with distill.enabled",
-        "distill": "On-policy distillation: the student samples, its teachers score, KL update",
-        "rl": "Reinforcement learning: rollouts scored by rewards (math, code, tools, your own)",
-        "s0-tune": "S0 Tuning: zero-overhead adaptation for hybrid models (Qwen3.5, FalconH1)",
+        "train": "SFT, DPO, off-policy distillation, QAT",
+        "distill": "on-policy distillation from one or more teachers",
+        "rl": "reinforcement learning on your rewards and environments",
+        "s0-tune": "tune the initial states of a hybrid model",
     },
     "Prepare data": {
-        "prepare": "Clean data (broken rows, duplicates), hold out an eval set, select a budget; raw text (--mode "
-        "pretrain): duplicates, near-duplicates, n-gram decontamination",
-        "prepare-multi": "Prepare several sources, each on its own, with a row/token share manifest",
-        "pairs": "Preference pairs: build contrastive twins, mine length-matched pairs from rollouts, check a pair "
-        "file",
-        "dpo": "DPO utilities (pgs dpo mine: mine length-matched on-policy preference pairs from rollouts)",
-        "screen": "RL pool difficulty: k rollouts per row with the RL config's rewards, keep rows with "
-        "0 < pass rate < 1",
-        "distill-cache": "Precompute a teacher's top-k targets for off-policy distillation (HF or vLLM)",
-        "distill-score": "Annotate an mcqa distillation pool with the teacher's answers (filter before training)",
-        "distill-self": "Build verified self-distillation (OPSD) rows from Think or Best-of-K rollouts/evals",
+        "prepare": "clean a dataset, hold out an eval set, select a budget",
+        "prepare-multi": "the same for several sources, with their shares of the mix",
+        "pairs": "preference pairs: build, mine from rollouts, check",
+        "dpo": "mine preference pairs from rollouts (pgs dpo mine)",
+        "screen": "keep the RL rows that are neither too easy nor too hard",
+        "distill-cache": "store a teacher's top-k targets once, train many times",
+        "distill-score": "mark where the teacher answers correctly",
+        "distill-self": "self-distillation rows from the model's own good answers",
     },
     "Check a config before a run": {
-        "diagnose": "Run health diagnostics (pre/post/full)",
-        "inspect": "Visualize tokenization and masking",
-        "validate": "Validate masking across many samples",
-        "gradients": "Check gradient flow (1 forward-backward pass)",
-        "profile": "Estimate GPU memory usage",
-        "fit": "Measure the fastest memory settings (checkpointing, SeCO) that fit a GPU memory budget",
-        "bench": "Measure a config and variants of it: tokens/s, peak memory, GPU time by kind (--profile), SeCO's "
-        "stages",
+        "diagnose": "memory, masking and settings in one report",
+        "inspect": "see the tokens of a sample and which are trained",
+        "validate": "are the right tokens trained, over many samples?",
+        "gradients": "one real step: does every layer get a gradient?",
+        "profile": "estimate the GPU memory, without a GPU",
+        "fit": "the fastest memory settings that fit this GPU",
+        "bench": "tokens/s and memory of a config and its variants",
     },
     "RL environments": {
-        "env": "Environment catalogue: list, info, test (oracle / degenerate audit), run (pass@k), rows, new",
-        "harbor": "Harbor tasks (Docker envs with tests): check oracle/nop, inspect, fetch from the Hub, RL rows",
-        "harness": "Harness profiles for Harbor tasks: list, record a real harness's requests (capture)",
-        "scenario": "Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout",
+        "env": "find, audit, run and write RL environments",
+        "harbor": "Docker tasks with tests: fetch, check, turn into rows",
+        "harness": "prompts and tools of known coding agents",
+        "scenario": "multi-role RL: patterns, checks, audits, row generators",
     },
     "Follow a run": {
-        "monitor": "Check status of a running training",
-        "loss": "Analyze loss curve from log file",
-        "rollouts": "Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst",
-        "audit": "Audit RL / distillation trajectories: behaviour signals over steps, what to read (flips, suspicious "
-        "successes, loops, failures), hypotheses; Markdown packet for people and agents, wandb export",
+        "monitor": "is the run healthy, and when does it end?",
+        "loss": "the loss curve and its anomalies, from the log",
+        "rollouts": "what the policy did: ends, rewards, tool errors, loops",
+        "audit": "what changed in its behaviour, with the cases to read",
     },
     "Evaluate and compare": {
-        "eval": "Evaluate a checkpoint on tasks (gsm8k, math500, mmlu_pro, ifeval, bfcl_simple, your YAML) through "
-        "the training stack: k samples, thinking modes, results in the pgs compare format",
-        "compare": "Evaluation results with intervals; two checkpoints on the same items: paired tests, pass@k",
-        "diff-run": "Diff two eval/rollout runs: paired tests, flipped episodes, first diverging turn, DPO repair export",
+        "eval": "a checkpoint on benchmarks or on your own tasks",
+        "compare": "is B better than A? Paired tests on the same items",
+        "diff-run": "which episodes flipped, and where they part",
     },
     "Read or edit weights": {
-        "merge": "Weight-space merging: interpolate, linear, soup, task-arithmetic, transplant, geometry, "
-        "model-stock, ram, materialize",
-        "quantize": "Post-training FP4 / FP8 quantisation into a vLLM checkpoint (NVFP4, MXFP4, FP8; compressed-tensors)",
-        "surgery": "Margin surgery: a minimal weight edit restoring a decision's margins (run, margins, span)",
-        "internals": "Read the model's internals: capture, probes, lenses, compare checkpoints, steering, patching",
+        "merge": "merge checkpoints: interpolate, soup, task arithmetic",
+        "quantize": "FP4 / FP8 checkpoint for vLLM",
+        "surgery": "a minimal weight edit that restores a decision",
+        "internals": "activations, probes, lenses, steering, patching",
     },
     "About": {
-        "version": "Show version info",
-        "completion": "Complete commands, options and config options with Tab (fish, bash, zsh)",
+        "version": "versions of what matters in a bug report",
+        "completion": "complete commands and options with Tab",
     },
 }
 
@@ -121,27 +110,10 @@ MORE = (
     ("pgs completion", "commands and options with Tab"),
 )
 
-USAGE = """\
-Every command takes --plain: no colour, no progress bars, one fixed width, as in a log file (PGS_PLAIN=1: always)
-
-Usage:
-  pgs init sft && pgs train sft.yaml
-  pgs train --config configs/quickstart.yaml
-  pgs distill --config configs/distill_math.yaml
-  pgs rl --config configs/rl_math.yaml
-  pgs autopilot --model Qwen/Qwen3.5-4B --dataset my_data.jsonl
-  pgs prepare --model Qwen/Qwen3.5-4B --data traces.jsonl --budget 10000
-
-  # Preprocess driven by the SAME config as training (model/data/preprocess
-  # sections are shared; output is parquet in preprocess.output_dir):
-  pgs prepare --config configs/qwen35_4b/a100_80gb.yaml
-  # then set preprocess.enabled=true (or pass --preprocess.enabled true) and
-  # training picks up the prepared dataset automatically:
-  pgs train --config configs/qwen35_4b/a100_80gb.yaml --preprocess.enabled true
-
-For multi-GPU training, use torchrun:
-  torchrun --nproc_per_node=8 -m palingenesis.train --config configs/qwen35_4b/a100_80gb.yaml
-"""
+PLAIN = (
+    "Every command takes --plain: no colour, no progress bars, one fixed width, as in a log file (PGS_PLAIN=1: always)."
+)
+TORCHRUN = "torchrun --nproc_per_node=8 -m palingenesis.train --config sft.yaml"
 
 
 def main():
@@ -176,7 +148,6 @@ def main():
     # Remove the command from argv for downstream parsers
     typed = sys.argv[2:]
     if cmd not in CONFIG_COMMANDS:  # the log of a trainer has its own format
-
         _foreign.adopt()
     sys.argv = [f"pgs {cmd}", *_name_first_argument(cmd, typed)]  # argparse shows argv[0] in a usage line
     with ending(f"pgs {cmd}", typed):
@@ -406,7 +377,7 @@ def _run(cmd: str):
 
         case "version" | "--version":
             description = "The versions of the library and of what it runs on; for a bug report."
-            argparse.ArgumentParser(prog="pgs version", description=description).parse_args()
+            Parser(prog="pgs version", description=description).parse_args()
             _print_version()
 
         case _:
@@ -454,15 +425,23 @@ def _print_help():
     else:
         terminal.title(console, "palingenesis", __version__)
     print(INTRO)
-    print("Commands (pgs <command> --help: its options):")
+    print("Commands (pgs <command> --help: what it does, its options, an example):")
     for group, commands in COMMANDS.items():
         console.print()
         terminal.title(console, group)
         rows = terminal.Rows(console, [("", 13, "left"), ("", None, "left")])
         for name, what in commands.items():
             rows.row(name, what)
-    print()
-    print(USAGE)
+    for title, steps in (("A first run", FIRST_STEPS), ("More", MORE[1:])):
+        console.print()
+        terminal.title(console, title)
+        rows = [(Text(command, "cyan"), what) for command, what in steps]
+        terminal.table(console, [("", "left"), ("", "left")], rows)
+    console.print()
+    terminal.title(console, "Several GPUs")
+    terminal.command_line(console, TORCHRUN, indent=2)
+    console.print()
+    terminal.paragraph(console, PLAIN)
 
 
 # The commands whose options are all in the config file, without an argparse parser of their own: what --help says of
@@ -488,7 +467,7 @@ def _print_config_help(cmd: str):
     config, module = CONFIG_COMMANDS[cmd]
     console = terminal.make_console()
     print(f"usage: pgs {cmd} --config FILE.yaml [--section.option value ...]\n")
-    terminal.paragraph(console, COMMANDS["Train"][cmd])
+    terminal.paragraph(console, f"{DETAILS[f'pgs {cmd}']}")
     print()
     terminal.facts(
         console,
@@ -516,17 +495,16 @@ def _run_agent_tool(module_name: str):
 
 def _run_prepare_multi():
     """CLI for multi-source data preparation."""
-    import argparse
 
     import yaml
 
     from palingenesis.prepare import STRATEGIES, prepare_multi_source
 
-    parser = argparse.ArgumentParser(description="Prepare multiple data sources, each on its own")
+    parser = Parser(prog="pgs prepare-multi", description="Prepare multiple data sources, each on its own")
     parser.add_argument("--model", required=True, help="Model name/path (its tokenizer; its weights only for scoring)")
     parser.add_argument("--sources", required=True, help="YAML file with source configurations")
     parser.add_argument("--output", default="./prepared", help="Output directory")
-    parser.add_argument("--max_seq_length", type=int, default=8192)
+    parser.add_argument("--max_seq_length", type=int, default=8192, help="longer rows are cut to this many tokens")
     parser.add_argument("--budget", type=int, help="Budget per source")
     parser.add_argument(
         "--strategy",
@@ -608,9 +586,8 @@ def _run_prepare_multi():
 
 def _run_s0_tune():
     """CLI for S0 Tuning of hybrid recurrent-attention models."""
-    import argparse
 
-    parser = argparse.ArgumentParser(description="S0 Tuning: zero-overhead PEFT for hybrid models")
+    parser = Parser(prog="pgs s0-tune", description="S0 Tuning: zero-overhead PEFT for hybrid models")
     parser.add_argument("--model", required=True, help="Hybrid model name/path (e.g., Qwen/Qwen3.5-4B)")
     parser.add_argument("--data", required=True, help="Training data (JSONL with messages)")
     parser.add_argument("--output", default="./s0_states.pt", help="Output path for learned states")

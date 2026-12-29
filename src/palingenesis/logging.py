@@ -319,6 +319,18 @@ def _flatten(config: Config) -> dict:
     return out
 
 
+def _colour_the_terminal() -> None:
+    """The root handlers that write to a colour terminal get runlog.TerminalFormatter; files and pipes keep plain text."""
+    from palingenesis import runlog, terminal
+
+    for handler in logging.getLogger().handlers:
+        if not isinstance(handler, logging.StreamHandler):
+            continue
+        if terminal.is_coloured(terminal.make_console(handler.stream)):
+            plain = handler.formatter
+            handler.setFormatter(runlog.TerminalFormatter(plain._fmt, plain.datefmt))
+
+
 def setup_logging(rank: int):
     level = logging.INFO if rank == 0 else logging.WARNING
     logging.basicConfig(
@@ -327,6 +339,7 @@ def setup_logging(rank: int):
         level=level,
         force=True,
     )
+    _colour_the_terminal()
     # Silence noisy third-party loggers. httpx/httpcore emit an INFO line for
     # EVERY HuggingFace Hub HTTP request, which floods the training log.
     for name in (

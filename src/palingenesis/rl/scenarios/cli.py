@@ -15,7 +15,6 @@ Training itself is `pgs rl --config <a config with a scenario: section>`.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import json
 import math
@@ -30,6 +29,7 @@ from typing import Any
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 
 def describe_patterns() -> list[dict]:
@@ -426,7 +426,7 @@ def show_plan(layout, args) -> None:
 def main(argv: list[str] | None = None) -> int:
     from palingenesis.rl.scenarios.base import PATTERNS, build_scenario
 
-    parser = argparse.ArgumentParser(prog="pgs scenario", description=__doc__.split("\n\n")[0])
+    parser = Parser(prog="pgs scenario", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="the built-in scenarios and their roles")
     pt = sub.add_parser("patterns", help="the patterns over your own RL dataset: roles, row fields, options")
@@ -440,29 +440,29 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--json", action="store_true")
     g = sub.add_parser("generate", help="write a scenario's rows (seeded)")
     g.add_argument("scenario")
-    g.add_argument("--n", type=int, default=1000)
+    g.add_argument("--n", type=int, default=1000, help="rows")
     g.add_argument("--seed", type=int, default=0)
-    g.add_argument("--out", required=True)
+    g.add_argument("--out", required=True, help="the JSONL file to write")
     g.add_argument("--params", default="{}", help="JSON: the generator's own options")
     a = sub.add_parser("audit", help="play the scripted partners through the verifier")
     a.add_argument("scenario")
-    a.add_argument("--n", type=int, default=500)
+    a.add_argument("--n", type=int, default=500, help="rows")
     a.add_argument("--seed", type=int, default=0)
     a.add_argument("--args", default="{}", help="JSON: the scenario's options (scenario.args)")
     a.add_argument("--json", action="store_true")
     e = sub.add_parser("export", help="rollout dumps of a scenario run as SFT / DPO / distillation rows")
     e.add_argument("directory", help="<output_dir>/rollouts")
-    e.add_argument("--format", choices=("sft", "dpo", "traces"), default="sft")
-    e.add_argument("--out", required=True)
-    e.add_argument("--roles", nargs="*", default=None)
-    e.add_argument("--min-reward", type=float, default=1.0)
-    e.add_argument("--margin", type=float, default=0.5)
+    e.add_argument("--format", choices=("sft", "dpo", "traces"), default="sft", help="rows for SFT, preference pairs, or whole traces")
+    e.add_argument("--out", required=True, help="the JSONL file to write")
+    e.add_argument("--roles", nargs="*", default=None, help="only these roles (default: all)")
+    e.add_argument("--min-reward", type=float, default=1.0, help="sft, traces: only sessions with at least this reward")
+    e.add_argument("--margin", type=float, default=0.5, help="dpo: the least reward gap between chosen and rejected")
     p = sub.add_parser("plan", help="a cluster and a config turned into a layout")
-    p.add_argument("--config", required=True)
+    p.add_argument("--config", required=True, help="the RL config with the scenario")
     p.add_argument("--params-b", type=float, required=True, help="the policy's parameters, in billions")
-    p.add_argument("--nodes", type=int, default=1)
-    p.add_argument("--gpus-per-node", type=int, default=1)
-    p.add_argument("--gpu-memory-gb", type=float, default=80.0)
+    p.add_argument("--nodes", type=int, default=1, help="machines")
+    p.add_argument("--gpus-per-node", type=int, default=1, help="GPUs in each")
+    p.add_argument("--gpu-memory-gb", type=float, default=80.0, help="GiB of one GPU")
     p.add_argument(
         "--engine-gpus", type=int, default=0, help="GPUs given to engine workers (0: engines share the trainers' GPUs)"
     )

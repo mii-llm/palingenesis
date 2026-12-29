@@ -25,7 +25,6 @@ rows    rows of the environment for `pgs rl`: data.dataset: <output>, env.type: 
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import json
 import shlex
@@ -38,6 +37,7 @@ from typing import Any
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 CUT_OFF = 0.2  # the share of episodes ended by a limit worth a warning (pgs rollouts' alarm)
 
@@ -779,11 +779,11 @@ def cmd_new(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     from palingenesis.rl.catalog.spec import FAMILIES
 
-    parser = argparse.ArgumentParser(prog="pgs env", description="The environment catalogue: find, audit, run, write.")
+    parser = Parser(prog="pgs env", description="The environment catalogue: find, audit, run, write.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("list", help="the registered environments")
-    p.add_argument("--family", default="", choices=("", *FAMILIES))
+    p.add_argument("--family", default="", choices=("", *FAMILIES), help="the family of environments")
     p.add_argument("--trainable", action="store_true", help="only environments safe to train on")
     p.add_argument("--eval-only", action="store_true", help="only evaluation-only environments")
     p.add_argument("--permissive", action="store_true", help="only permissively licensed code and data")
@@ -807,12 +807,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("rows", help="write rows for pgs rl")
     p.add_argument("name")
-    p.add_argument("--output", "-o", required=True)
-    p.add_argument("--n", type=int, default=1000)
+    p.add_argument("--output", "-o", required=True, help="the JSONL file to write")
+    p.add_argument("--n", type=int, default=1000, help="rows to write")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--dataset", default="")
+    p.add_argument("--dataset", default="", help="a dataset of the entry, or a path (default: the entry's first)")
     p.add_argument("--option", action="append", default=[], help="a generator option, key=value (repeatable)")
-    p.add_argument("--allow-eval-only", action="store_true")
+    p.add_argument("--allow-eval-only", action="store_true", help="write rows of an entry that is not safe to train on")
     p.set_defaults(run=cmd_rows)
 
     p = sub.add_parser(
@@ -829,10 +829,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--k", type=int, default=4, help="episodes per row")
     p.add_argument("--n", type=int, default=64, help="rows (0: the whole dataset)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--dataset", default="")
+    p.add_argument("--dataset", default="", help="a dataset of the entry, or a path (default: the entry's first)")
     p.add_argument("--option", action="append", default=[], help="a generator option, key=value (repeatable)")
     p.add_argument("--backend", default="vllm", choices=("vllm", "hf", "sglang"), help="the rollout engine")
-    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--temperature", type=float, default=0.7, help="sampling (0 = greedy)")
     p.add_argument("--top_p", type=float, default=1.0)
     p.add_argument("--top_k", type=int, default=0)
     p.add_argument(
@@ -840,10 +840,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--max_turns", type=int, default=0, help="default: the entry's")
     p.add_argument("--max_new_tokens", type=int, default=0, help="per turn; default: the entry's")
-    p.add_argument("--max_model_len", type=int, default=16384)
+    p.add_argument("--max_model_len", type=int, default=16384, help="the engine's context (prompt + completion tokens)")
     p.add_argument("--max_concurrent", type=int, default=0, help="environments alive at once (0: no limit)")
-    p.add_argument("--tool_timeout", type=float, default=120.0)
-    p.add_argument("--gpu_memory_utilization", type=float, default=0.85)
+    p.add_argument("--tool_timeout", type=float, default=120.0, help="seconds a tool call may take")
+    p.add_argument("--gpu_memory_utilization", type=float, default=0.85, help="share of the GPU the engine takes")
     p.add_argument(
         "--sandbox",
         default="",
@@ -899,8 +899,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("new", help="scaffold an environment package with a test")
     p.add_argument("name")
-    p.add_argument("--dir", default=".")
-    p.add_argument("--family", default="other", choices=FAMILIES)
+    p.add_argument("--dir", default=".", help="where the package's folder is made")
+    p.add_argument("--family", default="other", choices=FAMILIES, help="the family of environments")
     p.set_defaults(run=cmd_new)
 
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])

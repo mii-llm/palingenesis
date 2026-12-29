@@ -19,6 +19,10 @@ Commands that read a training config take overrides of single options as `--sect
 `pgs distill-score` (the distillation config); `pgs eval` (the evaluation config). The options are in the
 [configuration reference](configuration.md), and in the terminal: [`pgs help`](#help).
 
+Reports have one layout: what the command works on, the steps with the time, the sections, then the result as a line
+that starts with `OK:`, `INFO:`, `WARNING:` or `CRITICAL:` (the most serious first), and under `Next` the commands to
+run after it. `grep -E "OK:|WARNING:|CRITICAL:"` on a log gives the results.
+
 A mistake in the command or the config (a missing file, an unknown option, a wrong type) is one line that says how to fix
 it, with exit code 2, before anything is loaded. `PGS_TRACEBACK=1` shows the Python traceback of every error.
 
@@ -699,7 +703,7 @@ pgs version
 
 ### help
 
-What a config option does, with its type, its default and how to set it; the text is the one of the
+What a config option does, its type and default in every command that reads it, and how to set it; the text is the one of the
 [configuration reference](configuration.md). A section lists its options; any other word looks for it in the names of the
 options, then in their descriptions.
 

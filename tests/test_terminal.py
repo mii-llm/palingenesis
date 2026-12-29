@@ -535,3 +535,67 @@ def test_row_counts_reach_every_source_and_count_a_row_once():
 
     a, b = Stage(stats=Counter(kept=2)), Stage(stats=Counter(kept=3, truncated=1))
     assert row_counts(Stage(base=Stage(datasets=[a, Stage(base=b), a]))) == {"kept": 5, "truncated": 1}
+
+
+# ── the blocks of a report ────────────────────────────────────────────────────
+
+
+def _log(show):
+    file = io.StringIO()
+    show(terminal.make_console(file))
+    return file.getvalue()
+
+
+def _lines(text):
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def test_the_result_has_the_most_serious_line_first():
+    levels = []
+    out = _log(lambda c: levels.append(terminal.result(c, ["INFO: a", "CRITICAL: b", "no level", "WARNING: d"])))
+    assert _lines(out) == ["CRITICAL: b", "WARNING: d", "INFO: a", "INFO: no level"] and levels == ["CRITICAL"]
+
+
+def test_next_steps_are_commands_to_copy():
+    out = _log(lambda c: terminal.next_steps(c, [("look:", "pgs a"), ("then:", ["pgs b", "pgs c"])]))
+    assert _lines(out) == ["Next", "look:", "pgs a", "then:", "pgs b", "pgs c"]
+    assert _log(lambda c: terminal.next_steps(c, [])) == ""
+
+
+def test_the_accounting_adds_up_or_says_so():
+    out = _log(lambda c: terminal.accounting(c, "rows", 100, [("empty", 10), ("cut", 0), ("twice", 0)], 90))
+    assert "empty 10 10.0%" in " ".join(out.split()) and "0 cut, 0 twice" in out and "accounted" not in out
+    out = _log(lambda c: terminal.accounting(c, "rows", 100, [("empty", 10)], 80))
+    assert "10 rows not accounted for" in out
+
+
+@pytest.mark.parametrize("share, length", [(0, 0), (1e-9, 1), (0.5, 10), (1, 20), (7, 20)])
+def test_a_meter_shows_every_share_that_is_not_zero(share, length):
+    assert terminal.meter(share).cell_len == length
+
+
+def test_markdown_in_a_log_is_its_source():
+    source = "# A\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\n# not a heading\n```\ntext"
+    assert _log(lambda c: terminal.markdown(c, source)).rstrip("\n") == source
+    tty = Tty()
+    terminal.markdown(terminal.make_console(tty), source)
+    shown = re.sub(r"\x1b\[[\d;]*m", "", tty.getvalue())
+    assert "│ # not a heading" in shown and "```" not in shown and "---" not in shown and "text" in shown
+
+
+def test_a_narrow_terminal_gets_the_rows_of_a_wide_table_stacked(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "60")
+    tty = Tty()
+    columns = [(name, "left") for name in ("first", "second", "third", "fourth")]
+    cells = ["a" * 30, "b" * 30, "c" * 30, "d" * 30]
+    terminal.table(terminal.make_console(tty), columns, [cells])
+    shown = re.sub(r"\x1b\[[\d;]*m", "", tty.getvalue())
+    assert all(cell in shown for cell in cells) and max(map(len, shown.splitlines())) <= 60
+
+
+def test_a_stream_that_knows_only_ascii_gets_a_readable_report():
+    raw = io.BytesIO()
+    console = terminal.make_console(io.TextIOWrapper(raw, encoding="ascii", write_through=True))
+    terminal.facts(console, [("Margin", "1 ± 2 → 中")])
+    terminal.table(console, [("share", "left")], [[terminal.meter(0.5)]])
+    assert b"Margin" in raw.getvalue() and b"\\u4e2d" in raw.getvalue()

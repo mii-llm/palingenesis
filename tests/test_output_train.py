@@ -227,7 +227,7 @@ def test_monitor_knows_how_a_run_ended(tmp_path, capsys, lines, done, ended):
     assert exit_.value.code == failed and ("Run ended" in shown) is bool(ended)
     assert ("HEALTHY" in shown) is not failed and ("CRASHED" in shown) is failed
     assert shown.count("before its end") == (ended in ("failed", "terminated"))
-    assert ("progressing normally" in shown) is not failed
+    assert ("OK: " in shown) is not failed and ("The run is over" in shown) is (done and not failed)
     with pytest.raises(SystemExit) as exit_:
         monitor_run.main(["--log_file", str(path), "--brief"])
     brief = capsys.readouterr().out
@@ -246,6 +246,7 @@ def test_the_status_line_of_a_run_shows_on_a_terminal_only(config, on_cpu, monke
     for name in ("NO_COLOR", "PGS_PLAIN", "TTY_COMPATIBLE", "TTY_INTERACTIVE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(runlog.terminal._live, "INTERVAL_S", 0.001)
+    monkeypatch.setattr(runlog.terminal._live, "DELAY_S", 0.0)  # the tiny model loads faster than a line needs to show
     monkeypatch.setattr(sys, "stderr", Tty())
     train_mod.train(config)
     drawn = sys.stderr.getvalue()

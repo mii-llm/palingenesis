@@ -18,7 +18,6 @@ Backends:
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 import sys
@@ -29,6 +28,7 @@ import numpy as np
 import torch
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 from palingenesis.distill.cache import CacheMeta, CacheWriter, sequence_key, trained_positions, vocab_fingerprint
 from palingenesis.distill.config import TeacherSpec, parse_teachers
 from palingenesis.distill.views import TeacherView, input_field, positions_field
@@ -437,16 +437,16 @@ def main(argv: list[str] | None = None) -> int:
     from palingenesis.config import Config
 
     argv = sys.argv[1:] if argv is None else argv
-    ap = argparse.ArgumentParser(prog="pgs distill-cache", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--config", required=True)
+    ap = Parser(prog="pgs distill-cache", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--config", required=True, help="the training config: its data and masking decide the positions")
     ap.add_argument("--teacher", required=True, help="a name in distill.teachers (with `model`)")
     ap.add_argument("--out", default="", help="cache directory (default: the teacher's `cache`)")
-    ap.add_argument("--backend", default="hf", choices=("hf", "vllm"))
+    ap.add_argument("--backend", default="hf", choices=("hf", "vllm"), help="what runs the teacher")
     ap.add_argument("--top_k", type=int, default=0, help="log-probs kept per position (default: the teacher's top_k)")
-    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--temperature", type=float, default=1.0, help="of the teacher's distribution (vllm: 1)")
     ap.add_argument("--max_batch_tokens", type=int, default=32768, help="hf: padded tokens per teacher forward")
     ap.add_argument("--max_docs", type=int, default=0, help="stop after this many documents (0 = all)")
-    ap.add_argument("--lp_dtype", default="float16", choices=("float16", "float32"))
+    ap.add_argument("--lp_dtype", default="float16", choices=("float16", "float32"), help="how the log-probs are stored")
     ap.add_argument("--gpu_memory_utilization", type=float, default=0.85, help="vllm")
     ap.add_argument("--tensor_parallel_size", type=int, default=1, help="vllm")
     ap.add_argument(

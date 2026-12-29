@@ -116,6 +116,11 @@ def is_terminal(console: Console) -> bool:
     return console.file.isatty() and not plain()
 
 
+def is_coloured(console: Console) -> bool:
+    """For text that carries its own escape codes: a terminal with colours, and no NO_COLOR."""
+    return is_terminal(console) and bool(console.color_system) and not console.no_color
+
+
 def is_live(console: Console) -> bool:
     """Whether lines can be redrawn. FORCE_COLOR and TTY_COMPATIBLE make rich treat a file as a terminal: they may
     colour a log, but a spinner in it would be thousands of escape codes."""

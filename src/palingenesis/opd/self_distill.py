@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.pairs import _expand_jsonl_inputs, _load, text_of
 
 MODES = ("think_to_plain", "compress_think", "best_of_k")
@@ -239,16 +240,16 @@ def _print_report(console: terminal.Console, report: dict[str, Any], args: argpa
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs distill-self",
         description="Build a verified self-distillation (OPSD) JSONL from Think or Best-of-K rollouts/evals.",
     )
     parser.add_argument("inputs", nargs="+", help="one or more rollout / eval JSONL files or directories")
     parser.add_argument("-o", "--output", required=True, help="output OPSD JSONL path")
-    parser.add_argument("--mode", choices=MODES, default="think_to_plain")
-    parser.add_argument("--reward-field", default="reward")
-    parser.add_argument("--min-reward", type=float, default=0.5)
-    parser.add_argument("--max-reasoning-chars", type=int, default=0)
+    parser.add_argument("--mode", choices=MODES, default="think_to_plain", help="teach plain answers from thinking ones, shorter thinking, or the best of k answers")
+    parser.add_argument("--reward-field", default="reward", help="the field of the reward")
+    parser.add_argument("--min-reward", type=float, default=0.5, help="rows below it are left out")
+    parser.add_argument("--max-reasoning-chars", type=int, default=0, help="longer reasoning is left out (0 = no limit)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:

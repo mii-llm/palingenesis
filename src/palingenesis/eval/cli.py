@@ -28,12 +28,13 @@ import sys
 from pathlib import Path
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 logger = logging.getLogger(__name__)
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs eval",
         description="Evaluate a checkpoint on tasks (YAML) through the RL pipeline; results in the pgs compare "
         "format. Other --section.option value arguments set config options (model, run, sampling, engine).",

@@ -86,6 +86,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.rl.envs.harbor_spec import (
     ALLOWLIST,
     ARTIFACTS_DIR,
@@ -2612,7 +2613,7 @@ def _print_counts(console: Console, results: list[dict], tasks_dir: str, seconds
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pgs harbor", description="Harbor task directories for palingenesis RL")
+    ap = Parser(prog="pgs harbor", description="Harbor task directories for palingenesis RL")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def task_options(p, docker: bool = True) -> None:
@@ -2631,7 +2632,7 @@ def main(argv: list[str] | None = None) -> int:
 
     c = sub.add_parser("check", help="oracle / nop check of every task directory under a folder (or one task)")
     c.add_argument("tasks_dir")
-    c.add_argument("--workers", type=int, default=8)
+    c.add_argument("--workers", type=int, default=8, help="tasks at the same time")
     c.add_argument("--json", action="store_true")
     c.add_argument("--workdir", default=None, help="working directory when the tasks do not set [environment] workdir")
     c.add_argument("--max-image-gb", type=float, default=None,

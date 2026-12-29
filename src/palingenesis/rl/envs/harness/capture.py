@@ -21,7 +21,6 @@ are recorded and refused (501).
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import subprocess
@@ -37,6 +36,7 @@ from pathlib import Path
 from rich.console import Console
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 
 class Stub:
@@ -321,23 +321,23 @@ def _request_line(console: Console, n: int, entry: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pgs harness", description="harness profiles: list, record a harness's requests")
+    ap = Parser(prog="pgs harness", description="harness profiles: list, record a harness's requests")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("profiles", help="list the built-in harness profiles")
     s = sub.add_parser("serve", help="run the recording stub endpoint")
     c = sub.add_parser("capture", help="run a real agent once (Harbor CLI) against the recording stub")
     c.add_argument("agent")
-    c.add_argument("--task", required=True)
-    c.add_argument("--harbor", default="0.24.0")
-    c.add_argument("--host-ip", default=None)
-    c.add_argument("--ak", action="append", default=[])
-    c.add_argument("--ae", action="append", default=[])
+    c.add_argument("--task", required=True, help="the Harbor task directory the agent works on")
+    c.add_argument("--harbor", default="0.24.0", help="the version of the Harbor CLI")
+    c.add_argument("--host-ip", default=None, help="the address of this machine as the task's container sees it (default: found)")
+    c.add_argument("--ak", action="append", default=[], help="passed to Harbor's --ak: an option of the agent (repeatable)")
+    c.add_argument("--ae", action="append", default=[], help="passed to Harbor's --ae: an environment variable of the agent (repeatable)")
     for p in (s, c):
         p.add_argument("--script", required=True, help="JSON list of assistant turns")
-        p.add_argument("--out", required=True)
-        p.add_argument("--model", default="qwen3.5-0.8b")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8000)
+        p.add_argument("--out", required=True, help="the folder of the recording")
+        p.add_argument("--model", default="qwen3.5-0.8b", help="the model name the agent is told")
+    s.add_argument("--host", default="127.0.0.1", help="the address to listen on")
+    s.add_argument("--port", type=int, default=8000, help="the port to listen on (0 = any free one)")
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
     console = terminal.make_console()
     if a.cmd == "profiles":

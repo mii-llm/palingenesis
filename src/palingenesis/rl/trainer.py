@@ -26,6 +26,7 @@ import logging
 import math
 import os
 import random
+import shlex
 import shutil
 import signal
 import sys
@@ -2428,6 +2429,8 @@ def main():
     rank = int(os.environ.get("RANK", "0"))
     setup_logging(rank=rank)
     config, trainer = RLConfig.from_cli(), None
+    if rank == 0:
+        runlog.launched(logger, f"pgs rl {shlex.join(sys.argv[1:])}")
     with runlog.status(lambda: trainer_state(trainer)) if rank == 0 else contextlib.nullcontext():
         trainer = RLTrainer(config)
         trainer.train()

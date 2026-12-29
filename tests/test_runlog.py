@@ -1,6 +1,9 @@
 """The readable lines of a long run: they stay out of the way of the step-line parser, and their numbers hold."""
 
+import io
 import logging
+import re
+import sys
 
 import pytest
 
@@ -72,3 +75,53 @@ def test_a_phase_that_fails_does_not_claim_to_be_done(log, caplog):
     with pytest.raises(ValueError), runlog.phase(log, "loading"):
         raise ValueError
     assert [r.getMessage() for r in caplog.records] == ["startup: loading"]
+
+
+# ── the log on a terminal ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "level, message, styled",
+    [
+        (logging.INFO, "run: model  x", "\x1b[1mrun:\x1b[0m model  x"),
+        (logging.INFO, "step=10 loss=1.2", "\x1b[1mstep=10\x1b[0m loss=1.2"),
+        (logging.INFO, "step 10 | kl=0.1", "\x1b[1mstep 10\x1b[0m | kl=0.1"),
+        (logging.INFO, "a line | INFO | with bars", "a line | INFO | with bars"),
+        (logging.WARNING, "careful", "\x1b[33mcareful\x1b[0m"),
+        (logging.ERROR, "broken\nTraceback", "\x1b[1;31mbroken\x1b[0m\nTraceback"),
+    ],
+)
+def test_a_colour_terminal_shows_the_same_characters(level, message, styled):
+    record = logging.LogRecord("t", level, "f", 1, message, None, None)
+    form = "[rank 0] %(levelname)s | %(message)s".replace("%(levelname)s", "12:00:00 | %(levelname)s")
+    plain = logging.Formatter(form).format(record)
+    coloured = runlog.TerminalFormatter(form).format(record)
+    assert coloured.endswith(styled) and re.sub(r"\x1b\[[\d;]*m", "", coloured) == plain
+
+
+@pytest.mark.parametrize("tty, env, coloured", [(True, {}, True), (True, {"PGS_PLAIN": "1"}, False), (True, {"NO_COLOR": "1"}, False), (False, {"FORCE_COLOR": "1"}, False)])  # fmt: skip
+def test_only_a_colour_terminal_gets_escape_codes(monkeypatch, tty, env, coloured):
+    from palingenesis.logging import setup_logging
+
+    class Stream(io.StringIO):
+        def isatty(self):
+            return tty
+
+    for name in ("PGS_PLAIN", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    root, stream = logging.getLogger(), Stream()
+    before = root.handlers[:], root.level
+    monkeypatch.setattr(sys, "stderr", stream)
+    try:
+        setup_logging(0)
+        runlog.launched(logging.getLogger("t"), "pgs train x.yaml", ("output", "runs/x"))
+    finally:
+        root.handlers[:], level = before
+        root.setLevel(level)
+    said = stream.getvalue()
+    assert ("\x1b[" in said) == coloured
+    lines = re.sub(r"\x1b\[[\d;]*m", "", said).splitlines()
+    assert [line.split(" | INFO | ")[1].split()[1] for line in lines] == ["launched", "command", "output"]

@@ -36,6 +36,7 @@ from rich.text import Text
 
 from palingenesis import terminal
 from palingenesis._entry import describe
+from palingenesis._help import Parser
 from palingenesis.evalstats import (
     bootstrap_ci,
     mcnemar_exact,
@@ -320,7 +321,7 @@ def _answer(diff: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs compare",
         description="Intervals for one evaluation, or paired tests between two (JSONL rows: id + scores).",
     )

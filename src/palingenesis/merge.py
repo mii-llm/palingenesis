@@ -73,6 +73,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.precision import ROUNDINGS, SR_DTYPES, SurvivalMeter, cast_tensor
 
 logger = logging.getLogger(__name__)
@@ -1649,9 +1650,8 @@ def _eval_cmd_runner(cmd_template: str) -> Callable[[Path], float | dict[str, An
 
 
 def main(argv: list[str] | None = None) -> int:
-    import argparse
 
-    ap = argparse.ArgumentParser(
+    ap = Parser(
         prog="pgs merge", description="weight-space merging of checkpoints (palingenesis.merge)"
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1683,7 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("interpolate", help="start + lam (end - start)")
     p.add_argument("start")
     p.add_argument("end")
-    p.add_argument("--lam", type=float, required=True)
+    p.add_argument("--lam", type=float, required=True, help="how far from start to end: 0 is start, 1 is end")
     common(p)
     p = sub.add_parser("linear", help="sum_i a_i W_i (MODEL:WEIGHT ..., weights sum to 1)")
     p.add_argument("models", nargs="+", metavar="MODEL:WEIGHT")
@@ -1693,11 +1693,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("models", nargs="+")
     common(p)
     p = sub.add_parser("task-arithmetic", help="base + sum_i l_i (W_i - base) (MODEL:WEIGHT ...)")
-    p.add_argument("--base", required=True)
+    p.add_argument("--base", required=True, help="the model the others were trained from")
     p.add_argument("models", nargs="+", metavar="MODEL:WEIGHT")
     common(p)
     p = sub.add_parser("transplant", help="anchor + sum_i l_i (end_i - start_i) (START:END:WEIGHT ...)")
-    p.add_argument("--anchor", required=True)
+    p.add_argument("--anchor", required=True, help="the model the differences are added to")
     p.add_argument("deltas", nargs="+", metavar="START:END:WEIGHT")
     p.add_argument(
         "--include",
@@ -1723,18 +1723,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--json", action="store_true", help="emit JSON")
     p = sub.add_parser("model-stock", help="base + t (mean_i W_i - base), t per tensor from task-vector agreement")
-    p.add_argument("--base", required=True)
+    p.add_argument("--base", required=True, help="the model the others were trained from")
     p.add_argument("models", nargs="+")
     p.add_argument("--filter-wise", action="store_true", help="one t per output row instead of per tensor")
     common(p)
     p = sub.add_parser("ram", help="per element: one model's change kept whole, several models' changes averaged")
-    p.add_argument("--base", required=True)
+    p.add_argument("--base", required=True, help="the model the others were trained from")
     p.add_argument("models", nargs="+")
     p.add_argument("--eps", type=float, default=1e-5, help="|W_i - base| above this counts as a change")
     common(p)
     p = sub.add_parser("ternary", help="merge ternary models into a ternary model (palingenesis.qat.merge)")
     p.add_argument("models", nargs="*", metavar="MODEL[:WEIGHT]")
-    p.add_argument("--method", choices=("requantize", "vote", "ties", "consensus"), default="vote")
+    p.add_argument("--method", choices=("requantize", "vote", "ties", "consensus"), default="vote", help="how the ternary codes are combined")
     p.add_argument("--base", default=None, help="the shared start: required by consensus, optional for ties")
     p.add_argument("--group-size", type=int, default=None, help="default: the models' ternary_config.json")
     p.add_argument("--scale", default=None, help="scale scheme of re-ternarisation (default: the models')")
@@ -1748,11 +1748,11 @@ def main(argv: list[str] | None = None) -> int:
         "--check", metavar="MODEL", default=None, help="only verify that MODEL's ternary tensors are ternary"
     )
     p.add_argument("-o", "--out", default=None)
-    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None)
+    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)")
     p.add_argument("--overwrite", action="store_true")
     p = sub.add_parser("materialize", help="complete a partial checkpoint from a full export")
     p.add_argument("checkpoint")
-    p.add_argument("--template", required=True)
+    p.add_argument("--template", required=True, help="a full export that gives the missing tensors and the other files")
     common(p, template=False)
     p = sub.add_parser(
         "search", help="sweep soups, interpolations, and block-excluded transplants against an eval command"
@@ -1773,8 +1773,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--metric", default="score", help="primary metric key to maximize")
     p.add_argument("--pareto", default="", help="comma-separated metric keys for Pareto frontier tagging")
     p.add_argument("-o", "--out", default=None, help="optional output directory to write the winning merge")
-    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None)
-    p.add_argument("--rounding", choices=ROUNDINGS, default="nearest")
+    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)")
+    p.add_argument("--rounding", choices=ROUNDINGS, default="nearest", help="how the merged weights are rounded to the output's dtype")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--json", action="store_true")

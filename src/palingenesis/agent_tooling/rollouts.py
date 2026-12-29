@@ -31,6 +31,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 # Alarm thresholds: a share above its value is an issue (--threshold name=value overrides one).
 THRESHOLDS = {
@@ -588,11 +589,10 @@ def _show(directory: Path, ident: str, as_json: bool) -> int:
 
 
 def main(argv: list[str] | None = None):
-    import argparse
 
     from palingenesis.rollouts import dump_files, read_records
 
-    parser = argparse.ArgumentParser(prog="pgs rollouts", description="Read RL / on-policy distillation rollout dumps")
+    parser = Parser(prog="pgs rollouts", description="Read RL / on-policy distillation rollout dumps")
     parser.add_argument("--dir", required=True, help="The run's output_dir, or its rollouts/ directory (`pgs rollouts DIR` is the same)")
     parser.add_argument("--since", type=int, default=0, help="Only dumped steps >= this one")
     parser.add_argument("--step", type=int, action="append", help="Only this dumped step (repeatable)")

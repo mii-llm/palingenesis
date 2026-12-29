@@ -48,6 +48,7 @@ from typing import Any
 
 from palingenesis import terminal
 from palingenesis._entry import describe
+from palingenesis._help import Parser
 
 _WORD = re.compile(r"\w+|[^\w\s]")
 # check: rows whose chosen answer equals a row's rejected one, compared with it for a near-identical prompt (a common
@@ -697,16 +698,16 @@ def _check_issues(report: dict[str, Any], require_balanced: bool) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs pairs", description="Preference pair tools: build contrastive twins, mine rollouts, check files."
     )
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build", help="twin rows -> DPO pairs (both directions)")
     b.add_argument("input")
-    b.add_argument("-o", "--output", required=True)
-    b.add_argument("--twin_field", default="twin")
-    b.add_argument("--prompt_field", default="prompt")
-    b.add_argument("--answer_field", default="answer")
+    b.add_argument("-o", "--output", required=True, help="the pairs, JSONL")
+    b.add_argument("--twin_field", default="twin", help="the field that rows of one twin share")
+    b.add_argument("--prompt_field", default="prompt", help="the field of the prompt")
+    b.add_argument("--answer_field", default="answer", help="the field of the right answer")
     b.add_argument("--prediction_field", default="", help="the model's own answer: marks misread pairs")
     b.add_argument("--only_misread", action="store_true", help="keep the pairs the model misread only")
     b.add_argument("--max_edit", type=float, default=0.5, help="max share of changed prompt words")
@@ -716,24 +717,24 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("-o", "--output", required=True, help="output pairs JSONL")
     m.add_argument("--eval-out", default="", help="optional held-out eval pairs JSONL (requires --eval-frac > 0)")
     m.add_argument("--eval-frac", type=float, default=0.0, help="prompt-disjoint eval split fraction in [0, 0.5]")
-    m.add_argument("--strategy", choices=MINE_STRATEGIES, default="length_matched")
-    m.add_argument("--reward-field", default="reward")
-    m.add_argument("--prompt-field", default="prompt")
-    m.add_argument("--response-field", default="")
+    m.add_argument("--strategy", choices=MINE_STRATEGIES, default="length_matched", help="which pair of a prompt: the closest lengths, the largest reward gap, or the shortest winner")
+    m.add_argument("--reward-field", default="reward", help="the field of the reward")
+    m.add_argument("--prompt-field", default="prompt", help="the field of the prompt")
+    m.add_argument("--response-field", default="", help="the field of the response (default: found in the row)")
     m.add_argument("--group-field", default="", help="row field grouping samples of the same prompt (default: prompt text)")
-    m.add_argument("--min-margin", type=float, default=0.5)
-    m.add_argument("--min-chosen-reward", type=float, default=None)
-    m.add_argument("--max-rejected-reward", type=float, default=None)
+    m.add_argument("--min-margin", type=float, default=0.5, help="the least reward gap between chosen and rejected")
+    m.add_argument("--min-chosen-reward", type=float, default=None, help="the least reward of a chosen response")
+    m.add_argument("--max-rejected-reward", type=float, default=None, help="the largest reward of a rejected response")
     m.add_argument("--max-len-ratio", type=float, default=0.0, help="drop pairs with max/min length above this (0 = off)")
-    m.add_argument("--max-per-prompt", type=int, default=1)
+    m.add_argument("--max-per-prompt", type=int, default=1, help="pairs of one prompt, at most")
     m.add_argument("--balance-by", default="", help="downsample buckets of this field to equal count")
     m.add_argument("--keep-truncated", action="store_true", help="allow length/turns-truncated candidates")
     m.add_argument("--seed", type=int, default=0)
     c = sub.add_parser("check", help="report twins, direction balance, contradictions in a DPO file")
     c.add_argument("input")
-    c.add_argument("--prompt_field", default="prompt")
-    c.add_argument("--chosen_field", default="chosen")
-    c.add_argument("--rejected_field", default="rejected")
+    c.add_argument("--prompt_field", default="prompt", help="the field of the prompt")
+    c.add_argument("--chosen_field", default="chosen", help="the field of the chosen answer")
+    c.add_argument("--rejected_field", default="rejected", help="the field of the rejected answer")
     c.add_argument("--max_edit", type=float, default=0.5, help="prompts within this edit share are twins")
     c.add_argument("--require_balanced", action="store_true", help="unbalanced twin pairs are an error")
     for p in (b, m, c):

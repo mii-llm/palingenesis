@@ -44,6 +44,7 @@ import torch
 from torch import Tensor
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 from palingenesis.qat.formats import Quantized, e8m0_encode, global_scale_from_amax, pack_e2m1
 
 logger = logging.getLogger(__name__)
@@ -288,21 +289,20 @@ def _match(key: str, tensor: Tensor, by_tail: dict, pending: dict, matched: dict
 def main(argv: list[str] | None = None) -> int:
     """pgs quantize: post-training quantisation (round to nearest, max or MSE-optimal scales) of a checkpoint
     into the compressed-tensors format vLLM loads, and optionally its dequantized bf16 twin."""
-    import argparse
     import tempfile
 
     from palingenesis.qat.formats import FORMATS
     from palingenesis.qat.fp import ACTIVATIONS, FloatQAT
 
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="pgs quantize",
         description="Post-training FP4 / FP8 quantisation into a vLLM-loadable (compressed-tensors) checkpoint.",
     )
     parser.add_argument("--model", required=True, help="checkpoint directory or Hub id")
-    parser.add_argument("--format", required=True, choices=list(FORMATS))
-    parser.add_argument("--activations", default="none", choices=list(ACTIVATIONS))
-    parser.add_argument("--scales", default="max", choices=["max", "mse"])
-    parser.add_argument("--mx_rounding", default="even", choices=["floor", "even", "ceil"])
+    parser.add_argument("--format", required=True, choices=list(FORMATS), help="of the weights")
+    parser.add_argument("--activations", default="none", choices=list(ACTIVATIONS), help="of the layer inputs")
+    parser.add_argument("--scales", default="max", choices=["max", "mse"], help="block scales from the largest value, or those with the least squared error")
+    parser.add_argument("--mx_rounding", default="even", choices=["floor", "even", "ceil"], help="MXFP4: how the power-of-two scale is rounded")
     parser.add_argument("--exclude", nargs="*", default=None, help="regular expressions of layers to keep")
     parser.add_argument("--out", required=True, help="the packed checkpoint (compressed-tensors)")
     parser.add_argument("--dequantized", default="", help="also write the dequantized bf16 model here")
@@ -323,7 +323,9 @@ def main(argv: list[str] | None = None) -> int:
     console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
     facts = [
         ("Model", args.model),
-        ("Format", f"{args.format} weights, {args.activations} activations, {args.scales} scales"),
+        ("Format", f"{args.format} weights, "
+            + (f"{args.activations} activations" if args.activations != "none" else "activations not quantised")
+            + f", {args.scales} scales"),
         ("Output", args.out + (f" and {args.dequantized} (dequantized bf16)" if args.dequantized else "")),
     ]
     terminal.title(console, "pgs quantize", args.model)

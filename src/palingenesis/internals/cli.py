@@ -14,7 +14,6 @@ pgs internals score --probe P --data rows.jsonl --out scored.jsonl [--column kno
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import shlex
@@ -28,6 +27,7 @@ from rich.console import Console
 from rich.text import Text
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 
 
 def _kwargs(text: str | None) -> dict:
@@ -165,7 +165,7 @@ def print_sweep(report: dict, saved: str | Path | None = None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pgs internals", description="read a model's internals (palingenesis.internals)")
+    ap = Parser(prog="pgs internals", description="read a model's internals (palingenesis.internals)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def model_opts(p, data=True):
@@ -184,90 +184,90 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--limit", type=int, default=None, help="use the first N rows")
 
     p = sub.add_parser("run", help="capture + probe sweeps + comparisons from a YAML config")
-    p.add_argument("--config", required=True)
-    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    p.add_argument("--config", required=True, help="the internals config (YAML)")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config key (repeatable)")
     p.add_argument("--overwrite", action="store_true", help="recapture existing stores")
 
     p = sub.add_parser("capture", help="residuals at a position for every row -> a sharded store")
     model_opts(p)
-    p.add_argument("--data", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--position", default="last_prompt")
+    p.add_argument("--data", required=True, help="the rows, JSONL")
+    p.add_argument("--out", required=True, help="where the result is written")
+    p.add_argument("--position", default="last_prompt", help="which tokens of a row")
     p.add_argument("--layers", default="all", help='"all", "17-19", "0,6,12", "every:4", -1 = last')
-    p.add_argument("--store-dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    p.add_argument("--store-dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16", help="of the stored activations")
     p.add_argument("--overwrite", action="store_true")
 
     p = sub.add_parser("probe", help="per-layer probe sweep on a store (grouped splits, controls, transfer)")
-    p.add_argument("--acts", required=True)
+    p.add_argument("--acts", required=True, help="the store that `pgs internals capture` wrote")
     p.add_argument("--out", default=None, help="save the probes (layer_<r>, best) and sweep.json here")
     p.add_argument("--test", action="append", default=[], metavar="NAME=STORE", help="extra test store (repeatable)")
-    p.add_argument("--kind", choices=("logistic", "diffmean", "lda"), default="logistic")
-    p.add_argument("--layers", default=None)
-    p.add_argument("--val", type=float, default=0.1)
-    p.add_argument("--test-fraction", type=float, default=0.2)
-    p.add_argument("--bootstrap", type=int, default=1000)
-    p.add_argument("--label-threshold", type=float, default=0.5)
+    p.add_argument("--kind", choices=("logistic", "diffmean", "lda"), default="logistic", help="the probe: logistic regression, difference of means, or linear discriminant")
+    p.add_argument("--layers", default=None, help="which layers: 1-8, 3,7,-1 or all")
+    p.add_argument("--val", type=float, default=0.1, help="share of the groups held out to choose the layer")
+    p.add_argument("--test-fraction", type=float, default=0.2, help="share of the groups held out for the test")
+    p.add_argument("--bootstrap", type=int, default=1000, help="resamples behind the intervals (0 = none)")
+    p.add_argument("--label-threshold", type=float, default=0.5, help="a numeric label at or above it is positive")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("compare", help="two checkpoints' stores on the same rows: CKA, cosine, probe transfer")
-    p.add_argument("--a", required=True)
-    p.add_argument("--b", required=True)
-    p.add_argument("--kind", choices=("logistic", "diffmean", "lda"), default="logistic")
-    p.add_argument("--bootstrap", type=int, default=1000)
+    p.add_argument("--a", required=True, help="the first store")
+    p.add_argument("--b", required=True, help="the second store")
+    p.add_argument("--kind", choices=("logistic", "diffmean", "lda"), default="logistic", help="the probe: logistic regression, difference of means, or linear discriminant")
+    p.add_argument("--bootstrap", type=int, default=1000, help="resamples behind the intervals (0 = none)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("lens", help="logit / tuned lens per layer: KL to final, top-1, next-token CE, decision margin")
     model_opts(p)
-    p.add_argument("--data", required=True)
-    p.add_argument("--position", default="assistant_all")
-    p.add_argument("--layers", default="all")
+    p.add_argument("--data", required=True, help="the rows, JSONL")
+    p.add_argument("--position", default="assistant_all", help="which tokens of a row")
+    p.add_argument("--layers", default="all", help="which layers: 1-8, 3,7,-1 or all")
     p.add_argument("--decision", action="append", default=[], help="decision token (repeatable: a token set)")
     p.add_argument("--tuned", default=None, help="a tuned lens saved by `tuned-lens`")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("tuned-lens", help="train a tuned lens (one affine translator per layer)")
     model_opts(p)
-    p.add_argument("--data", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--position", default="assistant_all")
-    p.add_argument("--steps", type=int, default=250)
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--data", required=True, help="the rows, JSONL")
+    p.add_argument("--out", required=True, help="where the result is written")
+    p.add_argument("--position", default="assistant_all", help="which tokens of a row")
+    p.add_argument("--steps", type=int, default=250, help="optimizer steps")
+    p.add_argument("--lr", type=float, default=1e-3, help="learning rate")
 
     p = sub.add_parser("causal", help="is the probe's direction used? steering dose-response + ablation vs random")
     model_opts(p)
-    p.add_argument("--probe", required=True)
-    p.add_argument("--data", required=True)
+    p.add_argument("--probe", required=True, help="a probe file, such as best.safetensors")
+    p.add_argument("--data", required=True, help="the rows, JSONL")
     p.add_argument("--decision", action="append", required=True, help="decision token (repeatable: a token set)")
     p.add_argument("--alphas", default="-2,-1,0,1,2", help="multiples of |mu+ - mu-|")
-    p.add_argument("--n-random", type=int, default=8)
+    p.add_argument("--n-random", type=int, default=8, help="random directions to compare with")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("patch", help="activation patching between twin sides, per layer and position")
     model_opts(p)
     p.add_argument("--twins", required=True, help="palingenesis.margins twins: {pos: side, neg: side}")
-    p.add_argument("--decision", action="append", required=True)
-    p.add_argument("--layers", default="all")
+    p.add_argument("--decision", action="append", required=True, help="the token whose margin is measured (repeatable: a set of tokens)")
+    p.add_argument("--layers", default="all", help="which layers: 1-8, 3,7,-1 or all")
     p.add_argument("--offsets", default="-1", help="positions from the end of each prompt, e.g. -1,-2,-3")
-    p.add_argument("--mode", choices=("denoise", "noise"), default="denoise")
+    p.add_argument("--mode", choices=("denoise", "noise"), default="denoise", help="put the source's activation into the base (denoise) or the reverse (noise)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("steer", help="generate with the probe's diff-of-means direction added at its layer")
     model_opts(p, data=False)
-    p.add_argument("--probe", required=True)
-    p.add_argument("--prompt", required=True)
+    p.add_argument("--probe", required=True, help="a probe file, such as best.safetensors")
+    p.add_argument("--prompt", required=True, help="the user message")
     p.add_argument("--alpha", default="0,1", help="multiples of |mu+ - mu-| (0 = baseline)")
-    p.add_argument("--positions", choices=("all", "last_and_new"), default="all")
-    p.add_argument("--max-new-tokens", type=int, default=128)
+    p.add_argument("--positions", choices=("all", "last_and_new"), default="all", help="steer every token, or the last one of the prompt and the new ones")
+    p.add_argument("--max-new-tokens", type=int, default=128, help="tokens to generate")
 
     p = sub.add_parser("score", help="add a probe's calibrated probability to every row of a dataset")
-    p.add_argument("--probe", required=True)
-    p.add_argument("--data", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--probe", required=True, help="a probe file, such as best.safetensors")
+    p.add_argument("--data", required=True, help="the rows, JSONL")
+    p.add_argument("--out", required=True, help="where the result is written")
     p.add_argument("--model", default=None, help="default: the model recorded in the probe")
-    p.add_argument("--column", default="probe")
+    p.add_argument("--column", default="probe", help="the field the score is written to")
     p.add_argument("--gate", default=None, help="also write <column>_flag at this threshold, e.g. fpr_0.05")
     p.add_argument("--device", default=None)
     p.add_argument("--batch-size", type=int, default=16)
@@ -411,7 +411,8 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
             extra_meta={"source": a.data},
             on_progress=step("capturing", "rows"),
         )
-        text = f"{len(store)} rows x {len(store.layers)} residuals -> {a.out} (dropped {store.meta['dropped']})"
+        lost = store.meta["dropped"]
+        text = f"{len(store)} rows x {len(store.layers)} residuals -> {a.out}" + (f" (dropped {lost})" if lost else "")
         _done(text, ("fit a probe on every layer:", f"pgs internals probe --acts {shlex.quote(str(a.out))} --out <dir>"))
         return 0
 

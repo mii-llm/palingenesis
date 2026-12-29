@@ -41,6 +41,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from palingenesis._help import Parser
 from palingenesis.eval import handoff
 
 logger = logging.getLogger(__name__)
@@ -547,7 +548,7 @@ class Watcher:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pgs eval watch | serve", description=__doc__.split("\n\n")[0])
+    parser = Parser(prog="pgs eval watch | serve", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     watch = sub.add_parser("watch", help="evaluate a run's checkpoints as they are saved (transport checkpoint)")
     watch.add_argument("output_dir", help="the run's train.output_dir")

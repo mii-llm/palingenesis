@@ -95,6 +95,7 @@ from pathlib import Path
 import torch
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 from palingenesis.margins import MarginReader, decision_ids, load_twins, log_odds
 from palingenesis.precision import SurvivalMeter, cast_tensor, simulate_cast
 
@@ -1586,28 +1587,27 @@ def _cli_dtype(arg, device):
 
 
 def main(argv: list[str] | None = None) -> int:
-    import argparse
     import sys
 
-    ap = argparse.ArgumentParser(prog="pgs surgery", description="margin surgery (palingenesis.surgery)")
+    ap = Parser(prog="pgs surgery", description="margin surgery (palingenesis.surgery)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run", help="run margin surgery from a YAML config")
-    p.add_argument("--config", required=True)
+    p.add_argument("--config", required=True, help="the surgery config (YAML)")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config key (repeatable)")
     p.add_argument("--overwrite", action="store_true", help="replace a non-empty output_dir")
 
     def model_opts(p):
         p.add_argument("--decision", required=True, help="decision token (a single token)")
-        p.add_argument("--micro-batch", type=int, default=4)
-        p.add_argument("--max-side-tokens", type=int, default=None)
+        p.add_argument("--micro-batch", type=int, default=4, help="sides per forward and backward pass")
+        p.add_argument("--max-side-tokens", type=int, default=None, help="twins with a longer side are dropped")
         p.add_argument("--dtype", choices=sorted(DTYPES), default=None, help="default: bf16 on CUDA, fp32 on CPU")
         p.add_argument("--device", default=None)
         p.add_argument("--limit", type=int, default=None, help="use the first N twins")
 
     p = sub.add_parser("margins", help="mean / SE / greedy share of a decision's margin per model (a diagnostic)")
     p.add_argument("--model", action="append", required=True, help="repeatable")
-    p.add_argument("--twins", required=True)
-    p.add_argument("--prefix-side", "--side", dest="side", choices=("pos", "neg", "both"), default="both")
+    p.add_argument("--twins", required=True, help="the twin file: rows with a pos and a neg prompt")
+    p.add_argument("--prefix-side", "--side", dest="side", choices=("pos", "neg", "both"), default="both", help="which side of each twin is measured")
     p.add_argument("--json", action="store_true")
     model_opts(p)
     p = sub.add_parser("span", help="fraction of a target set's margin gradient inside the span of K group gradients")
@@ -1615,11 +1615,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--groups", required=True, help="twins giving the groups")
     p.add_argument("--targets", required=True, help="twins giving the target set")
     p.add_argument("--k", default="1,4,16", help="comma-separated K values (nested: the first K groups)")
-    p.add_argument("--group-size", type=int, default=8)
-    p.add_argument("--side", choices=SIDES, default="pos")
-    p.add_argument("--target-side", choices=SIDES, default="pos")
+    p.add_argument("--group-size", type=int, default=8, help="sides per group")
+    p.add_argument("--side", choices=SIDES, default="pos", help="the side of the twins that makes the groups")
+    p.add_argument("--target-side", choices=SIDES, default="pos", help="the side of the twins that makes the target")
     p.add_argument("--target-decision", default=None, help="default: --decision")
-    p.add_argument("--gram", choices=("device", "cpu", "recompute"), default="device")
+    p.add_argument("--gram", choices=("device", "cpu", "recompute"), default="device", help="where the gradients are kept: on the GPU, in host memory, or computed again for each pair")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--json", action="store_true")
     model_opts(p)

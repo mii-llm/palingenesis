@@ -50,6 +50,7 @@ from pathlib import Path
 import torch
 
 from palingenesis import _foreign, terminal
+from palingenesis._help import Parser
 
 logger = logging.getLogger(__name__)
 
@@ -1612,11 +1613,12 @@ def main():
         _prepare_and_report(config, sys.argv[1:])
         return
 
-    import argparse
 
-    parser = argparse.ArgumentParser(
+    parser = Parser(
+        prog="pgs prepare",
         description="Clean SFT data (broken rows, duplicates), hold out an eval set and select a budget; "
-        "optionally score it with the model (response perplexity)",
+        "optionally score it with the model (response perplexity). Raw text (--mode pretrain): duplicates, "
+        "near-duplicates, n-gram decontamination",
         epilog="Or take everything from a training config: pgs prepare --config train.yaml "
         "[--preprocess.budget 5000 --preprocess.eval_holdout 200 ...]",
     )
@@ -1667,7 +1669,7 @@ def main():
     )
     parser.add_argument("--min_chars", type=int, default=0, help="--mode pretrain: drop documents shorter than this")
     parser.add_argument("--max_samples", type=int, help="Max samples to process")
-    parser.add_argument("--max_seq_length", type=int, default=8192)
+    parser.add_argument("--max_seq_length", type=int, default=8192, help="longer rows are cut to this many tokens")
     parser.add_argument("--budget", type=int, help="Target number of samples to select")
     parser.add_argument("--token_budget", type=int, default=0, help="Target number of tokens to select (random subset)")
     parser.add_argument(

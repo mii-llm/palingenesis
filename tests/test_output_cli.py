@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from palingenesis import __version__, cli
+from palingenesis import __version__, _help, cli
 
 
 def _run(monkeypatch, capsys, *argv):
@@ -50,7 +50,7 @@ def test_help_of_a_config_command_starts_nothing(monkeypatch, capsys, command, a
     for module in ("palingenesis.train", "palingenesis.rl.trainer", "palingenesis.opd.trainer"):
         monkeypatch.setitem(sys.modules, module, None)  # importing it raises
     code, out, _ = _run(monkeypatch, capsys, command, *argv)
-    assert code == 0 and out.startswith(f"usage: pgs {command} --config") and cli.COMMANDS["Train"][command] in out
+    assert code == 0 and out.startswith(f"usage: pgs {command} --config") and _help.DETAILS[f"pgs {command}"][:40] in out
 
 
 def test_help_after_a_double_dash_is_an_argument():

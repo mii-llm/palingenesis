@@ -15,7 +15,7 @@ Slurm job's output) can be read from its two ends:
 
 | Line | When |
 |---|---|
-| `run: ...` | at the start: host and job, model, data, number of steps, how often it evaluates and saves, where it writes |
+| `run: ...` | at the start, before anything is loaded: time, host and job, version, the command; then model, data, number of steps, how often it evaluates and saves, where it writes |
 | `startup: ...` | when slow work starts, and `startup: done in ...` when it is over: loading, compiling, waiting for an engine |
 | `progress: ...` | evaluations and checkpoints with their time, a dated line now and then with the pace and the time left |
 | `WARNING ... alarm at step N: ...` | a loss or gradient norm that is not finite, or a rollout share over the limits of `pgs rollouts` |
@@ -25,7 +25,9 @@ Slurm job's output) can be read from its two ends:
 that was killed without notice (SIGKILL, for example out of host memory; SIGTERM too in `pgs distill`, while `pgs rl` saves
 a checkpoint and stops). On an interactive terminal a status line stays below the log: the step, the time left, the loss
 or the reward with its course, and what the run is doing now (compiling, evaluating, saving) with a running clock. It is
-not part of the log: files, pipes and `--plain` never have it. The metric lines are unchanged and none of
+not part of the log: files, pipes and `--plain` never have it. A colour terminal also shows the rank, time and level of
+each line dim, the prefixes and the step in bold, warnings yellow and errors red; the text is the same, and a file never
+gets an escape code. The metric lines are unchanged and none of
 these lines looks like one, so scripts that parse `step=N loss=...` or `step N | ...` keep working. `pgs monitor` shows
 how a run ended.
 

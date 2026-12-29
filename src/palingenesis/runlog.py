@@ -13,6 +13,7 @@ carry it where days matter. None of them contains `step=N`, `step N |` or `loss=
 import ctypes
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -23,11 +24,31 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from palingenesis import terminal
+from palingenesis import __version__, terminal
 from palingenesis.terminal import duration
 
 RECENT = 20  # steps whose pace gives the time left
+_MARKS = re.compile(r"(run|startup|progress|end):|(step|eval)[= ]\d+")
+_LEVELS = {logging.WARNING: "\x1b[33m", logging.ERROR: "\x1b[1;31m", logging.CRITICAL: "\x1b[1;31m"}
 _phases: list[str] = []  # the open `phase`s, the inner one last
+
+
+class TerminalFormatter(logging.Formatter):
+    """The log of a run on a colour terminal: the same characters as in a file, with what repeats on every line (rank,
+    time, level) dim, the `run:` / `startup:` / `progress:` / `end:` prefixes and the step in bold, warnings yellow and
+    errors red. Only for a handler whose stream is a terminal: a file never gets an escape code."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = super().format(record)
+        head, bar, message = line.partition(f"| {record.levelname} | ")
+        if not bar:
+            return line
+        if colour := next((c for level, c in reversed(_LEVELS.items()) if record.levelno >= level), None):
+            first, newline, rest = message.partition("\n")  # a traceback below the message stays as it is
+            return f"\x1b[2m{head}|\x1b[0m {colour}{record.levelname}\x1b[0m \x1b[2m|\x1b[0m {colour}{first}\x1b[0m{newline}{rest}"
+        if mark := _MARKS.match(message):
+            message = f"\x1b[1m{mark[0]}\x1b[0m{message[mark.end() :]}"
+        return f"\x1b[2m{head}{bar.rstrip()}\x1b[0m {message}"
 
 
 def now() -> str:
@@ -39,6 +60,13 @@ def summary(logger: logging.Logger, prefix: str, rows: Sequence[tuple[str, str]]
     width = max((len(label) for label, _ in rows), default=0)
     for label, value in rows:
         logger.info(f"{prefix}: {label:<{width}}  {value}")
+
+
+def launched(logger: logging.Logger, command: str | None, *more: tuple[str, str]) -> None:
+    """The first lines of a run, before anything is loaded: when, where, which version, what was typed. A run that dies
+    while it loads has at least these."""
+    typed = [("command", command)] if command else []
+    summary(logger, "run", [("launched", f"{terminal.job_fact()[1]}, pgs {__version__}"), *typed, *more])
 
 
 @contextmanager

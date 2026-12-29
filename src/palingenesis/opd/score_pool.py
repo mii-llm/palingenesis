@@ -28,7 +28,6 @@ Usage (any --section.option override works, same as pgs distill):
     pgs distill-score --config configs/distill_opd.yaml --out scored.jsonl --source italic
 """
 
-import argparse
 import json
 import logging
 import time
@@ -38,6 +37,7 @@ import torch
 from transformers import AutoTokenizer
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 from palingenesis.logits import final_hidden_states, output_head
 from palingenesis.opd.config import OPDConfig
 from palingenesis.opd.formatting import build_messages, encode_prompt, letter_token_ids, load_reference_shots
@@ -121,7 +121,8 @@ def main():
     from palingenesis.logging import setup_logging
 
     setup_logging(rank=0)
-    ap = argparse.ArgumentParser(
+    ap = Parser(
+        prog="pgs distill-score",
         description="Annotate an mcqa prompt pool with the teacher's answers",
         epilog="Any OPDConfig override is accepted too, e.g. --teachers.big.model X --sources.pool.path Y",
     )

@@ -464,7 +464,7 @@ def _next_step(name: str, word: str, raw: dict | None, config: Config, args) -> 
 
 def main(argv: list[str] | None = None):
     parser = _args.config_parser("diagnose", "All-in-one training diagnostic")
-    parser.add_argument("--mode", choices=["pre", "post", "full"], default="pre")
+    parser.add_argument("--mode", choices=["pre", "post", "full"], default="pre", help="before a run (memory, masking, config), after it (its log), or both")
     parser.add_argument("--log_file", help="Training log file (for post mode)")
     parser.add_argument(
         "--gpu_memory_gb",

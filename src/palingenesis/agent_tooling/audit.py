@@ -16,7 +16,6 @@ Exit codes: 0 no findings, 1 findings (hypotheses or flagged trends), 2 a usage 
 a tracker that is not installed) or a failed wandb / trackio export (the report prints first).
 """
 
-import argparse
 import json
 import shlex
 import sys
@@ -24,6 +23,7 @@ from itertools import groupby
 from pathlib import Path
 
 from palingenesis import terminal
+from palingenesis._help import Parser
 
 
 def _settings(items: list[str]) -> list[tuple[str, str, str]]:
@@ -82,7 +82,7 @@ def _reading(console):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Audit RL / distillation trajectories", prog="pgs audit")
+    parser = Parser(description="Audit RL / distillation trajectories", prog="pgs audit")
     parser.add_argument("paths", nargs="*", help="run output_dirs, rollouts/ directories or `pgs eval` outputs")
     parser.add_argument("--out", help="write the audit packet here (Markdown cases, report.json, AGENT_AUDIT.md)")
     parser.add_argument("--since", type=int, help="only steps >= this one")

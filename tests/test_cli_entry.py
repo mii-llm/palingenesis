@@ -155,7 +155,7 @@ def test_every_option_is_known_with_its_default_and_a_description(command, schem
     [
         ("train.learning_rate", "Peak learning rate"),
         ("--train.learning_rate=1e-5", "pgs distill"),
-        ("rewards.correct.weight", "rewards: {<name>: {weight: 1.0}}"),
+        ("rewards.correct.weight", "rewards: {<name>: {weight: 2}}"),
         ("memory", "memory.seco"),
         ("packing", "data.packing"),
         ("repetition loop", "description has these words"),

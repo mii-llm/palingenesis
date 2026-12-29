@@ -40,7 +40,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from palingenesis import __version__, accelerator, multimodal, runlog
+from palingenesis import accelerator, multimodal, runlog
 from palingenesis.checkpoint import (
     TRAINING_META_FILE,
     BestModelTracker,
@@ -154,7 +154,7 @@ from palingenesis.plugins import (
 )
 from palingenesis.seco import PACKED_VARLEN, chunkwise_forward_backward, use_chunk_attention
 from palingenesis.tensor_parallel import TensorParallelError
-from palingenesis.terminal import duration, job_fact
+from palingenesis.terminal import duration
 from palingenesis.tree_packing import forward_packed
 
 logger = logging.getLogger(__name__)
@@ -613,10 +613,7 @@ def _train(config: Config, run: dict) -> TrainResult:
 def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: int, device) -> TrainResult:
     """The training run proper on `device`: a CUDA device in training, the CPU in the library's tests."""
     _new_run(run)
-    facts = [("launched", f"{job_fact()[1]}, pgs {__version__}")]
-    if "command" in run:
-        facts.append(("command", run["command"]))
-    runlog.summary(logger, "run", [*facts, ("output", config.train.output_dir)])
+    runlog.launched(logger, run.get("command"), ("output", config.train.output_dir))
 
     # ── Config validation (raises on hard incompatibilities) ─────────────
     for warning in config.validate():
