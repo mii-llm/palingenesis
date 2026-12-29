@@ -131,6 +131,8 @@ def _default(value: ast.expr | None) -> str:
             if keyword.arg == "default_factory":
                 made = ast.unparse(keyword.value.body if isinstance(keyword.value, ast.Lambda) else keyword.value)
                 return {"list": "[]", "dict": "{}"}.get(made, made)
+    if isinstance(value, ast.BinOp):  # 1 << 20
+        return str(eval(ast.unparse(value), {"__builtins__": {}}))  # of our own source file
     if isinstance(value, ast.Constant):  # as in the YAML file
         return {"None": "null", "True": "true", "False": "false", "": '""'}.get(str(value.value), str(value.value))
     return ast.unparse(value)

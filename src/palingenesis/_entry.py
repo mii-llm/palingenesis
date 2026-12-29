@@ -15,12 +15,15 @@ PACKAGE = Path(__file__).resolve().parent
 
 def no_such_file(path: str) -> str:
     """`no such file: sft.yml. Did you mean sft.yaml?`"""
-    folder, stem = Path(path).parent, Path(path).stem
+    folder, name = Path(path).parent, Path(path).name
     if not folder.is_dir():
         return f"no such file: {path} (there is no folder {folder})"
-    names = {p.stem: p for p in sorted(folder.iterdir())}
-    near = difflib.get_close_matches(stem, names, n=1, cutoff=0.75)
-    return f"no such file: {path}" + (f". Did you mean {names[near[0]]}?" if near else "")
+    there = sorted(folder.iterdir())
+    names, stems = {p.name: p for p in there}, {p.stem: p for p in there}
+    # sfd.yaml for sft.yaml, or another ending; not dpo.yaml for nope.yaml
+    near = [names[n] for n in difflib.get_close_matches(name, names, n=1, cutoff=0.86)]
+    near += [stems[n] for n in difflib.get_close_matches(Path(path).stem, stems, n=1, cutoff=0.75)]
+    return f"no such file: {path}" + (f". Did you mean {near[0]}?" if near else "")
 
 
 @contextmanager

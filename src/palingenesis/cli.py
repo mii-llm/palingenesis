@@ -396,7 +396,7 @@ def _print_topic(topic: str):
     """pgs help <option, section or word of a config option>"""
     from palingenesis import _options
 
-    near = difflib.get_close_matches(topic, _names(), n=1, cutoff=0.8)
+    near = [] if topic.endswith(".") else difflib.get_close_matches(topic, _names(), n=1, cutoff=0.8)
     if not near and _options.print_topic(terminal.make_console(), topic):
         return
     options = [name for command in _options.CONFIGS for name in _options.options(command)]

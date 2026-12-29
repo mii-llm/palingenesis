@@ -1303,8 +1303,13 @@ class RunLog:
         self.pace, self.alarms = runlog.Pace(total, max(runlog.RECENT, 2 * pause_every)), runlog.Alarms(log, limits)
         self.at = "before the first step"  # what the trainer is doing, for the line of a failure
         self.evals: list[tuple[int, dict]] = []
+        self.figure: runlog.Course | None = None  # the reward, or the distance to the first teacher
+        self.figures = ""
         self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
         self._began, self._shown = time.monotonic(), None
+
+    def state(self) -> runlog.State:
+        return runlog.State(self.at, self.done, self.total, self.pace.left(), self.figures)
 
     def say(self, text: str) -> None:
         if self.main:
@@ -1340,6 +1345,10 @@ class RunLog:
             return
         self.pace.step(step)
         self.alarms.check(step, {**metrics, **_truncated(metrics)})
+        name = "reward" if "reward" in metrics else min((k for k in metrics if k.startswith("kl/")), default=None)
+        if name is not None:
+            self.figure = self.figure or runlog.Course(name.replace("/", " to ", 1))
+            self.figures = self.figure.add(metrics[name])
         text = describe(metrics, self._recent)
         now = time.monotonic()
         if logged and (self._shown is None or now - self._shown >= PROGRESS_S or step >= self.total):
@@ -1529,13 +1538,21 @@ def main():
     from palingenesis.logging import setup_logging
 
     setup_logging(rank=0)
-    config = OPDConfig.from_cli()
-    if any(source.format == "agent_traces" for source in config.sources.values()):
-        from palingenesis.opd.trace_trainer import TraceTrainer
+    config, trainer = OPDConfig.from_cli(), None
+    with runlog.status(lambda: trainer_state(trainer)):
+        if any(source.format == "agent_traces" for source in config.sources.values()):
+            from palingenesis.opd.trace_trainer import TraceTrainer
 
-        TraceTrainer(config).train()
-    else:
-        OPDTrainer(config).train()
+            trainer = TraceTrainer(config)
+        else:
+            trainer = OPDTrainer(config)
+        trainer.train()
+
+
+def trainer_state(trainer) -> runlog.State:
+    """For runlog.status, from before the trainer exists."""
+    log = getattr(trainer, "run_log", None)
+    return log.state() if log is not None else runlog.State("starting")
 
 
 def _dump_record(tok, content: bool, item: dict) -> dict:

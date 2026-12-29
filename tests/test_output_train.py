@@ -1,5 +1,7 @@
 """What `pgs train` adds to its log around the step lines (palingenesis.runlog), and how `pgs monitor` reads it."""
 
+import contextlib
+import io
 import logging
 import os
 import re
@@ -13,6 +15,7 @@ import pytest
 import torch
 from distill_helpers import cpu_config, run_cpu, save_model, tokenizer, write_rows
 
+from palingenesis import runlog
 from palingenesis import train as train_mod
 from palingenesis.agent_tooling import monitor_run
 from palingenesis.agent_tooling._logparse import parse_evals, parse_steps
@@ -219,3 +222,42 @@ def test_monitor_knows_how_a_run_ended(tmp_path, capsys, lines, done, ended):
     shown = capsys.readouterr().out
     assert exit_.value.code == 0 and ("Run ended" in shown) is bool(ended)
     assert ("before its end" in shown) is (ended == "failed")
+
+
+def test_the_status_line_of_a_run_shows_on_a_terminal_only(config, on_cpu, monkeypatch, capsys):
+    """The step, the time left and the loss under the log; a log gets the same lines as without it."""
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLUMNS", "120")
+    for name in ("NO_COLOR", "PGS_PLAIN", "TTY_COMPATIBLE", "TTY_INTERACTIVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(runlog.terminal._live, "INTERVAL_S", 0.001)
+    monkeypatch.setattr(sys, "stderr", Tty())
+    train_mod.train(config)
+    drawn = sys.stderr.getvalue()
+    assert re.search(r"step \d+/\d+.*loss \d+\.\d{4}.*tok/s", drawn) and "loading the model" in drawn
+    assert drawn.endswith("\x1b[2K")
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    train_mod.train(config)
+    assert "\x1b" not in sys.stderr.getvalue() and "━" not in sys.stderr.getvalue()
+
+
+def test_the_status_line_says_what_goes_on_and_for_how_long(monkeypatch):
+    seen = []
+    clock = [100.0]
+    monkeypatch.setattr(runlog.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runlog.terminal, "status", lambda console, parts: seen.append(parts) or contextlib.nullcontext())
+    state = runlog.State("in step 1", 0, 10)
+    with runlog.status(lambda: state):
+        words = lambda: [str(text) for text, _, _ in seen[0]() if str(text)]  # noqa: E731
+        assert words()[0] == "step 0/10" and words()[-1] == "in step 1"
+        clock[0] += 65
+        assert words()[-1] == "1m 05s"
+        with runlog.phase(logging.getLogger("x"), "evaluating"):
+            assert words()[-1] == "evaluating"
+        state.step, state.left, state.figures = 1, 90.0, "reward 0.4"
+        assert "1m 30s left" in words() and "reward 0.4" in words()

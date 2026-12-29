@@ -14,16 +14,20 @@ import ctypes
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from palingenesis import terminal
 from palingenesis.terminal import duration
 
 RECENT = 20  # steps whose pace gives the time left
+_phases: list[str] = []  # the open `phase`s, the inner one last
 
 
 def now() -> str:
@@ -43,7 +47,11 @@ def phase(logger: logging.Logger, what: str, prefix: str = "startup") -> Iterato
     prefix: "progress" for work in the middle of the run."""
     logger.info(f"{prefix}: {what}")
     start = time.monotonic()
-    yield
+    _phases.append(what)
+    try:
+        yield
+    finally:
+        _phases.remove(what)
     logger.info(f"{prefix}: done in {duration(time.monotonic() - start)}: {what}")
 
 
@@ -77,6 +85,59 @@ class Pace:
         if left is None:
             return text
         return f"{text}, {duration(left)} left, ends about {datetime.now() + timedelta(seconds=left):%Y-%m-%d %H:%M}"
+
+
+@dataclass
+class State:
+    """Where a run is, for `status`."""
+
+    doing: str = ""
+    step: int = 0
+    total: int = 0
+    left: float | None = None
+    figures: str = ""  # of the last logged step
+
+
+@contextmanager
+def status(read: Callable[[], State]) -> Iterator[None]:
+    """Under the log of a run on an interactive terminal, its bottom line: the step, the time left, what goes on now and
+    for how long. A first step that compiles, an evaluation, a checkpoint: work without a log line for minutes is seen to
+    be alive. Nothing in a log. `read` is called from another thread and must not touch the GPU."""
+    console = terminal.make_console(sys.stderr)
+    now, since = None, time.monotonic()
+
+    def parts() -> list[terminal.Part]:
+        nonlocal now, since
+        state = read()
+        doing = _phases[-1] if _phases else state.doing
+        if now != (doing, state.step):
+            now, since = (doing, state.step), time.monotonic()
+        spent = time.monotonic() - since
+        shown: list[terminal.Part] = []
+        if state.total:
+            share = state.step / state.total
+            shown = [(f"step {state.step:,}/{state.total:,}", "bold", 0), (terminal.bar(share, console), "", 5),
+                     (f"{share:.0%}", "", 6)]  # fmt: skip
+            if state.left is not None:
+                shown.append((f"{duration(state.left)} left", "cyan", 3))
+            shown.append((state.figures, "", 4))
+        return [*shown, (doing, "", 1), (duration(spent) if spent >= 2 else "", "cyan", 2)]
+
+    with terminal.status(console, parts):
+        yield
+
+
+class Course:
+    """A figure with its course so far, for `State.figures`: `loss 1.234 █▆▅▃▂▂▁▁`."""
+
+    def __init__(self, name: str = "", digits: str = ".3g"):
+        self.name, self.digits = name, digits
+        self._values: deque[float] = deque(maxlen=2000)
+
+    def add(self, value: float) -> str:
+        self._values.append(float(value))
+        curve = terminal.sparkline(list(self._values), width=12) if len(self._values) > 1 else ""
+        return f"{self.name} {value:{self.digits}} {curve}".strip()
 
 
 class Alarms:
@@ -134,6 +195,8 @@ def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Cal
     call it is in, and a rank stuck in a collective would survive. So the interpreter's C handler wakes a thread, which
     logs, puts the default action back and sends the signal again. The Python handler does the same, in case a library
     has replaced the wakeup descriptor since: the signal must never be swallowed."""
+    if os.name != "posix":
+        return
     if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
         return
     read, write = os.pipe()

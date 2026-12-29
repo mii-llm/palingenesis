@@ -6,9 +6,13 @@ that another library redraws without one has the bottom line for itself until it
 no other terminal mode is set, so a process that is killed leaves nothing to repair. Output of other processes is not
 seen; it overwrites the line, which the next redraw puts back below it.
 
+It leaves the bottom of the terminal alone while someone is asked something there (input(), breakpoint(), a password) and
+while the process runs in the background of its shell.
+
 Never used for a log: palingenesis.terminal asks for it only where lines can be redrawn.
 """
 
+import functools
 import logging
 import os
 import sys
@@ -16,6 +20,11 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import IO
+
+try:
+    import termios
+except ImportError:  # Windows
+    termios = None
 
 INTERVAL_S = 0.1
 ERASE = "\r\x1b[2K"
@@ -50,6 +59,7 @@ class _Screen:
         self.line = ""  # as last rendered
         self.drawn = False
         self.fresh = True  # the last write ended a line
+        self.asking = False  # input() waits for an answer
         self.stop = threading.Event()
 
     def write(self, file: IO[str], text: str) -> int:
@@ -74,6 +84,8 @@ class _Screen:
         line = renders[0]() if renders else ""
         with self.lock:
             if renders == self.renders[-1:] and line != self.line:
+                if self.drawn and not self._is_free():  # the prompt, or the shell, is where the line was
+                    self.drawn = False
                 self._erase()
                 self.line = line
                 self._draw()
@@ -84,18 +96,39 @@ class _Screen:
             self.drawn = False
 
     def _draw(self) -> None:
-        if self.fresh and self.renders and self.line:
+        if self.fresh and self.renders and self.line and self._is_free():
             self.file.write(f"{self.line}\r")
             self.file.flush()
             self.drawn = True
+
+    def _is_free(self) -> bool:
+        """Whether nobody else needs the bottom of the terminal now: a prompt, or the shell this process left."""
+        if self.asking:
+            return False
+        try:
+            fd = self.file.fileno()
+            # readline and getpass switch the echo off while they wait
+            return os.tcgetpgrp(fd) == os.getpgrp() and bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+        except (OSError, AttributeError, *([termios.error] if termios else [])):  # not this process's own terminal
+            return True
+
+    def on_event(self, event: str, _args) -> None:
+        if event == "builtins.input" and self.renders:
+            with self.lock:
+                self._erase()
+                self.file.flush()
+                self.asking = True
+        elif event == "builtins.input/result":
+            self.asking = False
 
     def push(self, render: Callable[[], str], file: IO[str]) -> None:
         with self.lock:
             first = not self.renders
             self.renders.append(render)
             if first:
-                self.file, self.fresh, self.stop = file, True, threading.Event()
+                self.file, self.fresh, self.asking, self.stop = file, True, False, threading.Event()
         if first:
+            _watch_input()
             threading.Thread(target=self._run, args=(self.stop,), name="live-line", daemon=True).start()
         self.tick()
 
@@ -118,7 +151,14 @@ class _Screen:
 
 _screen = _Screen()
 # A forked worker (a DataLoader's) has no thread to redraw, and must not wait for a lock its parent's thread held
-os.register_at_fork(after_in_child=_screen._reset)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_screen._reset)
+
+
+@functools.cache
+def _watch_input() -> None:
+    """input() may write its prompt from C, past any _Stream; the interpreter announces every call to audit hooks."""
+    sys.addaudithook(_screen.on_event)
 
 
 def stream(file: IO[str]) -> IO[str]:

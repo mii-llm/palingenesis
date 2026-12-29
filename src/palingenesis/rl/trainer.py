@@ -82,6 +82,7 @@ from palingenesis.opd.trainer import (
     step_time,
     student_stop_ids,
     task_names,
+    trainer_state,
 )
 from palingenesis.rl.adapters import PolicyAdapters, is_adapter_checkpoint
 from palingenesis.rl.chat import ChatFormat
@@ -2423,8 +2424,12 @@ def _resolve_resume(resume_from: str | None, output_dir: str) -> str | None:
 def main():
     from palingenesis.logging import setup_logging
 
-    setup_logging(rank=int(os.environ.get("RANK", "0")))
-    RLTrainer(RLConfig.from_cli()).train()
+    rank = int(os.environ.get("RANK", "0"))
+    setup_logging(rank=rank)
+    config, trainer = RLConfig.from_cli(), None
+    with runlog.status(lambda: trainer_state(trainer)) if rank == 0 else contextlib.nullcontext():
+        trainer = RLTrainer(config)
+        trainer.train()
 
 
 if __name__ == "__main__":  # torchrun

@@ -526,8 +526,10 @@ def _run(config: Config, run: dict) -> TrainResult:
     """train() with the state of the run in the caller's hands (see _new_run)."""
     _new_run(run)
     ok = False
+    main = os.environ.get("RANK", "0") == "0"
     try:
-        result = _train(config, run)
+        with runlog.status(lambda: _state(run)) if main else contextlib.nullcontext():
+            result = _train(config, run)
         ok = True
         return result
     except BaseException as error:  # now: closing the trackers and the process group can take minutes, or hang
@@ -550,6 +552,14 @@ def _new_run(run: dict) -> None:
         run.setdefault(key, None)
     run.setdefault("phase", "starting")
     run.setdefault("started", time.monotonic())
+
+
+def _state(run: dict) -> runlog.State:
+    pace, doing = run.get("pace"), run["phase"]
+    if pace is None:
+        return runlog.State(doing)
+    doing = "" if doing == "training" else doing
+    return runlog.State(doing, run["step"] or 0, pace.total, pace.left(), run.get("figures", ""))
 
 
 def _where(run: dict) -> str:
@@ -2046,6 +2056,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # for the log: the time left, over enough steps to hold a few evaluations and checkpoints
     often = [n for n in (config.data.eval_every if has_eval else 0, config.train.save_steps) if n > 0]
     pace = runlog.Pace(total_steps, recent=min(max([runlog.RECENT, *(2 * n for n in often)]), 5000))
+    course = runlog.Course("loss", ".4f")
     first_loss = last_loss = None
     skipped_in_a_row = 0
     loss_alarm = False
@@ -2053,7 +2064,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     logger.info(
         f"startup: running the first step, which starts the data loader{' and compiles the layers' * bool(compiles)}"
     )
-    run["phase"], run["step"] = "running the first step", start_step
+    run["phase"], run["step"], run["pace"] = "running the first step", start_step, pace
 
     t_start = time.perf_counter()
     t_step = time.perf_counter()
@@ -2935,6 +2946,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             f"tok/s={tok_s:.0f} grad_norm={gn:.3f} dt={dt:.2f}s{entropy_str}{RouterBalancer.summary(metrics)}{eval_str}"
                             f" total={total_steps}{left_str}"
                         )
+                        run["figures"] = f"{course.add(step_loss)}  {tok_s * world_size:,.0f} tok/s"
                         if time.monotonic() - t_progress >= PROGRESS_EVERY_S:
                             t_progress = time.monotonic()
                             said = [runlog.now(), pace.describe()]
