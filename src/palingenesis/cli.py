@@ -19,6 +19,7 @@ from importlib import metadata
 from pathlib import Path
 
 from palingenesis import __version__, terminal
+from palingenesis._entry import ending
 
 BANNER = rf"""
              _ _                           _
@@ -99,6 +100,7 @@ COMMANDS = {
     },
     "About": {
         "version": "Show version info",
+        "completion": "Complete commands, options and config options with Tab (fish, bash, zsh)",
     },
 }
 
@@ -126,7 +128,18 @@ For multi-GPU training, use torchrun:
 
 
 def main():
+    if sys.argv[1:2] == ["__complete"]:  # the shell functions of `pgs completion`
+        from palingenesis._completion import complete
+
+        for value, text in complete(
+            sys.argv[2:], {name: what for group in COMMANDS.values() for name, what in group.items()}
+        ):
+            print(f"{value}\t{text}" if text else value)
+        return
     sys.argv[1:] = terminal.take_plain_flag(sys.argv[1:])
+    if sys.argv[1:2] == ["help"] and len(sys.argv) > 2 and sys.argv[2] not in _names():
+        _print_topic(" ".join(sys.argv[2:]))
+        sys.exit(0)
     if sys.argv[1:2] == ["help"]:  # pgs help, pgs help <command>
         sys.argv[1:] = [*sys.argv[2:3], "--help"]
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
@@ -138,7 +151,56 @@ def main():
         _print_config_help(cmd)
         sys.exit(0)
     # Remove the command from argv for downstream parsers
-    sys.argv = [sys.argv[0]] + sys.argv[2:]
+    typed = sys.argv[2:]
+    sys.argv = [f"pgs {cmd}", *_name_first_argument(cmd, typed)]  # argparse shows argv[0] in a usage line
+    with ending(f"pgs {cmd}", typed):
+        _check_config(cmd, sys.argv[1:])
+        _run(cmd)
+
+
+# The option that a first argument without a name stands for: `pgs monitor train.log`
+FIRST_ARGUMENT = {
+    "bench": "--config",
+    "distill-cache": "--config",
+    "distill-score": "--config",
+    "internals run": "--config",
+    "loss": "--log_file",
+    "monitor": "--log_file",
+    "prepare": "--config",
+    "rollouts": "--dir",
+    "scenario check": "--config",
+    "scenario plan": "--config",
+    "screen": "--config",
+    "surgery run": "--config",
+}
+
+
+def _name_first_argument(cmd: str, argv: list[str]) -> list[str]:
+    head = []
+    if argv and f"{cmd} {argv[0]}" in FIRST_ARGUMENT:  # a subcommand
+        cmd, head, argv = f"{cmd} {argv[0]}", argv[:1], argv[1:]
+    option = FIRST_ARGUMENT.get(cmd)
+    if option is None or not argv or argv[0].startswith("-") or option in argv:
+        return [*head, *argv]
+    return [*head, option, *argv]
+
+
+def _check_config(cmd: str, argv: list[str]):
+    """Read the config before the trainer is imported: a mistake in it shows at once, not after seconds of imports."""
+    from palingenesis.config import cli_arguments
+
+    if cmd not in CONFIG_COMMANDS or cli_arguments(argv)[0] is None:
+        return
+    if cmd == "train":
+        from palingenesis.config import Config as Schema
+    elif cmd == "rl":
+        from palingenesis.rl.config import RLConfig as Schema
+    else:
+        from palingenesis.opd.config import OPDConfig as Schema
+    Schema.from_cli(argv)
+
+
+def _run(cmd: str):
 
     # Set CUDA allocator defaults BEFORE `import torch` for SFT/DPO/bench/fit/autopilot commands
     # (never for rl/distill/eval, where vLLM's CuMemAllocator sleep mode manages its own pools).
@@ -311,14 +373,37 @@ def main():
         case "gradients":
             _run_agent_tool("palingenesis.agent_tooling.check_gradients")
 
+        case "completion":
+            from palingenesis._completion import main as completion_main
+
+            sys.exit(completion_main())
+
         case "version" | "--version":
             _print_version()
 
         case _:
-            near = difflib.get_close_matches(cmd, [name for group in COMMANDS.values() for name in group], n=1)
+            near = difflib.get_close_matches(cmd, _names(), n=1)
             hint = f" Did you mean pgs {near[0]}?" if near else ""
             print(f"pgs: error: unknown command {cmd!r}.{hint} See pgs --help.", file=sys.stderr)
             sys.exit(2)
+
+
+def _names() -> list[str]:
+    return [name for group in COMMANDS.values() for name in group]
+
+
+def _print_topic(topic: str):
+    """pgs help <option, section or word of a config option>"""
+    from palingenesis import _options
+
+    near = difflib.get_close_matches(topic, _names(), n=1, cutoff=0.8)
+    if not near and _options.print_topic(terminal.make_console(), topic):
+        return
+    options = [name for command in _options.CONFIGS for name in _options.options(command)]
+    near = near or difflib.get_close_matches(topic, options, n=1)
+    hint = f" Did you mean pgs help {near[0]}?" if near else ""
+    print(f"pgs: error: no command and no config option matches {topic!r}.{hint}", file=sys.stderr)
+    sys.exit(2)
 
 
 def _print_help():

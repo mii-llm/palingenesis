@@ -24,6 +24,7 @@ import os
 import random
 import shlex
 import shutil
+import sys
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -1547,5 +1548,8 @@ def _dump_record(tok, content: bool, item: dict) -> dict:
     )
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__":  # torchrun
+    from palingenesis._entry import ending
+
+    with ending("pgs distill", sys.argv[1:]):
+        main()

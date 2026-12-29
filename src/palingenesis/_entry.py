@@ -1,0 +1,87 @@
+"""How a `pgs` command ends when it cannot go on: a mistake in what the user typed is one line that says how to fix it,
+Ctrl-C in a terminal is one line that says what it interrupted. Any other error keeps its traceback, and so does every
+error with PGS_TRACEBACK=1."""
+
+import difflib
+import os
+import sys
+import traceback
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent
+
+
+def no_such_file(path: str) -> str:
+    """`no such file: sft.yml. Did you mean sft.yaml?`"""
+    folder, stem = Path(path).parent, Path(path).stem
+    if not folder.is_dir():
+        return f"no such file: {path} (there is no folder {folder})"
+    names = {p.stem: p for p in sorted(folder.iterdir())}
+    near = difflib.get_close_matches(stem, names, n=1, cutoff=0.75)
+    return f"no such file: {path}" + (f". Did you mean {names[near[0]]}?" if near else "")
+
+
+@contextmanager
+def ending(command: str, argv: Sequence[str]) -> Iterator[None]:
+    """command: `pgs train`; argv: what the user typed after `pgs`."""
+    try:
+        yield
+        sys.stdout.flush()  # a reader that is gone shows here, not in the interpreter's shutdown
+    except KeyboardInterrupt as error:
+        if _wants_traceback() or not sys.stderr.isatty():
+            raise
+        print(f"\n{command}: interrupted{_where(error)}", file=sys.stderr)
+        sys.exit(130)
+    except BrokenPipeError:  # `pgs env list | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(141)
+    except Exception as error:
+        message, code = _mistake(error, argv)
+        if not message or _wants_traceback():
+            raise
+        if "\n" in message or not getattr(error, "in_log", False):  # the log has the first line
+            print(f"{command}: error: {message}", file=sys.stderr)
+        sys.exit(code)
+
+
+def _wants_traceback() -> bool:
+    return os.environ.get("PGS_TRACEBACK", "") not in ("", "0")
+
+
+def _mistake(error: Exception, argv: Sequence[str]) -> tuple[str, int]:
+    """What to tell the user, and the exit code; an empty text when the error is not one of theirs."""
+    # by name: importing the modules that define them costs more than most commands
+    kinds = {kind.__name__ for kind in type(error).__mro__}
+    if "ConfigError" in kinds:
+        return str(error), 2
+    if "YAMLError" in kinds and any(arg.endswith((".yaml", ".yml")) for arg in argv):
+        return " ".join(str(error).split()), 2
+    if "NoGPUError" in kinds:
+        return str(error), 1
+    if sys.stderr.isatty() and isinstance(error, OSError) and error.errno is None and _raised_by(error, "transformers"):
+        return (
+            f"{str(error).strip()}\nPGS_TRACEBACK=1 shows the traceback.",
+            1,
+        )  # no such model, a gated one, no network
+    typed = {value for arg in argv for value in (arg, arg.partition("=")[2])}
+    if isinstance(error, OSError) and error.filename is not None and str(error.filename) in typed:
+        if isinstance(error, FileNotFoundError):
+            return no_such_file(str(error.filename)), 2
+        return f"{error.strerror}: {error.filename}", 2
+    return "", 1
+
+
+def _raised_by(error: BaseException, package: str) -> bool:
+    frames = traceback.extract_tb(error.__traceback__)
+    return bool(frames) and package in Path(frames[-1].filename).parts
+
+
+def _where(error: BaseException) -> str:
+    """The place in palingenesis that was running."""
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        path = Path(frame.filename)
+        if path.is_relative_to(PACKAGE) and path.name not in ("cli.py", "_entry.py"):
+            return f" in {path.relative_to(PACKAGE.parent)}:{frame.lineno} ({frame.name})"
+    return ""

@@ -785,26 +785,15 @@ class RLConfig:
         """--config file.yaml plus --section.option value overrides (--rewards.<name>.option too)."""
         import sys
 
-        from palingenesis.config import ConfigError
+        from palingenesis.config import cli_arguments
 
         args = sys.argv[1:] if args is None else args
         config = cls()
-        if "--config" in args:
-            i = args.index("--config")
-            if i + 1 >= len(args):
-                raise ConfigError("--config needs a file.")
-            config = cls.from_yaml(args[i + 1])
-        i = 0
-        while i < len(args):
-            if args[i] == "--config":
-                i += 2
-            elif args[i].startswith("--") and i + 1 < len(args):
-                config.set(args[i][2:], args[i + 1], where="command line")
-                i += 2
-            else:
-                raise ConfigError(
-                    f"command line: unexpected argument {args[i]!r} (overrides are --section.option value)."
-                )
+        path, overrides = cli_arguments(args)
+        if path is not None:
+            config = cls.from_yaml(path)
+        for key, value in overrides:
+            config.set(key, value, where="command line")
         return config
 
     def set(self, key: str, value, where: str = "code") -> None:

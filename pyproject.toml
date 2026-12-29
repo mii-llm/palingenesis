@@ -145,10 +145,12 @@ packages = ["src/palingenesis"]
 # The built-in evaluation tasks (`pgs eval --tasks gsm8k`): configs/eval in a checkout, palingenesis/eval/task_pack
 # in an installed package (palingenesis.eval.config.task_dirs looks in both).
 "configs/eval" = "palingenesis/eval/task_pack"
+# What `pgs help <option>` prints (palingenesis._options reads either place)
+"mkdocs_docs/reference/configuration.md" = "palingenesis/_configuration.md"
 
 [tool.hatch.build.targets.sdist]
 # An explicit list: everything else in the checkout (local tooling, notes, deployment files) stays out.
-only-include = ["src/palingenesis", "tests", "configs", "README.md", "LICENSE", "pyproject.toml"]
+only-include = ["src/palingenesis", "tests", "configs", "mkdocs_docs/reference/configuration.md", "README.md", "LICENSE", "pyproject.toml"]
 exclude = ["__pycache__", "*.pyc"]
 
 [tool.uv]

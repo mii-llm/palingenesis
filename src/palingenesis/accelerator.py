@@ -189,6 +189,10 @@ def describe() -> str:
         return f"unknown ({e})"
 
 
+class NoGPUError(RuntimeError):
+    """torch sees no GPU; the message says why (no_gpu_message)."""
+
+
 def no_gpu_message() -> str:
     """Why torch sees no GPU, worded for the torch build that is installed."""
     if is_rocm():
@@ -208,6 +212,8 @@ def no_gpu_message() -> str:
             f"No GPU: torch {torch.__version__} is a CPU-only build. Install a CUDA build (or, on AMD GPUs, a ROCm "
             "build) of torch. See docs: Installation."
         )
+    if (hidden := os.environ.get("CUDA_VISIBLE_DEVICES")) in ("", "-1"):
+        return f"No usable CUDA GPU: CUDA_VISIBLE_DEVICES={hidden!r} hides every GPU from this process. Unset it."
     return (
         f"No usable CUDA GPU (torch {torch.__version__}, built for CUDA {torch.version.cuda}). If `nvidia-smi` "
         "works, this torch build needs a newer NVIDIA driver than the machine has: reinstall torch from a CUDA "

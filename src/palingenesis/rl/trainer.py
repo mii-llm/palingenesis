@@ -28,6 +28,7 @@ import os
 import random
 import shutil
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -2426,5 +2427,8 @@ def main():
     RLTrainer(RLConfig.from_cli()).train()
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__":  # torchrun
+    from palingenesis._entry import ending
+
+    with ending("pgs rl", sys.argv[1:]):
+        main()

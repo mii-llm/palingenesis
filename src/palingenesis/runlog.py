@@ -123,6 +123,7 @@ def failed(logger: logging.Logger, error: BaseException, where: str, checkpoint:
         first = next(iter(str(error.__cause__).strip().splitlines()), "")
         cause += f", from {type(error.__cause__).__name__}" + (f": {first}" if first else "")
     logger.error(f"end: {kind}  {now()}, {where}: {cause} ({kept})")
+    error.in_log = True  # palingenesis._entry does not say it again
 
 
 def on_sigterm(logger: logging.Logger, where: Callable[[], str], checkpoint: Callable[[], str | None]) -> None:

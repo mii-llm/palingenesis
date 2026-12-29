@@ -650,6 +650,37 @@ class LoggingConfig:
     rl_entropy_floor: float = 1.0  # Warn if mean output entropy drops below this
 
 
+def cli_arguments(args: list[str]) -> tuple[str | None, list[tuple[str, str]]]:
+    """The config file (`--config FILE` or a bare FILE.yaml) and the (option, value) overrides of a command line, written
+    `--section.option value` or `--section.option=value`. Anything else is an error: an override that was dropped would
+    be found out after the run."""
+    path: str | None = None
+    overrides: list[tuple[str, str]] = []
+    rest = iter(args)
+    for arg in rest:
+        name, equals, value = arg.partition("=")
+        if arg.startswith("--") and len(arg) > 2:
+            if not equals:
+                value = next(rest, "--")
+                if value.startswith("--"):
+                    what = "a file" if name == "--config" else f"a value: {name} <value>"
+                    raise ConfigError(f"command line: unexpected argument {arg!r}: it needs {what}.")
+            if name != "--config":
+                overrides.append((name[2:], value))
+                continue
+        elif arg.lower().endswith((".yaml", ".yml")):
+            value = arg
+        else:
+            raise ConfigError(
+                f"command line: unexpected argument {arg!r} (overrides are --section.option value, for example "
+                "--train.learning_rate 1e-5)."
+            )
+        if path is not None and path != value:
+            raise ConfigError(f"command line: two config files, {path} and {value}.")
+        path = value
+    return path, overrides
+
+
 @dataclass(slots=True)
 class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -699,21 +730,9 @@ class Config:
 
         args = sys.argv[1:] if args is None else args
         config = cls()
-        config_source: str | None = None
-
-        # First pass: load YAML from --config <path> OR a positional *.yaml/*.yml
-        i = 0
-        while i < len(args):
-            if args[i] == "--config" and i + 1 < len(args):
-                config = cls.from_yaml(args[i + 1])
-                config_source = args[i + 1]
-                i += 2
-            elif not args[i].startswith("--") and args[i].lower().endswith((".yaml", ".yml")):
-                config = cls.from_yaml(args[i])
-                config_source = args[i]
-                i += 1
-            else:
-                i += 1
+        config_source, overrides = cli_arguments(args)
+        if config_source is not None:
+            config = cls.from_yaml(config_source)
 
         if config_source is None:
             logging.getLogger(__name__).warning(
@@ -724,32 +743,16 @@ class Config:
                 config.data.dataset,
             )
 
-        # Second pass: apply overrides
-        i = 0
-        while i < len(args):
-            if args[i] == "--config":
-                i += 2
-                continue
-            # Skip the positional config path (already consumed above).
-            if not args[i].startswith("--") and args[i].lower().endswith((".yaml", ".yml")):
-                i += 1
-                continue
-            if args[i].startswith("--") and i + 1 < len(args):
-                key, value = args[i][2:], args[i + 1]
-                parts = key.split(".")
-                if len(parts) < 2:
-                    raise ConfigError(
-                        f"--{key}: overrides are --section.option value (e.g. --train.learning_rate 1e-5)."
-                    )
-                section_name, field_name = parts[0], parts[1]
-                section = _section(config, section_name, where="command line")
-                if len(parts) > 2:  # into a mapping option: --distill.teachers.big.placement shard
-                    _set_nested(section, section_name, field_name, parts[2:], value)
-                else:
-                    _set_option(section, section_name, field_name, value, where="command line")
-                i += 2
+        for key, value in overrides:
+            parts = key.split(".")
+            if len(parts) < 2:
+                raise ConfigError(f"--{key}: overrides are --section.option value (e.g. --train.learning_rate 1e-5).")
+            section_name, field_name = parts[0], parts[1]
+            section = _section(config, section_name, where="command line")
+            if len(parts) > 2:  # into a mapping option: --distill.teachers.big.placement shard
+                _set_nested(section, section_name, field_name, parts[2:], value)
             else:
-                i += 1
+                _set_option(section, section_name, field_name, value, where="command line")
         return config
 
     def validate(self) -> list[str]:

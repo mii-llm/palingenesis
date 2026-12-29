@@ -571,7 +571,7 @@ def main(argv: list[str] | None = None):
     from palingenesis.rollouts import dump_files, read_records
 
     parser = argparse.ArgumentParser(prog="pgs rollouts", description="Read RL / on-policy distillation rollout dumps")
-    parser.add_argument("--dir", required=True, help="The run's output_dir, or its rollouts/ directory")
+    parser.add_argument("--dir", required=True, help="The run's output_dir, or its rollouts/ directory (`pgs rollouts DIR` is the same)")
     parser.add_argument("--since", type=int, default=0, help="Only dumped steps >= this one")
     parser.add_argument("--step", type=int, action="append", help="Only this dumped step (repeatable)")
     parser.add_argument("--top", type=int, default=5, help="Rows in each slowest / worst list")

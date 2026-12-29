@@ -1186,7 +1186,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="pgs bench", description=__doc__.split("\n")[0], epilog=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", required=True, help="the training config (`pgs bench sft.yaml` is the same)")
     parser.add_argument("--variant", action="append", default=[], help="name:key=value,key=value (repeatable)")
     parser.add_argument("--warmup", type=int, default=10, help="optimizer steps before the timed ones (compilation)")
     parser.add_argument("--steps", type=int, default=15, help="timed optimizer steps")

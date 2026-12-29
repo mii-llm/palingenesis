@@ -585,7 +585,7 @@ def _train(config: Config, run: dict) -> TrainResult:
         init_single_process_group()  # FSDP2's CPU offload on one GPU needs a (one-rank) process group
     setup_logging(rank)
     if not torch.cuda.is_available():
-        raise RuntimeError(accelerator.no_gpu_message())
+        raise accelerator.NoGPUError(accelerator.no_gpu_message())
     accelerator.check_visible_devices()
     device = torch.device(f"cuda:{local_rank}")
 
@@ -3707,5 +3707,8 @@ def main():
     _run(config, run)
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__":  # torchrun
+    from palingenesis._entry import ending
+
+    with ending("pgs train", sys.argv[1:]):
+        main()

@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import yaml
 
+from palingenesis._entry import no_such_file
 from palingenesis.config import Config, ConfigError
 
 
@@ -42,7 +43,7 @@ def load(parser: argparse.ArgumentParser, read: Callable[[], Config]) -> Config:
     try:
         return read()
     except FileNotFoundError as e:
-        message = f"no such file: {e.filename}"
+        message = no_such_file(e.filename)
     except (ConfigError, OSError, yaml.YAMLError) as e:
         message = str(e)
     parser.exit(2, f"{parser.prog}: error: {message}\n")
@@ -71,4 +72,5 @@ def read_text(parser: argparse.ArgumentParser, path: str) -> str:
         with open(path, encoding="utf-8", errors="replace") as f:
             return f.read()
     except OSError as e:
-        parser.exit(2, f"{parser.prog}: error: {e.strerror}: {path}\n")
+        message = no_such_file(path) if isinstance(e, FileNotFoundError) else f"{e.strerror}: {path}"
+        parser.exit(2, f"{parser.prog}: error: {message}\n")

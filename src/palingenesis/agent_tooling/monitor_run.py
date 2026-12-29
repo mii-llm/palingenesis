@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None):
     import argparse
 
     parser = argparse.ArgumentParser(prog="pgs monitor", description=__doc__.split("\n")[0])
-    parser.add_argument("--log_file", required=True)
+    parser.add_argument("--log_file", required=True, help="the run's log (`pgs monitor train.log` is the same)")
     parser.add_argument("--last", type=int, help="Only analyze last N steps")
     parser.add_argument("--brief", action="store_true", help="One-line output")
     parser.add_argument("--max_steps", type=int, help="Total expected training steps")

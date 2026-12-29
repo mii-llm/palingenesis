@@ -345,7 +345,7 @@ def main(argv: list[str] | None = None):
     import argparse
 
     parser = argparse.ArgumentParser(prog="pgs loss", description=__doc__.split("\n")[0])
-    parser.add_argument("--log_file", help="Path to training log file")
+    parser.add_argument("--log_file", help="Path to training log file (`pgs loss train.log` is the same)")
     parser.add_argument("--stdin", action="store_true", help="Read from stdin")
     parser.add_argument("--wandb_run", help="wandb run path (user/project/run_id)")
     args = parser.parse_args(argv)
