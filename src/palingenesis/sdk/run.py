@@ -177,52 +177,104 @@ def forward_backward_window(
     bf16: bool,
     loss_fn: Callable[[Any, dict[str, Any]], Any] | None = None,
     refuse_reason: str = "",
+    ce_chunk_tokens: int = 1024,
 ) -> dict[str, float]:
-    """Run forward + backward over one accumulation window of micro-batches, normalized by total valid tokens."""
+    """Run forward + backward over one accumulation window of micro-batches, normalized by total valid tokens.
+
+    Memory & speed guarantees:
+      - Counts valid tokens on shifted labels (`labels[..., 1:]`) so denominator matches next-token CE exactly.
+      - Disables KV caching (`use_cache=False`) for the forward pass so no cache tensors are allocated.
+      - Computes cross-entropy in bounded token chunks (`ce_chunk_tokens`) instead of materializing a full
+        `[B, L, V]` float32 logit copy, and drops `out`/`logits` before `.backward()`.
+      - Accumulates detached loss scalars on-device with ONE `.item()` sync per window.
+    """
     if refuse_reason:
         raise PalingenesisError(refuse_reason)
     if not window:
         raise PalingenesisError("forward_backward(window) requires at least one micro-batch.")
 
+    import math
+
     import torch
     import torch.nn.functional as F
 
     from palingenesis.data import IGNORE_INDEX
+    from palingenesis.logits import final_hidden_states, output_head
+    from palingenesis.loss import chunked_cross_entropy_loss, shift_labels
 
     model.train()
     valid_tokens = 0
     for batch in window:
         labels = batch.get("labels")
         if labels is not None:
-            valid_tokens += int((labels != IGNORE_INDEX).sum().item())
+            shifted = labels[..., 1:] if labels.ndim >= 2 and labels.shape[-1] > 1 else labels
+            valid_tokens += int((shifted != IGNORE_INDEX).sum().item())
     denom = max(valid_tokens, 1)
-    total_loss = 0.0
+    loss_accum: Any = None
     use_autocast = bool(bf16 and getattr(device, "type", str(device)) == "cuda")
+    cfg = getattr(model, "config", None)
+    prev_use_cache = getattr(cfg, "use_cache", None) if cfg is not None else None
+    if cfg is not None and prev_use_cache is not False:
+        cfg.use_cache = False
 
-    for batch in window:
-        moved = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-        with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=use_autocast):
-            if loss_fn is not None:
-                raw_loss = loss_fn(model, moved)
-                scaled = raw_loss / len(window)
-            else:
-                out = model(
-                    input_ids=moved["input_ids"],
-                    attention_mask=moved.get("attention_mask"),
-                )
-                logits = out.logits
-                labels = moved["labels"]
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = labels[..., 1:].contiguous()
-                loss_sum = F.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)).float(),
-                    shift_labels.view(-1),
-                    ignore_index=IGNORE_INDEX,
-                    reduction="sum",
-                )
-                scaled = loss_sum / denom
-        scaled.backward()
-        total_loss += float(scaled.detach().item())
+    # Use palingenesis's SOTA fused chunked Linear CE when `loss_fn is None` and `ce_chunk_tokens > 0`:
+    # never materializes full [B, L, V] logits and backprops each slice immediately!
+    lm_head = None
+    if loss_fn is None and ce_chunk_tokens > 0:
+        try:
+            lm_head = output_head(model)
+        except Exception:  # noqa: BLE001 — custom model without standard lm_head falls back to model(...)
+            lm_head = None
+
+    try:
+        for batch in window:
+            moved = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
+            with torch.amp.autocast("cuda", dtype=compute_dtype, enabled=use_autocast):
+                if loss_fn is not None:
+                    raw_loss = loss_fn(model, moved)
+                    scaled = raw_loss / len(window)
+                elif lm_head is not None:
+                    hidden = final_hidden_states(
+                        model,
+                        input_ids=moved["input_ids"],
+                        attention_mask=moved.get("attention_mask"),
+                    )
+                    shifted_labels = shift_labels(moved["labels"])
+                    n_chunks = max(1, math.ceil(shifted_labels.numel() / ce_chunk_tokens))
+                    scaled = chunked_cross_entropy_loss(
+                        hidden,
+                        shifted_labels,
+                        lm_head,
+                        num_chunks=n_chunks,
+                        global_valid_tokens=float(denom),
+                    )
+                    hidden = None
+                else:
+                    out = model(
+                        input_ids=moved["input_ids"],
+                        attention_mask=moved.get("attention_mask"),
+                    )
+                    logits = out.logits
+                    labels = moved["labels"]
+                    shift_logits = logits[..., :-1, :].reshape(-1, logits.size(-1))
+                    shift_labels_flat = labels[..., 1:].reshape(-1)
+                    loss_sum = F.cross_entropy(
+                        shift_logits.float(),
+                        shift_labels_flat,
+                        ignore_index=IGNORE_INDEX,
+                        reduction="sum",
+                    )
+                    scaled = loss_sum / denom
+                    out = logits = shift_logits = shift_labels_flat = None
+            detached = scaled.detach().float()
+            loss_accum = detached if loss_accum is None else (loss_accum + detached)
+            scaled.backward()
+            scaled = moved = None
+    finally:
+        if cfg is not None and prev_use_cache is not None and prev_use_cache is not False:
+            cfg.use_cache = prev_use_cache
+
+    total_loss = float(loss_accum.item()) if loss_accum is not None else 0.0
     return {"loss": total_loss, "tokens": float(valid_tokens)}
 
 
@@ -240,8 +292,8 @@ class Run:
     ):
         self.recipe = recipe
         self.output_dir = Path(output_dir)
-        self._gen_factory = gen_factory
-        self._result_builder = result_builder
+        self._gen_factory: Callable[[StepController], Iterator[Step]] | None = gen_factory
+        self._result_builder: Callable[[Any], Result] | None = result_builder
         self._scope: RunScope | None = RunScope() if use_scope else None
         self._ctrl = StepController()
         self._gen: Iterator[Step] | None = None
@@ -252,7 +304,9 @@ class Run:
     def __enter__(self) -> Run:
         if self._scope is not None:
             self._scope.__enter__()
+        assert self._gen_factory is not None
         self._gen = self._gen_factory(self._ctrl)
+        self._gen_factory = None  # release closure over config / in-memory data / plugins once started
         self._started = True
         return self
 
@@ -374,6 +428,8 @@ class Run:
             except BaseException:
                 pass
         self._ctrl.clear_refs()
+        self._gen_factory = None
+        self._result_builder = None
         scope, self._scope = self._scope, None
         if scope is not None:
             scope.__exit__(None, None, None)

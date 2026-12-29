@@ -12,13 +12,15 @@ Usage:
     job.result
 
 Design (Section 5.7):
-  - Refuses functions/objects defined only in the notebook (`__main__` or `<locals>`), naming them.
+  - Refuses functions/objects defined only in the notebook (`__main__` or `<locals>`), AND refuses
+    live Python `plugins` / `rewards` / `env` / `tokenizer` instances that cannot be faithfully
+    represented in `launch_config.yaml` (never silently dropping user arguments).
   - Warns when the current Python kernel holds GPU memory before spawning workers.
   - Materializes the config and any in-memory `data=` / `eval_data=` into the run folder.
   - Starts `torchrun` (when `gpus > 1`) or `sys.executable -m ...` in its own POSIX session
     (`start_new_session=True`), redirecting stdout/stderr to `<output_dir>/train.log` so the
     process survives a kernel restart.
-  - Shares the run-folder reader (`open_run`) with `pgs.open()`.
+  - O(tail) reverse-seek log reading (`Job.tail`) and mtime/size-cached run reading (`open_run`).
 """
 
 from __future__ import annotations
@@ -41,41 +43,129 @@ from palingenesis.sdk.result import Result, open_run
 
 JOB_META_FILE = "job.json"
 JOB_LOG_FILE = "train.log"
+_TAIL_CHUNK_BYTES = 65536
 
 
-def _find_notebook_only_objects(recipe: Any) -> list[str]:
-    """Return human-readable descriptions of any callables/objects that cannot be imported by a subprocess."""
-    bad: list[str] = []
+def _describe_obj(obj: Any) -> str:
+    cls = obj if isinstance(obj, type) else type(obj)
+    mod = getattr(obj, "__module__", None) or getattr(cls, "__module__", "")
+    qual = getattr(obj, "__qualname__", None) or getattr(cls, "__qualname__", cls.__name__)
+    return f"{qual} (defined in {mod or '<locals>'})"
 
-    def _check(obj: Any, where: str) -> None:
-        if obj is None or isinstance(obj, (bool, int, float, str, Path)):
-            return
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                _check(v, f"{where}.{k}")
-            return
-        if isinstance(obj, (list, tuple)):
-            for i, v in enumerate(obj):
-                _check(v, f"{where}[{i}]")
-            return
-        if callable(obj) or not isinstance(obj, (bytes, bytearray)):
-            cls = obj if isinstance(obj, type) else type(obj)
-            mod = getattr(obj, "__module__", None) or getattr(cls, "__module__", "")
-            qual = getattr(obj, "__qualname__", None) or getattr(cls, "__qualname__", cls.__name__)
-            if mod == "__main__" or "<locals>" in str(qual):
-                bad.append(f"{where} ({qual} defined in {mod or '<locals>'})")
 
-    for attr in ("plugins", "rewards", "env"):
-        val = getattr(recipe, attr, None)
-        if val:
-            _check(val, attr)
-    return bad
+def _is_notebook_or_local(obj: Any) -> bool:
+    cls = obj if isinstance(obj, type) else type(obj)
+    mod = getattr(obj, "__module__", None) or getattr(cls, "__module__", "")
+    qual = getattr(obj, "__qualname__", None) or getattr(cls, "__qualname__", cls.__name__)
+    return mod == "__main__" or "<locals>" in str(qual)
+
+
+def _prepare_launch_extras(recipe: Any, cfg: Any) -> None:
+    """Validate and serialize Python-only recipe extras so nothing is silently dropped in the subprocess."""
+    notebook_bad: list[str] = []
+    unserializable: list[str] = []
+
+    # 1. Plugins: string specs and importable plugin *classes* can be serialized into cfg.plugins.custom;
+    #    notebook/local objects and live instances (which may hold custom __init__ state) are refused loudly.
+    plugins = getattr(recipe, "plugins", None)
+    if plugins:
+        serialized_specs: list[str] = []
+        for i, p in enumerate(plugins):
+            if isinstance(p, str):
+                serialized_specs.append(p)
+            elif _is_notebook_or_local(p):
+                notebook_bad.append(f"plugins[{i}] ({_describe_obj(p)})")
+            elif isinstance(p, type):
+                serialized_specs.append(f"{p.__module__}:{p.__qualname__}")
+            else:
+                unserializable.append(
+                    f"plugins[{i}] ({_describe_obj(p)} instance — pass a 'module:Class' string in "
+                    "config.plugins.custom or pass the uninstantiated class)"
+                )
+        if serialized_specs and hasattr(cfg, "plugins") and hasattr(cfg.plugins, "custom"):
+            cfg.plugins.custom = [*list(cfg.plugins.custom), *serialized_specs]
+
+    # 2. Rewards (RL): Python callables/dicts cannot be faithfully sent through launch_config.yaml
+    rewards = getattr(recipe, "rewards", None)
+    if rewards:
+        items = rewards.items() if isinstance(rewards, dict) else enumerate(rewards)
+        for key, val in items:
+            where = f"rewards.{key}" if isinstance(rewards, dict) else f"rewards[{key}]"
+            if isinstance(val, (bool, int, float, str, Path)):
+                continue
+            if _is_notebook_or_local(val):
+                notebook_bad.append(f"{where} ({_describe_obj(val)})")
+            else:
+                unserializable.append(
+                    f"{where} ({_describe_obj(val)} — configure it via config.rewards with 'module:fn' instead)"
+                )
+
+    # 3. Env (RL): Python callable env factory
+    env_obj = getattr(recipe, "env", None)
+    if env_obj is not None and not isinstance(env_obj, str):
+        if _is_notebook_or_local(env_obj):
+            notebook_bad.append(f"env ({_describe_obj(env_obj)})")
+        else:
+            unserializable.append(
+                f"env ({_describe_obj(env_obj)} — configure it via config.env.type with 'module:EnvClass' instead)"
+            )
+
+    # 4. In-memory tokenizer override (SFT/DPO/KD)
+    tok = getattr(recipe, "tokenizer", None)
+    if tok is not None:
+        unserializable.append(
+            "tokenizer (in-memory tokenizer object — save it to disk or reference it via config.model.name_or_path)"
+        )
+
+    if notebook_bad:
+        raise PalingenesisError(
+            "pgs.launch() cannot serialize objects defined in the notebook/local scope: " + ", ".join(notebook_bad),
+            hint="Move custom functions/classes into a .py file and reference them as 'path/to/file.py:name' or 'module:name'.",
+        )
+    if unserializable:
+        raise PalingenesisError(
+            "pgs.launch() cannot faithfully serialize live Python objects across subprocesses: "
+            + "; ".join(unserializable),
+            hint="Move these into the config file (plugins.custom / rewards / env.type) or run in-process with .fit() / .start().",
+        )
 
 
 def _write_jsonl(rows: Any, path: Path) -> None:
     with path.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _tail_lines(path: Path, n: int) -> list[str]:
+    """Read the last `n` lines of `path` in O(tail bytes) time and memory via reverse chunked seeks."""
+    if not path.is_file():
+        return []
+    if n <= 0:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if file_size == 0:
+            return []
+        buf = bytearray()
+        pos = file_size
+        newlines = 0
+        # Need n + 1 newlines to be sure we have the complete first line of the last n lines
+        while pos > 0 and newlines <= n:
+            step = min(_TAIL_CHUNK_BYTES, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step)
+            newlines += chunk.count(b"\n")
+            buf[0:0] = chunk
+    lines = buf.decode("utf-8", errors="replace").splitlines()
+    return lines[-n:]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -127,6 +217,8 @@ class Job:
         self.output_dir = Path(output_dir)
         self._proc = proc
         self._meta = self._read_meta()
+        self._cached_sig: tuple[int, int] | None = None
+        self._cached_result: Result | None = None
 
     def _read_meta(self) -> dict[str, Any]:
         meta_file = self.output_dir / JOB_META_FILE
@@ -136,6 +228,20 @@ class Job:
             except (OSError, json.JSONDecodeError):
                 return {}
         return {}
+
+    def _load_result(self) -> Result:
+        metrics_file = self.output_dir / "metrics.jsonl"
+        try:
+            st = metrics_file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (-1, -1)
+        if self._cached_result is not None and self._cached_sig == sig:
+            return self._cached_result
+        res = open_run(self.output_dir)
+        self._cached_sig = sig
+        self._cached_result = res
+        return res
 
     @property
     def pid(self) -> int:
@@ -174,32 +280,24 @@ class Job:
         rc = self.returncode
         if rc is not None:
             return "finished" if rc == 0 else f"failed (exit {rc})"
-        # Detached after kernel restart: inspect log tail for end line
-        lines = self.tail(30)
-        for line in reversed(lines):
-            if "end: finished" in line:
-                return "finished"
-            if "end: stopped" in line:
-                return "stopped"
-            if "end: failed" in line:
-                return "failed"
+        # Detached after kernel restart: inspect log tail for palingenesis end lines
+        for line in reversed(self.tail(30)):
+            for state in ("finished", "stopped", "failed", "interrupted", "terminated"):
+                if f"end: {state}" in line:
+                    return state
         return "exited"
 
     @property
     def history(self) -> list[dict[str, Any]]:
-        return open_run(self.output_dir).history if self.output_dir.is_dir() else []
+        return self._load_result().history if self.output_dir.is_dir() else []
 
     @property
     def result(self) -> Result:
-        return open_run(self.output_dir)
+        return self._load_result()
 
     def tail(self, n: int = 20) -> list[str]:
-        """Return the last `n` lines of the job's log file."""
-        path = self.log_path
-        if not path.is_file():
-            return []
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return lines[-n:] if n > 0 else lines
+        """Return the last `n` lines of the job's log file in O(tail bytes)."""
+        return _tail_lines(self.log_path, n)
 
     def stop(self, timeout: float = 30.0) -> None:
         """Send SIGTERM to the job's process group and wait up to `timeout` seconds before SIGKILL."""
@@ -242,7 +340,7 @@ class Job:
         return f"Job(output_dir={str(self.output_dir)!r}, pid={self.pid}, status={self.status!r})"
 
     def _repr_html_(self) -> str:
-        res = open_run(self.output_dir) if self.output_dir.is_dir() else None
+        res = self._load_result() if self.output_dir.is_dir() else None
         step = res.global_step if res is not None else 0
         return (
             f"<div><strong>Job</strong> (<code>{html.escape(self.status)}</code>, "
@@ -266,12 +364,8 @@ def launch(
     if gpus < 1:
         raise PalingenesisError(f"launch(gpus=...): gpus must be >= 1, got {gpus!r}")
 
-    bad = _find_notebook_only_objects(recipe)
-    if bad:
-        raise PalingenesisError(
-            "pgs.launch() cannot serialize objects defined in the notebook/local scope: " + ", ".join(bad),
-            hint="Move custom functions/classes into a .py file and reference them as 'path/to/file.py:name' or 'module:name'.",
-        )
+    cfg = copy.deepcopy(recipe.config)
+    _prepare_launch_extras(recipe, cfg)
 
     # Warn if this kernel currently holds GPU allocations (could cause OOM in child workers)
     torch_mod = sys.modules.get("torch")
@@ -289,7 +383,6 @@ def launch(
         except Exception:
             pass
 
-    cfg = copy.deepcopy(recipe.config)
     out = Path(output_dir or getattr(cfg.train, "output_dir", "./output"))
     out.mkdir(parents=True, exist_ok=True)
     if hasattr(cfg, "train") and hasattr(cfg.train, "output_dir"):
@@ -358,7 +451,7 @@ def launch(
         "log_path": str(log_path),
         "started_at": time.time(),
     }
-    (out / JOB_META_FILE).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    _write_json_atomic(out / JOB_META_FILE, meta)
     return Job(out, proc=proc)
 
 

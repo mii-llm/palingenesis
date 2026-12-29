@@ -200,9 +200,65 @@ def test_steppable_rl_and_opd_two_phase_hooks_present():
     from palingenesis.rl.trainer import RLTrainer
 
     rl_src = inspect.getsource(RLTrainer.train_steps)
-    assert "yield _Step(" in rl_src
-    assert rl_src.index("yield _Step(") < rl_src.index("self.weights.publish()")
+    assert "yield _step_cls(" in rl_src
+    assert rl_src.index("yield _step_cls(") < rl_src.index("self.weights.publish()")
+    # Must set the real stop flag checked by _should_stop() (self.stop_requested), never a typo like self._stop
+    assert "self.stop_requested = True" in rl_src
+    assert "except GeneratorExit:" in rl_src
 
     opd_src = inspect.getsource(OPDTrainer.train_steps)
-    assert "yield _Step(" in opd_src
-    assert opd_src.index("yield _Step(") < opd_src.rindex("self.weights.publish()")
+    assert "yield _step_cls(" in opd_src
+    assert opd_src.index("yield _step_cls(") < opd_src.rindex("self.weights.publish()")
+    assert "except GeneratorExit:" in opd_src
+
+
+def test_lr_scale_zero_then_restore_and_chunked_fb_parity(tmp_path, monkeypatch):
+    """lr_scale=0.0 -> 0.5 restores the exact scheduled LR, and chunked forward_backward matches unchunked."""
+    import palingenesis as pgs
+    from palingenesis.sdk.run import forward_backward_window
+
+    TinyTok, rows, make_cfg = _build_tiny_sft_fixture(tmp_path, monkeypatch)
+
+    # 1. lr_scale = 0.0 then 0.5 preserves exact scheduled LR (not resetting to raw config LR)
+    lrs: list[float] = []
+    cfg = make_cfg(tmp_path / "lr_zero", max_steps=4)
+    cfg.train.lr_scheduler = "cosine"
+    cfg.train.warmup_ratio = 0.0
+    with pgs.SFT(cfg, data=rows, tokenizer=TinyTok()).start() as run:
+        for step in run:
+            lrs.append(step.lr)
+            if step.n == 1:
+                run.lr_scale = 0.0
+            elif step.n == 2:
+                run.lr_scale = 0.5
+    assert lrs[1] == 0.0
+    assert 0.0 < lrs[2] < cfg.train.learning_rate * 0.5  # cosine decayed below peak * 0.5!
+
+    # 2. forward_backward_window: exact shifted token count (position 0 ignored), chunked == unchunked, use_cache restored
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(7)
+    model_a = LlamaForCausalLM(
+        LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2)
+    )
+    model_b = LlamaForCausalLM(model_a.config)
+    model_b.load_state_dict(model_a.state_dict())
+    model_a.config.use_cache = True
+    model_b.config.use_cache = True
+
+    ids = torch.randint(3, 60, (2, 12))
+    labels = ids.clone()  # position 0 IS valid in raw labels, must NOT be counted in shifted denominator!
+    window = [{"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": labels}]
+
+    out_full = forward_backward_window(
+        model_a, window, device=torch.device("cpu"), compute_dtype=torch.float32, bf16=False, ce_chunk_tokens=0
+    )
+    out_chunk = forward_backward_window(
+        model_b, window, device=torch.device("cpu"), compute_dtype=torch.float32, bf16=False, ce_chunk_tokens=5
+    )
+    assert out_full["tokens"] == 22.0  # 2 * (12 - 1), NOT 24!
+    assert out_chunk["tokens"] == 22.0
+    assert out_chunk["loss"] == pytest.approx(out_full["loss"], rel=1e-5, abs=1e-6)
+    assert model_a.config.use_cache is True and model_b.config.use_cache is True
+    for (na, pa), (nb, pb) in zip(model_a.named_parameters(), model_b.named_parameters()):
+        assert torch.allclose(pa.grad, pb.grad, atol=1e-5, rtol=1e-5), f"grad mismatch on {na}"

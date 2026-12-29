@@ -121,13 +121,14 @@ class GCControl:
         self._disabled = False
         self._was_enabled = True
 
-    def disable_auto_gc(self):
+    def disable_auto_gc(self, *, quiet: bool = False):
         """Disable Python's automatic garbage collector, remembering whether it was enabled."""
         if not self._disabled:
             self._was_enabled = gc.isenabled()
         gc.disable()
         self._disabled = True
-        logger.info(f"Auto GC disabled, manual GC every {self.gc_every} steps")
+        if not quiet:
+            logger.info(f"Auto GC disabled, manual GC every {self.gc_every} steps")
 
     def step(self, global_step: int):
         """Run GC if it's time. Call this at the end of each optimizer step."""

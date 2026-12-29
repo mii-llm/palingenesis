@@ -992,13 +992,14 @@ class RLTrainer:
         from palingenesis.rl.scenarios.pipeline import BASE, AdapterEngine, ScenarioPipeline, WeightsView
 
         engines = {}
-        if engine_keys and isinstance(self.engine, HFRollout):
+        caps = engine_capabilities(self.engine)
+        if engine_keys and caps.fsdp_push == "noop":
             lock = threading.Lock()  # one model: one generate call at a time, whichever adapter
             self.engine = AdapterEngine(self.engine, "", lock, self.adapters)
             pipeline_args = (*pipeline_args[:2], self.engine, *pipeline_args[3:])
             for key in engine_keys:
                 engines[key] = (AdapterEngine(self.engine.engine, key, lock, self.adapters), WeightsView(self.weights))
-        elif not hasattr(self.engine, "make_client"):  # (a remote pool serves every adapter by name)
+        elif not caps.is_remote:  # (a remote pool serves every adapter by name)
             for key in engine_keys:
                 named = None if key == BASE else functools.partial(self.adapters.engine_parameters, self.model, key)
                 weights = WeightsView(self.weights, named, frozen=key == BASE)
@@ -1738,6 +1739,24 @@ class RLTrainer:
             start_time = time.time()
             t_loss = self.config.loss
             consecutive_high_error_steps = 0
+            _step_cls = None
+            _step_num = [self.start_step]
+            if step_ctrl is not None:
+                from palingenesis.sdk.run import Step as _Step
+                from palingenesis.sdk.run import sample_model_completions
+
+                _step_cls = _Step
+                _is_parallel = bool(self.parallel.fsdp or self.parallel.world > 1)
+
+                def _rl_sample(prompts, **kw):
+                    with self._pause_colocated_engine():
+                        return sample_model_completions(
+                            self.model, self.tok, prompts, device=self.device, is_parallel=_is_parallel, **kw
+                        )
+
+                step_ctrl.evaluate_fn = lambda: self.evaluate(_step_num[0])
+                step_ctrl.save_fn = lambda name=None: self.save(name or f"step_{_step_num[0]}", _step_num[0])
+                step_ctrl.sample_fn = _rl_sample
             for step in range(self.start_step, t.steps):
                 t0 = time.perf_counter()
                 run.at = f"waiting for the rollouts of step {step + 1}"
@@ -1826,33 +1845,21 @@ class RLTrainer:
                 if step_ctrl is not None:
                     # Two-phase RL step boundary (Section 5.5): pause AFTER update and BEFORE publishing
                     # weights so the background rollout thread does not race ahead into the next batch.
-                    from palingenesis.sdk.run import Step as _Step
-                    from palingenesis.sdk.run import sample_model_completions
-
-                    def _rl_sample(prompts, **kw):
-                        with self._pause_colocated_engine():
-                            return sample_model_completions(
-                                self.model,
-                                self.tok,
-                                prompts,
-                                device=self.device,
-                                is_parallel=(self.parallel.fsdp or self.parallel.world > 1),
-                                **kw,
-                            )
-
-                    step_ctrl.evaluate_fn = lambda s=step + 1: self.evaluate(s)
-                    step_ctrl.save_fn = lambda name=None, s=step + 1: self.save(name or f"step_{s}", s)
-                    step_ctrl.sample_fn = _rl_sample
-                    yield _Step(
+                    _step_num[0] = step + 1
+                    step_metrics = {k: float(v) for k, v in batch.stats.items() if isinstance(v, (int, float))}
+                    for k, v in metrics.items():
+                        if isinstance(v, (int, float)):
+                            step_metrics[k] = float(v)
+                    yield _step_cls(
                         n=step + 1,
                         logged=step % config.logging.log_every == 0,
-                        metrics={k: float(v) for k, v in {**batch.stats, **metrics}.items() if isinstance(v, (int, float))},
+                        metrics=step_metrics,
                         skipped=not bool(trained),
                         lr=float(lr),
                         grad_norm=float(grad_norm),
                     )
                     if step_ctrl.stop_requested:
-                        self._stop = True
+                        self.stop_requested = True
                 stopping = self._should_stop()
                 if stopping:
                     # Stop the producer before publishing so an on-policy (max_staleness == 0)
@@ -1988,6 +1995,12 @@ class RLTrainer:
                 self._async_finish(str(final) if final else None)
             run.end("finished", end_rows(t.output_dir, str(final) if final else None, config.logging.dump_trajectories))
             failed = False
+        except GeneratorExit:
+            self.orchestrator.stop_event.set()
+            self.weights.notify()
+            run.end("interrupted", [("resume", resume_hint(t.resume_from, run.checkpoint))])
+            failed = False
+            raise
         except BaseException as error:  # before the teardown, which can take minutes
             run.failed(error)
             raise

@@ -70,16 +70,25 @@ class Result:
     best_eval_loss: float | None = None
     best_step: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
+    _history_sig: tuple[int, int] | None = field(default=None, init=False, repr=False, compare=False)
+    _history_cache: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
 
     @property
     def history(self) -> list[dict[str, Any]]:
-        """Read `<output_dir>/metrics.jsonl` into a list of step metric dicts."""
+        """Read `<output_dir>/metrics.jsonl` into a list of step metric dicts (cached by mtime/size)."""
         path = self.output_dir / "metrics.jsonl"
-        if not path.is_file():
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._history_sig = None
+            self._history_cache = []
             return []
+        if self._history_sig == sig:
+            return self._history_cache
         rows: list[dict[str, Any]] = []
         with path.open(encoding="utf-8") as fh:
             for line in fh:
@@ -89,6 +98,8 @@ class Result:
                         rows.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
+        self._history_sig = sig
+        self._history_cache = rows
         return rows
 
     @property
@@ -102,10 +113,14 @@ class Result:
             return []
         found = []
         for entry in self.output_dir.iterdir():
-            if entry.is_dir() and entry.name.startswith("step_"):
-                tail = entry.name.removeprefix("step_")
-                if tail.isdigit():
-                    found.append((int(tail), entry))
+            if not entry.is_dir():
+                continue
+            for prefix in ("step-", "step_"):
+                if entry.name.startswith(prefix):
+                    tail = entry.name.removeprefix(prefix)
+                    if tail.isdigit():
+                        found.append((int(tail), entry))
+                    break
         return [p for _, p in sorted(found)]
 
     def __repr__(self) -> str:

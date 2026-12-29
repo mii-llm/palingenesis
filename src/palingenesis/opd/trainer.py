@@ -49,7 +49,14 @@ from palingenesis.opd.formatting import encode_prompt
 from palingenesis.opd.fused_rkl import fused_full_rkl
 from palingenesis.opd.orchestrator import Batch, Orchestrator, Pipeline, PublishedWeights, Request, Sample, TeacherRoute
 from palingenesis.opd.packing import Packing, gather_index, packed_states, support_for
-from palingenesis.opd.rollout import HFRollout, Sampling, VLLMColocateRollout, VLLMServer, VLLMServerRollout
+from palingenesis.opd.rollout import (
+    HFRollout,
+    Sampling,
+    VLLMColocateRollout,
+    VLLMServer,
+    VLLMServerRollout,
+    engine_capabilities,
+)
 from palingenesis.opd.sglang_rollout import (
     SGLangRollout,
     SGLangServer,
@@ -847,9 +854,8 @@ class OPDTrainer:
     # ------------------------------------------------------------------- train
 
     def train(self) -> None:
-        with flush_on_signal(self.dumps):  # SIGTERM writes the queued dumps before the process ends
-            for _ in self.train_steps(None):
-                pass
+        for _ in self.train_steps(None):
+            pass
 
     def train_steps(self, step_ctrl=None):
         """Two-phase steppable OPD training generator: update -> pause/yield (before publish) -> publish/eval/save."""
@@ -868,158 +874,168 @@ class OPDTrainer:
         self.orchestrator.start(end=end)
         failed = True  # until the run ends normally
         dumps = self.dumps
-        try:
-            if config.train.eval_every and self.start_step == 0:
-                run.evaluating()
-                self._log("eval", self.evaluate(), 0)
-            if self.start_step == 0:
-                self._eval_tasks(0, end)
-            start_time = time.time()
-            for step in range(self.start_step, end):
-                t0 = time.perf_counter()
-                run.at = f"waiting for the rollouts of step {step + 1}"
-                batch = self.orchestrator.next(self.weights.version)
-                waited = time.perf_counter() - t0
-                run.at = f"in step {step + 1}"
-                if not batch.samples:
-                    logger.warning("step %d: no non-empty completions, skipping", step + 1)
-                    self.weights.publish()  # the producer waits for this step's version
-                    run.done = step + 1
-                    continue
-                lr = self._lr_at(step) * (step_ctrl.lr_scale if step_ctrl is not None else 1.0)
-                for i, group in enumerate(self.opt.param_groups):
-                    group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
-                t1 = time.perf_counter()
-                self.student.train()
-                if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
-                    self.cmr.pre_step()
-                every = config.logging.dump_trajectories
-                if dumps is not None and (step + 1) % every == 0:  # plain values: the batch's tensors are not kept
-                    dumps.submit(step + 1, self._dump_items(batch, step + 1))
-                self.plugins.on_step_start(self.student, step)
-                stats = self._scores(batch, train=True)
-                with self.weights.lock:
-                    self.plugins.on_before_optimizer_step(self.student, self.opt)
-                    grad_norm = clip_or_measure_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
-                    measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
-                    if measure_ratio:
-                        self.update_ratio.before((n, p) for n, p in self.student.named_parameters() if p.requires_grad)
-                    self.opt.step()
-                    self.plugins.on_after_optimizer_step(self.student, self.opt, step + 1)
-                    moe_stats = {}
-                    if self.router_balancer is not None:
-                        moe_stats = self.router_balancer.metrics()
-                        self.router_balancer.step()
-                    cmr_stats = self.cmr.post_step() if self.cmr is not None else {}
-                    ratio = self.update_ratio.after() if measure_ratio else {}
-                    self.opt.zero_grad(set_to_none=True)
-                    if self.device == "cuda":
-                        torch.cuda.synchronize()
-                train_time = time.perf_counter() - t1
-                staleness = self.weights.version - batch.version
-                if step_ctrl is not None:
-                    # Two-phase OPD step boundary (Section 5.5): pause BEFORE publishing weights so the
-                    # background producer does not start the next batch ahead of user save()/evaluate().
-                    from palingenesis.sdk.run import Step as _Step
-                    from palingenesis.sdk.run import sample_model_completions
+        _step_cls = None
+        _step_num = [self.start_step]
+        if step_ctrl is not None:
+            from palingenesis.sdk.run import Step as _Step
+            from palingenesis.sdk.run import sample_model_completions
 
-                    step_ctrl.evaluate_fn = self.evaluate
-                    step_ctrl.save_fn = lambda name=None, s=step + 1: self.save(name or f"step_{s}", s)
-                    step_ctrl.sample_fn = lambda prompts, **kw: sample_model_completions(
-                        self.student, self.tok, prompts, device=self.device, is_parallel=False, **kw
+            _step_cls = _Step
+            step_ctrl.evaluate_fn = self.evaluate
+            step_ctrl.save_fn = lambda name=None: self.save(name or f"step_{_step_num[0]}", _step_num[0])
+            step_ctrl.sample_fn = lambda prompts, **kw: sample_model_completions(
+                self.student, self.tok, prompts, device=self.device, is_parallel=False, **kw
+            )
+        with flush_on_signal(dumps):  # SIGTERM writes the queued dumps before the process ends
+            try:
+                if config.train.eval_every and self.start_step == 0:
+                    run.evaluating()
+                    self._log("eval", self.evaluate(), 0)
+                if self.start_step == 0:
+                    self._eval_tasks(0, end)
+                start_time = time.time()
+                for step in range(self.start_step, end):
+                    t0 = time.perf_counter()
+                    run.at = f"waiting for the rollouts of step {step + 1}"
+                    batch = self.orchestrator.next(self.weights.version)
+                    waited = time.perf_counter() - t0
+                    run.at = f"in step {step + 1}"
+                    if not batch.samples:
+                        logger.warning("step %d: no non-empty completions, skipping", step + 1)
+                        self.weights.publish()  # the producer waits for this step's version
+                        run.done = step + 1
+                        continue
+                    lr = self._lr_at(step) * (step_ctrl.lr_scale if step_ctrl is not None else 1.0)
+                    for i, group in enumerate(self.opt.param_groups):
+                        group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
+                    t1 = time.perf_counter()
+                    self.student.train()
+                    if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
+                        self.cmr.pre_step()
+                    every = config.logging.dump_trajectories
+                    if dumps is not None and (step + 1) % every == 0:  # plain values: the batch's tensors are not kept
+                        dumps.submit(step + 1, self._dump_items(batch, step + 1))
+                    self.plugins.on_step_start(self.student, step)
+                    stats = self._scores(batch, train=True)
+                    with self.weights.lock:
+                        self.plugins.on_before_optimizer_step(self.student, self.opt)
+                        grad_norm = clip_or_measure_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
+                        measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
+                        if measure_ratio:
+                            self.update_ratio.before(
+                                (n, p) for n, p in self.student.named_parameters() if p.requires_grad
+                            )
+                        self.opt.step()
+                        self.plugins.on_after_optimizer_step(self.student, self.opt, step + 1)
+                        moe_stats = {}
+                        if self.router_balancer is not None:
+                            moe_stats = self.router_balancer.metrics()
+                            self.router_balancer.step()
+                        cmr_stats = self.cmr.post_step() if self.cmr is not None else {}
+                        ratio = self.update_ratio.after() if measure_ratio else {}
+                        self.opt.zero_grad(set_to_none=True)
+                        if self.device == "cuda":
+                            torch.cuda.synchronize()
+                    train_time = time.perf_counter() - t1
+                    staleness = self.weights.version - batch.version
+                    metrics = self._summarize(stats, batch)
+                    metrics.update(cmr_stats)
+                    metrics.update(moe_stats)
+                    metrics.update(ratio)
+                    if step_ctrl is not None:
+                        # Two-phase OPD step boundary (Section 5.5): pause BEFORE publishing weights so the
+                        # background producer does not start the next batch ahead of user save()/evaluate().
+                        _step_num[0] = step + 1
+                        yield _step_cls(
+                            n=step + 1,
+                            logged=step % config.logging.log_every == 0 or bool(ratio),
+                            metrics={k: float(v) for k, v in metrics.items() if isinstance(v, (int, float))},
+                            skipped=False,
+                            lr=float(lr),
+                            grad_norm=float(grad_norm),
+                        )
+                        if step_ctrl.stop_requested:
+                            self.orchestrator.stop_event.set()
+                            self.weights.notify()
+                            self.save(f"step_{step + 1}", step + 1)
+                            run.end("stopped", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
+                            failed = False
+                            return
+                    self.weights.publish()
+                    metrics.update(
+                        {
+                            "lr": lr,
+                            "grad_norm": float(grad_norm),
+                            "staleness": staleness,
+                            "dropped_samples": self.orchestrator.dropped,
+                            "time/train": train_time,
+                            "time/wait_batch": waited,
+                            "time/step": time.perf_counter() - t0,
+                            "elapsed": time.time() - start_time,
+                            **trim_host_memory(),  # after the step: frees what the batch held, then reads the RSS
+                        }
                     )
-                    preview = self._summarize(stats, batch)
-                    preview.update(cmr_stats)
-                    preview.update(moe_stats)
-                    preview.update(ratio)
-                    yield _Step(
-                        n=step + 1,
-                        logged=step % config.logging.log_every == 0 or bool(ratio),
-                        metrics={k: float(v) for k, v in preview.items() if isinstance(v, (int, float))},
-                        skipped=False,
-                        lr=float(lr),
-                        grad_norm=float(grad_norm),
-                    )
-                    if step_ctrl.stop_requested:
-                        self.orchestrator.stop_event.set()
-                        self.weights.notify()
+                    if dumps is not None:
+                        metrics[DROPPED_METRIC] = dumps.dropped
+                    self._async_results(step + 1, metrics)
+                    logged = step % config.logging.log_every == 0 or bool(ratio)  # a measured step is logged, whatever log_every
+                    if logged:
+                        metrics.update(self.plugins.metrics(self.student, step + 1))
+                        self._log("step", metrics, step + 1)
+                    run.step(step + 1, metrics, _progress, logged=logged)
+                    if (
+                        config.train.eval_every
+                        and (step + 1) % config.train.eval_every == 0
+                        and step + 1 < config.train.steps
+                    ):
+                        run.evaluating()
+                        self._log("eval", self.evaluate(), step + 1)
+                    self._eval_tasks(step + 1, end)
+                    if config.train.save_steps and (step + 1) % config.train.save_steps == 0:
                         self.save(f"step_{step + 1}", step + 1)
-                        run.end("stopped", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
-                        failed = False
-                        return
-                self.weights.publish()
-                metrics = self._summarize(stats, batch)
-                metrics.update(cmr_stats)
-                metrics.update(moe_stats)
-                metrics.update(ratio)
-                metrics.update(
-                    {
-                        "lr": lr,
-                        "grad_norm": float(grad_norm),
-                        "staleness": staleness,
-                        "dropped_samples": self.orchestrator.dropped,
-                        "time/train": train_time,
-                        "time/wait_batch": waited,
-                        "time/step": time.perf_counter() - t0,
-                        "elapsed": time.time() - start_time,
-                        **trim_host_memory(),  # after the step: frees what the batch held, then reads the RSS
-                    }
-                )
+                        if self.async_eval is not None:
+                            self.async_eval.saved(step + 1, Path(config.train.output_dir) / f"step_{step + 1}")
+                if end < config.train.steps:  # a chunk of a longer schedule: evaluate and save the stop step, resumable
+                    if config.train.eval_every and end % config.train.eval_every and end > self.start_step:
+                        run.evaluating()
+                        self._log("eval", self.evaluate(), end)
+                    if not (config.train.save_steps and end % config.train.save_steps == 0) and end > self.start_step:
+                        self.save(f"step_{end}", end)
+                    logger.info("stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps)
+                    hint = resume_hint(config.train.resume_from, run.checkpoint)
+                    run.end("stopped", [("resume", f"with train.stop_at above {end}, or 0, {hint}")])
+                else:
+                    if config.train.eval_every:
+                        run.evaluating()
+                        self._log("eval", self.evaluate(), config.train.steps)
+                    self.plugins.on_train_end(self.student)
+                    self.save("final")
+                    final = str(Path(config.train.output_dir) / "final")
+                    run.waiting_for_eval(getattr(self, "async_eval", None), config.eval_tasks.final_timeout_s)
+                    self._async_finish(final)
+                    run.end("finished", end_rows(config.train.output_dir, final, config.logging.dump_trajectories))
+                failed = False
+            except GeneratorExit:
+                self.orchestrator.stop_event.set()
+                self.weights.notify()
+                run.end("interrupted", [("resume", resume_hint(config.train.resume_from, run.checkpoint))])
+                failed = False
+                raise
+            except BaseException as error:  # before the teardown, which can take minutes
+                run.failed(error)
+                raise
+            finally:
+                if getattr(self, "async_eval", None) is not None:
+                    self.async_eval.close(wait=False)
+                self.orchestrator.stop()
+                engine = getattr(self.pipeline, "engine", None)
+                if engine is not None and engine_capabilities(engine).needs_close and callable(getattr(engine, "close", None)):
+                    engine.close()  # SGLang / custom engines that own external processes
+                for server in self.servers:
+                    server.close()
                 if dumps is not None:
-                    metrics[DROPPED_METRIC] = dumps.dropped
-                self._async_results(step + 1, metrics)
-                logged = step % config.logging.log_every == 0 or bool(ratio)  # a measured step is logged, whatever log_every
-                if logged:
-                    metrics.update(self.plugins.metrics(self.student, step + 1))
-                    self._log("step", metrics, step + 1)
-                run.step(step + 1, metrics, _progress, logged=logged)
-                if (
-                    config.train.eval_every
-                    and (step + 1) % config.train.eval_every == 0
-                    and step + 1 < config.train.steps
-                ):
-                    run.evaluating()
-                    self._log("eval", self.evaluate(), step + 1)
-                self._eval_tasks(step + 1, end)
-                if config.train.save_steps and (step + 1) % config.train.save_steps == 0:
-                    self.save(f"step_{step + 1}", step + 1)
-                    if self.async_eval is not None:
-                        self.async_eval.saved(step + 1, Path(config.train.output_dir) / f"step_{step + 1}")
-            if end < config.train.steps:  # a chunk of a longer schedule: evaluate and save the stop step, resumable
-                if config.train.eval_every and end % config.train.eval_every and end > self.start_step:
-                    run.evaluating()
-                    self._log("eval", self.evaluate(), end)
-                if not (config.train.save_steps and end % config.train.save_steps == 0) and end > self.start_step:
-                    self.save(f"step_{end}", end)
-                logger.info("stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps)
-                hint = resume_hint(config.train.resume_from, run.checkpoint)
-                run.end("stopped", [("resume", f"with train.stop_at above {end}, or 0, {hint}")])
-            else:
-                if config.train.eval_every:
-                    run.evaluating()
-                    self._log("eval", self.evaluate(), config.train.steps)
-                self.plugins.on_train_end(self.student)
-                self.save("final")
-                final = str(Path(config.train.output_dir) / "final")
-                run.waiting_for_eval(getattr(self, "async_eval", None), config.eval_tasks.final_timeout_s)
-                self._async_finish(final)
-                run.end("finished", end_rows(config.train.output_dir, final, config.logging.dump_trajectories))
-            failed = False
-        except BaseException as error:  # before the teardown, which can take minutes
-            run.failed(error)
-            raise
-        finally:
-            if getattr(self, "async_eval", None) is not None:
-                self.async_eval.close(wait=False)
-            self.orchestrator.stop()
-            engine = getattr(self.pipeline, "engine", None)
-            if isinstance(engine, (SGLangRollout, SGLangServerRollout)):
-                engine.close()  # SGLang: its scheduler process holds GPU memory until it is stopped
-            for server in self.servers:
-                server.close()
-            if dumps is not None:
-                dumps.close()
-            self.tracker.finish(1 if failed else 0)
+                    dumps.close()
+                self.tracker.finish(1 if failed else 0)
 
     def _start_run_log(self, end: int) -> "RunLog":
         """The run's readable lines: what it does, before the first rollouts (palingenesis.runlog)."""

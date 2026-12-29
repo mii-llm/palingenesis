@@ -169,3 +169,62 @@ def test_launch_and_attach_stay_torch_free():
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_launch_refuses_unserializable_extras_and_tail_scales_on_large_logs(tmp_path):
+    """Never silently drop live plugins/rewards/env/tokenizer; O(tail) reverse seek on multi-MB logs."""
+    import json
+
+    import palingenesis as pgs
+    from palingenesis.hooks import TrainerPlugin
+
+    cfg = pgs.Config()
+    cfg.model.name_or_path = "dummy"
+
+    # 1. Live importable plugin INSTANCE must be refused (never silently dropped)
+    with pytest.raises(pgs.PalingenesisError, match="cannot faithfully serialize"):
+        pgs.launch(pgs.SFT(cfg, plugins=[TrainerPlugin()]), output_dir=tmp_path / "p_inst")
+
+    # 2. Importable plugin CLASS or string spec IS serialized into launch_config.yaml
+    out_cls = tmp_path / "p_cls"
+    job_cls = pgs.launch(
+        pgs.SFT(cfg, plugins=[TrainerPlugin, "palingenesis.hooks:TrainerPlugin"]),
+        output_dir=out_cls,
+        command=[sys.executable, "-c", "print('end: interrupted', flush=True)"],
+    )
+    assert job_cls.wait(timeout=5.0) == 0
+    written_cfg = (out_cls / "launch_config.yaml").read_text()
+    assert "palingenesis.hooks:TrainerPlugin" in written_cfg
+    assert pgs.attach(out_cls).status == "interrupted"
+
+    # 3. Live in-memory tokenizer refused (never silently dropped)
+    with pytest.raises(pgs.PalingenesisError, match="tokenizer"):
+        pgs.launch(pgs.SFT(cfg, tokenizer=object()), output_dir=tmp_path / "tok")
+
+    # 4. O(tail) reverse seek on a ~2 MB log file + cached history invalidation
+    out_big = tmp_path / "big_log"
+    out_big.mkdir()
+    log = out_big / "train.log"
+    with log.open("w", encoding="utf-8") as fh:
+        for i in range(40_000):
+            fh.write(f"step={i:05d} loss=0.1234567890 lr=1.00e-04 grad_norm=0.42\n")
+    (out_big / "job.json").write_text(json.dumps({"pid": 0, "log_path": str(log)}))
+    j = pgs.attach(out_big)
+    t0 = time.perf_counter()
+    tail = j.tail(5)
+    dt_ms = (time.perf_counter() - t0) * 1000
+    assert len(tail) == 5
+    assert tail[-1].startswith("step=39999 ")
+    assert tail[0].startswith("step=39995 ")
+    assert dt_ms < 50.0, f"tail(5) took {dt_ms:.1f}ms (should be O(tail))"
+
+    # 5. History cache refreshes when metrics.jsonl grows + checkpoints finds both step-N and step_N
+    m = out_big / "metrics.jsonl"
+    m.write_text(json.dumps({"step": 1, "loss": 1.0}) + "\n")
+    assert len(j.history) == 1
+    with m.open("a") as fh:
+        fh.write(json.dumps({"step": 2, "loss": 0.5}) + "\n")
+    assert len(j.history) == 2 and j.history[-1]["step"] == 2
+    (out_big / "step-10").mkdir()
+    (out_big / "step_20").mkdir()
+    assert [p.name for p in j.result.checkpoints] == ["step-10", "step_20"]

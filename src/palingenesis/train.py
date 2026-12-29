@@ -591,7 +591,7 @@ def train_steps(
     )
 
 
-def _run_iter(config: Config, run: dict):
+def _run_iter(config: Config, run: dict, *, _sync: bool = False):
     """Generator backbone of `_run()`: yields `Step`s when `run['step_control']` is set and returns `TrainResult`."""
     _new_run(run)
     ok = False
@@ -599,7 +599,7 @@ def _run_iter(config: Config, run: dict):
     main = os.environ.get("RANK", "0") == "0"
     try:
         with runlog.status(lambda: _state(run)) if main else contextlib.nullcontext():
-            result = yield from _train_iter(config, run)
+            result = _train(config, run) if _sync else (yield from _train_iter(config, run))
         ok = True
         return result
     except GeneratorExit:
@@ -623,27 +623,12 @@ def _run_iter(config: Config, run: dict):
 
 def _run(config: Config, run: dict) -> TrainResult:
     """train() with the state of the run in the caller's hands (see _new_run)."""
-    _new_run(run)
-    ok = False
-    main = os.environ.get("RANK", "0") == "0"
+    gen = _run_iter(config, run, _sync=True)
     try:
-        with runlog.status(lambda: _state(run)) if main else contextlib.nullcontext():
-            result = _train(config, run)
-        ok = True
-        return result
-    except BaseException as error:  # now: closing the trackers and the process group can take minutes, or hang
-        runlog.failed(logger, error, _where(run), run["checkpoint"])
-        raise
-    finally:
-        if run["gc_ctrl"] is not None:  # restore auto GC even on KeyboardInterrupt or error
-            run["gc_ctrl"].cleanup()
-        if run["offloader"] is not None:  # its hooks on the model's layers, its pinned host memory
-            run["offloader"].close()
-        if run["async_eval"] is not None:  # the push sender; a started evaluator ends by itself
-            run["async_eval"].close(wait=False)
-        if run["tracker"] is not None:
-            run["tracker"].finish(exit_code=0 if ok else 1)
-        cleanup_distributed()
+        while True:
+            next(gen)
+    except StopIteration as done:
+        return done.value
 
 
 def _new_run(run: dict) -> None:
@@ -2261,7 +2246,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 + (f"{world_size} processes ({parallel_strategy})" if world_size > 1 else "one process"),
             ),
             ("schedule", _schedule_fact(config)),
-            ("data", _data_fact(config)),
+            ("data", _data_fact(config, run.get("data"))),
             *([("held out", _eval_fact(eval_batches, _pref_evaluator, _multi_evaluator))] if has_eval else []),
             ("every", ", ".join(every)),
             *([("metrics", f"{tracker.file} (every metric of every logged step)")] if tracker.file else []),
@@ -2344,24 +2329,35 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         dist.new_group(backend="gloo") if world_size > 1 and dist.is_available() and dist.is_initialized() else None
     )
     step_ctrl = run.get("step_control")
-    orig_base_lrs = list(scheduler.base_lrs) if scheduler is not None else None
+    orig_base_lrs = list(scheduler.base_lrs) if scheduler is not None else [g["lr"] for g in optimizer.param_groups]
+    last_unscaled_lrs = list(orig_base_lrs)
     prev_lr_scale = 1.0
     stopped_by_user = False
 
     def _apply_lr_scale() -> None:
-        nonlocal prev_lr_scale
-        if step_ctrl is None or step_ctrl.lr_scale == prev_lr_scale:
+        nonlocal prev_lr_scale, last_unscaled_lrs
+        if step_ctrl is None:
             return
-        if scheduler is not None and orig_base_lrs is not None:
-            scheduler.base_lrs = [b * step_ctrl.lr_scale for b in orig_base_lrs]
-        factor = step_ctrl.lr_scale / prev_lr_scale if prev_lr_scale > 0 else step_ctrl.lr_scale
-        for group in optimizer.param_groups:
-            group["lr"] = (
-                group["lr"] * factor
-                if prev_lr_scale > 0
-                else config.train.learning_rate * step_ctrl.lr_scale
-            )
-        prev_lr_scale = step_ctrl.lr_scale
+        new_scale = step_ctrl.lr_scale
+        if new_scale == prev_lr_scale:
+            return
+        # Track the unscaled per-group LR before any zeroing so setting lr_scale=0.0 then restoring
+        # preserves both the LR schedule multiplier and per-group LR ratios (e.g. LoRA+ / QAT / Muon).
+        if prev_lr_scale > 0.0:
+            last_unscaled_lrs = [g["lr"] / prev_lr_scale for g in optimizer.param_groups]
+        if scheduler is not None:
+            scheduler.base_lrs = [b * new_scale for b in orig_base_lrs]
+            # If the scheduler advanced while prev_lr_scale == 0.0, refresh unscaled LRs from the schedule itself.
+            if prev_lr_scale == 0.0 and new_scale > 0.0 and hasattr(scheduler, "lr_lambdas"):
+                scheduled = [b * fn(scheduler.last_epoch) for b, fn in zip(scheduler.base_lrs, scheduler.lr_lambdas)]
+                for group, lr_val in zip(optimizer.param_groups, scheduled):
+                    group["lr"] = lr_val
+                last_unscaled_lrs = [lr_val / new_scale for lr_val in scheduled]
+                prev_lr_scale = new_scale
+                return
+        for group, unscaled in zip(optimizer.param_groups, last_unscaled_lrs):
+            group["lr"] = unscaled * new_scale
+        prev_lr_scale = new_scale
 
     if step_ctrl is not None:
         from palingenesis.sdk.run import Step as _Step
@@ -2415,13 +2411,31 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             if config.memory.gradient_release:
                 raise ConfigError("run.optim_step() is not supported with memory.gradient_release=true.")
             _apply_lr_scale()
-            gn = clip_or_measure_grad_norm_(model.parameters(), config.train.max_grad_norm)
-            gn_f = float(gn.full_tensor().item() if hasattr(gn, "full_tensor") else gn.item())
-            optimizer.step()
+            if plugin_mgr:
+                plugin_mgr.on_before_optimizer_step(model, optimizer)
+            if _adagc:
+                gn = _adagc.clip(global_step)
+            elif config.train.max_grad_norm > 0 and fold_clipping:
+                gn = optimizer.clip_grad_norm_(config.train.max_grad_norm)
+            elif tp is not None or pipe is not None:
+                gn = clip_grad_norm_(model.parameters(), config.train.max_grad_norm)
+            else:
+                gn = clip_or_measure_grad_norm_(model.parameters(), config.train.max_grad_norm)
+            gn_f = float(gn.full_tensor().item() if hasattr(gn, "full_tensor") else (gn.item() if torch.is_tensor(gn) else gn))
+            if _hyperball is not None:
+                _hyperball.step()
+            else:
+                optimizer.step()
+            if plugin_mgr:
+                plugin_mgr.on_after_optimizer_step(model, optimizer)
             if scheduler is not None:
                 scheduler.step()
+                if _adamc is not None:
+                    _adamc.step()
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
+            if _ema is not None and global_step % config.train.ema_every == 0:
+                _ema.update()
             cur_lr = float(optimizer.param_groups[0]["lr"])
             return _Step(n=global_step, logged=False, metrics={"grad_norm": gn_f}, lr=cur_lr, grad_norm=gn_f)
 
@@ -3475,17 +3489,18 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         grad_norm=step_gn,
                     )
                     _apply_lr_scale()
-                    gc_ctrl.disable_auto_gc()
+                    gc_ctrl.disable_auto_gc(quiet=True)
                     t_step = time.perf_counter()
-                    if step_ctrl.stop_requested:
-                        stop_now = True
-                        if _lockstep_group is not None:
-                            flag = torch.tensor([1], dtype=torch.int64)
-                            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=_lockstep_group)
-                            stop_now = bool(flag.item())
-                        if stop_now:
-                            stopped_by_user = True
-                            break
+                    # Unconditional lockstep all_reduce across ranks so calling run.stop() on rank 0
+                    # stops every rank cleanly without deadlocking.
+                    stop_now = bool(step_ctrl.stop_requested)
+                    if _lockstep_group is not None:
+                        flag = torch.tensor([int(stop_now)], dtype=torch.int64)
+                        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=_lockstep_group)
+                        stop_now = bool(flag.item())
+                    if stop_now:
+                        stopped_by_user = True
+                        break
                 if config.train.max_steps > 0 and global_step >= config.train.max_steps:
                     break
 
@@ -3664,10 +3679,13 @@ def _memory_fact(peak_gb: float, device: torch.device) -> str:
     return f"peak {peak_gb:.1f} GB allocated of {total:.1f} ({1 - peak_gb / total:.0%} free), {torch.cuda.memory_reserved(device) / 1e9:.1f} GB reserved now"
 
 
-def _data_fact(config: Config) -> str:
+def _data_fact(config: Config, in_memory_data=None) -> str:
     """Where the rows come from and what shape they get, for the log."""
     data = config.data
-    if data.pretokenize:
+    if in_memory_data is not None:
+        n = f" ({len(in_memory_data):,} rows)" if hasattr(in_memory_data, "__len__") else ""
+        name = f"in-memory{n}"
+    elif data.pretokenize:
         name = f"pre-tokenized in {data.pretokenize_path}"
     elif data.sources:
         names = [str(source.get("dataset", "?")) for source in data.sources]
