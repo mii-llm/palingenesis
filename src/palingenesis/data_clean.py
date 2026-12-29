@@ -77,8 +77,7 @@ def _messages(sample: dict, messages_field: str) -> list:
 # Whitespace that str.split() splits on and JSON writes as is: json.dumps and orjson escape every
 # character below U+0020 (tab and newline included), which leaves the space and these.
 _UNICODE_SPACES = (
-    "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-    "\u2028\u2029\u202f\u205f\u3000"
+    "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 )
 _UNICODE_SPACE_BYTES = tuple(c.encode() for c in _UNICODE_SPACES)
 _ORJSON_MAX_DEPTH = 254  # orjson refuses deeper nesting
@@ -230,11 +229,23 @@ def _start_method() -> str:
     return "spawn"
 
 
+def _bar(what: str, rows: int):
+    """On a terminal only: the log has its own lines."""
+    return terminal.progress(terminal.make_console(sys.stderr), what, rows, "rows", logged=True)
+
+
 def _time_left(start: float, done: int, total: int) -> str:
     """The end of a progress line: `(12s elapsed, about 48s left)`."""
     spent = time.monotonic() - start
     left = terminal.duration(spent / done * (total - done))
     return f"({terminal.duration(spent)} elapsed, about {left} left)"
+
+
+def _tokenize_here(samples: list[dict], chat, keep_tokens: bool):
+    with _bar("tokenizing", len(samples)) as shown:
+        for i, sample in enumerate(samples, 1):
+            yield _tokenize_one(chat, sample, keep_tokens)
+            shown(i)
 
 
 def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: int) -> list[tuple]:
@@ -273,14 +284,16 @@ def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: in
             for i in range(0, len(samples), shard_rows)
         ]
         restore()  # every worker has started
-        for future in futures:
-            shard_outcomes, counts = future.result()
-            chat.stats.update(counts)
-            previous = len(outcomes)
-            outcomes += shard_outcomes
-            if len(outcomes) // 5000 > previous // 5000:
-                left = _time_left(start, len(outcomes), len(samples))
-                logger.info(f"  Tokenized {len(outcomes)}/{len(samples)} {left}")
+        with _bar("tokenizing", len(samples)) as shown:
+            for future in futures:
+                shard_outcomes, counts = future.result()
+                chat.stats.update(counts)
+                previous = len(outcomes)
+                outcomes += shard_outcomes
+                shown(len(outcomes))
+                if len(outcomes) // 5000 > previous // 5000:
+                    left = _time_left(start, len(outcomes), len(samples))
+                    logger.info(f"  Tokenized {len(outcomes)}/{len(samples)} {left}")
     except BrokenProcessPool as exc:
         raise RuntimeError(
             "a tokenization worker died (out of memory?); run again with fewer processes "
@@ -292,9 +305,7 @@ def _tokenize_parallel(samples: list[dict], chat, keep_tokens: bool, workers: in
     return outcomes
 
 
-def tokenize_rows(
-    samples: list[dict], chat, report: CleanReport, keep_tokens: bool = False, num_workers: int = 1
-):
+def tokenize_rows(samples: list[dict], chat, report: CleanReport, keep_tokens: bool = False, num_workers: int = 1):
     """Run every row through the trainer's own ChatDataset (template, tools, truncation at
     turn boundaries, masking) and drop the ones training would drop.
 
@@ -313,11 +324,11 @@ def tokenize_rows(
     if workers > 1:
         outcomes = _tokenize_parallel(samples, chat, keep_tokens, workers)
     else:
-        outcomes = (_tokenize_one(chat, sample, keep_tokens) for sample in samples)
+        outcomes = _tokenize_here(samples, chat, keep_tokens)
 
     kept, entries = [], []
     start = time.monotonic()
-    for i, (sample, outcome) in enumerate(zip(samples, outcomes)):
+    for i, (outcome, sample) in enumerate(zip(outcomes, samples)):
         if outcome[0] == "drop":
             _, reason, detail = outcome
             if reason == "unrenderable":

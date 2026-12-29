@@ -288,7 +288,8 @@ def main(argv: list[str] | None = None):
         [*terminal.log_facts(console), ("Data", _args.data_name(config)),
          ("Max length", f"{config.data.max_seq_length:,} tokens (data.max_seq_length)")],
     )  # fmt: skip
-    console.print()
+    if not terminal.is_live(console):  # above the lines of the work, which a terminal does not keep
+        console.print()
 
     with terminal.stages(console) as stage, ExitStack() as work:
         bar: list[Callable[[int], None]] = []

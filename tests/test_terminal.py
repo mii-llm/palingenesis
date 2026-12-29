@@ -428,6 +428,21 @@ def test_progress_in_a_log_is_a_few_timed_lines_with_the_time_left(monkeypatch):
     assert "reading rows  30/1,000 rows (3%)  30s elapsed  about 16m 10s left" in lines[1]
 
 
+def test_progress_the_caller_logs_itself_is_drawn_on_a_terminal_only(monkeypatch):
+    log, tty = io.StringIO(), Tty()
+    for out in (log, tty):
+        with terminal.progress(terminal.make_console(out), "scoring", 4, "tokens", logged=True) as done:
+            done(2)
+    assert log.getvalue() == "" and "scoring" in tty.getvalue()
+    monkeypatch.setenv("RANK", "1")  # torchrun's other processes leave the terminal to the first
+    assert not terminal.is_live(terminal.make_console(Tty()))
+
+
+def test_the_bar_can_be_read_without_colour(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert terminal.bar(0.5, terminal.make_console(Tty()), 8).plain == "━━━━────"
+
+
 def test_a_curve_marks_spikes_and_values_that_are_not_finite():
     assert terminal.sparkline([1.0, 2.0, float("nan"), 30.0, 3.0], spikes={3}) == "▁▅x!█"
     assert terminal.sparkline([]) == ""

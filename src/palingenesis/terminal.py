@@ -83,7 +83,8 @@ def is_terminal(console: Console) -> bool:
 def is_live(console: Console) -> bool:
     """Whether lines can be redrawn. FORCE_COLOR and TTY_COMPATIBLE make rich treat a file as a terminal: they may
     colour a log, but a spinner in it would be thousands of escape codes."""
-    return is_terminal(console) and console.is_interactive
+    first = os.environ.get("RANK", "0") == "0"  # the processes of torchrun share one terminal
+    return first and is_terminal(console) and console.is_interactive
 
 
 def duration(seconds: float) -> str:
@@ -300,12 +301,15 @@ def stages(console: Console) -> Iterator[Callable[[str], None]]:
 
 @contextmanager
 def progress(
-    console: Console, what: str, total: int, unit: str = "", every: float = 30.0
+    console: Console, what: str, total: int, unit: str = "", every: float = 30.0, logged: bool = False
 ) -> Iterator[Callable[[int], None]]:
     """The progress of work whose size is known; yields the function that takes the number done, which threads may call.
     On a terminal a bar with the time spent and the time left, removed at the end. In a log: a line when the work starts,
-    then at most one every `every` seconds."""
+    then at most one every `every` seconds. logged: the caller logs its progress itself, so nothing in a log."""
     if not is_live(console):
+        if logged:
+            yield lambda done: None
+            return
         timed(console, f"running: {what}", f"{total:,} {unit}".strip())
         start = last = time.monotonic()
         lock = threading.Lock()
@@ -357,7 +361,7 @@ def status(console: Console, parts: Callable[[], list[Part]]) -> Iterator[None]:
 
 
 def bar(share: float, console: Console, width: int = 20) -> Text:
-    full, half, rest = ("#", "", "-") if console.options.ascii_only else ("━", "╸", "━")
+    full, half, rest = ("#", "", "-") if console.options.ascii_only else ("━", "╸", "─" if console.no_color else "━")
     halves = round(min(max(share, 0.0), 1.0) * width * (2 if half else 1))
     filled = full * (halves // 2) + half * (halves % 2) if half else full * halves
     return Text.assemble((filled, "cyan"), (rest * (width - len(filled)), "bright_black"))

@@ -168,23 +168,27 @@ def score_entries(
     scored_tokens = 0
     total_tokens = sum(len(e[1]) for e in entries)
     t0 = time.perf_counter()
-    for batch_num, batch in enumerate(batches):
-        _score_padded_batch(model, batch, samples, pad_id, hes_top_k_pct)
-        scored_count += len(batch)
-        scored_tokens += sum(len(e[1]) for e in batch)
-        if batch_num % 20 == 0 or batch_num == len(batches) - 1:
-            elapsed = max(time.perf_counter() - t0, 1e-6)
-            rate = scored_count / elapsed
-            tok_rate = scored_tokens / elapsed
-            # ETA from token throughput, not sample throughput: batches are
-            # length-sorted so samples/s drops as sequences get longer, while
-            # tokens/s stays roughly constant.
-            eta_s = (total_tokens - scored_tokens) / max(tok_rate, 1e-6)
-            logger.info(
-                f"  Scored {scored_count}/{len(entries)} samples "
-                f"({rate:.1f} samples/s, {tok_rate / 1000:.1f}K tok/s, ETA {eta_s / 60:.0f}m), "
-                f"{terminal.duration(elapsed)} elapsed, about {terminal.duration(eta_s)} left"
-            )
+    # in tokens, whose pace is steady: the batches are sorted by length
+    console = terminal.make_console(sys.stderr)
+    with terminal.progress(console, "scoring", total_tokens, "tokens", logged=True) as shown:
+        for batch_num, batch in enumerate(batches):
+            _score_padded_batch(model, batch, samples, pad_id, hes_top_k_pct)
+            scored_count += len(batch)
+            scored_tokens += sum(len(e[1]) for e in batch)
+            shown(scored_tokens)
+            if batch_num % 20 == 0 or batch_num == len(batches) - 1:
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                rate = scored_count / elapsed
+                tok_rate = scored_tokens / elapsed
+                # ETA from token throughput, not sample throughput: batches are
+                # length-sorted so samples/s drops as sequences get longer, while
+                # tokens/s stays roughly constant.
+                eta_s = (total_tokens - scored_tokens) / max(tok_rate, 1e-6)
+                logger.info(
+                    f"  Scored {scored_count}/{len(entries)} samples "
+                    f"({rate:.1f} samples/s, {tok_rate / 1000:.1f}K tok/s, ETA {eta_s / 60:.0f}m), "
+                    f"{terminal.duration(elapsed)} elapsed, about {terminal.duration(eta_s)} left"
+                )
     if hes_top_k_pct:
         _normalize_hes(samples)
 
