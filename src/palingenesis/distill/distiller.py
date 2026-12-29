@@ -559,10 +559,17 @@ class Distiller:
         for k, v in stats.items():
             self._counts[k] = self._counts.get(k, 0.0) + float(v)
 
-    def pop_metrics(self) -> dict[str, float]:
+    def pop_metrics(self, all_ranks: bool = False) -> dict[str, float]:
         """Means since the last call: train/kd_loss (per covered token), train/kd/<teacher>,
-        train/gold_ce (CE on the gold tokens), train/feature/<name>, train/kd_coverage, train/topk_mass/<teacher>."""
+        train/gold_ce (CE on the gold tokens), train/feature/<name>, train/kd_coverage, train/topk_mass/<teacher>. all_ranks: the sums are
+        added up over the ranks first, which must all call this at the same step."""
         c, self._counts = self._counts, {}
+        if all_ranks:  # as objects: a rank whose rows had no token of a teacher does not have its keys
+            import torch.distributed as dist
+
+            ranks: list = [None] * dist.get_world_size()
+            dist.all_gather_object(ranks, {k: float(v) for k, v in c.items()})
+            c = {k: sum(r.get(k, 0.0) for r in ranks) for k in sorted({k for r in ranks for k in r})}
         out = {}
         if c.get("kd_tokens"):
             out["train/kd_loss"] = c["kd_sum"] / c["kd_tokens"]

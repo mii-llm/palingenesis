@@ -64,15 +64,16 @@ How consistent is the gradient direction between consecutive steps?
 - < 0.1: oscillating, LR may be too high
 - < 0: fighting itself, definitely reduce LR
 
-### Gradient Noise Scale (`health/gns`)
+### Noise of the loss (`health/loss_noise`, also logged as `health/gns`)
 
-Estimates the critical batch size — the batch size where adding more samples stops helping. From McCandlish et al. (OpenAI, 2018).
+$n \cdot \operatorname{Var}(L) / \operatorname{mean}(L)^2$ over the last (at most 8) recorded losses: how much the loss jumps from
+one batch to the next. It mixes the noise of the batches with the spread of difficulty in the data.
 
-- $\text{GNS} < B$: batch is oversized (wasting compute)
-- $\text{GNS} \approx B$: optimal trade-off
-- $\text{GNS} > B$: gradient is noisy, would benefit from larger batch
-
-with $B$ the batch size.
+!!! warning "Not a gradient noise scale"
+    `health/gns` has kept its name for old dashboards, and earlier versions of this page read it as the critical batch
+    size of McCandlish et al. (2018). It is computed from losses, not from gradients: do not compare it with the batch
+    size. The gradient noise scale takes the gradients of separate micro-batches, which the trainer does not read, as
+    each one would wait for the GPU.
 
 ### Stable rank (`health/stable_rank_min`)
 
@@ -97,12 +98,12 @@ Peak and current memory allocated by PyTorch on the process's GPU, in GB ($10^9$
 the allocated share of the GPU's total memory in percent. The peak is reset after each tier-2 read. Memory reserved by
 the caching allocator but not allocated is not counted.
 
-### Weight drift (`health/weight_drift_max`)
+### Change of the weight norms (`health/weight_drift_mean`, `health/weight_drift_max`)
 
-How far have the weights moved from initialization (as fraction of initial norm)?
-
-- 5-20%: normal for SFT
-- \> 50%: catastrophic forgetting territory
+$\bigl|\lVert W \rVert - \lVert W_0 \rVert\bigr| / \lVert W_0 \rVert$, with $W_0$ the weights when this process started training (a resumed
+run starts from its checkpoint). It is a change of size, not the distance from $W_0$, which is larger: weights that turn
+without growing have none of it. A small value does not show that the model forgot nothing: evaluate on general tasks.
+A change above 50% on any matrix is a sign that something is wrong (learning rate, weight decay).
 
 ---
 
@@ -112,10 +113,11 @@ The health monitor logs warnings when it detects:
 
 - Stable rank below 3.0 on any key matrix
 - Weight norm imbalance > 100× between layers
-- Weight drift > 50% from initialization
+- A weight norm that changed by more than 50% since the start
 - Output entropy below `rl_entropy_floor` (if RL-readiness enabled)
 
-These appear as standard Python `WARNING` log messages.
+These appear as standard Python `WARNING` log messages, `alarm at step N: ...`, once when the condition starts;
+`progress: alarm cleared at step N: ...` says when it is over. `health/warnings` counts those that last at each read.
 
 ---
 

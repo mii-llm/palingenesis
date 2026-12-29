@@ -1972,6 +1972,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     # Initialise plugins (e.g. QAT calibration, step-0 strength, caches) before step-0 baseline eval so the
     # baseline measures the exact initial training state and compiled graphs do not recompile on step 1.
     plugin_ctx.step = start_step
+    health.start()
     if plugin_mgr:
         plugin_mgr.on_train_start(model)
 
@@ -2836,12 +2837,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     loss_avg = (earlier_loss + step_loss) / loss_n
                     ce_loss = accum_ce / accum_ce_tokens if accum_ce_tokens else None
                     token_gate = accum_gate / accum_ce_tokens if accum_ce_tokens else None
+                    unlikely = [list(sums) for sums in accum_unlikely]
+                    tok_s_all, read_all, trained_all = tok_s, tokens_total, trained_tokens_total
                     if is_distributed:
                         # Every rank's loss is already its share of the global window-normalized
                         # objective (sum over this rank's tokens/pairs divided by the global window
                         # count): the ranks' shares add up directly.
                         stats = torch.tensor(
-                            [step_loss, accum_ce, accum_gate, float(accum_ce_tokens), loss_avg],
+                            [step_loss, accum_ce, accum_gate, float(accum_ce_tokens), loss_avg]
+                            + [accum_tokens, tokens_total]
+                            + [trained_tokens_total / (input_replicas if pipe is not None else 1)]
+                            + [float(v) for sums in accum_unlikely for v in sums],
                             device=device,
                             dtype=torch.float64,
                         )
@@ -2849,16 +2855,21 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         step_loss, loss_avg = stats[0].item(), stats[4].item()
                         ce_loss = (stats[1].item() / stats[3].item()) if stats[3].item() > 0 else None
                         token_gate = (stats[2].item() / stats[3].item()) if stats[3].item() > 0 else None
+                        read, read_all, trained_all, *sums = stats[5:].tolist()
+                        tok_s_all = read / max(dt, 1e-6)
+                        unlikely = [sums[:2], sums[2:]]
 
                     metrics = {
                         "train/loss": step_loss,
                         "train/loss_avg": loss_avg,  # over the steps since the last logged one
                         "train/lr": lr,
                         "train/tokens_per_sec": tok_s,
-                        "train/tokens_per_sec_global": tok_s * world_size,
+                        "train/tokens_per_sec_global": tok_s_all,
                         "train/trained_tokens_per_sec": accum_trained / max(dt, 1e-6),
-                        "train/tokens_total": tokens_total,
+                        "train/tokens_total": tokens_total,  # of this process, as the next one
                         "train/trained_tokens_total": trained_tokens_total,
+                        "train/tokens_total_global": read_all,
+                        "train/trained_tokens_total_global": trained_all,
                         "train/step_time_s": dt,
                         "train/grad_norm": gn,
                         "train/global_step": global_step,
@@ -2876,7 +2887,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     elif _objective_is_ce:
                         metrics["train/ppl"] = math.exp(min(step_loss, 20.0))
                     # the student's pull to keep repeating (repeat) / to call again (stop) where the gold stopped
-                    for name, (p_sum, n) in zip(("repeat", "stop"), accum_unlikely):
+                    for name, (p_sum, n) in zip(("repeat", "stop"), unlikely):
                         if n:
                             metrics[f"train/{name}_p"] = p_sum / n
                             metrics[f"train/{name}_targets"] = n
@@ -2896,7 +2907,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         metrics.update({f"train/{k}": float(v) for k, v in zip(keys, vals)})
 
                     if distiller is not None:
-                        metrics.update(distiller.pop_metrics())
+                        metrics.update(distiller.pop_metrics(all_ranks=is_distributed))
                     if plugin_mgr:
                         metrics.update(plugin_mgr.metrics(model))
                     if router_balancer is not None:
@@ -2984,6 +2995,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             eval_str += f" best={_best_tracker.best_loss:.4f} best_step={_best_tracker.best_step}"
                         more = f" loss_avg={loss_avg:.4f} loss_n={loss_n}" if loss_n > 1 else ""
                         more += _eval_error(metrics)
+                        if world_size > 1:
+                            more += f" ranks={world_size} tok/s_all={tok_s_all:.0f}"
                         left = pace.left()
                         left_str = f" left={approx}{duration(left).replace(' ', '')}" if left is not None else ""
                         logger.info(
@@ -2991,14 +3004,14 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             f"tok/s={tok_s:.0f} grad_norm={gn:.3f} dt={dt:.2f}s{entropy_str}{RouterBalancer.summary(metrics)}{eval_str}"
                             f" total={total_steps}{left_str}{more}"
                         )
-                        run["figures"] = f"{course.add(step_loss)}  {tok_s * world_size:,.0f} tok/s"
+                        run["figures"] = f"{course.add(step_loss)}  {tok_s_all:,.0f} tok/s"
                         if time.monotonic() - t_progress >= PROGRESS_EVERY_S:
                             t_progress = time.monotonic()
                             said = [runlog.now(), pace.describe()]
                             if approx:
                                 said.append("the number of steps is an estimate")
                             if world_size > 1:
-                                said.append(f"about {tok_s * world_size:,.0f} tok/s over all ranks")
+                                said.append(f"{tok_s_all:,.0f} tok/s over all ranks")
                             if peak_gb is not None:
                                 said.append(f"peak GPU memory {peak_gb:.1f} GB")
                             said.append(f"last checkpoint: {run['checkpoint'] or 'none'}")

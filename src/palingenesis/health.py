@@ -87,8 +87,30 @@ class HealthMonitor:
         self._gns_history: deque[float] = deque(maxlen=50)
 
         # Tier 3 state
-        self._init_weight_norms: dict[str, float] | None = None
+        self._init_weight_norms: dict[str, float] | None = None  # from the first tier 3 read, if start() was not called
         self._layer_info = _scan_model_layers(model)
+        self._raised: dict[str, int] = {}  # warning -> the step it was first given at, while it lasts
+
+    @torch.no_grad()
+    def start(self) -> None:
+        """Before the first step (on every rank): the weight norms that health/weight_drift_* compares with."""
+        self._init_weight_norms = {
+            name: p.data.float().norm().item()
+            for name, p in self.model.named_parameters()
+            if p.ndim >= 2 and p.numel() > 1000
+        }
+
+    def _warn(self, step: int | None, name: str, message: str | None) -> int:
+        """Says a warning when it starts, and when it is over; not every time in between. 1 while it lasts."""
+        at = f" at step {step}" if step is not None else ""
+        if message is None:
+            if self._raised.pop(name, None) is not None:
+                logger.info(f"progress: alarm cleared{at}: {name}")
+            return 0
+        if name not in self._raised:
+            self._raised[name] = step or 0
+            logger.warning(f"alarm{at}: {message}")
+        return 1
 
     def record_microstep(
         self,
@@ -222,19 +244,12 @@ class HealthMonitor:
             self._micro_grad_norms.append(grad_norm)
 
     def flush_gns(self) -> float | None:
-        """Compute GNS from accumulated micro-batch data, then reset.
+        """The noise of the recent losses, then reset. Call after each optimizer step; None if insufficient data.
 
-        Call after each optimizer step.
-        Returns B_simple estimate, or None if insufficient data.
-
-        Uses per-micro-batch loss values as a lightweight GNS proxy:
-          B_simple ≈ N * Var(L_micro) / mean(L_micro)^2
-
-        If gradient norms were recorded (more precise), uses those instead:
-          B_simple ≈ N * Var(||g||) / ||mean(g)||^2
-
-        From NeurIPS 2024 (2411.00999): GNS from norm layers alone predicts
-        full-model GNS with r > 0.96 correlation.
+        N * Var(L) / mean(L)^2 over the last (at most 8) recorded losses. It is logged as health/gns for old
+        dashboards, and as health/loss_noise: it is NOT a gradient noise scale and says nothing about the batch size at
+        which more samples stop helping, which takes the gradients of separate micro-batches (record_micro_grad_norm:
+        nothing in the trainer calls it, as each norm would wait for the GPU).
         """
         # Prefer gradient norms if available, otherwise fall back to loss
         norms = self._micro_grad_norms
@@ -280,7 +295,7 @@ class HealthMonitor:
 
         # ── Tier 3: every M steps ────────────────────────────────────
         if global_step % self.tier3_every == 0 and global_step > 0:
-            metrics.update(self._tier3_metrics(model))
+            metrics.update(self._tier3_metrics(model, global_step))
 
         return metrics
 
@@ -364,6 +379,7 @@ class HealthMonitor:
         # Sufficient to Predict Gradient Noise Scale" (2411.00999)
         if self._gns_history:
             gns = self._gns_history[-1]
+            metrics["health/loss_noise"] = gns  # what it is; the next name is the one older runs have
             metrics["health/gns"] = gns
             # Moving average for smoother signal
             metrics["health/gns_ema"] = sum(self._gns_history) / len(self._gns_history)
@@ -384,7 +400,7 @@ class HealthMonitor:
     # ── Tier 3: deep diagnostics (~200ms) ─────────────────────────────────
 
     @torch.no_grad()
-    def _tier3_metrics(self, model: nn.Module) -> dict[str, float]:
+    def _tier3_metrics(self, model: nn.Module, step: int | None = None) -> dict[str, float]:
         """Weight health, stable rank, model drift, activation norms."""
         metrics = {}
         params = dict(model.named_parameters())
@@ -402,10 +418,9 @@ class HealthMonitor:
             for name, norm in list(layer_norms.items())[:3] + list(layer_norms.items())[-3:]:
                 metrics[f"health/wnorm/{name}"] = norm
 
-        # ── Per-layer effective LR: ‖∇L‖/‖W‖ ratio ──────────────────
-        # This tells you which layers are receiving disproportionate updates.
-        # High ratio = layer learns faster = overfits faster = may need more WD.
-        # Used to diagnose whether AlphaDecay (per-module WD) would help.
+        # ── Gradient norm over weight norm per layer ─────────────────
+        # Which layers get the large gradients. Not the size of the update: Adam divides the gradient by its own
+        # scale, so a layer with a high ratio does not move faster because of it.
         grad_weight_ratios = _per_layer_grad_weight_ratio(params, self._layer_info)
         if grad_weight_ratios:
             ratios = list(grad_weight_ratios.values())
@@ -427,9 +442,9 @@ class HealthMonitor:
             for name, sr in stable_ranks.items():
                 metrics[f"health/srank/{name}"] = sr
 
-        # ── Model drift from initialization ───────────────────────────
-        # How far has the model moved from its pretrained weights?
-        # Useful for SFT: too much drift = catastrophic forgetting
+        # ── Change of the weight norms since the start ────────────────
+        # | ||W|| - ||W0|| | / ||W0||: a change of size. The distance ||W - W0|| is larger (a rotation has none of
+        # this), and needs a copy of the weights.
         if self._init_weight_norms is None:
             # First time: snapshot initial norms
             self._init_weight_norms = {}
@@ -445,8 +460,6 @@ class HealthMonitor:
             if drift_ratios:
                 metrics["health/weight_drift_mean"] = sum(drift_ratios) / len(drift_ratios)
                 metrics["health/weight_drift_max"] = max(drift_ratios)
-                # >50% drift on any layer is catastrophic forgetting territory
-                # 5-20% is normal for SFT
 
         # ── Logit confidence (if lm_head accessible) ─────────────────
         # Not computed here — would need a forward pass. Could be done
@@ -454,15 +467,16 @@ class HealthMonitor:
 
         # ── Health warnings ───────────────────────────────────────────
         warnings = 0
-        if stable_ranks and min(stable_ranks.values()) < 3.0:
-            warnings += 1
-            logger.warning(f"Low stable rank detected: {min(stable_ranks.values()):.1f} — collapse risk")
-        if layer_norms and max(norms) / max(min(norms), 1e-8) > 100:
-            warnings += 1
-            logger.warning(f"Weight norm imbalance: {max(norms) / max(min(norms), 1e-8):.0f}x ratio across layers")
-        if "health/weight_drift_max" in metrics and metrics["health/weight_drift_max"] > 0.5:
-            warnings += 1
-            logger.warning(f"High weight drift from init: {metrics['health/weight_drift_max']:.1%}")
+        lowest = min(stable_ranks, key=stable_ranks.get) if stable_ranks else ""
+        low = bool(lowest) and stable_ranks[lowest] < 3.0
+        said = f"Low stable rank detected: {stable_ranks[lowest]:.1f} < 3 ({lowest}) — collapse risk" if low else None
+        warnings += self._warn(step, "stable rank", said)
+        ratio = max(norms) / max(min(norms), 1e-8) if layer_norms else 0.0
+        said = f"Weight norm imbalance: {ratio:.0f}x ratio across layers (limit 100x)" if ratio > 100 else None
+        warnings += self._warn(step, "weight norm imbalance", said)
+        drift = metrics.get("health/weight_drift_max", 0.0)
+        said = f"High weight drift from init: a weight norm changed by {drift:.1%} (limit 50%)" if drift > 0.5 else None
+        warnings += self._warn(step, "weight drift", said)
 
         metrics["health/warnings"] = warnings
         return metrics

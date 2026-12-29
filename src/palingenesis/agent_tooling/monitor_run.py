@@ -358,6 +358,9 @@ def print_full(
     usual = f" (median of the last {len(norms)}: {statistics.median(norms):.4g})" if len(norms) > 1 else ""
     parts = ", ".join(f"{name} {latest[key]:.1f}s" for name, key in PARTS.items() if key in latest)
     sampled = "rollout_tok_s" in latest and "tok/s" not in latest
+    ranks = ""
+    if "tok/s_all" in latest:
+        ranks = f" on rank 0 (all {latest.get('ranks', 0):.0f} ranks: {latest['tok/s_all']:,.0f} at the last step)"
     rows = [
         ("Status", _status(result, state, last_step)),
         *_log_rows(state),
@@ -373,7 +376,7 @@ def print_full(
         ("Gradient norm", f"{result['current_grad_norm']}{usual}"),
         (
             "Speed",
-            f"{result['tokens_per_sec']:,.0f} {'sampled ' * sampled}tok/s, {result['step_time_s']:.2f}s per step"
+            f"{result['tokens_per_sec']:,.0f} {'sampled ' * sampled}tok/s{ranks}, {result['step_time_s']:.2f}s per step"
             + (f" ({parts})" if parts else ""),
         ),
     ]
