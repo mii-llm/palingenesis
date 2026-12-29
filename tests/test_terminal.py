@@ -593,6 +593,14 @@ def test_a_narrow_terminal_gets_the_rows_of_a_wide_table_stacked(monkeypatch):
     assert all(cell in shown for cell in cells) and max(map(len, shown.splitlines())) <= 60
 
 
+def test_a_stacked_row_that_starts_with_a_number_says_of_what(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "60")
+    tty = Tty()
+    columns = [("layer", "right"), *((name, "left") for name in "abcd")]
+    terminal.table(terminal.make_console(tty), columns, [["* 3", "x" * 30, "y" * 30, "z" * 30, "w" * 30]])
+    assert "layer * 3" in re.sub(r"\x1b\[[\d;]*m", "", tty.getvalue())
+
+
 def test_a_stream_that_knows_only_ascii_gets_a_readable_report():
     raw = io.BytesIO()
     console = terminal.make_console(io.TextIOWrapper(raw, encoding="ascii", write_through=True))

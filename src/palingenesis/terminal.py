@@ -423,7 +423,10 @@ def _stack(console: Console, headings: list[str], cells: list) -> None:
     """A row as a block: its first cell, then `heading value` pairs, as many on a line as there is room for."""
     cells = [cell if isinstance(cell, Text) else Text(cell) for cell in cells]
     first, *rest = [(name, cell) for name, cell in zip(headings, cells) if cell.plain.strip()]
-    console.print(Text.assemble("  ", (first[1].plain, first[1].style or NAME)), soft_wrap=True)  # a name to copy
+    name, cell = first
+    if name and not re.search(r"[^\W\d]", cell.plain):  # `layer 3`: a number alone names nothing
+        cell = Text.assemble((f"{name} {cell.plain}", cell.style or NAME))
+    console.print(Text.assemble("  ", (cell.plain, cell.style or NAME)), soft_wrap=True)  # a name to copy
     line = Text()
     for name, cell in rest:
         pair = Text.assemble((f"{name} " if name else "", QUIET), cell)
