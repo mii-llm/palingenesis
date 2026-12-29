@@ -26,6 +26,20 @@ logger = logging.getLogger(__name__)
 OPTIMIZERS = ("adamw", "adamw_bf16", "muon", "adamw8bit", "lion8bit", "paged_adamw8bit")
 
 
+def clip_or_measure_grad_norm_(parameters, max_norm: float | None = 0.0) -> torch.Tensor:
+    """Clip gradients to `max_norm` when `max_norm > 0`, or measure their total L2 norm without modifying them
+    when `max_norm` is `None` or `0`. Uses PyTorch's fused foreach norm kernels (and supports FSDP2 DTensors)
+    with no host sync."""
+    if max_norm is not None and max_norm < 0:
+        raise ValueError(f"max_grad_norm must be >= 0, got {max_norm}")
+    if max_norm is not None and max_norm > 0:
+        return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return torch.tensor(0.0)
+    return torch.nn.utils.get_total_norm(grads)
+
+
 def build_optimizer(
     model: torch.nn.Module,
     lr: float,

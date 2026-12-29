@@ -233,7 +233,9 @@ def _score_job(task: TaskConfig, samples: list[dict]) -> list[dict]:
     cached = _WORKER_REWARDS.get(task.name)
     if cached is None or cached[0] != task:
         cached = _WORKER_REWARDS[task.name] = (task, resolve_scorers(task))
-    return asyncio.run(score_samples(cached[1], samples))
+    from palingenesis._async import run_sync
+
+    return run_sync(score_samples(cached[1], samples))
 
 
 def _worker_init() -> None:

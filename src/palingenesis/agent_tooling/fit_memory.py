@@ -553,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
             "recommended": best.name if best else None,
             "recommended_overrides": best.overrides if best else None,
         }
-        print(json.dumps(out, indent=2))
+        print(terminal.strict_json_dumps(out, indent=2))
     elif best is not None:
         report.summary(best, args.first_fit)
         terminal.note(

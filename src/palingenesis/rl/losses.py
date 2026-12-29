@@ -594,6 +594,83 @@ def sampling_metrics(values: dict[str, float]) -> dict[str, float]:
 # ------------------------------------------------------------------ objective
 
 
+def _scale_advantage(advantage: Tensor, config) -> Tensor:
+    pos_scale = float(getattr(config, "pos_adv_scale", 1.0))
+    neg_scale = float(getattr(config, "neg_adv_scale", 1.0))
+    if pos_scale == 1.0 and neg_scale == 1.0:
+        return advantage
+    return torch.where(
+        advantage > 0, advantage * pos_scale, torch.where(advantage < 0, advantage * neg_scale, advantage)
+    )
+
+
+def clipped_mask(
+    lp: Tensor,
+    behaviour: Tensor,
+    advantage: Tensor,
+    config,
+    *,
+    log_ratio: Tensor | None = None,
+    ratio: Tensor | None = None,
+    seq: Tensor | None = None,
+    n_seq: int | None = None,
+    seq_len: Tensor | None = None,
+    proximal: Tensor | None = None,
+    sampled: SampledLogProbs | None = None,
+    fresh: Tensor | None = None,
+) -> Tensor:
+    """Per-token boolean clip/mask indicator matching `policy_loss` for every `loss.type`."""
+    with torch.no_grad():
+        if log_ratio is None:
+            log_ratio = lp.detach() - behaviour
+            if sampled is not None:
+                log_ratio = log_ratio.masked_fill(~sampled.valid, 0.0)
+            if fresh is not None:
+                log_ratio = log_ratio.masked_fill(~fresh, 0.0)
+        if ratio is None:
+            ratio = log_ratio.exp()
+        advantage = _scale_advantage(advantage, config)
+        kind = config.type
+        if kind == "gspo":
+            if seq is None or n_seq is None or seq_len is None:
+                return torch.zeros_like(ratio, dtype=torch.bool)
+            seq_log_ratio = (
+                torch.zeros(n_seq, dtype=log_ratio.dtype, device=lp.device).index_add_(0, seq, log_ratio) / seq_len
+            )
+            s = seq_log_ratio.exp()
+            seq_adv = (
+                torch.zeros(n_seq, dtype=advantage.dtype, device=lp.device).index_add_(0, seq, advantage) / seq_len
+            )
+            seq_clipped = ((seq_adv > 0) & (s > 1 + config.gspo_eps)) | ((seq_adv < 0) & (s < 1 - config.gspo_eps))
+            return seq_clipped[seq]
+        if kind == "masked_is":
+            return ((advantage > 0) & (ratio > 1 + config.eps_high)) | ((advantage < 0) & (ratio < 1 - config.eps_low))
+        if kind == "cispo":
+            is_floor = float(getattr(config, "is_floor", 0.0) or 0.0)
+            if is_floor > 0.0:
+                return (ratio > config.is_cap) | ((advantage < 0) & (ratio < is_floor))
+            return ratio > config.is_cap
+        if kind == "aspo":
+            inv_ratio = 1.0 / ratio.clamp(min=1e-6)
+            pos_lo, pos_hi = 1.0 - config.eps_low, 1.0 + config.eps_high
+            pos_clipped = (advantage > 0) & ((inv_ratio < pos_lo) | (inv_ratio > pos_hi))
+            neg_low = (advantage < 0) & (ratio < 1.0 - config.eps_low)
+            return pos_clipped | neg_low | ((advantage < 0) & (ratio > config.is_cap))
+        if kind == "icepop":
+            return (ratio < config.icepop_low) | (ratio > config.icepop_high)
+        if kind == "ipo":
+            return (lp.detach().exp() - behaviour.exp()).abs() > config.ipo_eps
+        if kind == "reinforce":
+            return torch.zeros_like(ratio, dtype=torch.bool)
+        if kind == "decoupled":
+            log_u = torch.zeros_like(log_ratio) if proximal is None else lp.detach() - proximal
+            if proximal is not None and sampled is not None:
+                log_u = log_u.masked_fill(~sampled.valid, 0.0)
+            u = log_u.exp()
+            return ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
+        raise ValueError(f"unknown loss.type {kind!r}")
+
+
 def policy_loss(
     lp: Tensor,
     behaviour: Tensor,
@@ -607,6 +684,8 @@ def policy_loss(
     sampled: SampledLogProbs | None = None,
     proximal: Tensor | None = None,
     fresh: Tensor | None = None,
+    *,
+    details: dict[str, Tensor] | None = None,
 ) -> tuple[Tensor, dict[str, float]]:
     """The loss over a micro-batch's trained tokens.
 
@@ -677,12 +756,7 @@ def policy_loss(
             **candidate_stats,
         }
 
-    pos_scale = float(getattr(config, "pos_adv_scale", 1.0))
-    neg_scale = float(getattr(config, "neg_adv_scale", 1.0))
-    if pos_scale != 1.0 or neg_scale != 1.0:
-        advantage = torch.where(
-            advantage > 0, advantage * pos_scale, torch.where(advantage < 0, advantage * neg_scale, advantage)
-        )
+    advantage = _scale_advantage(advantage, config)
     if config.type == "gspo":
         with torch.no_grad():
             seq_log_ratio = (
@@ -693,8 +767,13 @@ def policy_loss(
                 torch.zeros(n_seq, dtype=advantage.dtype, device=lp.device).index_add_(0, seq, advantage) / seq_len
             )
             clipped = ((seq_adv > 0) & (s > 1 + config.gspo_eps)) | ((seq_adv < 0) & (s < 1 - config.gspo_eps))
+            clipped_tok = clipped[seq]
             coef = ((~clipped).float() * s)[seq] * advantage / seq_len[seq] * s_mask
-            stats["clipped"] = clipped[seq].sum().float()
+            stats["clipped"] = clipped_tok.sum().float()
+            if details is not None:
+                details["clipped"] = clipped_tok
+                details["log_ratio"] = log_ratio
+                details["ratio"] = ratio
         return -(weight * coef * lp).sum(), stats
 
     with torch.no_grad():
@@ -756,6 +835,10 @@ def policy_loss(
             raise ValueError(f"unknown loss.type {config.type!r}")
         coef = coef * s_mask
         stats["clipped"] = clipped.sum().float()
+        if details is not None:
+            details["clipped"] = clipped
+            details["log_ratio"] = log_ratio
+            details["ratio"] = ratio
     if centering:
         correction, centering_stats = centering_correction(sampled, advantage, config)
         stats.update(centering_stats)

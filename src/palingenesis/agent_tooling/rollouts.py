@@ -18,7 +18,6 @@ Usage:
 """
 
 import heapq
-import json
 import math
 import re
 import shlex
@@ -628,7 +627,7 @@ def _show(directory: Path, ident: str, as_json: bool) -> int:
         )
         return 1
     if as_json:
-        print(json.dumps(named[ident], indent=2, ensure_ascii=False, default=str))
+        print(terminal.strict_json_dumps(named[ident], indent=2, ensure_ascii=False, default=str))
         return 0
     console = terminal.make_console()
     terminal.markdown(console, render_trajectory(from_dump(named[ident])))
@@ -684,7 +683,7 @@ def main(argv: list[str] | None = None):
         )
     report["directory"] = str(directory)
     if args.json:
-        print(json.dumps(report, indent=2, default=str))
+        print(terminal.strict_json_dumps(report, indent=2, default=str))
     else:
         if not terminal.is_live(console):
             console.print()

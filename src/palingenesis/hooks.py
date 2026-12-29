@@ -38,18 +38,18 @@ the accumulation window and over ranks, so a per-rank mean becomes a mean over t
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
+import difflib
+import inspect
 import logging
 import math
-import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-from torch import nn
+if TYPE_CHECKING:
+    import torch
+    from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +217,10 @@ class TrainerPlugin:
         """After an exported model is written to `path` (final / best; rank 0 only): write files next to it,
         e.g. a packed quantised copy built from what export_state_dict computed."""
 
+    def on_export_discarded(self, ctx: PluginContext) -> None:
+        """After an in-memory export (e.g. async-eval weight push) that will not be written to disk:
+        release any sidecar export buffers staged during `export_state_dict`."""
+
     def rollout_weights(self, named: Iterable[tuple[str, torch.Tensor]], ctx: PluginContext) -> Iterable | None:
         """pgs rl / pgs distill: change the (name, tensor) pairs a rollout engine loads at a weight push (the
         trainer's parameter names, full tensors; every rank iterates under FSDP). Return a new iterable (lazy is
@@ -308,67 +312,35 @@ class PluginError(Exception):
 def load_object(spec: str) -> Any:
     """`module:attr` (importable), `path/to/file.py:attr`, or an entry point name in the
     `palingenesis.plugins` group."""
-    module_name, sep, attr = spec.rpartition(":")
-    if not sep:
-        from importlib.metadata import entry_points
+    from palingenesis._loader import load_object as _load_object
 
-        found = [ep for ep in entry_points(group=ENTRY_POINT_GROUP) if ep.name == spec]
-        if not found:
-            raise PluginError(
-                f"{spec!r}: not 'module:Class', 'file.py:Class' or an installed entry point of group "
-                f"{ENTRY_POINT_GROUP!r}"
-            )
-        return found[0].load()
-    if not module_name or not attr:
-        raise PluginError(f"{spec!r}: expected 'module:name' or 'path/to/file.py:name'")
-    if module_name.endswith(".py"):
-        path = Path(module_name).resolve()
-        if not path.exists():
-            raise PluginError(f"{spec!r}: {path} does not exist")
-        mod_name = f"pgs_plugin_{path.stem}"
-        module = sys.modules.get(mod_name)
-        if module is None or getattr(module, "__file__", None) != str(path):
-            loader_spec = importlib.util.spec_from_file_location(mod_name, path)
-            if loader_spec is None or loader_spec.loader is None:
-                raise PluginError(f"cannot load {path}")
-            module = importlib.util.module_from_spec(loader_spec)
-            sys.modules[mod_name] = module
-            loader_spec.loader.exec_module(module)
-    else:
-        module = importlib.import_module(module_name)
-    try:
-        return getattr(module, attr)
-    except AttributeError:
-        raise PluginError(f"{module_name} has no {attr!r}") from None
+    return _load_object(spec, entry_point_group=ENTRY_POINT_GROUP, error_cls=PluginError)
 
 
-def build_plugin(spec) -> TrainerPlugin:
-    """A plugin from a config entry: "module:Class", {"class": "module:Class", "args": {...}},
-    or an already built object."""
-    if isinstance(spec, TrainerPlugin):
-        return spec
-    args: dict = {}
-    if isinstance(spec, dict):
-        unknown = set(spec) - {"class", "args"}
-        if "class" not in spec or unknown:
-            raise PluginError(f"plugin entry {spec!r}: expected {{class: module:Class, args: {{...}}}}")
-        args = dict(spec.get("args") or {})
-        spec = spec["class"]
-    if not isinstance(spec, str):
-        raise PluginError(f"plugin entry {spec!r}: expected a string or a mapping")
-    obj = load_object(spec)
-    plugin = obj(**args) if isinstance(obj, type) or callable(obj) else obj
-    if not isinstance(plugin, TrainerPlugin):
-        # duck typing is fine, but every hook must exist: wrap missing ones with the defaults
-        missing = [h for h in _HOOKS if not hasattr(plugin, h)]
-        if missing:
-            raise PluginError(
-                f"{spec}: {type(plugin).__name__} is not a palingenesis.hooks.TrainerPlugin and lacks {missing}"
-            )
-    return plugin
+_HOOK_ARITY: dict[str, int] = {
+    "setup": 1,
+    "transform_model": 2,
+    "feature_requests": 1,
+    "param_groups": 2,
+    "on_train_start": 2,
+    "on_forward_start": 3,
+    "transform_targets": 3,
+    "loss": 2,
+    "on_before_optimizer_step": 3,
+    "on_after_optimizer_step": 3,
+    "metrics": 2,
+    "export_state_dict": 3,
+    "on_export_saved": 2,
+    "on_export_discarded": 1,
+    "rollout_weights": 2,
+    "state_dict": 0,
+    "load_state_dict": 1,
+    "on_train_end": 2,
+}
 
+_HOOKS = tuple(_HOOK_ARITY)
 
-_HOOKS = (
+_REQUIRED_DUCK_HOOKS = (
     "setup",
     "transform_model",
     "feature_requests",
@@ -387,16 +359,84 @@ _HOOKS = (
 )
 
 
+def _validate_plugin(plugin: Any, label: str = "") -> None:
+    """Catch misspelt hook names and wrong hook signatures at load time instead of silently skipping them."""
+    cls = type(plugin)
+    who = label or cls.__name__
+    seen: set[str] = set()
+    for base in cls.__mro__:
+        if base in (TrainerPlugin, object):
+            break
+        for attr, val in base.__dict__.items():
+            if attr.startswith("_") or attr in seen or attr in _HOOK_ARITY or attr in ("name", "overrides", "plugin_name"):
+                continue
+            seen.add(attr)
+            if attr.startswith("on_"):
+                hint = difflib.get_close_matches(attr, _HOOKS, n=1, cutoff=0.5)
+                extra = f" (did you mean `{hint[0]}`?)" if hint else f" (valid hooks: {', '.join(_HOOKS)})"
+                raise PluginError(f"{who}: unknown plugin hook `{attr}`{extra}")
+            if callable(val):
+                hint = difflib.get_close_matches(attr, _HOOKS, n=1, cutoff=0.8)
+                if hint:
+                    raise PluginError(f"{who}: method `{attr}` looks like a misspelt hook (did you mean `{hint[0]}`?)")
+    for hook, arity in _HOOK_ARITY.items():
+        fn = getattr(cls, hook, None)
+        if fn is None or fn is getattr(TrainerPlugin, hook, None):
+            continue
+        bound = getattr(plugin, hook, None)
+        if not callable(bound):
+            raise PluginError(f"{who}: hook `{hook}` must be callable")
+        try:
+            sig = inspect.signature(bound)
+            sig.bind(*(object(),) * arity)
+        except TypeError as exc:
+            raise PluginError(
+                f"{who}: hook `{hook}` has incompatible signature {sig} "
+                f"(expected {arity} positional argument(s)): {exc}"
+            ) from None
+
+
+def build_plugin(spec) -> TrainerPlugin:
+    """A plugin from a config entry: "module:Class", {"class": "module:Class", "args": {...}},
+    or an already built object."""
+    if isinstance(spec, TrainerPlugin):
+        _validate_plugin(spec)
+        return spec
+    args: dict = {}
+    if isinstance(spec, dict):
+        unknown = set(spec) - {"class", "args"}
+        if "class" not in spec or unknown:
+            raise PluginError(f"plugin entry {spec!r}: expected {{class: module:Class, args: {{...}}}}")
+        args = dict(spec.get("args") or {})
+        spec = spec["class"]
+    if not isinstance(spec, str):
+        raise PluginError(f"plugin entry {spec!r}: expected a string or a mapping")
+    obj = load_object(spec)
+    plugin = obj(**args) if isinstance(obj, type) or callable(obj) else obj
+    if not isinstance(plugin, TrainerPlugin):
+        # duck typing is fine, but every core hook must exist
+        missing = [h for h in _REQUIRED_DUCK_HOOKS if not hasattr(plugin, h)]
+        if missing:
+            raise PluginError(
+                f"{spec}: {type(plugin).__name__} is not a palingenesis.hooks.TrainerPlugin and lacks {missing}"
+            )
+    _validate_plugin(plugin, label=str(spec))
+    return plugin
+
+
 class PluginManager:
-    """The run's plugins, called in order."""
+    """The run's plugins, called in order (with hooks pre-resolved per hook name)."""
 
     def __init__(self, plugins: list[TrainerPlugin], ctx: PluginContext):
         self.plugins = list(plugins)
         self.ctx = ctx
+        for p in self.plugins:
+            _validate_plugin(p)
         names = [self._name(p) for p in self.plugins]
         dupes = {n for n in names if names.count(n) > 1}
         if dupes:
             raise PluginError(f"two plugins share the name(s) {sorted(dupes)}: set `name` on one of them")
+        self._hooks: dict[str, tuple] = {h: tuple(self.implementing(h)) for h in _HOOKS}
 
     @staticmethod
     def _name(plugin) -> str:
@@ -411,20 +451,21 @@ class PluginManager:
     def implementing(self, hook: str) -> list:
         """The plugins whose class overrides `hook`."""
         out = []
+        base_fn = getattr(TrainerPlugin, hook, None)
         for p in self.plugins:
             fn = getattr(type(p), hook, None)
-            if fn is not None and fn is not getattr(TrainerPlugin, hook, None):
+            if fn is not None and fn is not base_fn:
                 out.append(p)
         return out
 
     # -- dispatch
 
     def setup(self) -> None:
-        for p in self.plugins:
+        for p in self._hooks["setup"]:
             p.setup(self.ctx)
 
     def transform_model(self, model: nn.Module) -> nn.Module:
-        for p in self.plugins:
+        for p in self._hooks["transform_model"]:
             out = p.transform_model(model, self.ctx)
             if out is not None:
                 model = out
@@ -432,7 +473,7 @@ class PluginManager:
 
     def feature_requests(self) -> list[FeatureSpec]:
         specs = []
-        for p in self.plugins:
+        for p in self._hooks["feature_requests"]:
             for i, s in enumerate(p.feature_requests(self.ctx) or []):
                 if not s.name:
                     s.name = f"{self._name(p)}/{i}"
@@ -441,20 +482,20 @@ class PluginManager:
 
     def param_groups(self, model: nn.Module) -> list[dict]:
         out = []
-        for p in self.plugins:
+        for p in self._hooks["param_groups"]:
             out.extend(p.param_groups(model, self.ctx) or [])
         return out
 
     def on_train_start(self, model) -> None:
-        for p in self.plugins:
+        for p in self._hooks["on_train_start"]:
             p.on_train_start(model, self.ctx)
 
     def on_forward_start(self, model, batch) -> None:
-        for p in self.plugins:
+        for p in self._hooks["on_forward_start"]:
             p.on_forward_start(model, batch, self.ctx)
 
     def transform_targets(self, targets, batch):
-        for p in self.plugins:
+        for p in self._hooks["transform_targets"]:
             out = p.transform_targets(targets, batch, self.ctx)
             if out is not None:
                 targets = out
@@ -462,8 +503,13 @@ class PluginManager:
 
     def loss(self, inputs: LossInputs) -> tuple[torch.Tensor | None, dict[str, float]]:
         """The sum of the plugins' loss terms (unscaled) and their values for logging."""
+        hooks = self._hooks["loss"]
+        if not hooks:
+            return None, {}
+        import torch
+
         total, logged = None, {}
-        for p in self.plugins:
+        for p in hooks:
             out = p.loss(inputs, self.ctx)
             if out is None:
                 continue
@@ -476,59 +522,63 @@ class PluginManager:
         return total, logged
 
     def on_before_optimizer_step(self, model, optimizer) -> None:
-        for p in self.plugins:
+        for p in self._hooks["on_before_optimizer_step"]:
             p.on_before_optimizer_step(model, optimizer, self.ctx)
 
     def on_after_optimizer_step(self, model, optimizer) -> None:
-        for p in self.plugins:
+        for p in self._hooks["on_after_optimizer_step"]:
             p.on_after_optimizer_step(model, optimizer, self.ctx)
 
     def metrics(self, model) -> dict[str, float]:
         out = {}
-        for p in self.plugins:
+        for p in self._hooks["metrics"]:
             for k, v in (p.metrics(model, self.ctx) or {}).items():
                 out[f"plugins/{self._name(p)}/{k}"] = float(v)
         out.update(self.ctx.pop_logged())
         return out
 
     def export_state_dict(self, state: dict, model) -> dict:
-        for p in self.plugins:
+        for p in self._hooks["export_state_dict"]:
             out = p.export_state_dict(state, model, self.ctx)
             if out is not None:
                 state = out
         return state
 
     def on_export_saved(self, path) -> None:
+        hooks = self._hooks["on_export_saved"]
+        if not hooks:
+            return
         self.ctx.export_dir = str(path)
         try:
-            for p in self.plugins:
-                hook = getattr(p, "on_export_saved", None)
-                if hook is not None:
-                    hook(Path(path), self.ctx)
+            for p in hooks:
+                p.on_export_saved(Path(path), self.ctx)
         finally:
             self.ctx.export_dir = ""
 
+    def on_export_discarded(self) -> None:
+        for p in self._hooks["on_export_discarded"]:
+            p.on_export_discarded(self.ctx)
+
     def rollout_weights(self, named: Iterable) -> Iterable:
-        for p in self.plugins:
-            hook = getattr(p, "rollout_weights", None)
-            out = hook(named, self.ctx) if hook is not None else None
+        for p in self._hooks["rollout_weights"]:
+            out = p.rollout_weights(named, self.ctx)
             if out is not None:
                 named = out
         return named
 
     def transforms_rollout_weights(self) -> bool:
-        return bool(self.implementing("rollout_weights"))
+        return bool(self._hooks["rollout_weights"])
 
     def state_dict(self) -> dict:
-        return {self._name(p): p.state_dict() for p in self.plugins}
+        return {self._name(p): p.state_dict() for p in self._hooks["state_dict"]}
 
     def load_state_dict(self, state: dict) -> None:
-        for p in self.plugins:
+        for p in self._hooks["load_state_dict"]:
             if self._name(p) in state:
                 p.load_state_dict(state[self._name(p)])
 
     def on_train_end(self, model) -> None:
-        for p in self.plugins:
+        for p in self._hooks["on_train_end"]:
             p.on_train_end(model, self.ctx)
 
 
@@ -657,12 +707,6 @@ class PolicyPlugins:
             names = [PluginManager._name(p) for p in self.mgr.implementing(hook)]
             if names:
                 raise PluginError(f"{command} runs no {hook} hook (plugins {names}): it is a pgs train hook")
-        for p in self.mgr:
-            if p.feature_requests(ctx):
-                raise PluginError(
-                    f"{command}: plugin {PluginManager._name(p)} asks for hidden-state targets "
-                    "(feature_requests), which only pgs train's distillation computes"
-                )
         if not optimizer_hooks:
             names = [
                 PluginManager._name(p)
@@ -677,6 +721,12 @@ class PolicyPlugins:
         if self.mgr:
             logger.info(f"{command} plugins: {', '.join(PluginManager._name(p) for p in self.mgr)}")
             self.mgr.setup()
+        for p in self.mgr:
+            if p.feature_requests(ctx):
+                raise PluginError(
+                    f"{command}: plugin {PluginManager._name(p)} asks for hidden-state targets "
+                    "(feature_requests), which only pgs train's distillation computes"
+                )
 
     def __bool__(self) -> bool:
         return bool(self.mgr)
@@ -751,12 +801,16 @@ class PolicyPlugins:
         """The plugins' state into <path>/plugins.pt (every rank calls: a state may gather; the main rank writes)."""
         state = self.mgr.state_dict() if self.mgr else {}
         if main and any(state.values()):
+            import torch
+
             Path(path).mkdir(parents=True, exist_ok=True)
             torch.save(state, Path(path) / PLUGIN_STATE_FILE)
 
     def load_state(self, path) -> None:
         file = Path(path) / PLUGIN_STATE_FILE
         if file.exists():
+            import torch
+
             self.mgr.load_state_dict(torch.load(file, map_location="cpu", weights_only=False))
             logger.info(f"Plugin state restored from {file}")
         elif self.mgr.implementing("state_dict"):

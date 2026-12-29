@@ -9,6 +9,7 @@ Teachers and prompt sources are named mappings (``teachers: {name: {...}}``,
 """
 
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -525,6 +526,28 @@ class OPDConfig:
         """
         errors: list[str] = []
         warnings: list[str] = []
+        from palingenesis.config import _merge_type_errors, validate_config_types
+
+        type_errors = validate_config_types(self)
+        try:
+            self._validate_body(errors, warnings)
+        except TypeError:
+            if not type_errors:
+                raise
+        _merge_type_errors(errors, type_errors)
+        if errors:
+            raise OPDConfigError(
+                "OPD configuration has incompatible settings:\n" + "\n".join(f"  ✗ {e}" for e in errors)
+            )
+        return warnings
+
+    def _validate_body(self, errors: list[str], warnings: list[str]) -> None:
+        if isinstance(self.train.learning_rate, (int, float)) and not isinstance(self.train.learning_rate, bool):
+            if not math.isfinite(self.train.learning_rate) or self.train.learning_rate <= 0:
+                errors.append(f"train.learning_rate must be a finite number > 0, got {self.train.learning_rate!r}.")
+        if isinstance(self.train.max_grad_norm, (int, float)) and not isinstance(self.train.max_grad_norm, bool):
+            if not math.isfinite(self.train.max_grad_norm) or self.train.max_grad_norm < 0:
+                errors.append(f"train.max_grad_norm must be a finite number >= 0, got {self.train.max_grad_norm!r}.")
         rollout, loss = self.rollout, self.loss
 
         if not self.model.student:
@@ -836,11 +859,6 @@ class OPDConfig:
                 save_steps=self.train.save_steps, eval_every=self.train.eval_every, trainer="distill"
             )
         )
-        if errors:
-            raise OPDConfigError(
-                "OPD configuration has incompatible settings:\n" + "\n".join(f"  ✗ {e}" for e in errors)
-            )
-        return warnings
 
 
 def _failed_turn_errors(where: str, source, branch_weight: float) -> list[str]:

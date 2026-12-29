@@ -30,8 +30,10 @@ import logging
 import math
 import random
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 _nullcontext = contextlib.nullcontext
 
@@ -115,24 +117,28 @@ class CommonModeRejection:
         """Exact decision log-odds at each side's decision position (palingenesis.margins)."""
         return self._reader.margins(sides, self.token_id if token_id is None else token_id)
 
-    @torch.no_grad()
     def evaluate(self, rows: list[dict], family: str | None = None) -> dict[str, float]:
         """Mean common / differential margin and decision rates on twins (e.g. held-out dev twins)."""
-        was = self.model.training
-        self.model.eval()
-        tid = self.token_ids.get(family) if family else None
-        mp, mn = self.margins([r["pos"] for r in rows], tid), self.margins([r["neg"] for r in rows], tid)
-        self.model.train(was)
-        return {
-            "common": float((mp + mn).mean()),
-            "differential": float((mp - mn).mean()),
-            "p_pos": float(torch.sigmoid(mp).mean()),
-            "p_neg": float(torch.sigmoid(mn).mean()),
-        }
+        import torch
+
+        with torch.no_grad():
+            was = self.model.training
+            self.model.eval()
+            tid = self.token_ids.get(family) if family else None
+            mp, mn = self.margins([r["pos"] for r in rows], tid), self.margins([r["neg"] for r in rows], tid)
+            self.model.train(was)
+            return {
+                "common": float((mp + mn).mean()),
+                "differential": float((mp - mn).mean()),
+                "p_pos": float(torch.sigmoid(mp).mean()),
+                "p_neg": float(torch.sigmoid(mn).mean()),
+            }
 
     # ------------------------------------------------------------------ directions
 
     def _grads(self) -> list[torch.Tensor]:
+        import torch
+
         return [
             p.grad.detach().float().clone() if p.grad is not None else torch.zeros_like(p, dtype=torch.float32)
             for p in self.params
@@ -149,6 +155,8 @@ class CommonModeRejection:
         linear) under bf16 autocast on CUDA, so activation memory stays bounded. Each family's gradient is orthonormalised
         against the kept directions (in place) right after its backward, so at most one raw gradient is alive at a time:
         the peak is the kept directions plus one gradient, not every family's raw gradient at once."""
+        import torch
+
         self._zero()
         self.dirs, self.norms = {}, {}  # free the previous directions before building the new ones
         micro = max(1, self.config.micro_pairs)
@@ -187,9 +195,11 @@ class CommonModeRejection:
 
     # ------------------------------------------------------------------ the correction
 
-    @torch.no_grad()
     def _dot(self, d: list[torch.Tensor]) -> float:
-        return sum(float(torch.sum(x * p.detach().float(), dtype=torch.float64)) for x, p in zip(d, self.params))
+        import torch
+
+        with torch.no_grad():
+            return sum(float(torch.sum(x * p.detach().float(), dtype=torch.float64)) for x, p in zip(d, self.params))
 
     def pre_step(self) -> None:
         """Before optimizer.step(): refresh the directions when due and record u_f . theta."""
@@ -197,22 +207,24 @@ class CommonModeRejection:
             self.refresh()
         self.before = {f: self._dot(d) for f, d in self.dirs.items()}
 
-    @torch.no_grad()
     def post_step(self) -> dict[str, float]:
         """After optimizer.step(): remove (or set) the update's component along each u_f. Returns metrics."""
-        self.steps += 1
-        out = dict(self.stats)
-        for f, d in self.dirs.items():
-            c = self._dot(d) - self.before[f]  # component of this step's update along u_f
-            delta = 0.0
-            if self.config.mode == "target" and f in self.config.target:
-                # first order: d(common) = norm_f * (u_f . d theta); close `gain` of the gap per step
-                delta = self.config.gain * (self.config.target[f] - self.common[f]) / self.norms[f]
-            corr = c - delta
-            for x, p in zip(d, self.params):
-                p.sub_(corr * x.to(p.dtype))
-            out[f"cmr/component/{f}"] = c
-            out[f"cmr/correction/{f}"] = corr
-            # what is left along u_f after the correction (should be ~delta; fp32 rounding of tiny per-element steps)
-            out[f"cmr/residual/{f}"] = self._dot(d) - self.before[f] - delta
-        return out
+        import torch
+
+        with torch.no_grad():
+            self.steps += 1
+            out = dict(self.stats)
+            for f, d in self.dirs.items():
+                c = self._dot(d) - self.before[f]  # component of this step's update along u_f
+                delta = 0.0
+                if self.config.mode == "target" and f in self.config.target:
+                    # first order: d(common) = norm_f * (u_f . d theta); close `gain` of the gap per step
+                    delta = self.config.gain * (self.config.target[f] - self.common[f]) / self.norms[f]
+                corr = c - delta
+                for x, p in zip(d, self.params):
+                    p.sub_(corr * x.to(p.dtype))
+                out[f"cmr/component/{f}"] = c
+                out[f"cmr/correction/{f}"] = corr
+                # what is left along u_f after the correction (should be ~delta; fp32 rounding of tiny per-element steps)
+                out[f"cmr/residual/{f}"] = self._dot(d) - self.before[f] - delta
+            return out

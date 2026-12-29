@@ -347,7 +347,7 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
         )
         report.pop("probes")
         if a.json:
-            print(json.dumps(report, indent=2))
+            print(terminal.strict_json_dumps(report, indent=2))
         else:
             print_sweep(report, a.out)
         return 0
@@ -364,7 +364,7 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
             on_progress=step("comparing", "layers"),
         )
         if a.json:
-            print(json.dumps(res, indent=2))
+            print(terminal.strict_json_dumps(res, indent=2))
         else:
             _print_compare(res)
         return 0
@@ -449,7 +449,7 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
             on_progress=step("reading the layers", "rows"),
         )
         if a.json:
-            print(json.dumps(res, indent=2))
+            print(terminal.strict_json_dumps(res, indent=2))
         else:
             _print_lens(res)
         return 0
@@ -472,7 +472,7 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
             on_progress=step("steering and ablating", "passes"),
         )
         if a.json:
-            print(json.dumps(res, indent=2))
+            print(terminal.strict_json_dumps(res, indent=2))
         else:
             _print_causal(res)
         return 0
@@ -494,7 +494,7 @@ def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
             on_progress=step("patching", "forwards"),
         )
         if a.json:
-            print(json.dumps(res, indent=2))
+            print(terminal.strict_json_dumps(res, indent=2))
         else:
             _print_patch(res)
         return 0

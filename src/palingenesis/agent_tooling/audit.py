@@ -16,7 +16,6 @@ Exit codes: 0 no findings, 1 findings (hypotheses or flagged trends), 2 a usage 
 a tracker that is not installed) or a failed wandb / trackio export (the report prints first).
 """
 
-import json
 import shlex
 import sys
 from itertools import groupby
@@ -200,7 +199,7 @@ def main(argv=None):
         except Exception as e:  # noqa: BLE001 — auth, network, a full disk: the report still prints, then exit 2
             report[f"{tracker}_error"] = f"{type(e).__name__}: {e}"
     if args.json:
-        print(json.dumps(report, indent=2, default=str))
+        print(terminal.strict_json_dumps(report, indent=2, default=str))
     else:
         print_report(report, str(packet) if packet else None, console, result=result,
                      subject=shlex.join(args.paths), titled=True)  # fmt: skip

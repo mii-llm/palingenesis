@@ -13,7 +13,7 @@
 
 model:
   name_or_path: ./checkpoints/qwen35-08b-sft/final   # the SFT policy; also the reference
-  trust_remote_code: true
+  trust_remote_code: false
   torch_dtype: float32      # fp32 weights: DPO-sized updates vanish in bf16 (compute is bf16 via train.bf16)
   attn_implementation: sdpa   # flash_attention_2 if installed
   use_liger_kernel: true

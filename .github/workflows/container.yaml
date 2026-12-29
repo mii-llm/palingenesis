@@ -26,7 +26,7 @@ jobs:
         with:
           version: '0.11.6'
       - name: Install lightweight quality tools
-        run: uv pip install --system ruff==0.8.6 pytest==9.0.2 PyYAML==6.0.3 yamllint==1.35.1
+        run: uv pip install --system ruff==0.8.6 pytest==9.0.2 PyYAML==6.0.3 rich==15.0.0 yamllint==1.35.1
       - name: Install CPU PyTorch for configuration validation
         run: uv pip install --system torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
       - name: Lint

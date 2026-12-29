@@ -595,3 +595,24 @@ def _bottom_line(console: Console, parts: Callable[[], list[Part]]):
     file = console.file
     encodable = file.encodable if isinstance(file, _Encoded) else str
     return _live.line(render, file._file if isinstance(file, _Encoded) else file)
+
+
+def strict_json_value(value):
+    """Replace non-finite floats (NaN, +/-Inf) with None recursively so JSON output is RFC 8259 compliant."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: strict_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strict_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [strict_json_value(v) for v in value]
+    return value
+
+
+def strict_json_dumps(value, **kwargs) -> str:
+    """Serialize `value` to strict RFC 8259 JSON (no bare NaN/Infinity literals)."""
+    import json
+
+    kwargs.setdefault("allow_nan", False)
+    return json.dumps(strict_json_value(value), **kwargs)

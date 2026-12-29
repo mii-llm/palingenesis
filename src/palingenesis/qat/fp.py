@@ -883,6 +883,9 @@ class FloatQAT(TrainerPlugin):
             self._pending = {}
         logger.info(f"float_qat: {self.format} checkpoint for vLLM (compressed-tensors) -> {target}")
 
+    def on_export_discarded(self, ctx: PluginContext) -> None:
+        self._pending = {}
+
     def state_dict(self) -> dict:
         modules = {}
         for name, m in self.modules.items():

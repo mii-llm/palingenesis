@@ -566,7 +566,6 @@ def _run_engine(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, lis
 def _run_endpoint(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, list[dict]]:
     """k episodes per row with a model behind an OpenAI-compatible endpoint (EndpointPolicy through runner.play):
     (summary, per-row records); with --sft_out, the episodes that pass written as `pgs train` rows."""
-    import asyncio
 
     from palingenesis.rl.catalog.endpoint import EndpointPolicy, keep_for_sft, sft_row
     from palingenesis.rl.catalog.runner import make_pool, play_many
@@ -612,8 +611,10 @@ def _run_endpoint(args, spec, rows: list[dict], env_args: dict) -> tuple[dict, l
             await pool.shutdown()
 
     start = time.perf_counter()
+    from palingenesis._async import run_sync
+
     with _episode_progress(spec, len(rows), args.k) as on_done:
-        episodes = asyncio.run(play_all(lambda episode: on_done(1)))
+        episodes = run_sync(play_all(lambda episode: on_done(1)))
     seconds = time.perf_counter() - start
     groups = [episodes[i * args.k : (i + 1) * args.k] for i in range(len(rows))]
     summary, records = summarize(spec, rows, groups, seconds, args.k)
@@ -733,10 +734,10 @@ def cmd_run(args) -> int:
             summary, records = _run_engine(args, spec, rows, env_args)
     finally:
         if sandbox is not None and args.sandbox != "process":
-            import asyncio
+            from palingenesis._async import run_sync
 
             try:  # its containers were started on the rollout loop, now closed: they also end with this process
-                asyncio.run(sandbox.close())
+                run_sync(sandbox.close())
             except Exception:  # noqa: BLE001
                 pass
     summary.update(model=args.model, dataset=args.dataset or spec.default_dataset, temperature=args.temperature,

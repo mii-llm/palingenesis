@@ -408,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         report["requirement"] = {"require": args.require, "met": met, "reason": reason}
         code = 0 if met else 1
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(terminal.strict_json_dumps(report, indent=2))
     else:
         print_report(report, args, console)
     return code

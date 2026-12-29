@@ -15,7 +15,7 @@
 
 model:
   name_or_path: Qwen/Qwen3-0.6B  # Change to your model
-  trust_remote_code: true
+  trust_remote_code: false
   torch_dtype: bfloat16          # the frozen base: no fp32 master copy needed, the adapters are fp32
   attn_implementation: sdpa
 

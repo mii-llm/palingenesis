@@ -67,6 +67,7 @@ from palingenesis.opd.teachers import (
     right_pad,
 )
 from palingenesis.opd.token_bridge import TokenBridge, TokenBridgeError, check_compatible
+from palingenesis.optim import clip_or_measure_grad_norm_
 from palingenesis.rollouts import DROPPED_METRIC, RolloutSink, completion_record, flush_on_signal, pick
 from palingenesis.seco import use_chunk_attention
 from palingenesis.terminal import duration, job_fact
@@ -895,7 +896,7 @@ class OPDTrainer:
                 stats = self._scores(batch, train=True)
                 with self.weights.lock:
                     self.plugins.on_before_optimizer_step(self.student, self.opt)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
+                    grad_norm = clip_or_measure_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
                     measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
                     if measure_ratio:
                         self.update_ratio.before((n, p) for n, p in self.student.named_parameters() if p.requires_grad)

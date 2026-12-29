@@ -823,6 +823,9 @@ class TernaryQAT(TrainerPlugin):
             self._latent_state = {}
         logger.info(f"ternary_qat: latent weights -> {target}")
 
+    def on_export_discarded(self, ctx: PluginContext) -> None:
+        self._latent_state = {}
+
     def state_dict(self) -> dict:
         scales: dict[str, dict[str, Tensor]] = {}
         for name, m in self.modules.items():

@@ -62,7 +62,7 @@ class OnlineTeacher:
         student_tok,
         device: torch.device,
         attn_implementation: str,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         mesh=None,
         parallel_config=None,
         bf16: bool = True,

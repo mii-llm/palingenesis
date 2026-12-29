@@ -848,6 +848,22 @@ class RLConfig:
         """
         errors: list[str] = []
         warnings: list[str] = []
+        from palingenesis.config import _merge_type_errors, validate_config_types
+
+        type_errors = validate_config_types(self)
+        try:
+            self._validate_body(errors, warnings, python_rewards=python_rewards, python_env=python_env)
+        except TypeError:
+            if not type_errors:
+                raise
+        _merge_type_errors(errors, type_errors)
+        if errors:
+            raise RLConfigError("RL configuration has incompatible settings:\n" + "\n".join(f"  ✗ {x}" for x in errors))
+        return warnings
+
+    def _validate_body(
+        self, errors: list[str], warnings: list[str], *, python_rewards: bool = False, python_env: bool = False
+    ) -> None:
         m, d, r, e, s, loss, t = (
             self.model,
             self.data,
@@ -857,6 +873,13 @@ class RLConfig:
             self.loss,
             self.train,
         )
+
+        if isinstance(t.learning_rate, (int, float)) and not isinstance(t.learning_rate, bool):
+            if not math.isfinite(t.learning_rate) or t.learning_rate <= 0:
+                errors.append(f"train.learning_rate must be a finite number > 0, got {t.learning_rate!r}.")
+        if isinstance(t.max_grad_norm, (int, float)) and not isinstance(t.max_grad_norm, bool):
+            if not math.isfinite(t.max_grad_norm) or t.max_grad_norm < 0:
+                errors.append(f"train.max_grad_norm must be a finite number >= 0, got {t.max_grad_norm!r}.")
 
         if not m.policy:
             errors.append("model.policy is required (see configs/rl_*.yaml).")
@@ -1485,9 +1508,6 @@ class RLConfig:
         )
         if self.eval_tasks.is_async and self.scenario.type:
             errors.append("eval_tasks.placement async is not supported with multi-role scenarios yet.")
-        if errors:
-            raise RLConfigError("RL configuration has incompatible settings:\n" + "\n".join(f"  ✗ {x}" for x in errors))
-        return warnings
 
 
 CONCURRENCY = ("fixed", "kv")

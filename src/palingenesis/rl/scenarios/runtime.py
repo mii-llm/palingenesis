@@ -700,4 +700,6 @@ def play(
                 on_row(len(played))
         return played
 
-    return loop.run_until_complete(all_rows()) if loop is not None else asyncio.run(all_rows())
+    from palingenesis._async import run_sync
+
+    return loop.run_until_complete(all_rows()) if loop is not None else run_sync(all_rows())

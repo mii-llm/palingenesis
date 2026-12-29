@@ -75,12 +75,13 @@ class Scorer:
     """The tokenizer and (lazily, once) the model of a prepare run. Cleaning needs only the
     tokenizer; the model is loaded on the first scoring call and shared by every source."""
 
-    def __init__(self, model_name: str, device: str = "auto"):
+    def __init__(self, model_name: str, device: str = "auto", trust_remote_code: bool = False):
         from transformers import AutoTokenizer
 
         self.model_name = model_name
         self.device = device
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        self.trust_remote_code = trust_remote_code
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self._model = None
@@ -94,7 +95,7 @@ class Scorer:
             self._model = AutoModelForCausalLM.from_pretrained(
                 self.model_name,
                 torch_dtype=torch.bfloat16,
-                trust_remote_code=True,
+                trust_remote_code=self.trust_remote_code,
                 device_map=self.device,
                 low_cpu_mem_usage=True,
             )
@@ -121,6 +122,7 @@ def score_samples_with_model(
     chat_options: dict | None = None,
     hes_top_k_pct: float | None = None,
     num_workers: int = 0,
+    trust_remote_code: bool = False,
 ) -> list[dict]:
     """Score samples by the perplexity of their responses under the model.
 
@@ -133,7 +135,7 @@ def score_samples_with_model(
     """
     from palingenesis.data_clean import CleanReport, tokenize_rows
 
-    scorer = Scorer(model_name, device)
+    scorer = Scorer(model_name, device, trust_remote_code=trust_remote_code)
     chat = scorer.chat(max_seq_length, messages_field, chat_options)
     for s in samples:
         _mark_unscoreable(s)
@@ -797,6 +799,7 @@ def prepare_data(
     seed: int = 42,
     scorer: Scorer | None = None,
     num_workers: int = 0,
+    trust_remote_code: bool = False,
 ) -> Path:
     """Full data preparation pipeline.
 
@@ -863,7 +866,7 @@ def prepare_data(
     report = CleanReport(loaded=len(samples))
     logger.info(f"Loaded {len(samples)} samples")
 
-    scorer = scorer or Scorer(model_name)
+    scorer = scorer or Scorer(model_name, trust_remote_code=trust_remote_code)
     chat = scorer.chat(max_seq_length, messages_field, chat_options)
     if dedupe:
         logger.info(f"Removing exact duplicates from {len(samples)} samples")
@@ -1273,6 +1276,7 @@ def prepare_multi_source(
     min_chars: int = 0,
     decontaminate_fields: list[str] | tuple[str, ...] = (),
     decontaminate_shared_share: float = -1.0,
+    trust_remote_code: bool = False,
 ):
     """Prepare several data sources, each on its own (prepare_data per chat source,
     prepare_text per raw-text source, one model).
@@ -1320,7 +1324,7 @@ def prepare_multi_source(
         "strategy": strategy,
         "sources": [],
     }
-    scorer = Scorer(model_name)
+    scorer = Scorer(model_name, trust_remote_code=trust_remote_code)
     bench = None
     if decontaminate and any(s.get("mode", "sft") == "pretrain" for s in sources):
         bench = _decontamination_index(
@@ -1724,6 +1728,11 @@ def main():
         choices=["response", "full"],
         help="PPL score used by the outlier filter (response=assistant tokens only, full=all tokens)",
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow custom tokenizer/model code from the Hugging Face Hub",
+    )
     args = parser.parse_args()
 
     console = terminal.make_console()
@@ -1737,7 +1746,7 @@ def main():
         if args.model:
             from transformers import AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+            tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
         prepare_text(
             args.data,
             args.output,
@@ -1802,6 +1811,7 @@ def main():
         token_budget=args.token_budget,
         seed=args.seed,
         num_workers=args.num_workers,
+        trust_remote_code=args.trust_remote_code,
     )
     meta = _read_meta(args.output)
     print_report(console, meta)

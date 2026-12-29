@@ -266,7 +266,9 @@ async def _degenerate_report(spec: EnvSpec, n: int, seed: int, dataset: str, row
 
 def audit(spec: EnvSpec, **kwargs) -> dict[str, Any]:
     """The audit report of `spec` (see the module docstring); report["ok"] says whether it passed."""
-    return asyncio.run(audit_async(spec, **kwargs))
+    from palingenesis._async import run_sync
+
+    return run_sync(audit_async(spec, **kwargs))
 
 
 class Table:

@@ -66,6 +66,7 @@ class RLBatch:
     # the engine's concurrency timeline. The trainer hands them to the writer once the advantages are assigned.
     dump: list[tuple[bool, Trajectory]] | None = None
     timeline: list | None = None
+    first_error: str | None = None
 
 
 class DuetAllocator:
@@ -215,6 +216,7 @@ class RLPipeline:
             self.client.timeline.clear()
             prefill = (getattr(self.engine, "prompt_tokens", 0), getattr(self.engine, "cached_tokens", 0))
             self.dropped = []
+            self._batch_first_error: str | None = None
             groups, stats = self._await(self._collect(n_prompts, temperature))
             elapsed = time.perf_counter() - start
             self.engine.sleep()
@@ -250,7 +252,7 @@ class RLPipeline:
         # The newest group's version: carried groups may be older, and the trainer drops those
         # beyond max_staleness one by one instead of the orchestrator dropping the batch.
         version = max((t.version for t in trajectories), default=self.weights.version)
-        return RLBatch(groups, version, stats, dump, timeline)
+        return RLBatch(groups, version, stats, dump, timeline, first_error=self._batch_first_error)
 
     def sync_now(self) -> float:
         """rollout.sync publish: load the newest weights into the engine from the trainer's thread, between two
@@ -860,7 +862,10 @@ class RLPipeline:
                 False,
                 False,
             )
-            trajectory.info["error"] = f"{type(error).__name__}: {error}"
+            err = f"{type(error).__name__}: {error}"
+            trajectory.info["error"] = err
+            if getattr(self, "_batch_first_error", None) is None:
+                self._batch_first_error = err
             if self.reported_errors < 5:
                 self.reported_errors += 1
                 logger.exception("rollout failed (the trajectory is left out of training)")
@@ -1064,7 +1069,11 @@ class RLPipeline:
             value = await call_sync_or_async(env.get_reward, *args)
         except SkipSample:
             return SKIPPED
-        except Exception:  # noqa: BLE001 — an environment that cannot score skips the sample
+        except Exception as error:  # noqa: BLE001 — an environment that cannot score skips the sample
+            err = f"get_reward: {type(error).__name__}: {error}"
+            trajectory.info["reward_error"] = err
+            if getattr(self, "_batch_first_error", None) is None:
+                self._batch_first_error = err
             logger.exception("environment get_reward failed")
             return SKIPPED
         if isinstance(value, dict):
@@ -1347,12 +1356,14 @@ def episode_stats(groups: list[list[Trajectory]]) -> dict[str, float]:
     if not ts:
         return {}
     calls = sum(t.tool_calls for t in ts)
+    reward_errors = sum("reward_error" in t.info for t in ts)
     return {
         "outcome/truncated": sum(t.finish == "length" for t in ts) / len(ts),
         "outcome/turn_limit": sum(t.finish == "turns" for t in ts) / len(ts),
         "outcome/rollout_errors": sum(t.finish == "error" for t in ts) / len(ts),
         "outcome/completion_len": sum(t.sampled_tokens for t in ts) / len(ts),
         "outcome/rollouts": float(len(ts)),
+        **({"outcome/reward_errors": reward_errors / len(ts)} if reward_errors else {}),
         **({"outcome/tool_errors": sum(t.tool_errors for t in ts) / calls} if calls else {}),
     }
 

@@ -19,7 +19,6 @@ Output: Structured JSON-compatible report suitable for agent consumption. Progre
 --json stdout holds the report and nothing else. Without it, each check is printed when it finishes.
 """
 
-import json
 import re
 import shlex
 import sys
@@ -503,7 +502,7 @@ def main(argv: list[str] | None = None):
         report = diagnose_full(config, gpu_gb, on_check, console)
 
     if args.json:
-        print(json.dumps(report, indent=2, default=str))
+        print(terminal.strict_json_dumps(report, indent=2, default=str))
     else:
         _print_checks(console, report, words, raws)
         _print_verdict(console, report, words)

@@ -171,37 +171,66 @@ ROLE_STATISTICS = ("tokens", "sampled", "mismatch_k3", "abs_ratio_dev", "clipped
 SAMPLED_STATISTICS = ("mismatch_k3", "abs_ratio_dev", "clipped")  # means over the tokens the policy sampled
 
 
-def role_statistics(lp, behaviour, advantage, role, names, config, entropy=None, reference=None, forced=None) -> dict:
+def role_statistics(
+    lp,
+    behaviour,
+    advantage,
+    role,
+    names,
+    config,
+    entropy=None,
+    reference=None,
+    forced=None,
+    *,
+    clipped=None,
+    log_ratio=None,
+    ratio=None,
+    proximal=None,
+    seq=None,
+    n_seq=None,
+    seq_len=None,
+    sampled=None,
+    fresh=None,
+) -> dict:
     """Per role, the sums over a micro-batch's trained tokens that the policy statistics are means of: the token
     count, the sampler / trainer mismatch (k3 = rho - 1 - log rho and |rho - 1|, rho the importance ratio), the
     tokens the objective clipped or masked, the policy's entropy and the k3 estimate of its KL to the reference.
-    `role`: [N] long, each token's index in `names`; the other tensors are losses.policy_loss's. 0-d tensors keyed
+    `role`: [N] long, each token's index in `names`; the other tensors are losses.policy_loss's. When `clipped`,
+    `log_ratio` and `ratio` come from `policy_loss(..., details=...)`, they are reused directly (no drift and no
+    extra work); otherwise `losses.clipped_mask` computes the exact same clip rule. 0-d tensors keyed
     role_stat/<name>/<statistic> (no host sync); `role_metrics` turns the step's sums into means."""
     import torch
 
     with torch.no_grad():
-        log_ratio = lp.detach() - behaviour
-        ratio = log_ratio.exp()
+        if log_ratio is None:
+            log_ratio = lp.detach() - behaviour
+            if sampled is not None:
+                log_ratio = log_ratio.masked_fill(~sampled.valid, 0.0)
+            if fresh is not None:
+                log_ratio = log_ratio.masked_fill(~fresh, 0.0)
+        if ratio is None:
+            ratio = log_ratio.exp()
         keep = torch.ones_like(ratio) if forced is None else (~forced).float()
-        kind = config.type
-        if kind == "masked_is":
-            clipped = ((advantage > 0) & (ratio > 1 + config.eps_high)) | (
-                (advantage < 0) & (ratio < 1 - config.eps_low)
+        if clipped is None:
+            prox = (
+                proximal
+                if proximal is not None
+                else (reference if getattr(config, "proximal", "step") == "reference" else None)
             )
-        elif kind == "cispo":
-            clipped = ratio > config.is_cap
-        elif kind == "icepop":
-            clipped = (ratio < config.icepop_low) | (ratio > config.icepop_high)
-        elif kind == "ipo":
-            clipped = (lp.detach().exp() - behaviour.exp()).abs() > config.ipo_eps
-        elif kind == "decoupled":  # the clip acts on π / π_prox (the reference, or 1 with loss.proximal step)
-            if getattr(config, "proximal", "step") == "reference" and reference is not None:
-                u = (lp.detach() - reference).exp()
-            else:
-                u = torch.ones_like(ratio)
-            clipped = ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
-        else:  # gspo clips whole sequences, reinforce nothing
-            clipped = torch.zeros_like(ratio, dtype=torch.bool)
+            clipped = losses.clipped_mask(
+                lp,
+                behaviour,
+                advantage,
+                config,
+                log_ratio=log_ratio,
+                ratio=ratio,
+                seq=seq,
+                n_seq=n_seq,
+                seq_len=seq_len,
+                proximal=prox,
+                sampled=sampled,
+                fresh=fresh,
+            )
         zeros = torch.zeros_like(ratio)
         rows = torch.stack(
             [

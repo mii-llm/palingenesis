@@ -119,9 +119,12 @@ class GCControl:
     def __init__(self, gc_every: int = 100):
         self.gc_every = gc_every
         self._disabled = False
+        self._was_enabled = True
 
     def disable_auto_gc(self):
-        """Disable Python's automatic garbage collector."""
+        """Disable Python's automatic garbage collector, remembering whether it was enabled."""
+        if not self._disabled:
+            self._was_enabled = gc.isenabled()
         gc.disable()
         self._disabled = True
         logger.info(f"Auto GC disabled, manual GC every {self.gc_every} steps")
@@ -132,9 +135,10 @@ class GCControl:
             gc.collect()
 
     def cleanup(self):
-        """Re-enable auto GC on exit."""
+        """Restore Python's automatic GC to its state before `disable_auto_gc`."""
         if self._disabled:
-            gc.enable()
+            if self._was_enabled:
+                gc.enable()
             self._disabled = False
 
 

@@ -21,7 +21,6 @@ evaluation and refused below the agreement the task asks for (validate_judge).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import re
@@ -633,7 +632,9 @@ def validate_judge(reward, spec: dict, task: str = "") -> dict:
         prompt = row.get("prompt") or row.get("messages") or row.get("question") or ""
         prompt = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         samples.append({**row, "prompt": prompt, "messages": prompt, "reasoning": "", "finish_reason": "stop"})
-    scores = asyncio.run(reward.score(samples))
+    from palingenesis._async import run_sync
+
+    scores = run_sync(reward.score(samples))
     pairs = [(s, float(r[label_field])) for s, r in zip(scores, rows) if s is not SKIPPED and s is not None]
     if len(pairs) < len(rows) / 2:
         raise EvalConfigError(f"{where}: the judge scored {len(pairs)} of {len(rows)} examples (is it reachable?)")

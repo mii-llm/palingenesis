@@ -32,16 +32,12 @@ the rollout is kept out of the loss instead of being scored 0.
 """
 
 import asyncio
-import importlib
-import importlib.util
 import inspect
 import json
 import math
 import re
-import sys
 import urllib.request
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable
 
 from palingenesis.rl.grading import (
@@ -158,23 +154,9 @@ def _as_score(name: str, value: Any) -> Any:
 
 def load_object(spec: str) -> Any:
     """`module:attr` (importable) or `path/to/file.py:attr`."""
-    module_name, sep, attr = spec.rpartition(":")
-    if not sep or not module_name or not attr:
-        raise ValueError(f"{spec!r}: expected 'module:name' or 'path/to/file.py:name'")
-    if module_name.endswith(".py"):
-        path = Path(module_name).resolve()
-        spec_ = importlib.util.spec_from_file_location(f"pgs_user_{path.stem}", path)
-        if spec_ is None or spec_.loader is None:
-            raise ImportError(f"cannot load {path}")
-        module = importlib.util.module_from_spec(spec_)
-        sys.modules[spec_.name] = module
-        spec_.loader.exec_module(module)
-    else:
-        module = importlib.import_module(module_name)
-    try:
-        return getattr(module, attr)
-    except AttributeError:
-        raise AttributeError(f"{module_name} has no {attr!r}") from None
+    from palingenesis._loader import load_object as _load_object
+
+    return _load_object(spec)
 
 
 def resolve_rewards(configured: dict, python: list | dict | None = None) -> list[Reward]:

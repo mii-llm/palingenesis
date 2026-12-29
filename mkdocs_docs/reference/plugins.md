@@ -144,7 +144,7 @@ my-registered-plugin = "my_package.plugins:MyPlugin"
 
 The trainer adds a plugin's term multiplied by $1 / (\text{gradient accumulation steps} \times \text{data-parallel ranks})$: gradients are summed over the accumulation window and over ranks, so return a **per-rank mean** (for example a mean over this rank's tokens). For a sum over tokens normalised like the main loss, multiply by `inputs.token_sum_scale`.
 
-Loss hooks run where the trainer has the student's forward in hand (SFT with chunked / cut / plain cross-entropy, the gated objectives, off-policy distillation). Paths that run their own backward refuse them at startup: SeCO, DPO, `plugins.pre_rl`, `memory.gradient_release`. Put gradient-level terms in `on_before_optimizer_step` instead: they work on every path.
+Loss hooks run where the trainer has the student's forward in hand (SFT with chunked / cut / plain cross-entropy, the gated objectives, off-policy distillation). Paths that run their own backward refuse them at startup: SeCO, DPO, `plugins.pre_rl`, `memory.gradient_release`. Put gradient-level terms in `on_before_optimizer_step` instead: they work on every `pgs train` and `pgs distill` path except `memory.gradient_release` (and are not supported in `pgs rl`, where the optimizer steps fp32 masters or shards).
 
 ### FSDP
 
@@ -167,7 +167,10 @@ class L2ToStart(TrainerPlugin):
         self.lam = Ramp(0.0, 0.2, 0.0, lam)
 
     def on_train_start(self, model, ctx):
-        self.start = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+        # Note: on resume, `on_train_start` runs after weights are restored; guard if you restore an anchor
+        # in `load_state_dict`, or reload the base checkpoint as the anchor instead of cloning resumed weights.
+        if not hasattr(self, "start"):
+            self.start = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
 
     @torch.no_grad()
     def on_before_optimizer_step(self, model, optimizer, ctx):

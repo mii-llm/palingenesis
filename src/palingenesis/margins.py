@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 def load_twins(path: str) -> list[dict]:
@@ -97,6 +99,8 @@ class MarginReader:
         return self.logits_at_last(ids)
 
     def logits_at_last(self, ids: list[list[int]]) -> torch.Tensor:
+        import torch
+
         width = max(len(x) for x in ids)
         pad = self.tok.pad_token_id if self.tok.pad_token_id is not None else 0
         input_ids = torch.full((len(ids), width), pad, dtype=torch.long)
@@ -118,6 +122,8 @@ class MarginReader:
 
 def log_odds(logits: torch.Tensor, token_ids: int | Sequence[int]) -> torch.Tensor:
     """logsumexp(logits[D]) - logsumexp(logits[not D]) per row, exact (no clamp)."""
+    import torch
+
     ids = [token_ids] if isinstance(token_ids, int) else list(token_ids)
     inside = torch.zeros(logits.shape[-1], dtype=torch.bool, device=logits.device)
     inside[ids] = True

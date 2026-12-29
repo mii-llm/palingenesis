@@ -1247,7 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
         terminal.timed(console, position, f"{name}: {_run_line(variants, v, [x for x, _ in todo[n:]])}")
     summaries = [summary(v) for v in variants]
     if args.json:
-        print(json.dumps({"variants": summaries, "runs": {v.name: v.results for v in variants}}, indent=2))
+        print(terminal.strict_json_dumps({"variants": summaries, "runs": {v.name: v.results for v in variants}}, indent=2))
     else:
         print_report(summaries, console, variants)
     return 0 if all(s["ok"] == s["runs"] for s in summaries) else 1

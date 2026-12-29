@@ -322,6 +322,8 @@ class ScenarioPipeline(RLPipeline, Host):
             raise
         except Exception as error:  # noqa: BLE001 — one broken episode must not stop training; it is counted
             failure = f"{type(error).__name__}: {error}"
+            if getattr(self, "_batch_first_error", None) is None:
+                self._batch_first_error = failure
             await episode.abort()
             if self.episode_counts["logged"] < 5:
                 self.episode_counts["logged"] += 1

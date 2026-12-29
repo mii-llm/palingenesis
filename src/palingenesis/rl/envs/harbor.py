@@ -164,6 +164,10 @@ class HarborTask:
         """Read a task directory. semantics: "auto" (harbor_spec.detect_semantics), "harbor" or "palingenesis". A
         FETCH_RECORD's docker_image replaces [environment] docker_image (an inventory's runnable image)."""
         root = Path(root)
+        if not root.exists():
+            raise FileNotFoundError(f"Harbor task directory not found: {root}")
+        if not root.is_dir():
+            raise NotADirectoryError(f"Harbor task path is not a directory: {root}")
         config = load_toml(root)
         fetched = {}
         record = root / FETCH_RECORD
@@ -2668,7 +2672,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{terminal.count(len(rows), 'row')} -> {a.out}")
         return 0
     if a.cmd == "inspect":
-        print(json.dumps(describe_task(a.task_dir, a.semantics, _options(a)), indent=1, ensure_ascii=False))
+        try:
+            info = describe_task(a.task_dir, a.semantics, _options(a))
+        except (FileNotFoundError, NotADirectoryError) as error:
+            print(f"harbor inspect: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(info, indent=1, ensure_ascii=False))
         return 0
     limit = None if a.max_image_gb is None else int(a.max_image_gb * 2**30)
     dirs = task_dirs(a.tasks_dir)

@@ -124,7 +124,7 @@ from palingenesis.loss import (
 from palingenesis.moe import RouterBalancer
 from palingenesis.moe_experts import ExpertParallel, set_experts_implementation
 from palingenesis.multimodal import VisionProcessor
-from palingenesis.optim import AdamCCorrection, build_optimizer, build_scheduler
+from palingenesis.optim import AdamCCorrection, build_optimizer, build_scheduler, clip_or_measure_grad_norm_
 from palingenesis.packing import (
     PackedBatch,
     check_packing_support,
@@ -548,6 +548,8 @@ def _run(config: Config, run: dict) -> TrainResult:
         runlog.failed(logger, error, _where(run), run["checkpoint"])
         raise
     finally:
+        if run["gc_ctrl"] is not None:  # restore auto GC even on KeyboardInterrupt or error
+            run["gc_ctrl"].cleanup()
         if run["offloader"] is not None:  # its hooks on the model's layers, its pinned host memory
             run["offloader"].close()
         if run["async_eval"] is not None:  # the push sender; a started evaluator ends by itself
@@ -558,9 +560,9 @@ def _run(config: Config, run: dict) -> TrainResult:
 
 
 def _new_run(run: dict) -> None:
-    """The state of a run that outlives _train_on: what train() closes at the end (tracker, offloader, async_eval), and
-    for the log what it is doing (phase), the last step done and the last complete checkpoint."""
-    for key in ("tracker", "offloader", "async_eval", "step", "checkpoint"):
+    """The state of a run that outlives _train_on: what train() closes at the end (gc_ctrl, tracker, offloader,
+    async_eval), and for the log what it is doing (phase), the last step done and the last complete checkpoint."""
+    for key in ("gc_ctrl", "tracker", "offloader", "async_eval", "step", "checkpoint"):
         run.setdefault(key, None)
     run.setdefault("phase", "starting")
     run.setdefault("started", time.monotonic())
@@ -1727,12 +1729,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                 return full_weights(model, fsdp=is_fsdp and dist.is_initialized(), main=is_main(), export=export)
         finally:
             if plugin_mgr:
-                # In-memory push never calls on_export_saved; release any sidecar export buffers staged for disk.
-                for p in plugin_mgr.plugins:
-                    for attr in ("_pending", "_latent_state"):
-                        staged = getattr(p, attr, None)
-                        if isinstance(staged, dict) and staged:
-                            staged.clear()
+                # In-memory push never calls on_export_saved; let plugins release any sidecar export buffers.
+                plugin_mgr.on_export_discarded()
 
     _best_tracker = (
         BestModelTracker(
@@ -1885,6 +1883,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
     # ── Performance: GC Control ───────────────────────────────────────────
     gc_ctrl = GCControl(gc_every=100)
+    run["gc_ctrl"] = gc_ctrl
     gc_ctrl.disable_auto_gc()
 
     # ── Spike Detection ───────────────────────────────────────────────────
@@ -2779,10 +2778,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         grad_norm = optimizer.clip_grad_norm_(config.train.max_grad_norm)
                     elif tp is not None or pipe is not None:  # several meshes / stages (distributed.clip_grad_norm_)
                         grad_norm = clip_grad_norm_(model.parameters(), config.train.max_grad_norm)
-                    elif config.train.max_grad_norm > 0:
-                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.train.max_grad_norm)
                     else:
-                        grad_norm = _grad_norm(model)
+                        grad_norm = clip_or_measure_grad_norm_(model.parameters(), config.train.max_grad_norm)
 
                     # Spike Detection (ZClip-inspired): only sync grad_norm before optimizer.step() when
                     # spike_detection is enabled; otherwise enqueue optimizer.step() immediately with zero stall.
@@ -3721,12 +3718,10 @@ def _get_hidden_states(
 
 
 def _grad_norm(model: torch.nn.Module) -> float:
-    # One device sync total. The previous per-param `.float().norm().item()`
-    # loop did ~330 GPU syncs AND ~330 fp32 grad copies per call.
-    norms = [p.grad.norm(2, dtype=torch.float32) for p in model.parameters() if p.grad is not None]
-    if not norms:
-        return 0.0
-    return torch.stack(norms).norm(2).item()
+    norm = clip_or_measure_grad_norm_(model.parameters(), 0.0)
+    if hasattr(norm, "full_tensor"):
+        norm = norm.full_tensor()
+    return float(norm.item())
 
 
 def _chunked_ce_sum(
@@ -3921,7 +3916,7 @@ def _freeze_embeddings(model: torch.nn.Module):
 
 
 def main():
-    config = Config.from_cli()
+    config = Config.from_cli(require_config=True)
     run = {"command": f"pgs train {shlex.join(sys.argv[1:])}"}
     if os.environ.get("RANK", "0") == "0":
         runlog.on_sigterm(logger, lambda: _where(run), lambda: run.get("checkpoint"))

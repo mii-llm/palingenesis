@@ -602,6 +602,7 @@ def _run_s0_tune():
     parser.add_argument("--batch_size", type=int, default=4, help="Not used: every step has one row")
     parser.add_argument("--max_seq_length", type=int, default=4096, help="Max sequence length")
     parser.add_argument("--messages_field", default="messages", help="Messages field in data")
+    parser.add_argument("--trust-remote-code", action="store_true", help="Allow custom model code from the Hub")
     args = parser.parse_args()
 
     import logging
@@ -633,14 +634,14 @@ def _run_s0_tune():
 
     # Load model
     logger.info(f"Loading model: {args.model}")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         device_map="auto",
         low_cpu_mem_usage=True,
     )

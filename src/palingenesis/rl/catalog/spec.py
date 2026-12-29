@@ -237,10 +237,12 @@ class EnvSpec:
         return self.env
 
     def env_ref(self) -> str:
-        """`module:Class`, as an RL config's env.type takes it."""
+        """`module:Class` or `path/to/file.py:Class`, as an RL config's env.type takes it."""
         if isinstance(self.env, str):
             return self.env
-        return f"{self.env.__module__}:{self.env.__qualname__}"
+        from palingenesis._loader import object_ref
+
+        return object_ref(self.env)
 
     def missing_requirements(self) -> list[str]:
         import importlib.util
@@ -249,11 +251,10 @@ class EnvSpec:
 
     def tool_schemas(self, row: dict | None = None) -> list[dict]:
         """The tools the policy gets (for a row, when they depend on it)."""
-        import asyncio
-
+        from palingenesis._async import run_sync
         from palingenesis.rl.catalog.runner import episode_tools
 
-        return asyncio.run(episode_tools(self, row))
+        return run_sync(episode_tools(self, row))
 
     def describe(self) -> dict[str, Any]:
         """The catalogue entry as plain data (pgs env info --json)."""

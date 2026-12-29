@@ -142,7 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     report = compare(pgs_scores(args.pgs, args.metric, args.group_field), aggregate, docs, args.max_se)
     report.update(task=args.task, metric=args.metric)
     if args.json:
-        print(json.dumps(report))
+        from palingenesis.terminal import strict_json_dumps
+
+        print(strict_json_dumps(report))
     else:
         print(
             f"{args.task} {args.metric}: pgs {report['pgs']:.4f}, lm-eval {report['lmeval']:.4f}, difference "

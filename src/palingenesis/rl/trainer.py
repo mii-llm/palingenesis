@@ -19,6 +19,7 @@ Or from Python, with your own rewards and environment:
 """
 
 import contextlib
+import copy
 import functools
 import inspect
 import json
@@ -86,6 +87,7 @@ from palingenesis.opd.trainer import (
     task_names,
     trainer_state,
 )
+from palingenesis.optim import clip_or_measure_grad_norm_
 from palingenesis.rl.adapters import PolicyAdapters, is_adapter_checkpoint
 from palingenesis.rl.chat import ChatFormat
 from palingenesis.rl.config import (
@@ -255,6 +257,7 @@ class RLTrainer:
         dataset: Any = None,
         eval_dataset: Any = None,
     ):
+        config = copy.deepcopy(config)
         if dataset is not None and not config.data.dataset:
             config.data.dataset = "<python>"
         for warning in config.validate(python_rewards=bool(rewards), python_env=env is not None):
@@ -1365,6 +1368,7 @@ class RLTrainer:
                 )
             forced_t = torch.tensor(forced, dtype=torch.bool).to(device, non_blocking=True) if any(forced) else None
             reference_lp = torch.cat([self.ref_lp[id(t)] for t in micro]) if self.ref_lp else None
+            loss_details = {} if self.scenario is not None else None
             loss, stats = policy_loss(
                 lp,
                 floats[0],
@@ -1378,6 +1382,7 @@ class RLTrainer:
                 scored,
                 proximal=reference_lp if self.proximal_reference else None,
                 fresh=_fresh_tokens(longs[3]) if self.mask_stale else None,
+                details=loss_details,
             )
             stats.update(mismatch_by_bucket(lp, floats[0], longs[2], longs[3], _unmeasured(forced_t, scored)))
             if self.scenario is not None:  # the same statistics per role
@@ -1385,7 +1390,18 @@ class RLTrainer:
                 of_row = torch.tensor([names.index(t.role) for t in micro], device=device)
                 stats.update(
                     credit.role_statistics(
-                        lp, floats[0], floats[1], of_row[longs[1]], names, loss_config, entropy, reference_lp, forced_t
+                        lp,
+                        floats[0],
+                        floats[1],
+                        of_row[longs[1]],
+                        names,
+                        loss_config,
+                        entropy,
+                        reference_lp,
+                        forced_t,
+                        clipped=loss_details["clipped"],
+                        log_ratio=loss_details["log_ratio"],
+                        ratio=loss_details["ratio"],
                     )
                 )
             if self.ref_lp:
@@ -1503,6 +1519,10 @@ class RLTrainer:
         rollout. Returns the trajectories left for the plain path (groups with < 2 to train)."""
         from palingenesis.seco_tree import Branch, tree_forward_backward
 
+        credit = None
+        if self.scenario is not None:
+            from palingenesis.rl.scenarios import credit
+
         loss_config, device = self.config.loss, self.device
         current = self._current_version()
         stale_limit = self.config.rollout.max_staleness if self.mask_stale else None
@@ -1560,6 +1580,7 @@ class RLTrainer:
                 where = torch.tensor(
                     [sampled, _sampled_by(t, sampled, current, stale_limit)], dtype=torch.long, device=device
                 )
+                loss_details = {} if self.scenario is not None else None
                 loss, stats = policy_loss(
                     lp,
                     floats[0],
@@ -1573,17 +1594,27 @@ class RLTrainer:
                     scored,
                     proximal=self.ref_lp[id(t)] if self.proximal_reference else None,
                     fresh=_fresh_tokens(where[1]) if self.mask_stale else None,
+                    details=loss_details,
                 )
                 stats.update(mismatch_by_bucket(lp, floats[0], where[0], where[1], _unmeasured(forced, scored)))
                 if self.scenario is not None:
-                    from palingenesis.rl.scenarios.credit import role_statistics
-
                     names = self.scenario.roles
                     of_token = torch.full((len(sampled),), names.index(t.role), dtype=torch.long, device=device)
                     reference_lp = self.ref_lp[id(t)] if self.ref_lp else None
                     stats.update(
-                        role_statistics(
-                            lp, floats[0], floats[1], of_token, names, loss_config, entropy, reference_lp, forced
+                        credit.role_statistics(
+                            lp,
+                            floats[0],
+                            floats[1],
+                            of_token,
+                            names,
+                            loss_config,
+                            entropy,
+                            reference_lp,
+                            forced,
+                            clipped=loss_details["clipped"],
+                            log_ratio=loss_details["log_ratio"],
+                            ratio=loss_details["ratio"],
                         )
                     )
                 if self.ref_lp:
@@ -1686,7 +1717,11 @@ class RLTrainer:
                     self.engine.update_weights(self.weights.named(), self.weights.version)
         if self.parallel.fsdp and self.engine.version < self.weights.version:
             self._push_weights(self.weights.version)  # resumed: the engine holds the initial weights
-        previous = {sig: signal.signal(sig, self._request_stop) for sig in (signal.SIGUSR1, signal.SIGTERM)}
+        previous = (
+            {sig: signal.signal(sig, self._request_stop) for sig in (signal.SIGUSR1, signal.SIGTERM)}
+            if threading.current_thread() is threading.main_thread()
+            else {}
+        )
         run.rollouts = self.pipeline.in_progress
         self.orchestrator.on_wait = lambda seconds: run.waiting(seconds, f", {self.pipeline.in_progress()}")
         self.orchestrator.start(end=t.steps)
@@ -1697,6 +1732,7 @@ class RLTrainer:
                 self._eval_tasks(0)
             start_time = time.time()
             t_loss = self.config.loss
+            consecutive_high_error_steps = 0
             for step in range(self.start_step, t.steps):
                 t0 = time.perf_counter()
                 run.at = f"waiting for the rollouts of step {step + 1}"
@@ -1734,7 +1770,7 @@ class RLTrainer:
                         if self.adapters is not None and self.adapters.names:
                             # each adapter clipped by itself: one role's large gradient does not shrink another's
                             norms = [
-                                torch.nn.utils.clip_grad_norm_(group["params"], t.max_grad_norm)
+                                clip_or_measure_grad_norm_(group["params"], t.max_grad_norm)
                                 for group in self.opt.param_groups
                             ]
                             grad_norm = torch.stack([n.float() for n in norms]).norm()
@@ -1747,7 +1783,7 @@ class RLTrainer:
                             metrics["actgra/projected_grad_norm"] = float(projected_norm)
                             metrics["actgra/dense_grad_norm"] = float(dense_norm)
                         else:
-                            grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
+                            grad_norm = clip_or_measure_grad_norm_(self._trainable(), t.max_grad_norm)
                         grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
                         if trained:  # every rank steps (or none does): the parameters are sharded
                             measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
@@ -1843,12 +1879,45 @@ class RLTrainer:
                     self._async_results(step + 1, metrics)
                     if step == 0:
                         self._parity_check(metrics)
-                    if not trained:
-                        logger.warning(
-                            "step %d: no informative group (every rollout of every prompt got the same "
-                            "reward); raise rollout.max_refill or check the rewards",
-                            step + 1,
+                    error_share = max(
+                        metrics.get("outcome/rollout_errors", 0.0),
+                        metrics.get("outcome/reward_errors", 0.0),
+                        metrics.get("episode/failed", 0.0),
+                    )
+                    if error_share >= 1.0:
+                        self._log("step", metrics, step + 1)
+                        detail = batch.first_error or "see rollout errors in log"
+                        raise RuntimeError(
+                            f"step {step + 1}: every rollout failed ({detail}); "
+                            "stopping instead of finishing with an untrained model"
                         )
+                    if error_share >= 0.8:
+                        consecutive_high_error_steps += 1
+                        if consecutive_high_error_steps >= 3:
+                            self._log("step", metrics, step + 1)
+                            detail = batch.first_error or "see rollout errors in log"
+                            raise RuntimeError(
+                                f"step {step + 1}: {100 * error_share:.0f}% of rollouts failed for "
+                                f"{consecutive_high_error_steps} consecutive steps ({detail}); stopping"
+                            )
+                    else:
+                        consecutive_high_error_steps = 0
+                    if not trained:
+                        if error_share > 0:
+                            detail = f" ({batch.first_error})" if batch.first_error else ""
+                            logger.warning(
+                                "step %d: no informative group and %.0f%% of rollouts failed%s; "
+                                "check the environment or reward errors",
+                                step + 1,
+                                100 * error_share,
+                                detail,
+                            )
+                        else:
+                            logger.warning(
+                                "step %d: no informative group (every rollout of every prompt got the same "
+                                "reward); raise rollout.max_refill or check the rewards",
+                                step + 1,
+                            )
                     # a step that was measured is logged, whatever log_every: the figure is paid for
                     logged = step % config.logging.log_every == 0 or "policy/update_kl" in metrics or "update/ratio" in metrics
                     if logged:

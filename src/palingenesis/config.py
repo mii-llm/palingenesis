@@ -6,7 +6,10 @@ STATUS convention for features:
   # STATUS: experimental — Single-paper, limited testing, use with monitoring
 """
 
+import functools
 import math
+import types
+import typing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -20,7 +23,7 @@ from palingenesis.eval.config import EvalTasksConfig
 @dataclass(slots=True)
 class ModelConfig:
     name_or_path: str = "meta-llama/Llama-3.1-8B-Instruct"
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     torch_dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     # sdpa | flash_attention_2 | flash_attention_3 | flash_attention_4 | flex_attention | eager, or a Hub kernel
     # "org/repo[@rev]" loaded by transformers through the `kernels` package (AMD: "kernels-community/aiter-flash-attn@v2")
@@ -635,8 +638,8 @@ class LoggingConfig:
     run_name: str | None = None
     # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
     metrics_file: bool = True
-    use_wandb: bool = True
-    use_trackio: bool = True
+    use_wandb: bool = False
+    use_trackio: bool = False
     # Further metric backends: `module:Class` or `file.py:Class` (palingenesis.logging.Tracker documents the interface)
     trackers: list = field(default_factory=list)
     log_grad_norm: bool = True  # no effect (accepted for old configs): train/grad_norm is always logged
@@ -729,29 +732,35 @@ class Config:
         return config
 
     @classmethod
-    def from_cli(cls, args: list[str] | None = None) -> "Config":
+    def from_cli(cls, args: list[str] | None = None, *, require_config: bool = False) -> "Config":
         """Parse the config file and --section.field value overrides.
 
         The config file may be passed either as ``--config file.yaml`` or as a
         bare positional ``file.yaml`` / ``file.yml`` path (so both
-        ``pgs train --config cpt.yaml`` and ``pgs train cpt.yaml`` work). If no
-        config file is found, the built-in demo defaults are used and a loud
-        warning is emitted — silently training the default model is never intended.
+        ``pgs train --config cpt.yaml`` and ``pgs train cpt.yaml`` work). When
+        ``require_config=True`` (used by ``pgs train``), a config file or
+        ``--demo`` is required so a bare invocation never silently trains the
+        built-in demo model.
         """
         import logging
         import sys
 
-        args = sys.argv[1:] if args is None else args
+        raw_args = list(sys.argv[1:] if args is None else args)
+        demo = "--demo" in raw_args
+        if demo:
+            raw_args = [a for a in raw_args if a != "--demo"]
         config = cls()
-        config_source, overrides = cli_arguments(args)
+        config_source, overrides = cli_arguments(raw_args)
         if config_source is not None:
             config = cls.from_yaml(config_source)
-
-        if config_source is None:
+        elif require_config and not demo:
+            raise ConfigError(
+                "pgs train requires a config file (`pgs train <file>.yaml` or `--config <file>.yaml`), "
+                "or pass `--demo` to run the built-in demo defaults (start from one with `pgs init sft`)."
+            )
+        else:
             logging.getLogger(__name__).warning(
-                "No config file passed — falling back to built-in demo defaults "
-                "(model=%s, dataset=%s). Pass one with `--config <file>.yaml` or a "
-                "positional `<file>.yaml`; this is almost never what you want for a real run.",
+                "No config file passed — using built-in demo defaults (model=%s, dataset=%s).",
                 config.model.name_or_path,
                 config.data.dataset,
             )
@@ -781,7 +790,32 @@ class Config:
         """
         errors: list[str] = []
         warnings: list[str] = []
+        type_errors = validate_config_types(self)
+        try:
+            if isinstance(self.train.learning_rate, (int, float)) and not isinstance(self.train.learning_rate, bool):
+                if not math.isfinite(self.train.learning_rate) or self.train.learning_rate <= 0:
+                    errors.append(
+                        f"train.learning_rate must be a finite number > 0, got {self.train.learning_rate!r}."
+                    )
+            if isinstance(self.train.max_grad_norm, (int, float)) and not isinstance(self.train.max_grad_norm, bool):
+                if not math.isfinite(self.train.max_grad_norm) or self.train.max_grad_norm < 0:
+                    errors.append(
+                        f"train.max_grad_norm must be a finite number >= 0, got {self.train.max_grad_norm!r}."
+                    )
+            if isinstance(self.train.max_steps, int) and not isinstance(self.train.max_steps, bool):
+                if self.train.max_steps < -1:
+                    errors.append(f"train.max_steps must be >= -1 (-1 = use num_epochs), got {self.train.max_steps!r}.")
+            errors, warnings = self._validate_body(errors, warnings)
+        except TypeError:
+            if not type_errors:
+                raise
+        _merge_type_errors(errors, type_errors)
+        if errors:
+            msg = "Configuration has incompatible settings:\n" + "\n".join(f"  ✗ {e}" for e in errors)
+            raise ConfigError(msg)
+        return warnings
 
+    def _validate_body(self, errors: list[str], warnings: list[str]) -> tuple[list[str], list[str]]:
         # ── Hard incompatibilities (raise) ────────────────────────────────
         from palingenesis.accelerator import FLASH_ATTENTION_NAMES, FLASH_KERNELS, is_hub_kernel
         from palingenesis.validate_data import valid_think_tags
@@ -1201,12 +1235,7 @@ class Config:
             )
         )
 
-        # ── Raise on errors ───────────────────────────────────────────────
-        if errors:
-            msg = "Configuration has incompatible settings:\n" + "\n".join(f"  ✗ {e}" for e in errors)
-            raise ConfigError(msg)
-
-        return warnings
+        return errors, warnings
 
     def _probe_errors(self) -> list[str]:
         """logging.update_ratio_every / train_probe_rows / source_loss_every where they cannot measure."""
@@ -1848,9 +1877,156 @@ def _scalar_type(section, key: str, current):
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def _section_hints(cls: type) -> dict[str, typing.Any]:
+    """Resolved type annotations for a dataclass config section, cached per class."""
+    import dataclasses
+
+    try:
+        return typing.get_type_hints(cls)
+    except Exception:
+        return {f.name: f.type for f in dataclasses.fields(cls)}
+
+
+def _unpack_type(hint) -> tuple[bool, tuple[type, ...], tuple | None]:
+    """Return (allows_none, allowed_python_types, literal_choices_or_None) for a field annotation."""
+    origin = typing.get_origin(hint)
+    if origin is Literal:
+        vals = typing.get_args(hint)
+        allows_none = any(v is None for v in vals)
+        return allows_none, (), vals
+    if origin in (typing.Union, types.UnionType):
+        allows_none = False
+        allowed: list[type] = []
+        literals: list = []
+        for arg in typing.get_args(hint):
+            if arg is type(None):
+                allows_none = True
+                continue
+            a_none, a_types, a_lit = _unpack_type(arg)
+            allows_none = allows_none or a_none
+            allowed.extend(a_types)
+            if a_lit is not None:
+                literals.extend(a_lit)
+        return allows_none, tuple(dict.fromkeys(allowed)), (tuple(literals) if literals else None)
+    if origin is not None:
+        return False, (origin,), None
+    if isinstance(hint, type):
+        return (hint is type(None)), (() if hint is type(None) else (hint,)), None
+    return True, (), None
+
+
+def _type_label(allows_none: bool, allowed: tuple[type, ...], literals: tuple | None) -> str:
+    parts: list[str] = []
+    if literals is not None:
+        parts.append("one of " + ", ".join(repr(v) for v in literals))
+    parts.extend(t.__name__ for t in allowed)
+    if allows_none:
+        parts.append("null")
+    return " or ".join(parts) if parts else "valid value"
+
+
+def _check_typed_value(section_name: str, key: str, value, hint, where: str) -> typing.Any:
+    """Validate (and int->float widen) `value` against `hint`; raise ConfigError on mismatch."""
+    allows_none, allowed, literals = _unpack_type(hint)
+    if value is None:
+        if allows_none:
+            return None
+        raise ConfigError(f"{where}: {section_name}.{key} cannot be null (expected {_type_label(allows_none, allowed, literals)}).")
+    if literals is not None:
+        # Match literals (avoiding Python's True == 1 / False == 0 equality trap)
+        for lit in literals:
+            if type(value) is type(lit) and value == lit:
+                return value
+        if not allowed:
+            raise ConfigError(
+                f"{where}: {section_name}.{key}={value!r} must be {_type_label(allows_none, allowed, literals)}."
+            )
+    if not allowed:
+        return value
+    if isinstance(value, bool):
+        if bool in allowed:
+            return value
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type bool (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if isinstance(value, int):
+        if int in allowed:
+            return value
+        if float in allowed:
+            return float(value)
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type int (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if isinstance(value, float):
+        if float in allowed:
+            if math.isnan(value):
+                raise ConfigError(f"{where}: {section_name}.{key} cannot be NaN.")
+            return value
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type float (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if isinstance(value, str):
+        if str in allowed:
+            return value
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type str (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if isinstance(value, list):
+        if list in allowed or tuple in allowed:
+            return value
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type list (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if isinstance(value, dict):
+        if dict in allowed:
+            return value
+        raise ConfigError(
+            f"{where}: {section_name}.{key}={value!r} has wrong type dict (expected {_type_label(allows_none, allowed, literals)})."
+        )
+    if any(isinstance(value, t) for t in allowed if t is not bool):
+        return value
+    raise ConfigError(
+        f"{where}: {section_name}.{key}={value!r} has wrong type {type(value).__name__} "
+        f"(expected {_type_label(allows_none, allowed, literals)})."
+    )
+
+
+def validate_config_types(config, where: str = "config") -> list[tuple[str, str]]:
+    """Check every dataclass section's field values against their declared type annotations.
+    Returns `(field_path, message)` pairs."""
+    import dataclasses
+
+    errors: list[tuple[str, str]] = []
+    for sf in dataclasses.fields(config):
+        section = getattr(config, sf.name)
+        if not dataclasses.is_dataclass(section):
+            continue
+        hints = _section_hints(type(section))
+        for f in dataclasses.fields(section):
+            hint = hints.get(f.name)
+            if hint is None or hint is typing.Any:
+                continue
+            val = getattr(section, f.name)
+            try:
+                coerced = _check_typed_value(sf.name, f.name, val, hint, where)
+                if coerced is not val and type(coerced) is float and type(val) is int:
+                    setattr(section, f.name, coerced)
+            except ConfigError as error:
+                errors.append((f"{sf.name}.{f.name}", str(error).removeprefix(f"{where}: ")))
+    return errors
+
+
+def _merge_type_errors(errors: list[str], type_errors: list[tuple[str, str]]) -> None:
+    """Append type errors for fields not already covered by a more specific domain error."""
+    for field_path, message in type_errors:
+        if not any(field_path in e for e in errors):
+            errors.append(message)
+
+
 def _set_option(section, section_name: str, key: str, value, where: str) -> None:
-    """Set section.key = value, coerced to the option's type. Unknown or removed options
-    are errors: a misspelt option silently keeping its default is a wrong training run."""
+    """Set section.key = value, coerced and validated against the option's declared type.
+    Unknown or removed options are errors: a misspelt option silently keeping its default is a wrong training run."""
     import dataclasses
     import difflib
 
@@ -1871,6 +2047,7 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
             "%s: %s.%s has no effect: %s", where, section_name, key, _IGNORED_OPTIONS[(section_name, key)]
         )
     current = getattr(section, key)
+    hint = _section_hints(type(section)).get(key)
     target = _scalar_type(section, key, current)
     if isinstance(value, str):
         # YAML reads `2e-5` (no dot) as a string, and command-line values are strings.
@@ -1894,6 +2071,8 @@ def _set_option(section, section_name: str, key: str, value, where: str) -> None
                 raise ConfigError(
                     f"{where}: {section_name}.{key}={value!r} is not a valid {target.__name__}."
                 ) from None
+    if hint is not None and hint is not typing.Any:
+        value = _check_typed_value(section_name, key, value, hint, where)
     elif target is float and isinstance(value, int) and not isinstance(value, bool):
         value = float(value)
     setattr(section, key, value)

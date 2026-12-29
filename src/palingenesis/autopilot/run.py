@@ -51,7 +51,7 @@ def autopilot(
     seq_length: int = 4096,
     lr_sweep_steps: int = 100,
     do_ablation: bool = False,
-    trust_remote_code: bool = True,
+    trust_remote_code: bool = False,
 ):
     """Run fully autonomous training. Resumable -- re-run to continue."""
     output_path = Path(output_dir)
@@ -635,6 +635,7 @@ def main():
     parser.add_argument("--seq_length", type=int, default=4096, help="tokens per row")
     parser.add_argument("--lr_sweep_steps", type=int, default=100, help="optimizer steps of each learning rate trial")
     parser.add_argument("--ablate", action="store_true", help="also try variants of the data settings before the full training")
+    parser.add_argument("--trust-remote-code", action="store_true", help="allow custom model code from the Hugging Face Hub")
     args = parser.parse_args()
     _foreign.show_info()
 
@@ -649,6 +650,7 @@ def main():
         seq_length=args.seq_length,
         lr_sweep_steps=args.lr_sweep_steps,
         do_ablation=args.ablate,
+        trust_remote_code=args.trust_remote_code,
     )
 
 
