@@ -24,7 +24,7 @@ try:  # optional: dedupe keys are the same without it, only slower
 except ImportError:
     orjson = None
 
-from palingenesis import terminal
+from palingenesis import _foreign, terminal
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +203,7 @@ def _init_worker(chat, log_level: int) -> None:
     import torch
 
     torch.set_num_threads(1)  # one core per worker: the workers already use them all
-    logging.basicConfig(level=log_level, format="%(levelname)s: %(message)s")
+    _foreign.show_info(log_level)
     _worker_chat = chat
 
 

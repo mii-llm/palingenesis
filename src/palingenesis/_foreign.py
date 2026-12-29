@@ -114,6 +114,16 @@ def adopt(level: int = logging.WARNING) -> None:
         atexit.register(sys.stderr._write_state)
 
 
+def show_info(level: int = logging.INFO) -> None:
+    """For work that says what it does with `logger.info`: as lines of the report in a `pgs` command, as `LEVEL: message`
+    where nothing handles log records. Handlers that somebody else installed stay as they are."""
+    root = logging.getLogger()
+    if any(isinstance(h, ReportHandler) for h in root.handlers):
+        root.setLevel(level)
+    elif not root.handlers:
+        logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
+
+
 def _show_warning(message, category, filename, lineno, file=None, line=None) -> None:
     from palingenesis import terminal
 

@@ -15,13 +15,14 @@ import json
 import logging
 import math
 import os
+import shlex
 import time
 from pathlib import Path
 
 import torch
 from transformers import AutoTokenizer
 
-from palingenesis import terminal
+from palingenesis import _foreign, terminal
 from palingenesis.autopilot.adaptive_sweep import (
     TrialResult,
     adaptive_lr_sweep,
@@ -63,15 +64,13 @@ def autopilot(
     # Keep process group alive across multiple train() calls
     set_skip_cleanup(True)
 
-    logger.info("=" * 70)
-    logger.info("AUTOPILOT: Autonomous Training Optimization")
-    logger.info(f"  Output: {output_path}")
+    logger.info("run: autopilot, autonomous training optimization")
+    logger.info(f"run: output {output_path}")
     if state.get("completed_phases"):
-        logger.info(f"  Resuming: phases {state['completed_phases']} already done")
-    logger.info("=" * 70)
-    logger.info(f"  Model: {model}")
-    logger.info(f"  Data: {dataset} (split={dataset_split}, seq_length={seq_length})")
-    logger.info(f"  Plan: {_plan(state.get('completed_phases', []), lr_sweep_steps, do_ablation, max_steps)}")
+        logger.info(f"run: resuming, phases {state['completed_phases']} already done")
+    logger.info(f"run: model {model}")
+    logger.info(f"run: data {dataset} (split={dataset_split}, seq_length={seq_length})")
+    logger.info(f"run: plan {_plan(state.get('completed_phases', []), lr_sweep_steps, do_ablation, max_steps)}")
     if not val_dataset:
         logger.warning(
             f"No --val_dataset: trials are compared on the training split ({dataset_split}), so validation losses are "
@@ -87,7 +86,7 @@ def autopilot(
     # PHASE 1: Profile + Auto-Configure
     # ══════════════════════════════════════════════════════════════════════
     if "profile" not in state.get("completed_phases", []):
-        logger.info("\n[Phase 1] Profiling hardware...")
+        logger.info("[Phase 1] Profiling hardware...")
         t0 = time.perf_counter()
 
         hardware = profile_hardware()
@@ -119,13 +118,13 @@ def autopilot(
         state.setdefault("completed_phases", []).append("profile")
         _save_state(state, state_path)
 
-        logger.info(f"  GPU: {hardware['gpu_name']} ({hardware['memory_gb']:.0f}GB)")
-        logger.info(f"  Model: ~{model_params_b:.1f}B params")
+        logger.info(f"GPU: {hardware['gpu_name']} ({hardware['memory_gb']:.0f}GB)")
+        logger.info(f"Model: ~{model_params_b:.1f}B params")
         logger.info(
-            f"  Auto-config: batch={recommended['train.per_device_batch_size']}, "
+            f"Auto-config: batch={recommended['train.per_device_batch_size']}, "
             f"grad_accum={recommended['train.gradient_accumulation_steps']}"
         )
-        logger.info(f"  Phase 1 done ({time.perf_counter() - t0:.1f}s)")
+        logger.info(f"Phase 1 done ({time.perf_counter() - t0:.1f}s)")
     else:
         recommended = state["recommended"]
         logger.info("[Phase 1] Profile: cached, skipping")
@@ -151,7 +150,7 @@ def autopilot(
     # PHASE 2: Adaptive LR Sweep (coarse → refine → horizon-correct)
     # ══════════════════════════════════════════════════════════════════════
     if "lr_sweep" not in state.get("completed_phases", []):
-        logger.info(f"\n[Phase 2] Adaptive LR Sweep ({lr_sweep_steps} steps/trial)...")
+        logger.info(f"[Phase 2] Adaptive LR Sweep ({lr_sweep_steps} steps/trial)...")
         t0 = time.perf_counter()
 
         # Build sweep base config (all optimizations ON)
@@ -289,8 +288,8 @@ def autopilot(
         state.setdefault("completed_phases", []).append("lr_sweep")
         _save_state(state, state_path)
 
-        logger.info(f"  Best LR: {best_lr:.1e}")
-        logger.info(f"  Phase 2 done ({time.perf_counter() - t0:.1f}s)")
+        logger.info(f"Best LR: {best_lr:.1e}")
+        logger.info(f"Phase 2 done ({time.perf_counter() - t0:.1f}s)")
     else:
         best_lr = state["best_lr"]
         logger.info(f"[Phase 2] LR Sweep: cached (best_lr={best_lr:.1e}), skipping")
@@ -300,7 +299,7 @@ def autopilot(
     # ══════════════════════════════════════════════════════════════════════
     if do_ablation and "ablation" not in state.get("completed_phases", []):
         ablation_steps = lr_sweep_steps * 2
-        logger.info(f"\n[Phase 2.5] Ablations (LR={best_lr:.1e}, {ablation_steps} steps/trial)...")
+        logger.info(f"[Phase 2.5] Ablations (LR={best_lr:.1e}, {ablation_steps} steps/trial)...")
         t0 = time.perf_counter()
 
         from palingenesis.autopilot.ablate import generate_data_ablations, run_ablations
@@ -338,7 +337,7 @@ def autopilot(
         ]
         state.setdefault("completed_phases", []).append("ablation")
         _save_state(state, state_path)
-        logger.info(f"  Phase 2.5 done ({time.perf_counter() - t0:.1f}s)")
+        logger.info(f"Phase 2.5 done ({time.perf_counter() - t0:.1f}s)")
     elif do_ablation:
         logger.info("[Phase 2.5] Ablations: cached, skipping")
 
@@ -346,7 +345,7 @@ def autopilot(
     # PHASE 3: Full Training (all optimizations, resumable via checkpoints)
     # ══════════════════════════════════════════════════════════════════════
     if "training" not in state.get("completed_phases", []):
-        logger.info(f"\n[Phase 3] Full training (LR={best_lr:.1e}, {max_steps} steps)...")
+        logger.info(f"[Phase 3] Full training (LR={best_lr:.1e}, {max_steps} steps)...")
         t0 = time.perf_counter()
 
         from palingenesis.train import train as full_train
@@ -377,22 +376,20 @@ def autopilot(
         state.setdefault("completed_phases", []).append("training")
         state["training_time_s"] = time.perf_counter() - t0
         _save_state(state, state_path)
-        logger.info(f"  Phase 3 done ({state['training_time_s']:.1f}s)")
+        logger.info(f"Phase 3 done ({state['training_time_s']:.1f}s)")
     else:
         logger.info("[Phase 3] Training: already completed, skipping")
 
     # ══════════════════════════════════════════════════════════════════════
     # PHASE 4: Report
     # ══════════════════════════════════════════════════════════════════════
-    logger.info("\n[Phase 4] Final report")
-    logger.info("=" * 70)
-    logger.info(f"  Best LR: {best_lr:.1e}")
+    logger.info("[Phase 4] Final report")
+    logger.info(f"Best LR: {best_lr:.1e}")
     logger.info(
-        f"  Batch: {recommended['train.per_device_batch_size']}, "
+        f"Batch: {recommended['train.per_device_batch_size']}, "
         f"Accum: {recommended['train.gradient_accumulation_steps']}"
     )
-    logger.info(f"  Output: {output_path}/final")
-    logger.info("=" * 70)
+    logger.info(f"Output: {output_path}/final")
 
     # Write final report
     report = {
@@ -463,6 +460,9 @@ def _print_report(console: terminal.Console, report: dict, output_path: Path) ->
         ("Report", str(output_path / "autopilot_report.json")),
     ]
     terminal.facts(console, facts)
+    terminal.result(console, [f"OK: trained {report['max_steps']:,} steps at learning rate {report['best_lr']:.2e}"])
+    command = f"pgs eval --model {shlex.quote(f'{output_path}/final')} --tasks <tasks>"
+    terminal.next_steps(console, [("measure the model on your tasks:", command)])
 
 
 def _trial_state(trial: dict, rank: int) -> str:
@@ -624,8 +624,6 @@ def main():
     """CLI entry point for autopilot."""
     import argparse
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S")
-
     parser = argparse.ArgumentParser(description="Autopilot: autonomous training optimization")
     parser.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct")
     parser.add_argument("--dataset", required=True)
@@ -638,6 +636,7 @@ def main():
     parser.add_argument("--lr_sweep_steps", type=int, default=100)
     parser.add_argument("--ablate", action="store_true")
     args = parser.parse_args()
+    _foreign.show_info()
 
     autopilot(
         model=args.model,

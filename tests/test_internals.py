@@ -853,12 +853,12 @@ def test_sweep_report_says_what_was_probed_and_marks_the_best_layer(tmp_path, ca
     print_sweep(report, tmp_path / "probes")
     out = capsys.readouterr().out
     assert "logistic at last_prompt, 50.0% of the rows positive" in out and "80: train" in out
-    assert "* 1  attention" in out and "* best layer (validation): 1   test " in out
+    assert "* 1  attention" in out and "OK: best layer (validation): 1, test " in out
     assert report["best_layer_note"] in out and "best.safetensors (layer 1)" in out
     # no control was fitted: "-", not the "nan" of an undefined value; the table fits 80 columns
     print_sweep(sweep(store, resamples=0, control=False))
     out = capsys.readouterr().out
-    assert "control -" in out and "[nan, nan]" in out and "saved:" not in out
+    assert "control -" in out and "nan]" not in out and "Saved" not in out
     assert max(len(line) for line in out.splitlines() if "attention" in line) <= 80
 
 

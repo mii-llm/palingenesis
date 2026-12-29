@@ -546,7 +546,7 @@ def _measured(value: float, spec: str = ".4f", unit: str = "") -> str:
 def _log_time_left(start: float, done: int, total: int) -> None:
     if done < total:
         left = terminal.duration((time.perf_counter() - start) / done * (total - done))
-        logger.info(f"    {done} of at most {total} trials done, about {left} of the sweep left")
+        logger.info(f"{done} of at most {total} trials done, about {left} of the sweep left")
 
 
 def adaptive_lr_sweep(
@@ -578,21 +578,19 @@ def adaptive_lr_sweep(
     start = time.perf_counter()
 
     # ── Phase 1: Coarse sweep ─────────────────────────────────────────────
-    logger.info("=" * 50)
     logger.info("Adaptive LR Sweep — Phase 1: Coarse")
-    logger.info("=" * 50)
 
     coarse_candidates = generate_coarse_candidates(model_params_b, effective_batch_tokens)
 
     for i, lr in enumerate(coarse_candidates[:n_coarse]):
-        logger.info(f"  [{i + 1}/{n_coarse}] LR={lr:.2e}")
+        logger.info(f"[{i + 1}/{n_coarse}] LR={lr:.2e}")
         t0 = time.perf_counter()
         result = run_trial_fn(lr, steps_per_trial)
         result.time_s = time.perf_counter() - t0
 
         all_results.append(result)
         logger.info(
-            f"    loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
+            f"loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
             f"(reduction={_measured(result.loss_reduction * 100, '.1f', '%')}, {result.time_s:.1f}s)"
         )
         _log_time_left(start, len(all_results), n_coarse + n_refine)
@@ -601,27 +599,23 @@ def adaptive_lr_sweep(
     refine_candidates = generate_refinement_candidates(all_results, n_refine)
 
     if refine_candidates:
-        logger.info("=" * 50)
         logger.info("Adaptive LR Sweep — Phase 2: Refinement")
-        logger.info("=" * 50)
 
         for i, lr in enumerate(refine_candidates):
-            logger.info(f"  [{i + 1}/{n_refine}] LR={lr:.2e}")
+            logger.info(f"[{i + 1}/{n_refine}] LR={lr:.2e}")
             t0 = time.perf_counter()
             result = run_trial_fn(lr, steps_per_trial)
             result.time_s = time.perf_counter() - t0
 
             all_results.append(result)
             logger.info(
-                f"    loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
+                f"loss: {_measured(result.initial_loss)} -> {result.final_loss:.4f} "
                 f"(score={result.score:.4f}, {result.time_s:.1f}s)"
             )
             _log_time_left(start, len(all_results), n_coarse + len(refine_candidates))
 
     # ── Phase 3: Select best + adaptive horizon correction ────────────────
-    logger.info("=" * 50)
     logger.info("Adaptive LR Sweep — Phase 3: Selection + Correction")
-    logger.info("=" * 50)
 
     valid_results = [r for r in all_results if not r.diverged and math.isfinite(r.score)]
     if not valid_results:
@@ -635,7 +629,7 @@ def adaptive_lr_sweep(
 
     valid_results.sort(key=lambda r: r.score)
     best = valid_results[0]
-    logger.info(f"  Best trial: LR={best.lr:.2e} (score={best.score:.4f})")
+    logger.info(f"Best trial: LR={best.lr:.2e} (score={best.score:.4f})")
 
     # Adaptive horizon correction (replaces fixed 0.12)
     corrected_lr = correct_lr_adaptive(best.lr, steps_per_trial, full_training_steps, all_results)
@@ -643,7 +637,6 @@ def adaptive_lr_sweep(
     # Final clamping to sane SFT range
     corrected_lr = max(1e-6, min(5e-4, corrected_lr))
 
-    logger.info(f"  Final LR: {corrected_lr:.2e} (corrected for {full_training_steps} steps)")
-    logger.info("=" * 50)
+    logger.info(f"Final LR: {corrected_lr:.2e} (corrected for {full_training_steps} steps)")
 
     return corrected_lr, all_results

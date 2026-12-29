@@ -28,7 +28,7 @@ from collections.abc import Iterator
 import numpy as np
 import torch
 
-from palingenesis import terminal
+from palingenesis import _foreign, terminal
 from palingenesis.distill.cache import CacheMeta, CacheWriter, sequence_key, trained_positions, vocab_fingerprint
 from palingenesis.distill.config import TeacherSpec, parse_teachers
 from palingenesis.distill.views import TeacherView, input_field, positions_field
@@ -282,7 +282,7 @@ def build_cache(
             ("Documents", f"{rows} of the training config" + (f", on {world} ranks" if world > 1 else "")),
             ("Output", out),
         ]
-        terminal.title(console, "pgs distill-cache")
+        terminal.title(console, "pgs distill-cache", out)
         terminal.facts(console, [*terminal.log_facts(console), *facts])
     device = torch.device(f"cuda:{local_rank}") if torch.cuda.is_available() else torch.device("cpu")
 
@@ -409,8 +409,8 @@ def build_cache(
     if writer.written_rows:
         mass = topk_mass / writer.written_rows
         facts.append(("Top-k mass", f"{mass:.3f} mean probability of the {k} tokens kept (1 = the whole distribution)"))
-    terminal.heading(console, f"Cache {out}" + (f", rank {rank} of {world}" if world > 1 else ""))
-    terminal.facts(console, facts)
+    terminal.heading(console, "Cache" + (f", rank {rank} of {world}" if world > 1 else ""))
+    terminal.facts(console, [*facts, ("Path", str(out))])
     return stats
 
 
@@ -464,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
         "prompt log-probs run out of memory",
     )
     args, rest = ap.parse_known_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    _foreign.show_info()
     config = Config.from_cli(["--config", args.config, *rest])
     config.validate()
     stats = build_cache(
@@ -489,9 +489,9 @@ def main(argv: list[str] | None = None) -> int:
     if int(os.environ.get("RANK", 0)) == 0:
         console = terminal.make_console(sys.stderr)
         cache = args.out or next(s.cache for s in parse_teachers(config.distill.teachers) if s.name == args.teacher)
-        console.print()
-        terminal.paragraph(console, "Next: train on the cache with this setting of the training config:")
-        terminal.command_line(console, f"distill.teachers.{args.teacher}.cache: {cache}")
+        terminal.result(console, [f"OK: {terminal.count(stats['documents'], 'new document')} in the cache"])
+        setting = f"distill.teachers.{args.teacher}.cache: {cache}"
+        terminal.next_steps(console, [("train on the cache with this setting of the training config:", setting)])
     return 0
 
 

@@ -138,11 +138,11 @@ def main():
     mcqa = [name for name, s in config.sources.items() if s.format == "mcqa"]
     name = args.source or (mcqa[0] if mcqa else "")
     if name not in mcqa:
-        raise SystemExit(f"no mcqa source {name!r} in {args.config} (mcqa sources: {mcqa})")
+        raise SystemExit(f"pgs distill-score: error: no mcqa source {name!r} in {args.config} (mcqa sources: {mcqa})")
     source, teacher = config.sources[name], config.teachers[config.teacher_of(name)]
     device = pick_device()
     console = terminal.make_console()
-    terminal.title(console, "pgs distill-score")
+    terminal.title(console, "pgs distill-score", source.path)
     facts = [("Teacher", teacher.model), ("Pool", f"{source.path} (source {name})"), ("Output", args.out)]
     terminal.facts(console, [*terminal.log_facts(console), *facts])
 
@@ -196,12 +196,16 @@ def main():
         args.out,
     )
     report_accuracy(console, counts)
-    console.print()
-    terminal.paragraph(
-        console,
-        "Next: no row was removed and pgs distill does not read teacher_correct: filter or reweight the rows, then "
-        f"point sources.{name}.path at the result.",
+    guessed = sum(count[2] for count in counts.values())
+    above = n_correct > guessed
+    share, chance = (terminal.share(n, len(rows)) for n in (n_correct, guessed))
+    text = f"the teacher is right on {share} of {terminal.count(len(rows), 'row')}; guessing gets {chance}"
+    terminal.result(console, [f"{'OK' if above else 'WARNING'}: {text}"])
+    why = (
+        "no row was removed and pgs distill does not read teacher_correct: filter or reweight the rows, then point the "
+        "source at the result:"
     )
+    terminal.next_steps(console, [(why, f"sources.{name}.path: <the filtered {args.out}>")])
 
 
 if __name__ == "__main__":

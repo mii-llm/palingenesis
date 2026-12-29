@@ -586,7 +586,8 @@ def test_print_run_says_when_the_gaps_are_open(reason, capsys):
     cfg = SurgeryConfig(output_dir="runs/edit", iterations=6, serving_formats=["fp8_e4m3"])
     dose = {"alpha": 1.0, "edit_rel": None, "gap_mean": 0.9, "gap_se": 0.1, "active_hinges": ["neg[0]"]}
     dose |= {"edit_survival": {"projection": 0.99}, "edit_survival_served": {"fp8_e4m3": {"projection": 0.12}}}
-    report = {"iterations": [{"family_gaps": {"cont": 0.9}, "active_hinges": ["neg[0]"]}], "stop_reason": reason}
+    report = {"iterations": [{"family_gaps": {"cont": 0.9}, "active_hinges": ["neg[0]"], "gap_mean": 0.9}], "stop_reason": reason}
+    report |= {"edit": {"norm": 0.5, "rel_reference": None}}
     report |= {"doses": [{**dose, "path": "runs/edit/dose_1"}], "eval": {}, "timings": {"total": 192.0}}
     surgery._print_run(terminal.make_console(), report, cfg)
     out = capsys.readouterr().out

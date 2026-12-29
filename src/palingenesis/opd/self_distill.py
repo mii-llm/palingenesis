@@ -204,40 +204,38 @@ def build_self_distill_rows(
 def _print_report(console: terminal.Console, report: dict[str, Any], args: argparse.Namespace) -> None:
     read, kept = report["rows_in"], report["prompts_kept"]
     limit = args.max_reasoning_chars
-    drops = [
+    drops = [  # the key of the report, in words, the option that changes it
         ("skipped_unscored", "no score, prompt or answer", "--reward-field"),
         ("skipped_failed", f"score below {args.min_reward:g}", "--min-reward"),
         ("skipped_no_reasoning", "no reasoning", "--mode best_of_k, which does not need it"),
-        ("skipped_too_long", f"reasoning over {limit:,} chars" if limit else "no limit set", "--max-reasoning-chars"),
+        ("skipped_too_long", f"reasoning over {limit:,} characters" if limit else "reasoning over the limit (none is set)", "--max-reasoning-chars"),
     ]
     passed = read - sum(report[key] for key, _, _ in drops)
-    counts = [("rows_in", read, ""), *((key, report[key], why) for key, why, _ in drops)]
-    counts += [("not_best", passed - kept, "passed, but another row of the same prompt is better")]
-    counts += [("prompts_kept", kept, "written, one row per prompt")]
+    counts = [(why, report[key]) for key, why, _ in drops]
+    counts.append(("another row of the prompt is better", passed - kept))
     terminal.title(console, "pgs distill-self", " ".join(args.inputs))
     if facts := terminal.log_facts(console):
         terminal.facts(console, facts)
-    console.print()
-    rows = [(key, f"{count:,}", f"{count / max(read, 1):.1%}", why) for key, count, why in counts]
-    terminal.table(console, [("", "left"), ("rows", "right"), ("share", "right"), ("", "left")], rows)
-    console.print()
-    others = ("mode", "mean_reasoning_chars", "mean_answer_chars", "output")
-    terminal.facts(console, [(key, str(report[key])) for key in others])
-    console.print()
+    lengths = f"reasoning {report['mean_reasoning_chars']:,.0f}, answer {report['mean_answer_chars']:,.0f} characters"
+    terminal.facts(console, [("Mode", report["mode"]), ("Output", report["output"])])
+    terminal.heading(console, "Rows")
+    terminal.accounting(console, "rows", read, counts, kept, "written, one per prompt")
     if kept:
-        terminal.paragraph(console, "Next: pgs distill --config <distill.yaml> with")
-        for line in (
+        console.print()
+        terminal.facts(console, [("Mean length", lengths)])
+        terminal.result(console, [f"OK: {terminal.count(kept, 'row')} written, one per prompt"])
+        lines = [
             "teachers.self.model: self",
             f"sources.<name>: {{format: messages, path: {report['output']}, privileged_field: privileged}}",
-        ):
-            terminal.command_line(console, line)
+        ]
+        terminal.next_steps(console, [("pgs distill --config <distill.yaml> with:", lines)])
         return
     if not read:
-        terminal.issues(console, ["CRITICAL: No row kept, the output file is empty: the input has no rows."])
+        terminal.result(console, ["CRITICAL: No row kept, the output file is empty: the input has no rows."])
         return
     key, reason, option = max(drops, key=lambda drop: report[drop[0]])
-    why = f"the most common reason is {key}, {reason} ({report[key]:,} of {read:,} rows)"
-    terminal.issues(console, [f"CRITICAL: No row kept, the output file is empty: {why}. See {option}."])
+    why = f"the most common reason is {reason} ({report[key]:,} of {read:,} rows)"
+    terminal.result(console, [f"CRITICAL: No row kept, the output file is empty: {why}. See {option}."])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         report["output"] = str(out_path)
     except (OSError, ValueError) as e:
-        print(f"pgs distill-self: {e}", file=sys.stderr)
+        print(f"pgs distill-self: error: {e}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

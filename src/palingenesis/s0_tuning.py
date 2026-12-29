@@ -412,7 +412,7 @@ class S0Trainer:
             )
         logger.info(f"Discovered {len(self.layer_infos)} recurrent layers:")
         for info in self.layer_infos:
-            logger.info(f"  {info.name}: state_shape={info.state_shape}")
+            logger.info(f"{info.name}: state_shape={info.state_shape}")
 
         # 3. Create learnable S0 states
         self.s0_states = S0States(self.layer_infos).to(self.device)
@@ -577,7 +577,7 @@ def chat_batches(
 def train_epochs(trainer: S0Trainer, batches: list[dict[str, torch.Tensor]], epochs: int) -> list[float]:
     """The mean loss of every epoch, one step per batch."""
     total = epochs * len(batches)
-    logger.info(f"Training: {epochs} epochs x {len(batches)} rows = {total:,} steps (one row per step)")
+    logger.info(f"run: {epochs} epochs x {len(batches)} rows = {total:,} steps (one row per step)")
     start = logged = time.monotonic()
     losses: list[float] = []
     step = 0
@@ -590,13 +590,13 @@ def train_epochs(trainer: S0Trainer, batches: list[dict[str, torch.Tensor]], epo
             if now - logged > 30:
                 logged = now
                 left = terminal.duration((now - start) / step * (total - step))
-                logger.info(f"  Step {step:,}/{total:,} (epoch {epoch + 1}/{epochs}), about {left} left")
+                logger.info(f"progress: step {step:,}/{total:,} (epoch {epoch + 1}/{epochs}), about {left} left")
         losses.append(epoch_loss / len(batches))
         if (epoch + 1) % 10 == 0 or epoch == 0:
-            logger.info(f"Epoch {epoch + 1}/{epochs}: avg_loss={losses[-1]:.4f}")
+            logger.info(f"progress: epoch {epoch + 1}/{epochs}: avg_loss={losses[-1]:.4f}")
     if losses:
         spent = terminal.duration(time.monotonic() - start)
-        logger.info(f"Loss: {losses[0]:.4f} (epoch 1) -> {losses[-1]:.4f} (epoch {epochs}) in {spent}")
+        logger.info(f"end: loss {losses[0]:.4f} (epoch 1) -> {losses[-1]:.4f} (epoch {epochs}) in {spent}")
     return losses
 
 

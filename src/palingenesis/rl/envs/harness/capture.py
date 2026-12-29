@@ -306,11 +306,8 @@ def _print_profiles(console: Console) -> None:
     names = [p.name for p in profiles]
     for name in sorted({n for n in names if names.count(n) > 1}):
         terminal.paragraph(console, f"{name} without a version is {get_profile(name).id}")
-    terminal.paragraph(
-        console,
-        "mcp, skills: how the policy is given a task's MCP servers and skills. "
-        "resume: whether the session can continue in the next step of a multi-step task.",
-    )
+    terminal.note(console, "mcp, skills: how the policy is given a task's MCP servers and skills")
+    terminal.note(console, "resume: whether the session can continue in the next step of a multi-step task")
     terminal.heading(console, "What each profile emulates")
     terminal.table(console, [("", "left"), ("", "left")], [(p.id, p.emulates) for p in profiles])
 
@@ -350,7 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     on_request = partial(_request_line, console)
     if a.cmd == "serve":
         server = serve(Stub(script, a.out, a.model, on_request=on_request), a.host, a.port)
-        print(f"recording stub on http://{a.host}:{server.server_address[1]}/v1 -> {a.out}", flush=True)
+        address = f"http://{a.host}:{server.server_address[1]}/v1"
+        print(f"recording stub on {address} -> {a.out}", flush=True)
         try:
             while True:
                 time.sleep(3600)
@@ -358,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
             server.shutdown()
         return 0
     exits: list[int] = []
+    terminal.title(console, "pgs harness capture", a.agent)
+    facts = [*terminal.log_facts(console), ("Task", a.task), ("Script", a.script), ("Output", a.out)]
+    terminal.facts(console, facts)
     output = Path(a.out) / "harbor.log"
     with terminal.activity(console, "", f"harbor run with {a.agent}", f"its output: {output}"):
         log = capture(
@@ -365,9 +366,10 @@ def main(argv: list[str] | None = None) -> int:
             on_request=on_request, on_exit=exits.append,
         )  # fmt: skip
     n = sum(1 for _ in open(log)) if log.exists() else 0
-    print(f"{n} requests recorded -> {log}")
+    found = [f"{'OK' if n else 'CRITICAL'}: {n} requests recorded -> {log}"]
     if not n or any(exits):
-        terminal.paragraph(console, f"harbor exited with {exits[0]}; its output: {output}")
+        found.append(f"WARNING: harbor exited with {exits[0]}; its output: {output}")
+    terminal.result(console, found)
     return 0 if n else 1
 
 

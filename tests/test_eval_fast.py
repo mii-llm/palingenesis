@@ -185,12 +185,12 @@ def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
     assert lines[0].startswith("  task ") and "pass@k" in lines[0]
     assert len({line.index(" plain ") for line in lines if " plain " in line}) == 1  # aligned
     assert "0.6250 ± " in text and "(k=2)" in text and "mean of tasks" in text and "  alpha" in text
-    assert lines[-1].startswith("  8 items in ") and "first result after" in lines[-1]
+    assert any(line.startswith("  Total  8 items in ") for line in lines) and "first result after" in lines[-1]
     total = report.overall(results)
     assert total["macro_mean"]["plain"] == pytest.approx(0.625) and total["items"] == 8
     md = report.markdown({"model": "m", "results": results})
     assert md.startswith("# Evaluation of `m`") and "| sums | plain | 4 |" in md and "| category | items | score | stderr |" in md
-    assert report.table([]).splitlines()[-1].startswith("  0 items")
+    assert report.table([]).splitlines()[-1].startswith("  Total  0 items")
 
 
 def _summary(task, mode, rows, **more):
@@ -210,14 +210,18 @@ def _details(results):
     from palingenesis import terminal
     from palingenesis.eval import report
 
-    return terminal.rendered(lambda console: report.print_details(console, results))
+    def both(console):
+        report.print_details(console, results)
+        report.print_verdict(console, results)
+
+    return terminal.rendered(both)
 
 
 def test_report_says_what_a_score_leaves_out():
     from palingenesis.eval import report
 
     fine = _summary("sums", "plain", [_row(0, [1.0, 0.0]), _row(1, [1.0, 1.0])])
-    assert _details([fine]) == ""
+    assert _details([fine]).strip().startswith("OK: sums [plain] 0.7500, CI [") and "no warning" in _details([fine])
     partial = _summary(
         "sums", "think",
         [_row(0, [1.0], ("stop", "error")), _row(1, [1.0, 1.0], ("length", "length"), (True, True)), _row(2, [], ("turns", "turns"))],

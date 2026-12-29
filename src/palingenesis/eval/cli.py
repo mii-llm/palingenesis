@@ -80,19 +80,24 @@ def _list_tasks() -> int:
 
     tasks = builtin_tasks()
     if not tasks:
-        print("pgs eval: no built-in tasks found", file=sys.stderr)
+        print("pgs eval: error: no built-in tasks found", file=sys.stderr)
         return 1
     console = terminal.make_console()
-    terminal.title(console, "Built-in tasks", "(pgs eval --tasks <name>,...)")
+    terminal.title(console, "pgs eval --list", terminal.count(len(tasks), "built-in task"))
+    console.print()
     rows = []
     for name in tasks:
         task = load_task(name)
         kind = "loglikelihood" if task.output == "choices" else f"scorer {task.scorer or ', '.join(task.rewards)}"
         rows.append([name, f"{task.dataset} [{task.split}]", kind, task.description])
     terminal.table(console, [("task", "left"), ("dataset", "left"), ("scoring", "left"), ("description", "left")], rows)
-    console.print()
-    terminal.title(console, "Suites", "(pgs eval --suite <name>)")
+    terminal.heading(console, "Suites")
     terminal.facts(console, [(name, ", ".join(t.name for t in load_suite(name))) for name in builtin_suites()])
+    steps = [
+        ("run some of them:", "pgs eval --model <checkpoint> --tasks <name>,<name>"),
+        ("or a suite, in both thinking modes:", "pgs eval --model <checkpoint> --suite core --modes plain,think"),
+    ]
+    terminal.next_steps(console, steps)
     return 0
 
 
@@ -334,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.warning(warning)
         report = run(config, cli_sampling)
     except EvalConfigError as e:
-        print(f"pgs eval: {e}", file=sys.stderr)
+        print(f"pgs eval: error: {e}", file=sys.stderr)
         return 1
     if args.push_to_hub:
         from palingenesis.eval.report import push_to_hub
@@ -343,26 +348,26 @@ def main(argv: list[str] | None = None) -> int:
         try:
             report["hub"] = push_to_hub(report["output_dir"], args.push_to_hub)
         except Exception as e:  # noqa: BLE001 — the results are on disk either way
-            print(f"pgs eval: --push_to_hub {args.push_to_hub}: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"pgs eval: error: --push_to_hub {args.push_to_hub}: {type(e).__name__}: {e}", file=sys.stderr)
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        from palingenesis.eval.report import print_details, print_results, run_facts
+        from palingenesis.eval.report import print_details, print_results, print_verdict, run_facts
 
         console = terminal.make_console()
         terminal.title(console, "pgs eval", str(report["model"]))
-        terminal.facts(console, run_facts(report))
+        terminal.facts(console, [*terminal.log_facts(console), *run_facts(report)])
         console.print()
         print_results(console, report["results"], args.categories, config.run.confidence)
         print_details(console, report["results"])
-        console.print()
         where = [("Results", f"{report['output_dir']} (summary.json, report.md)")]
         if report.get("hub"):
             where.append(("Pushed to", str(report["hub"])))
         terminal.facts(console, where)
-        terminal.paragraph(console, "To compare with another run, task by task:")
+        print_verdict(console, report["results"])
         results = Path(report["results"][0]["results"])
-        terminal.command_line(console, f"pgs compare OTHER_RUN/{shlex.quote(results.name)} {shlex.quote(str(results))}")
+        compare = f"pgs compare OTHER_RUN/{shlex.quote(results.name)} {shlex.quote(str(results))}"
+        terminal.next_steps(console, [("compare it with another run, task by task:", compare)])
     return 0 if any(s["items"] for s in report["results"]) else 1
 
 

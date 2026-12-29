@@ -85,6 +85,7 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import time
 from collections.abc import Callable, Sequence
@@ -93,7 +94,7 @@ from pathlib import Path
 
 import torch
 
-from palingenesis import terminal
+from palingenesis import _foreign, terminal
 from palingenesis.margins import MarginReader, decision_ids, load_twins, log_odds
 from palingenesis.precision import SurvivalMeter, cast_tensor, simulate_cast
 
@@ -1623,23 +1624,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     model_opts(p)
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
-    if not logging.getLogger().handlers:
-        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    _foreign.show_info()
     try:
         if a.cmd == "run":
             cfg = SurgeryConfig.from_yaml(a.config, a.set)
             if a.overwrite:
                 cfg.overwrite = True
-            report = run_surgery(cfg)
-            first, last = report["iterations"][0], report["iterations"][-1]
-            terminal.echo(
-                terminal.make_console(),
-                f"surgery: {len(report['iterations']) - 1} step(s), gap {first['gap_mean']:.3f} -> "
-                f"{last['gap_mean']:.3f} ({report['stop_reason']}), edit {report['edit']['norm']:.4g}"
-                + (f" = {report['edit']['rel_reference']:.4f} of |θ0 - ref|" if report["edit"]["rel_reference"] else "")
-                + f" -> {cfg.output_dir}",
-            )
-            _print_run(terminal.make_console(), report, cfg)
+            console = terminal.make_console()
+            _print_run_head(console, a.config, cfg)
+            _print_run(console, run_surgery(cfg), cfg)
             return 0
         from transformers import AutoTokenizer
 
@@ -1708,15 +1701,33 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             console.print()
-            terminal.facts(console, [("group cosine (mean)", f"{res['group_cos_mean']:.3f}")])
-            rows = [(str(k), f"{v:.3f}") for k, v in res["coverage"].items()]
-            terminal.table(console, [("K", "right"), ("coverage", "right")], rows)
-            note = "coverage: share of the target's margin gradient inside the span of the first K group gradients"
-            terminal.paragraph(console, note)
+            rows = [(str(k), f"{v:.3f}", terminal.meter(v)) for k, v in res["coverage"].items()]
+            terminal.table(console, [("K", "right"), ("coverage", "right"), ("", "left")], rows)
+            terminal.note(
+                console,
+                "coverage: share of the target's margin gradient inside the span of the first K group gradients",
+            )
+            most, share = list(res["coverage"].items())[-1]
+            cosine = f"group cosine (mean) {res['group_cos_mean']:.3f}"
+            terminal.result(console, [f"OK: {most} groups cover {share:.1%} of the target's gradient; {cosine}"])
         return 0
     except (SurgeryConfigError, ValueError) as e:
-        print(f"pgs surgery: {e}", file=sys.stderr)
+        print(f"pgs surgery: error: {e}", file=sys.stderr)
         return 1
+
+
+def _print_run_head(console, path: str, cfg: SurgeryConfig) -> None:
+    terminal.title(console, "pgs surgery run", path)
+    families = ", ".join(f"{name} ({f.constraint} {f.target}, {f.path})" for name, f in cfg.families.items())
+    facts = [
+        *terminal.log_facts(console),
+        ("Model", cfg.model),
+        ("Reference", cfg.reference or "none"),
+        ("Families", families),
+        ("Steps", f"at most {cfg.iterations}, trust {cfg.trust:g}, cap {cfg.cap:g} ({cfg.trust_ref})"),
+        ("Output", cfg.output_dir),
+    ]
+    terminal.facts(console, facts)
 
 
 def _dropped_text(dropped: int, max_side_tokens: int | None) -> str:
@@ -1776,8 +1787,13 @@ def _print_margins(rows: list[dict], side: str, max_side_tokens: int | None = No
 
 
 def _print_run(console, report: dict, cfg: SurgeryConfig) -> None:
-    """What the result line of a run does not say: why it stopped early, the doses, the held-out margins."""
-    last, reason = report["iterations"][-1], report["stop_reason"]
+    """The doses, the held-out margins, and how the run ended."""
+    first, last, reason = report["iterations"][0], report["iterations"][-1], report["stop_reason"]
+    edit = f"edit {report['edit']['norm']:.4g}"
+    if report["edit"]["rel_reference"]:
+        edit += f" = {report['edit']['rel_reference']:.4f} of |θ0 - ref|"
+    steps = terminal.count(len(report["iterations"]) - 1, "step")
+    done = f"{steps}, gap {first['gap_mean']:.3f} -> {last['gap_mean']:.3f} ({reason}), {edit}"
     why = {
         "max_iterations": f"iterations = {cfg.iterations} reached",
         "cap": f"the edit reached cap = {cfg.cap:g}",
@@ -1786,8 +1802,9 @@ def _print_run(console, report: dict, cfg: SurgeryConfig) -> None:
     if reason in why:
         gaps = ", ".join(f"{name} {gap:.3f}" for name, gap in last["family_gaps"].items()) or "none"
         hinges = ", ".join(last["active_hinges"]) or "none"
-        text = f"WARNING: not converged: {why[reason]}; family gaps: {gaps}; active hinges: {hinges}"
-        terminal.issues(console, [text])
+        found = [f"WARNING: not converged: {why[reason]}; family gaps: {gaps}; active hinges: {hinges}", f"INFO: {done}"]
+    else:
+        found = [f"OK: {done}"]
 
     terminal.heading(console, "Doses")
     served = cfg.serving_formats
@@ -1800,7 +1817,7 @@ def _print_run(console, report: dict, cfg: SurgeryConfig) -> None:
         cells.append([f"{d['alpha']:g}", edit, gap, str(len(d["active_hinges"])),
                       *(f"{x['projection']:.3f}" for x in survival), d["path"]])  # fmt: skip
     terminal.table(console, [*((x, "right") for x in names), ("path", "left")], cells)
-    terminal.paragraph(console, "survival: projection of the saved edit on the intended one (1 = intact, 0 = lost)")
+    terminal.note(console, "survival: projection of the saved edit on the intended one (1 = intact, 0 = lost)")
 
     for name, stats in report["eval"].items():
         terminal.heading(console, f"Margins on eval.{name}: {cfg.eval[name].path}")
@@ -1809,6 +1826,10 @@ def _print_run(console, report: dict, cfg: SurgeryConfig) -> None:
     console.print()
     took = terminal.duration(report["timings"]["total"])
     terminal.facts(console, [("Report", str(Path(cfg.output_dir) / "surgery_report.json")), ("Time", took)])
+    terminal.result(console, found)
+    if report["doses"]:
+        command = f"pgs eval --model {shlex.quote(report['doses'][-1]['path'])} --tasks <tasks>"
+        terminal.next_steps(console, [("what the edit does to your tasks:", command)])
 
 
 if __name__ == "__main__":

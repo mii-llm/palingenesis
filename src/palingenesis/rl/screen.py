@@ -47,6 +47,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
+
 from palingenesis import terminal
 from palingenesis.evalstats import wilson_interval
 
@@ -256,7 +258,7 @@ def print_header(console, config, args, model: str, sampling: str, n_rows: int, 
     terminal.facts(console, facts)
 
 
-def _pass_rates(summary: dict) -> list[tuple[str, str, str, str]]:
+def _pass_rates(summary: dict) -> list[tuple[str, str, str, Text]]:
     """The histogram with the rows never and always solved apart from the bins they are counted in."""
     (_, low), *middle, (_, high) = summary["histogram"].items()
     bins = [
@@ -269,7 +271,7 @@ def _pass_rates(summary: dict) -> list[tuple[str, str, str, str]]:
     ]
     top = max(max(n for _, n in bins), 1)
     total = max(summary["rows"], 1)
-    return [(name, f"{n:,}", f"{n / total:.1%}", "█" * (n and max(1, round(20 * n / top)))) for name, n in bins]
+    return [(name, f"{n:,}", terminal.share(n, total), terminal.meter(n / top)) for name, n in bins]
 
 
 def _finish_facts(records: list[tuple[dict, dict]]) -> list[tuple[str, str]]:
@@ -337,25 +339,21 @@ def print_report(console, config, args, overrides: list[str], records: list[tupl
     terminal.table(console, columns, _pass_rates(summary))
     if summary.get("families"):
         _print_families(console, summary["families"])
-    if found := _warnings(summary, args):
-        console.print()
-        terminal.issues(console, found)
-
     files = [("kept", summary["kept_file"]), ("all, with results", args.output)]
     if "triage" in summary:
         files += [("unsolved", summary["triage"]["zero_pass_file"]), ("solved", summary["triage"]["solved_file"])]
     terminal.heading(console, "Files")
     for name, path in files:  # not facts(): a path to copy is never folded
         terminal.command_line(console, f"{name:<17}  {path}", indent=2)
+    done = [f"OK: {kept} of {summary['rows']:,} kept"] if summary["kept"] else []
+    terminal.result(console, _warnings(summary, args) + done)
 
     if summary["kept"] and args.split == "train":
         policy = ["--model.policy", args.model] if args.model else []
         command = ["pgs", "rl", "--config", args.config, *overrides, *policy, "--data.dataset", summary["kept_file"]]
-        console.print()
-        terminal.paragraph(console, "Next, train on the kept rows:", style=terminal.QUIET)
-        terminal.command_line(console, shlex.join(command))
+        terminal.next_steps(console, [("train on the kept rows:", shlex.join(command))])
         if config.data.eval_size and not config.data.eval_dataset:
-            terminal.paragraph(
+            terminal.note(
                 console,
                 f"data.eval_size is {config.data.eval_size}: this takes its held-out rows from the kept rows, not the "
                 "rows held out here.",

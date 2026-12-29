@@ -51,21 +51,26 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
     if a.list or a.name is None:
         console = terminal.make_console()
-        terminal.title(console, "Example configs", "(pgs init <name> [dest])")
+        terminal.title(console, "pgs init", terminal.count(len(EXAMPLES), "example config"))
+        console.print()
         rows = [(name, f"{cmd} --config {name}.yaml", what) for name, (cmd, what) in EXAMPLES.items()]
         terminal.table(console, [("name", "left"), ("then run", "left"), ("what it trains", "left")], rows)
+        terminal.next_steps(console, [("write one here:", "pgs init <name> [<file>]")])
         return 0
     try:
         path = write_example(a.name, a.dest, a.force)
     except FileExistsError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"pgs init: error: {e}", file=sys.stderr)
         return 1
     console = terminal.make_console()
     command = EXAMPLES[a.name][0]
     checked = command == "pgs train"  # pgs validate reads the config of pgs train only
-    then = "check them and train" if checked else "train"
-    terminal.paragraph(console, f"Wrote {path}. Edit the model and the data, then {then}:")
+    terminal.title(console, "pgs init", a.name)
+    terminal.result(console, [f"OK: wrote {path}"])
+    steps = [("edit the model and the data, then check the data:", shlex.join(["pgs", "validate", str(path)]))]
+    train = f"{command} --config {shlex.quote(str(path))}"
     if checked:
-        terminal.command_line(console, shlex.join(["pgs", "validate", str(path)]))
-    terminal.command_line(console, f"{command} --config {shlex.quote(str(path))}")
+        terminal.next_steps(console, [*steps, ("train:", train)])
+    else:
+        terminal.next_steps(console, [("edit the model and the data, then train:", train)])
     return 0

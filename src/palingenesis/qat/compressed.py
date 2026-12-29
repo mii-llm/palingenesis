@@ -43,7 +43,7 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
-from palingenesis import terminal
+from palingenesis import _foreign, terminal
 from palingenesis.qat.formats import Quantized, e8m0_encode, global_scale_from_amax, pack_e2m1
 
 logger = logging.getLogger(__name__)
@@ -319,14 +319,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.activations == "nvfp4" and not args.calibration:
         parser.error("--activations nvfp4 needs --calibration (a text file): its input scales are static")
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    _foreign.show_info()
     console = terminal.make_console(sys.stderr)  # stdout is the JSON summary
     facts = [
         ("Model", args.model),
         ("Format", f"{args.format} weights, {args.activations} activations, {args.scales} scales"),
         ("Output", args.out + (f" and {args.dequantized} (dequantized bf16)" if args.dequantized else "")),
     ]
-    terminal.title(console, "pgs quantize")
+    terminal.title(console, "pgs quantize", args.model)
     terminal.facts(console, [*terminal.log_facts(console), *facts])
     with terminal.activity(console, "", f"load the model on {args.device}"):
         tok = AutoTokenizer.from_pretrained(args.model)
@@ -393,7 +393,7 @@ def _print_report(console: terminal.Console, plugin, before: int, out: Path) -> 
     kept = f"{len(plugin.skipped):,} kept in full precision{' (named above)' if plugin.skipped else ''}"
     facts = [
         ("Layers", f"{len(report):,} quantised, {kept}"),
-        ("Size", f"{before / 1e9:,.3f} GB in bf16 -> {after / 1e9:,.3f} GB ({after / max(before, 1):.0%})"),
+        ("Size", f"{before / 1e9:,.3f} GB in bf16 -> {after / 1e9:,.3f} GB on disk ({after / max(before, 1):.0%})"),
         ("Error", f"mean {sum(e for e, _ in errors) / len(errors):.3g}, largest {errors[0][0]:.3g}"),
         ("Saturated", f"at most {saturated:.1%} of the blocks of a layer"),
         ("Output", str(out)),
@@ -403,9 +403,12 @@ def _print_report(console: terminal.Console, plugin, before: int, out: Path) -> 
     terminal.heading(console, "Layers with the largest error (squared error / squared weight)")
     rows = [(name, f"{e:.3g}", f"{report[name]['saturated_blocks']:.1%}") for e, name in errors[:5]]
     terminal.table(console, [("layer", "left"), ("error", "right"), ("saturated", "right")], rows)
-    console.print()
-    terminal.paragraph(console, "Next: serve it, or compare it with the original on your tasks (pgs eval)")
-    terminal.command_line(console, f"vllm serve {shlex.quote(str(out))}")
+    layers = terminal.count(len(report), "layer")
+    terminal.result(console, [f"OK: {layers} quantised, {after / max(before, 1):.0%} of the size in bf16"])
+    path = shlex.quote(str(out))
+    against = "compare it with the original on your tasks (the same command for the original, then pgs compare):"
+    steps = [("serve it:", f"vllm serve {path}"), (against, f"pgs eval --model {path} --tasks <tasks>")]
+    terminal.next_steps(console, steps)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from rich.text import Text
 
-from palingenesis import __version__, terminal
+from palingenesis import __version__, _foreign, terminal
 from palingenesis._entry import ending
 
 BANNER = rf"""
@@ -176,7 +176,6 @@ def main():
     # Remove the command from argv for downstream parsers
     typed = sys.argv[2:]
     if cmd not in CONFIG_COMMANDS:  # the log of a trainer has its own format
-        from palingenesis import _foreign
 
         _foreign.adopt()
     sys.argv = [f"pgs {cmd}", *_name_first_argument(cmd, typed)]  # argparse shows argv[0] in a usage line
@@ -629,8 +628,17 @@ def _run_s0_tune():
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    _foreign.show_info()
     logger = logging.getLogger(__name__)
+    console = terminal.make_console()
+    terminal.title(console, "pgs s0-tune", args.model)
+    options = f"alpha {args.alpha:g}, learning rate {args.lr:g}, weight decay {args.weight_decay:g}"
+    facts = [
+        ("Data", args.data),
+        ("Training", f"{terminal.count(args.epochs, 'epoch')}, {options}"),
+        ("Output", args.output),
+    ]
+    terminal.facts(console, [*terminal.log_facts(console), *facts])
 
     # Load data
     data_path = Path(args.data)
@@ -666,11 +674,15 @@ def _run_s0_tune():
         batches = chat_batches(samples, tokenizer, args.messages_field, args.max_seq_length)
     except ValueError as e:
         sys.exit(f"pgs s0-tune: error: {e}")
-    train_epochs(trainer, batches, args.epochs)
-
-    # Save
+    losses = train_epochs(trainer, batches, args.epochs)
     trainer.save(args.output)
-    logger.info(f"S0 states saved to {args.output}")
+    fell = not losses or losses[-1] < losses[0]
+    course = f", loss {losses[0]:.4f} -> {losses[-1]:.4f}" if losses else ""
+    end = f"{'OK' if fell else 'WARNING: the loss did not fall'}: S0 states saved to {args.output}{course}"
+    terminal.result(console, [end])
+    use = f"hooks = inject_s0_states(model, {args.output!r})"
+    lines = ["from palingenesis.s0_tuning import inject_s0_states", f"{use}  # keep the reference: it holds the hooks"]
+    terminal.next_steps(console, [("use them on the loaded model, in Python:", lines)])
 
 
 def _torch_version() -> str:

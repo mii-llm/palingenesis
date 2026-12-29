@@ -52,7 +52,7 @@ def test_prepare_counts_add_up_and_name_the_next_command(tmp_path, tok_dir, monk
     argv = ("--model", tok_dir, "--data", data, "--output", out, "--budget", 10, "--eval_holdout", 3)
     _pgs(monkeypatch, prepare.main, *argv)
     text = capsys.readouterr().out
-    assert _line(text, "loaded").split() == ["loaded", "22"]
+    assert _line(text, "read").split() == ["read", "22"]
     assert _line(text, "duplicate").split() == ["duplicate", "1", "4.5%"]
     assert _line(text, "held out").endswith("3  13.6%") and _line(text, "written").endswith("10  45.5%")
     table = text[text.index("Rows") : text.index("written")].splitlines()[3:-1]
@@ -164,10 +164,15 @@ def test_distill_self_says_where_the_rows_went(tmp_path, capsys):
     out = tmp_path / "kd.jsonl"
     assert main([str(H.write_rows(tmp_path / "in.jsonl", rows)), "-o", str(out)]) == 0
     text = capsys.readouterr().out
-    counts = {key: int(_line(text, key).split()[1]) for key in ("rows_in", "not_best", "prompts_kept")}
-    assert counts == {"rows_in": 5, "not_best": 1, "prompts_kept": 1}
-    skipped = [int(line.split()[1]) for line in text.splitlines() if line.strip().startswith("skipped_")]
-    assert skipped == [1, 1, 1, 0] and sum(skipped) == 5 - 1 - 1
+    table = [line.rsplit(maxsplit=2) for line in text[text.index("  read") :].splitlines()[1:6]]
+    assert {why.strip(): int(rows) for why, rows, _ in table} == {
+        "no score, prompt or answer": 1,
+        "score below 0.5": 1,
+        "no reasoning": 1,
+        "another row of the prompt is better": 1,
+        "written, one per prompt": 1,
+    }
+    assert _line(text, "read").split() == ["read", "5"] and "not accounted for" not in text
 
     assert main([str(H.write_rows(tmp_path / "bad.jsonl", rows[2:3])), "-o", str(out)]) == 1
     assert "CRITICAL: No row kept" in (text := capsys.readouterr().out) and "--min-reward" in text
@@ -219,7 +224,7 @@ def test_s0_rows_and_epochs(caplog):
         assert batches[0]["labels"].tolist() == [[-100, -100, 3, 4]]
         assert train_epochs(Trainer(), batches, 3) == [2.5, 2.0, 1.5]
     assert "3 read, 1 used, dropped: 1 no 'messages', 1 cannot be rendered" in caplog.text
-    assert "no such role" in caplog.text and "Loss: 2.5000 (epoch 1) -> 1.5000 (epoch 3)" in caplog.text
+    assert "no such role" in caplog.text and "end: loss 2.5000 (epoch 1) -> 1.5000 (epoch 3)" in caplog.text
     with pytest.raises(ValueError, match="no usable row of 1"):
         chat_batches([{"messages": "bad"}], _Template(2))
     with pytest.raises(ValueError, match="no trained token in 1 rows"):

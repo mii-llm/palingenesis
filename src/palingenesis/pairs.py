@@ -38,9 +38,10 @@ import hashlib
 import json
 import random
 import re
+import shlex
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import permutations
 from pathlib import Path
 from typing import Any
@@ -543,18 +544,18 @@ def _print_build(console: terminal.Console, report: dict[str, Any], args: argpar
     limit = f"at most {args.max_edit * 100:.4g}% of the prompt's words changed (--max_edit)"
     if args.max_edit_words:
         limit += f", at most {_n(args.max_edit_words, 'word')} (--max_edit_words)"
-    facts = [("Limit", limit), ("Rows", f"{report['rows']:,} in {_n(report['twin_groups'], 'twin group')}")]
-    for reason, count in report["dropped"].items():
-        noun, why = _DROPS[reason]
-        facts.append(("Dropped", f"{_n(count, noun)}: {why}"))
-    facts.append(("Pairs", f"{report['pairs']:,} (each direction of a twin is one pair)"))
+    facts = [
+        ("Limit", limit),
+        ("Rows", f"{report['rows']:,} in {_n(report['twin_groups'], 'twin group')}"),
+        *_dropped((_n(count, _DROPS[reason][0]), _DROPS[reason][1]) for reason, count in report["dropped"].items()),
+        ("Pairs", f"{report['pairs']:,} (each direction of a twin is one pair)"),
+    ]
     if report["prompt_edit_words_mean"] is not None:
         facts.append(("Prompt edit", f"{report['prompt_edit_words_mean']:.4g} words changed on average"))
     if "misread_pairs" in report:
         facts.append(("Misread", f"{_n(report['misread_pairs'], 'pair')}: the model gave the sibling's answer"))
     terminal.facts(console, [*facts, ("Output", report["output"])])
-    console.print()
-    _print_written(console, report["pairs"])
+    _print_written(console, report["pairs"], report["output"])
 
 
 def _print_header(console: terminal.Console, command: str, subject: str) -> None:
@@ -563,9 +564,22 @@ def _print_header(console: terminal.Console, command: str, subject: str) -> None
         terminal.facts(console, facts)
 
 
-def _print_written(console: terminal.Console, pairs: int) -> None:
+def _dropped(counts: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """What was left out and why, a fact each; the reasons that took nothing share the last one."""
+    counts = list(counts)
+    facts = [("Dropped", f"{number}: {why}") for number, why in counts if not number.startswith("0 ")]
+    if none := [f"{number}: {why}" for number, why in counts if number.startswith("0 ")]:
+        facts.append(("Not dropped" if facts else "Dropped", "; ".join(none)))
+    return facts
+
+
+def _print_written(console: terminal.Console, pairs: int, path: str) -> None:
     written = f"OK: {_n(pairs, 'pair')} written."
-    terminal.issues(console, [written if pairs else "CRITICAL: No pairs: the output file is empty."])
+    terminal.result(console, [written if pairs else "CRITICAL: No pairs: the output file is empty."])
+    if pairs:
+        steps = [("look for duplicates and contradictions:", f"pgs pairs check {shlex.quote(path)}")]
+        train = f"pgs train --config <dpo.yaml> --data.dataset {shlex.quote(path)}"
+        terminal.next_steps(console, [*steps, ("train on them (dpo.enabled: true):", train)])
 
 
 def _print_mine(
@@ -584,8 +598,12 @@ def _print_mine(
         ("Strategy", f"{report['strategy']}, at most {_n(args.max_per_prompt, 'pair')} per prompt"),
         ("Limits", ", ".join(limits)),
         ("Rows", f"{report['rows_in']:,}"),
-        ("Skipped", f"{_n(report['skipped_finish'], 'row')}: {failed}"),
-        ("Skipped", f"{_n(report['skipped_unusable'], 'row')}: no reward, prompt or response"),
+        *_dropped(
+            [
+                (_n(report["skipped_finish"], "row"), failed),
+                (_n(report["skipped_unusable"], "row"), "no reward, prompt or response"),
+            ]
+        ),
         ("Prompts", f"{report['prompt_groups']:,} with a usable row"),
         ("Without pair", f"{_n(report['skipped_no_gap'], 'prompt')}: one usable row, or no two within the limits"),
     ]
@@ -613,11 +631,10 @@ def _print_mine(
         console.print()
         rows = [(name, f"{buckets[name]:,}", f"{kept:,}") for name, kept in report["by_bucket"].items()]
         terminal.table(console, [(args.balance_by, "left"), ("found", "right"), ("kept", "right")], rows)
-    console.print()
     if report["pairs"] and not report["train_pairs"]:
-        terminal.issues(console, ["WARNING: Every pair went to the eval split: the output file is empty."])
+        terminal.result(console, ["WARNING: Every pair went to the eval split: the output file is empty."])
     else:
-        _print_written(console, report["pairs"])
+        _print_written(console, report["pairs"], report["output"])
 
 
 def _mean_lengths(rows: list[dict], args: argparse.Namespace) -> str:
@@ -658,9 +675,8 @@ def _print_check(
         ]
     terminal.facts(console, facts)
     if any(report["examples"].values()):
-        terminal.paragraph(console, "Row numbers count from 0, without blank lines.", style=terminal.QUIET)
-    console.print()
-    terminal.issues(console, _check_issues(report, args.require_balanced))
+        terminal.note(console, "row numbers count from 0, without blank lines")
+    terminal.result(console, _check_issues(report, args.require_balanced))
 
 
 def _check_issues(report: dict[str, Any], require_balanced: bool) -> list[str]:
@@ -809,7 +825,7 @@ def main(argv: list[str] | None = None) -> int:
                     errors += report["unbalanced_twin_pairs"]
                 code = 1 if errors else 0
     except (OSError, ValueError) as e:
-        print(f"pgs pairs: {describe(e)}", file=sys.stderr)
+        print(f"pgs pairs: error: {describe(e)}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

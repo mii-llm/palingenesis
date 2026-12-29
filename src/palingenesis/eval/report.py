@@ -33,14 +33,14 @@ def _cells(summary: dict) -> list[str]:
         str(summary["mode"]),
         str(summary["items"]),
         f"{mean['estimate']:.4f} ± {summary.get('stderr', 0.0):.4f}" if mean else "unscored",
-        f"[{mean['lo']:.3f}, {mean['hi']:.3f}]" if mean else "",
+        f"[{mean['lo']:.4f}, {mean['hi']:.4f}]" if mean else "",
         f"{passk['estimate']:.4f} (k={k})" if passk else "",
-        f"{summary['completion_tokens']['mean']:.0f}",
+        f"{summary['completion_tokens']['mean']:,.0f}",
         f"{summary['truncated_share']:.1%}",
         f"{summary['loop_share']:.1%}",
-        f"{summary.get('items_per_second', 0.0):.1f}",
-        f"{summary.get('tokens_per_second', 0.0):.0f}",
-        f"{seconds:.1f}s" + (" (cached)" if summary.get("cache_hits") and not summary.get("engine_requests") else ""),
+        terminal.rate(summary.get("items_per_second", 0.0)),
+        terminal.rate(summary.get("tokens_per_second", 0.0)),
+        terminal.took(seconds) + (" (cached)" if summary.get("cache_hits") and not summary.get("engine_requests") else ""),
     ]
 
 
@@ -80,14 +80,20 @@ def print_results(
     """Two tables, each narrow enough for 80 columns: the scores (a line per task and mode, and per category; the mean
     of the tasks per mode), then how the samples ended and how fast they came. Last, the run's totals."""
     scores: list[list[str | Text]] = []
-    samples = []
+    samples, marked = [], False
     for r in results:
         task, mode, items, score, interval, passk, tokens, truncated, loops, *speed = _cells(r)
         if r.get("mean_score") and r.get("k", 1) > 1 and not passk:
             passk = f"n/a (k={r['k']})"
         scores.append([task, mode, items, score, interval, passk])
         unscored = r.get("unscored_samples", 0)
-        samples.append([task, mode, f"{unscored}/{r['samples']}" if unscored else "0", truncated, loops, tokens, *speed])
+        cells = [
+            (f"{unscored:,}/{r['samples']:,}" if unscored else "0", bool(unscored)),
+            (truncated, r["truncated_share"] > MANY_TRUNCATED),
+            (loops, r["loop_share"] > MANY_LOOPS),
+        ]
+        marked = marked or any(bad for _, bad in cells)
+        samples.append([task, mode, *(_marked(*cell) for cell in cells), tokens, *speed])
         for name, c in (r.get("categories") or {}).items() if categories else ():
             scores.append(["  " + name, "", str(c["items"]), f"{c['score']:.4f} ± {c['stderr']:.4f}", "", ""])
     total = overall(results)
@@ -98,19 +104,28 @@ def print_results(
     console.print()
     if results:
         width = max(cell_len(str(row[0])) for row in scores)  # both tables' columns start at the same place
-        names = ("task".ljust(width), "mode", "unscored", "trunc", "loops", "tokens", "items/s", "tok/s", "time")
+        names = ("task".ljust(width), "mode", "unscored", "truncated", "loops", "tokens", "items/s", "tok/s", "time")
         terminal.table(console, _columns(names), samples)
+        if marked:
+            terminal.note(console, "! see the warnings below")
+        console.print()
     several = f"{len(results)} results, " if len(results) > 1 else ""
-    speed = f"{total['items']} items in {several}{total['seconds']:.1f}s"
-    if total["generated_tokens"]:
-        speed += f", {total['tokens_per_second']:.0f} generated tokens/s"
-    if "time_to_first_result" in total:
-        speed += f", first result after {total['time_to_first_result']:.2f}s"
-    if "gpu_util_mean" in total:
-        speed += f", GPU {total['gpu_util_mean']:.0f}% busy"
+    facts = [("Total", f"{terminal.count(total['items'], 'item')} in {several}{terminal.took(total['seconds'])}")]
     if reused := sum(_reused_items(r) for r in results):
-        speed += f"; {reused} items kept from an earlier run, not in the time"
-    terminal.paragraph(console, speed, style=terminal.QUIET)
+        facts.append(("Earlier", f"{terminal.count(reused, 'item')} kept from an earlier run, not in the time"))
+    speed = [f"{terminal.rate(total['tokens_per_second'])} generated tokens/s"] if total["generated_tokens"] else []
+    if "time_to_first_result" in total:
+        speed.append(f"first result after {total['time_to_first_result']:.2f}s")
+    if speed:
+        facts.append(("Speed", ", ".join(speed)))
+    if "gpu_util_mean" in total:
+        facts.append(("GPU", f"{total['gpu_util_mean']:.0f}% busy"))
+    terminal.facts(console, facts)
+
+
+def _marked(value: str, bad: bool) -> str | Text:
+    """A cell that a warning is about: the mark is there without colours too."""
+    return Text(f"{value} !", terminal.WARN) if bad else value
 
 
 def _columns(names: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -155,8 +170,7 @@ def _sampling(r: dict) -> str:
 
 
 def print_details(console: Console, results: list[dict]) -> None:
-    """What only some runs have: the parts of a score, the check of a judge, the overlap with the training data, and
-    what to know before the scores are used."""
+    """What only some runs have: the parts of a score, the check of a judge, the overlap with the training data."""
     parts = [
         [r["task"], r["mode"], name, str(m["items"]), f"{m['mean']:.4f} ± {m['stderr']:.4f}"]
         for r in results
@@ -183,9 +197,24 @@ def print_details(console: Console, results: list[dict]) -> None:
         terminal.table(
             console, _columns(("task", "mode", "shared", "their score", "score of the others", "too short to check")), rows
         )
-    if found := warnings(results):
-        console.print()
-        terminal.issues(console, [f"WARNING: {w}" for w in found])
+
+
+def print_verdict(console: Console, results: list[dict]) -> None:
+    """What to know before the scores are used, or that there is nothing."""
+    found = [f"WARNING: {w}" for w in warnings(results)]
+    scored = [r for r in results if r.get("mean_score")]
+    if scored:
+        what = f"{len(scored)} of {terminal.count(len(results), 'result')} scored"
+        if len(scored) == 1:
+            mean, r = scored[0]["mean_score"], scored[0]
+            what = f"{r['task']} [{r['mode']}] {mean['estimate']:.4f}, CI [{mean['lo']:.4f}, {mean['hi']:.4f}]"
+        elif means := overall(results)["macro_mean"]:
+            shown = ", ".join(f"{value:.4f} [{mode}]" for mode, value in means.items())
+            what = f"mean of tasks {shown}; {what}"
+        found.append(f"OK: {what}" + ("" if found else ", no warning"))
+    else:
+        found.insert(0, "CRITICAL: no result could be scored")
+    terminal.result(console, found)
 
 
 def _score(value: float | None) -> str:
