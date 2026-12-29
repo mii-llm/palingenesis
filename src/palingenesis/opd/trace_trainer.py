@@ -41,6 +41,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from palingenesis import runstats
 from palingenesis.accelerator import device_scope
 from palingenesis.opd import losses
 from palingenesis.opd.fused_rkl import fused_full_rkl
@@ -896,9 +897,19 @@ class TraceTrainer(OPDTrainer):
                     for s in batch.samples:
                         by_topic[s.meta.get("_topic")].append(s)
                     totals = defaultdict(float)
+                    units: list[tuple[float, float]] = []  # logging.dev_kl_per_prompt: (k1, tokens) of each episode
                     for topic, samples in by_topic.items():
-                        part = TraceBatch(samples, batch.version, {})
-                        stats = self._scores(part, train=False)
+                        if self.config.logging.dev_kl_per_prompt:
+                            stats = defaultdict(float)
+                            for s in samples:
+                                found = self._scores(TraceBatch([s], batch.version, {}), train=False)
+                                for k, v in found.items():
+                                    stats[k] += v
+                                units.append(
+                                    tuple(sum(v for k, v in found.items() if k.startswith(p)) for p in ("k1/", "tokens/"))
+                                )
+                        else:
+                            stats = self._scores(TraceBatch(samples, batch.version, {}), train=False)
                         tokens = sum(v for k, v in stats.items() if k.startswith("tokens/"))
                         kl = sum(v for k, v in stats.items() if k.startswith("kl/"))
                         k1 = sum(v for k, v in stats.items() if k.startswith("k1/"))
@@ -910,6 +921,8 @@ class TraceTrainer(OPDTrainer):
                         if topic is not None and tokens:
                             metrics[f"dev_kl_full/{name}/{topic}"] = kl / tokens
                 metrics[f"dev_kl/{name}"] = totals["k1"] / max(totals["tokens"], 1)
+                if (error := runstats.mean_error(units)[1]) is not None:
+                    metrics[f"dev_kl_se/{name}"] = error
                 metrics[f"dev_kl_full/{name}"] = totals["kl"] / max(totals["tokens"], 1)
                 metrics[f"dev_len/{name}"] = totals["tokens"] / max(1, batch.stats["branches"])
                 metrics[f"dev_stop_rate/{name}"] = batch.stats["stop_rate"]

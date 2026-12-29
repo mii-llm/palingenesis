@@ -650,6 +650,16 @@ class LoggingConfig:
     # Monitors output entropy and warns if it collapses (predicts RL failure).
     rl_readiness: bool = False
     rl_entropy_floor: float = 1.0  # Warn if mean output entropy drops below this
+    # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
+    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    update_ratio_every: int = 0
+    # The loss on the first N training rows, the same ones at every data.eval_every (0 = off): one forward without
+    # gradient over N rows each time. The rows are kept on the CPU and in <output_dir>/train_probe.pt.
+    train_probe_rows: int = 0
+    # Every N steps (0 = off), the loss of the step's rows by data.sources entry: scored again without gradient after the
+    # update, about a third of a step's time.
+    source_loss_every: int = 0
 
 
 def cli_arguments(args: list[str]) -> tuple[str | None, list[tuple[str, str]]]:
@@ -1123,6 +1133,8 @@ class Config:
         if not isinstance(self.plugins.custom, list):
             errors.append("plugins.custom must be a list of plugin entries (module:Class or {class, args}).")
 
+        errors.extend(self._probe_errors())
+
         # ── Soft warnings (untested combinations) ─────────────────────────
         if self.dpo.enabled and self.model.torch_dtype != "float32":
             warnings.append(
@@ -1194,6 +1206,43 @@ class Config:
             raise ConfigError(msg)
 
         return warnings
+
+    def _probe_errors(self) -> list[str]:
+        """logging.update_ratio_every / train_probe_rows / source_loss_every where they cannot measure."""
+        log = self.logging
+        errors = [
+            f"logging.{name} must be >= 0 (0 = off)."
+            for name in ("update_ratio_every", "train_probe_rows", "source_loss_every")
+            if getattr(log, name) < 0
+        ]
+        if log.update_ratio_every > 0 and self.memory.gradient_release:
+            errors.append(
+                "logging.update_ratio_every: memory.gradient_release updates each weight inside the backward, so there "
+                "is no one step to measure."
+            )
+        for name in ("train_probe_rows", "source_loss_every"):
+            if getattr(log, name) <= 0:
+                continue
+            refused = [
+                what
+                for what, on in (
+                    ("dpo.enabled", self.dpo.enabled),
+                    ("multimodal.enabled", self.multimodal.enabled),
+                    ("parallel.context_parallel", self.parallel.context_parallel),
+                    ("parallel.tp_degree", self.parallel.tp_degree > 1),
+                    ("parallel.pp_degree", self.parallel.pp_degree > 1),
+                )
+                if on
+            ]
+            if refused:
+                errors.append(f"logging.{name} does not support {', '.join(refused)}.")
+        if log.train_probe_rows > 0 and self.data.eval_every <= 0:
+            errors.append("logging.train_probe_rows is scored every data.eval_every steps: set it above 0.")
+        if log.source_loss_every > 0 and not self.data.sources:
+            errors.append("logging.source_loss_every splits the loss by data.sources entry: there is none.")
+        if log.source_loss_every > 0 and self.data.pretokenize:
+            errors.append("logging.source_loss_every: a data.pretokenize cache does not keep the rows' sources.")
+        return errors
 
     def _dpo_errors(self) -> list[str]:
         from palingenesis.dpo import LOSS_TYPES

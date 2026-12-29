@@ -711,6 +711,13 @@ class RLLoggingConfig:
     # Online DriftSentinel: every N steps (0 = off), measure exact embed_head vs trunk L2^2 drift energy against the
     # starting weights (CPU float32 snapshot, zero extra GPU VRAM) and warn if embed_head exceeds 40% of drift.
     drift_sentinel_every: int = 0
+    # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
+    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    update_ratio_every: int = 0
+    # Every N steps (0 = off), how far the update moved the policy: KL(before || after) per token on one micro-batch
+    # of the step's rollouts, two forwards without gradient (policy/update_kl).
+    update_kl_every: int = 0
     # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
     metrics_file: bool = True
     use_wandb: bool = False
@@ -1322,6 +1329,9 @@ class RLConfig:
             errors.append("train.mismatch_backoff_threshold must be >= 0 and mismatch_backoff_factor in (0, 1).")
         if self.logging.drift_sentinel_every < 0:
             errors.append("logging.drift_sentinel_every must be >= 0.")
+        for name in ("update_ratio_every", "update_kl_every"):
+            if getattr(self.logging, name) < 0:
+                errors.append(f"logging.{name} must be >= 0 (0 = off).")
         if r.think_skip and loss.type == "gspo":
             errors.append("rollout.think_skip needs a token-level loss (its forced token has its own ratio), not gspo.")
         if loss.seq_mask < 0:

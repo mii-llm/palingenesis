@@ -123,6 +123,9 @@ class OPDTrainer:
     plugins = PolicyPlugins([], None, "distill")  # replaced in __init__ (a default for partly built trainers)
     lr_scales: tuple[float, ...] = ()  # per optimizer group, relative to train.learning_rate (see __init__)
 
+    # measurements with a cost (palingenesis.probes): None unless their logging option is on
+    update_ratio = None
+
     def __init__(self, config: OPDConfig, source: PromptSource | None = None):
         for warning in config.validate():
             logger.warning(warning)
@@ -413,6 +416,10 @@ class OPDTrainer:
                 [p for p in self.student.parameters() if p.requires_grad],
                 self.device,
             )
+        if config.logging.update_ratio_every > 0:
+            from palingenesis.probes import UpdateRatio
+
+            self.update_ratio = UpdateRatio(config.logging.update_ratio_every)
         self.start_step, wandb_id = 0, None
         if self.resume_path:
             wandb_id = self._load_state(self.resume_path)
@@ -807,13 +814,17 @@ class OPDTrainer:
         group.sort(key=lambda s: len(s.completion))
         return [group[start : start + micro_seqs] for start in range(0, len(group), micro_seqs)]
 
-    def _scores(self, batch: Batch, train: bool, units: list | None = None) -> dict[str, float]:
+    def _scores(
+        self, batch: Batch, train: bool, units: list | None = None, one_by_one: bool = False
+    ) -> dict[str, float]:
         """Loss over a whole batch in micro-batches per teacher; per-teacher sums of the stats. units: gets each
-        micro-batch's (log-ratio sum, tokens), for the error of their mean."""
+        micro-batch's (log-ratio sum, tokens), for the error of their mean. one_by_one: a completion each."""
         samples = batch.samples
         total_tokens = sum(len(s.completion) for s in samples)
         stats: dict[str, float] = defaultdict(float)
         micro_batches = [(name, micro) for name in self.routes for micro in self._micro_batches(samples, name)]
+        if one_by_one:
+            micro_batches = [(name, [s]) for name, micro in micro_batches for s in micro]
         self._moe_micro_batches = max(1, len(micro_batches))  # the MoE balancing losses are averaged over them
         for name, micro in micro_batches:
             weights = [
@@ -883,8 +894,12 @@ class OPDTrainer:
                 with self.weights.lock:
                     self.plugins.on_before_optimizer_step(self.student, self.opt)
                     grad_norm = torch.nn.utils.clip_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
+                    measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
+                    if measure_ratio:
+                        self.update_ratio.before((n, p) for n, p in self.student.named_parameters() if p.requires_grad)
                     self.opt.step()
                     self.plugins.on_after_optimizer_step(self.student, self.opt, step + 1)
+                    ratio = self.update_ratio.after() if measure_ratio else {}
                     moe_stats = {}
                     if self.router_balancer is not None:
                         moe_stats = self.router_balancer.metrics()
@@ -899,6 +914,7 @@ class OPDTrainer:
                 metrics = self._summarize(stats, batch)
                 metrics.update(cmr_stats)
                 metrics.update(moe_stats)
+                metrics.update(ratio)
                 metrics.update(
                     {
                         "lr": lr,
@@ -1190,13 +1206,15 @@ class OPDTrainer:
             if not batch.samples:
                 return {"dev_kl": float("nan"), "dev_len": 0.0}
             units: list[tuple[float, float]] = []
-            stats = self._scores(batch, train=False, units=units)
+            alone = {"one_by_one": True} if self.config.logging.dev_kl_per_prompt else {}
+            stats = self._scores(batch, train=False, units=units, **alone)
         tokens = stats[f"tokens/{teacher}"]
         metrics = {"dev_kl": stats[f"k1/{teacher}"] / tokens, "dev_len": tokens / len(batch.samples)}
         metrics["dev_n"] = float(len(batch.samples))
-        # The unit is the micro-batch: the losses return no sum per completion. They are sorted by length, which makes
-        # the error too large rather than too small; from a handful of them it would be a guess
-        if len(units) >= MIN_ERROR_UNITS and (error := runstats.mean_error(units)[1]) is not None:
+        # The unit is the micro-batch (logging.dev_kl_per_prompt: the completion): the losses return no sum per
+        # completion. They are sorted by length, which makes the error too large rather than too small; from a handful
+        # of them it would be a guess
+        if len(units) >= (2 if alone else MIN_ERROR_UNITS) and (error := runstats.mean_error(units)[1]) is not None:
             metrics["dev_kl_se"] = error
         if self.kinds[teacher] == "full_rkl":
             metrics["dev_kl_full"] = stats[f"kl/{teacher}"] / tokens

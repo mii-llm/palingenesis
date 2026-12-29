@@ -33,6 +33,17 @@ class ReferencePolicy:
             p.requires_grad_(False)
         self.head = output_head(self.model)
 
+    @classmethod
+    def of(
+        cls, model: torch.nn.Module, device: str, pad_id: int, micro_tokens: int, temperature: float = 1.0
+    ) -> ReferencePolicy:
+        """The scoring of a reference applied to a model that is there already (the policy itself: probes.UpdateKL)."""
+        self = cls.__new__(cls)
+        self.path, self.inv_temperature = "the policy", 1.0 / temperature
+        self.device, self.pad_id, self.micro_tokens = device, pad_id, micro_tokens
+        self.model, self.head = model, output_head(model)
+        return self
+
     @torch.no_grad()
     def logprobs(self, trajectories: list[Any]) -> dict[int, torch.Tensor]:
         """{id(trajectory): log π_ref of its trained (sampled) tokens, on the device}."""

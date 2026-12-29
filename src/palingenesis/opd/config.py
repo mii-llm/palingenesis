@@ -400,6 +400,13 @@ class OPDLoggingConfig:
     dump_trajectories: int = 0
     dump_groups: int = 0  # prompts (with all their rollouts) per dumped batch, drawn at random (0 = all of them)
     dump_content: bool = True  # false: counts and log-probs only (no prompts or completions)
+    # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
+    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    update_ratio_every: int = 0
+    # Score the held-out completions one at a time, so that dev_kl_se is the error over completions and not over
+    # micro-batches. Slower evaluations; the training steps do not change.
+    dev_kl_per_prompt: bool = False
     # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
     metrics_file: bool = True
     use_wandb: bool = False
@@ -538,6 +545,8 @@ class OPDConfig:
             )
         if not self.teachers:
             errors.append("at least one teacher is required: teachers: {<name>: {model: ...}}.")
+        if self.logging.update_ratio_every < 0:
+            errors.append("logging.update_ratio_every must be >= 0 (0 = off).")
         if not isinstance(self.plugins.custom, list):
             errors.append("plugins.custom must be a list of plugin entries (module:Class or {class, args}).")
         if not self.sources:

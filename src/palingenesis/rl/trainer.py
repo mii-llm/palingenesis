@@ -154,6 +154,7 @@ FIRST = (
     "outcome/all_pass",
     "outcome/truncated",
     "outcome/completion_len",
+    "policy/update_kl",
     "policy/kl_ref",
     "policy/clipped",
     "policy/mismatch_k3",
@@ -241,6 +242,10 @@ class RLTrainer:
     renormalise: bool = False
     proximal_reference: bool = False  # loss.type decoupled with loss.proximal reference: clip against loss.kl_ref
     mask_stale: bool = False  # rollout.stale mask: tokens older than max_staleness leave the loss, not their group
+
+    # measurements with a cost (palingenesis.probes): None unless their logging option is on
+    update_ratio = None
+    update_kl = None
 
     def __init__(
         self,
@@ -767,6 +772,25 @@ class RLTrainer:
             from palingenesis.cmr import CommonModeRejection
 
             self.cmr = CommonModeRejection(config.cmr, self.model, self.tok, list(self._trainable()), self.device)
+        if config.logging.update_ratio_every > 0:
+            from palingenesis.probes import UpdateRatio
+
+            self.update_ratio = UpdateRatio(config.logging.update_ratio_every)
+        if config.logging.update_kl_every > 0:
+            from palingenesis.probes import UpdateKL
+
+            named = self.adapters.names if self.adapters is not None else []
+            self.update_kl = UpdateKL(
+                config.logging.update_kl_every,
+                self.model,
+                self.device,
+                self.pad_id,
+                t.micro_tokens,
+                self.parallel,
+                temperature=1.0 / self.inv_temperature,
+                adapters=(*([""] if self.adapters.default_trains else []), *named) if named else (),
+                set_adapter=set_adapter,
+            )
         self.start_step, self.stale_groups, wandb_id = 0, 0, None
         if self.resume_path:
             wandb_id = self._load_state(self.resume_path)
@@ -1688,6 +1712,10 @@ class RLTrainer:
                         metrics_refit = self._refit_projection(groups)
                     else:
                         metrics_refit = {}
+                    measure_kl = self.update_kl is not None and self.update_kl.due(step + 1)
+                    if measure_kl:
+                        with self.weights.lock:
+                            self.update_kl.before(groups, step + 1)
                     metrics = self._train_step(groups)
                     metrics.update(metrics_refit)
                     if self.dumps is not None and batch.dump is not None:  # advantages assigned: written off-thread
@@ -1715,12 +1743,22 @@ class RLTrainer:
                             grad_norm = torch.nn.utils.clip_grad_norm_(self._trainable(), t.max_grad_norm)
                         grad_norm = grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm
                         if trained:  # every rank steps (or none does): the parameters are sharded
+                            measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
+                            if measure_ratio:
+                                self.update_ratio.before(zip(self._trainable_names(), self._trainable()))
                             self.opt.step()
                             if self.cmr is not None:  # correct the masters before they are published
                                 metrics.update(self.cmr.post_step())
                             if self.master is not None:
                                 self.master.publish()
+                            if measure_ratio:
+                                metrics.update(self.update_ratio.after())
                         self.opt.zero_grad(set_to_none=True)
+                        if measure_kl:  # the gradients are released: above the weights only this forward
+                            if trained:
+                                metrics.update(self.update_kl.after())
+                            else:
+                                self.update_kl.drop()
                         if self.router_balancer is not None:
                             metrics.update(self.router_balancer.metrics())
                             self.router_balancer.step()

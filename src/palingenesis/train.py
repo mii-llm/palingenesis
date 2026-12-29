@@ -486,6 +486,18 @@ class TrainResult:
     best_step: int | None = None
 
 
+def _probe_text(measured: dict) -> str:
+    """The probes' figures for the end of the log line (logging.update_ratio_every, train_probe_rows, source_loss_every)."""
+    text = f" update_ratio={measured['update/ratio']:.2e}" if "update/ratio" in measured else ""
+    for key in ("", "_se", "_change", "_change_se"):
+        if f"train_probe/loss{key}" in measured:
+            text += f" train_probe{key}={measured[f'train_probe/loss{key}']:.4f}"
+    names = [k.split("/")[1] for k in measured if k.startswith("source/") and k.endswith("/loss")]
+    if names:
+        text += " by_source=" + ",".join(f"{n}:{measured[f'source/{n}/loss']:.4f}" for n in names)
+    return text
+
+
 def _per_source_eval(metrics: dict) -> str:
     """' eval_sources=name:loss,...' for the log line when per-source eval sets are configured (eval_sources), so
     forgetting on one source shows in the plain log, not only in the tracker."""
@@ -1199,6 +1211,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if distiller is not None:
         kd_data = {"teacher_views": distiller.teacher_views(), "tag_sources": distiller.needs_source_tags}
         kd_transform = distiller.batch_transform()
+    if config.data.sources and (config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0):
+        kd_data["tag_sources"] = True
     if config.data.pretokenize:
         # Materialize the fully-assembled (tokenized → masked → mixed → packed)
         # stream once, then load tensors directly. Cache is fingerprinted, so any
@@ -1976,6 +1990,44 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if plugin_mgr:
         plugin_mgr.on_train_start(model)
 
+    # Measurements with a cost (palingenesis.probes): None, and the module not imported, unless one is on
+    update_ratio = train_probe = row_scorer = None
+    if config.logging.update_ratio_every > 0 or config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0:
+        from palingenesis import probes
+
+        if config.logging.update_ratio_every > 0:
+            update_ratio = probes.UpdateRatio(config.logging.update_ratio_every)
+        if config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0:
+
+            def _row_loss(batches: list) -> list:
+                units: list[tuple[float, int]] = []
+                _compute_eval_loss(model, batches, device, compute_dtype, config.train.bf16, per_batch=units)
+                return units
+
+            row_scorer = probes.RowScorer(
+                _row_loss, tokenizer.pad_token_id or 0, probes.metric_names(config.data.sources)
+            )
+        if config.logging.train_probe_rows > 0:
+            train_probe = probes.TrainProbe(
+                config.logging.train_probe_rows,
+                row_scorer,
+                Path(config.train.output_dir) / "train_probe.pt",
+                resumed=start_step > 0,
+            )
+    source_every = config.logging.source_loss_every
+    source_rows: list = []  # the documents of a step whose loss is split by source
+    measured: dict[str, float] = {}  # what the probes found at this step
+
+    def _probe_rows(step: int) -> None:
+        """The probes that run the model, once the step's gradients are released: into `measured`."""
+        if source_every and step % source_every == 0:
+            with _phase(run, f"scoring step {step}'s rows by source", "progress", "evaluation"):
+                measured.update(row_scorer.by_source(row_scorer.score(row_scorer.gather(source_rows)), "source"))
+            source_rows.clear()
+        if train_probe is not None and (step % config.data.eval_every == 0 or step == total_steps):
+            with _phase(run, f"scoring the probe's training rows at step {step}", "progress", "evaluation"), _averaged_weights():
+                measured.update(train_probe.evaluate(step))
+
     # The model before any update: the baseline every later eval compares against.
     last_eval: tuple[int, float] | None = None  # (step, eval loss)
     compiles = ", which compiles the layers" if config.model.compile else ""
@@ -2151,6 +2203,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             epoch_saw_batch = True
             # batch is ALREADY on GPU (prefetched via CUDA stream)
             cpu_batch = getattr(loader, "last_cpu", None) or {}
+            if train_probe is not None:
+                train_probe.see(batch)
+            if source_every and (global_step + 1) % source_every == 0:
+                if micro_step == 0:
+                    source_rows.clear()  # of a step the last epoch did not finish
+                source_rows += probes.documents(batch)
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             # Shift labels for next-token prediction: logits[t] predicts input_ids[t+1].
@@ -2744,12 +2802,17 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             )
                     else:
                         skipped_in_a_row = 0
+                        measuring_update = update_ratio is not None and update_ratio.due(global_step + 1)
+                        if measuring_update:
+                            update_ratio.before((n, p) for n, p in model.named_parameters() if p.requires_grad)
                         if _hyperball is not None:
                             _hyperball.step()  # base step + Hyperball update on constrained matrices
                         else:
                             optimizer.step()
                         if plugin_mgr:
                             plugin_mgr.on_after_optimizer_step(model, optimizer)
+                        if measuring_update:
+                            measured.update(update_ratio.after())
                         if scheduler is not None:
                             scheduler.step()
                             if _adamc is not None:
@@ -2926,6 +2989,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                     if _needs_grads_for_health:
                         optimizer.zero_grad(set_to_none=True)
 
+                    if row_scorer is not None:
+                        _probe_rows(global_step)
+                    if measured:
+                        metrics.update(measured)
+
                     # The training CE since the last evaluation, for eval/gap: one step is far noisier than the gap
                     if ce_loss is not None or _objective_is_ce:
                         since_eval[0] += ce_loss if ce_loss is not None else loss_avg * loss_n
@@ -2945,6 +3013,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                         if eval_loss is not None and _pref_evaluator is None:
                             if since_eval[1]:
                                 metrics["eval/gap"] = eval_loss - since_eval[0] / since_eval[1]
+                            if "train_probe/loss" in metrics:
+                                metrics["train_probe/gap"] = eval_loss - metrics["train_probe/loss"]
                             since_eval = [0.0, 0]
                         # Best model tracking: save if eval loss is new minimum
                         if eval_loss is not None and _best_tracker is not None:
@@ -2996,6 +3066,8 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
                             eval_str += f" best={_best_tracker.best_loss:.4f} best_step={_best_tracker.best_step}"
                         more = f" loss_avg={loss_avg:.4f} loss_n={loss_n}" if loss_n > 1 else ""
                         more += _eval_error(metrics)
+                        if measured:
+                            more += _probe_text(measured)
                         if world_size > 1:
                             more += f" ranks={world_size} tok/s_all={tok_s_all:.0f}"
                         left = pace.left()
@@ -3048,6 +3120,13 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
 
                 if not is_log_step:
                     window.add(accum_loss, accum_loss_tensors)
+                    if row_scorer is not None:
+                        _probe_rows(global_step)
+                    if measured:  # a step without a line of its own
+                        tracker.log(dict(measured), step=global_step)
+                        if is_main():
+                            logger.info(f"progress: step {global_step}{_probe_text(measured)}")
+                measured.clear()
                 accum_loss, accum_tokens, accum_trained, accum_steps = 0.0, 0, 0, 0
                 accum_loss_tensors.clear()
                 accum_loss_scales.clear()
