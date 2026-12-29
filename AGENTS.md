@@ -41,6 +41,10 @@ pgs env test text-to-sql --json        # oracle paid, degenerate policies not; e
 pgs env test --all                     # the whole catalogue (pgs env list)
 ```
 
+How a run went, from its log alone: `grep -E "run: |end: |alarm" <log>` (`end: finished | stopped | failed | interrupted |
+terminated`, with the step, the cause and the last complete checkpoint). `pgs rollouts --dir <dir> --show <id>` prints one
+trajectory.
+
 `monitor_run` and `check_loss` read the logs of `pgs train`, `pgs rl` and `pgs distill` alike.
 
 ### 3. Post-Training Analysis

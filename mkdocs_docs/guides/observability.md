@@ -8,6 +8,24 @@ What a run does, beyond its loss curve: the trajectories RL and on-policy distil
     - **`pgs monitor` / `pgs loss`** read the logs of every trainer (`step=N loss=...` from `pgs train`, `step N | k=v ...` from `pgs rl` and `pgs distill`).
     - **vLLM request tracing** over OTLP, for rollout engines and teacher servers: [below](#vllm-request-tracing-otlp).
 
+## The run's log
+
+`pgs train`, `pgs rl` and `pgs distill` write the same kinds of line next to their metric lines, so that a log file (a
+Slurm job's output) can be read from its two ends:
+
+| Line | When |
+|---|---|
+| `run: ...` | at the start: host and job, model, data, number of steps, how often it evaluates and saves, where it writes |
+| `startup: ...` | when slow work starts, and `startup: done in ...` when it is over: loading, compiling, waiting for an engine |
+| `progress: ...` | evaluations and checkpoints with their time, a dated line now and then with the pace and the time left |
+| `WARNING ... alarm at step N: ...` | a loss or gradient norm that is not finite, or a rollout share over the limits of `pgs rollouts` |
+| `end: ...` | how the run ended: `finished` or `stopped` with the results and the next command, or `failed`, `interrupted`, `terminated` with the step, the cause and the last complete checkpoint |
+
+`grep -E "run: |end: "` is the summary of a run. A log without an `end:` line belongs to a run that is still going, or
+that was killed without notice (SIGKILL, for example out of host memory). The metric lines are unchanged and none of
+these lines looks like one, so scripts that parse `step=N loss=...` or `step N | ...` keep working. `pgs monitor` shows
+how a run ended.
+
 ## Trajectory dumps
 
 ```yaml
