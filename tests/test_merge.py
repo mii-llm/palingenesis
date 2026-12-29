@@ -449,3 +449,125 @@ def test_model_stock_with_one_model_fails_before_the_output_is_replaced(tmp_path
     with pytest.raises(M.MergeError, match="at least two"):
         M.model_stock(base, [a], out, overwrite=True)
     assert (out / "keep.txt").exists()
+
+
+# ------------------------------------------------------------------ what the commands print
+
+
+def test_merge_report_names_the_sources_the_edit_and_the_next_command(tmp_path, capsys):
+    a, b = make(tmp_path / "a", 0, shards=2), make(tmp_path / "b", 1)
+    out = tmp_path / "out"
+    assert M.main(["interpolate", str(a), str(b), "--lam", "0.3", "-o", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert f"interpolate: 4 tensors -> {out}\n" in text  # the line of MergeReport, whole
+    assert f"0.7  {a}" in text and f"0.3  {b}" in text
+    assert "running: merging  4 tensors" in text and "2 weight files" in text
+    assert "projection" in text and f"against {a}" in text
+    assert f"pgs eval --model {out} " in text and "\x1b" not in text
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        (["ram", "--base", "{base}", "{a}", "{b}"], "by several"),
+        (["model-stock", "--base", "{base}", "{a}", "{b}"], "Step t"),
+        (["transplant", "--anchor", "{base}", "{a}:{b}:0.5", "--exclude", "embed_head"], "left at the anchor"),
+    ],
+)
+def test_merge_report_shows_what_the_method_recorded(command, expected, tmp_path, capsys):
+    paths = {n: make(tmp_path / n, i) for i, n in enumerate(("base", "a", "b"))}
+    assert M.main([c.format(**paths) for c in command] + ["-o", str(tmp_path / "out")]) == 0
+    text = capsys.readouterr().out
+    assert expected in text
+    if command[0] == "transplant":  # its sources' coefficients in merge_config.json are not the weights
+        assert f"0.5 x ({paths['b']} - {paths['a']})" in text
+
+
+def test_cli_errors_name_the_options_of_the_subcommand(tmp_path, capsys):
+    a, b = make(tmp_path / "a", 0), make(tmp_path / "b", 1, names=NAMES[:-1])
+    out = tmp_path / "out"
+    assert M.main(["soup", str(a), str(b), "-o", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert "--missing template" in err and "missing='template'" not in err
+    assert f"stopped while writing {out}" in err
+    (out / "x").write_text("")
+    assert M.main(["soup", str(a), str(a), "-o", str(out)]) == 1  # refused: nothing was touched
+    err = capsys.readouterr().err
+    assert "--overwrite" in err and "incomplete" not in err
+    with pytest.raises(M.MergeError, match="overwrite=True"):  # the Python API keeps its own names
+        M.soup([a, a], out)
+
+
+def test_a_materialized_tied_head_is_not_counted_as_the_template_s(tmp_path, capsys):
+    embed = {"model.embed_tokens.weight": torch.ones(6, 4)}
+    ckpt = make(tmp_path / "ckpt", 0, names=NAMES[1:3], extra=embed)
+    template = make(tmp_path / "template", 1, names=NAMES[1:], extra=embed)
+    (template / "config.json").write_text(json.dumps({"tie_word_embeddings": True}))
+    out = tmp_path / "out"
+    assert M.main(["materialize", str(ckpt), "--template", str(template), "-o", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "copied from the template" not in text and "lm_head.weight: the checkpoint's embedding" in text
+    assert json.loads((out / "merge_config.json").read_text())["from_template"] == 0
+
+
+def test_geometry_of_an_unchanged_model_and_of_differing_tensor_sets(tmp_path, capsys, caplog):
+    base, a = make(tmp_path / "base", 0), make(tmp_path / "a", 1)
+    part = make(tmp_path / "part", 0, names=NAMES[:-1])
+    pairs = [f"same={base}:{base}", f"a={base}:{a}"]
+    assert M.main(["geometry", *pairs, "--by-module"]) == 0
+    text = capsys.readouterr().out
+    assert "4 of 4 tensors changed" in text and "sign agreement" in text and "cosine by module:" in text
+    cosine = text.split("  cosine:\n")[1].splitlines()
+    assert cosine[1].split() == ["same", "-", "-"] and cosine[2].split() == ["a", "-", "1.0000"]
+    assert M.main(["geometry", f"{base}:{part}"]) == 1
+    assert "--missing intersect" in capsys.readouterr().err
+    assert M.main(["geometry", f"{base}:{part}", "--missing", "intersect", "--json"]) == 0
+    json.loads(capsys.readouterr().out)  # progress and titles go to stderr
+    assert "1 of 4 tensors are not in every checkpoint" in caplog.text
+
+
+def _search(monkeypatch, tmp_path, scores, *options):
+    """`pgs merge search` over two models, with an evaluator that returns `scores` one after the other."""
+    a, b = make(tmp_path / "a", 0), make(tmp_path / "b", 1)
+    values = iter(scores)
+
+    def evaluate(path):
+        value = next(values)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(M, "_eval_cmd_runner", lambda command: evaluate)
+    args = ["search", str(a), str(b), "--eval-cmd", "x", "--lambdas", "0.25", "--exclude-blocks", ""]
+    return M.main([*args, *options])
+
+
+def test_search_prints_scores_as_they_come(monkeypatch, tmp_path, capsys):
+    error = M.MergeError("eval-cmd failed (exit 1): boom")
+    assert _search(monkeypatch, tmp_path, [0.25, 0.5, error]) == 1
+    captured = capsys.readouterr()
+    assert "0.2500" in captured.out and "model_1:b" in captured.out and "running: evaluating soup_equal" in captured.out
+    assert "boom" in captured.err
+
+
+def test_search_report(monkeypatch, tmp_path, capsys):
+    scores = [{"scores": [0, 0, 1, 0], "tokens": 300}, {"scores": [1, 1, 1, 1], "tokens": 200}, 0.5, 0.5]
+    out = tmp_path / "best"
+    assert _search(monkeypatch, tmp_path, scores, "-o", str(out)) == 0
+    text = capsys.readouterr().out
+    assert "winner: model_1:b (score=1.0000)" in text and "no merge scored higher" in text
+    assert f"Written to {out}" in text and "+0.7500 [" in text and "tokens" in text
+    assert "Pareto" not in text  # one metric: its front is the best score
+
+
+def test_search_pareto_front_and_no_output(monkeypatch, tmp_path, capsys):
+    scores = [{"score": s, "short": 1 - s} for s in (0.1, 0.2, 0.9, 0.3)]
+    assert _search(monkeypatch, tmp_path, scores, "--pareto", "score,short") == 0
+    text = capsys.readouterr().out
+    assert "on the Pareto front" in text and "-o OUT writes the winner" in text and "no merge scored" not in text
+
+
+def test_search_without_a_valid_score(monkeypatch, tmp_path, capsys):
+    out = tmp_path / "best"
+    assert _search(monkeypatch, tmp_path, [float("nan")] * 4, "-o", str(out)) == 0
+    assert "Nothing was written" in capsys.readouterr().out and not out.exists()

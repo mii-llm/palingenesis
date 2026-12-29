@@ -32,8 +32,9 @@ lens fixes that. Logits are built for at most `chunk` rows at a time, never [lay
 from __future__ import annotations
 
 import json
+import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch
@@ -43,6 +44,8 @@ from palingenesis.internals.capture import _batches, model_fingerprint, run_back
 from palingenesis.internals.hooks import Recorder
 from palingenesis.internals.positions import Encoded, Encoder, collate
 from palingenesis.internals.sites import Sites, find_sites, parse_layers, text_config
+
+logger = logging.getLogger(__name__)
 
 
 def readout(sites: Sites, h: torch.Tensor) -> torch.Tensor:
@@ -149,8 +152,10 @@ def lens_report(
     max_batch_tokens: int = 16384,
     max_tokens: int | None = None,
     chunk: int = 64,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict:
-    """Per-layer lens metrics (see the module docstring), averaged over every selected position of every row."""
+    """Per-layer lens metrics (see the module docstring), averaged over every selected position of every row.
+    on_progress(done, total) counts rows."""
     sites = find_sites(model)
     n = sites.n_layers
     rs = sorted(set(parse_layers(layers, sites.n_residuals)) | {n})
@@ -163,7 +168,9 @@ def lens_report(
     device = next(model.parameters()).device
     pad = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
     sums = {r: {"kl": 0.0, "top1": 0.0, "ce": 0.0, "margin": 0.0} for r in rs}
-    count, ce_count = 0, 0
+    count, ce_count, done = 0, 0, 0
+    if on_progress:
+        on_progress(0, len(items))
     was_training = model.training
     model.eval()
     first = True
@@ -203,6 +210,9 @@ def lens_report(
                             s["margin"] += float(log_odds(logits, list(decision)).sum())
                     count += len(final_top)
                     ce_count += int(has.sum())
+                done += len(batch_items)
+                if on_progress:
+                    on_progress(done, len(items))
     finally:
         model.train(was_training)
     out = {"position": position, "tuned": tuned is not None, "positions": count, "layers": {}}
@@ -233,12 +243,14 @@ def fit_tuned_lens(
     chat_template_kwargs: dict | None = None,
     max_tokens: int | None = None,
     seed: int = 0,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> TunedLens:
     """Train a tuned lens on the residuals of `rows` that predict the tokens of `position` (default: every assistant
     token, the post-training distribution). AdamW (the Adam setting of Belrose et al.'s code: lr 1e-3; weight decay 1e-3, toward the identity since the
     translator is residual), gradient clipping at 1,
     one backward per layer so only one layer's [rows, vocab] logits are alive; the model stays frozen (no_grad
-    capture; norm and head parameters are not given gradients). `max_rows_per_step` positions are sampled per step."""
+    capture; norm and head parameters are not given gradients). `max_rows_per_step` positions are sampled per step.
+    on_progress(done, total) counts steps."""
     sites = find_sites(model)
     n = sites.n_layers
     device = next(model.parameters()).device
@@ -254,6 +266,9 @@ def fit_tuned_lens(
     frozen = [(p, p.requires_grad) for p in model.parameters()]
     was_training = model.training
     model.eval()
+    kls = []  # per step, summed over the layers
+    if on_progress:
+        on_progress(0, steps)
     try:
         for p, _ in frozen:
             p.requires_grad_(False)
@@ -271,14 +286,24 @@ def fit_tuned_lens(
                 with torch.no_grad():
                     final_logp = torch.log_softmax(readout(sites, acts[n][pick]), -1)
                 opt.zero_grad(set_to_none=True)
+                kls.append(torch.zeros((), device=device))
                 for r in range(n):
                     h = acts[r][pick].float()
                     loss = _kl(final_logp, readout(sites, lens(h, r).to(acts[r].dtype))).mean()
                     loss.backward()
+                    kls[-1] += loss.detach().to(device)
                 torch.nn.utils.clip_grad_norm_(lens.parameters(), 1.0)
                 opt.step()
+                if on_progress:
+                    on_progress(step + 1, steps)
     finally:
         for p, flag in frozen:
             p.requires_grad_(flag)
         model.train(was_training)
+    if kls:
+        kl, k = torch.stack(kls) / n, min(10, steps)
+        logger.info(
+            "tuned lens: KL to the final layer, mean of the layers: %.4f in the first %d steps, %.4f in the last %d",
+            float(kl[:k].mean()), k, float(kl[-k:].mean()), k,
+        )  # fmt: skip
     return lens

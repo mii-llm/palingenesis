@@ -23,6 +23,7 @@ CKA is dominated by the top principal components and can be moved without changi
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 
@@ -81,8 +82,10 @@ def compare_stores(
     seed: int = 0,
     resamples: int = 1000,
     label_threshold: float = 0.5,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict:
-    """Per-layer comparison of two stores captured from two checkpoints on the same rows (ActivationStore a, b)."""
+    """Per-layer comparison of two stores captured from two checkpoints on the same rows (ActivationStore a, b).
+    on_progress(done, total) counts layers."""
     _same_rows(a, b)
     layers = [r for r in (layers if layers is not None else a.layers) if r in a.layers and r in b.layers]
     y = a.labels()
@@ -90,6 +93,8 @@ def compare_stores(
     groups = a.groups()
     split = P.grouped_split(groups, val, test, seed) if labelled else None
     report = {"a": str(a.path), "b": str(b.path), "position": a.position, "n": len(a), "layers": {}}
+    if on_progress:
+        on_progress(0, len(layers))
     for r in layers:
         xa, xb = a.layer(r), b.layer(r)
         entry = {
@@ -113,6 +118,8 @@ def compare_stores(
                     "direction_cosine": float(torch.nn.functional.cosine_similarity(pa.mean_diff, pb.mean_diff, dim=0)),
                 }
         report["layers"][r] = P._rounded(entry)
+        if on_progress:
+            on_progress(len(report["layers"]), len(layers))
     return report
 
 

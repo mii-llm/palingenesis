@@ -27,7 +27,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import torch
@@ -114,14 +114,19 @@ def _batches(items: list[tuple[int, Encoded]], batch_size: int, max_batch_tokens
         yield batch
 
 
+def check_free(path: str | Path, overwrite: bool = False) -> None:
+    """Raise if a store cannot be written at `path` because something is there."""
+    if not overwrite and Path(path).exists() and any(Path(path).iterdir()):
+        raise FileExistsError(f"{path} exists and is not empty (overwrite to replace it)")
+
+
 class StoreWriter:
     """Accumulates output rows and writes a shard every `shard_rows` rows."""
 
     def __init__(self, path: str | Path, meta: dict, shard_rows: int = 4096, overwrite: bool = False):
         self.path = Path(path)
-        if self.path.exists() and any(self.path.iterdir()):
-            if not overwrite:
-                raise FileExistsError(f"{self.path} exists and is not empty (overwrite to replace it)")
+        check_free(self.path, overwrite)
+        if self.path.exists():
             for f in self.path.iterdir():  # file by file: never a recursive delete
                 if f.is_file() and (f.name in ("meta.json", "rows.jsonl") or f.name.startswith("shard_")):
                     f.unlink()
@@ -243,9 +248,11 @@ def capture_dataset(
     shard_rows: int = 4096,
     overwrite: bool = False,
     extra_meta: dict | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> ActivationStore:
     """Capture residuals `layers` at `position` for every row and write a store at `out` (see the module docstring).
-    Rows without anything at the position, or longer than max_tokens, are dropped and counted in meta.json."""
+    Rows without anything at the position, or longer than max_tokens, are dropped and counted in meta.json.
+    on_progress(done, total) counts the rows that are captured."""
     if dtype not in DTYPES:
         raise ValueError(f"dtype must be one of {sorted(DTYPES)}, not {dtype!r}")
     sites = find_sites(model)
@@ -282,6 +289,8 @@ def capture_dataset(
     was_training = model.training
     model.eval()
     t0, done = time.time(), 0
+    if on_progress:
+        on_progress(0, len(items))
     try:
         with Recorder(model, rs, stop=True, sites=sites) as rec:
             for batch_items in _batches(items, batch_size, max_batch_tokens):
@@ -305,6 +314,8 @@ def capture_dataset(
                     )
                 writer.add(acts, out_rows)
                 done += len(batch_items)
+                if on_progress:
+                    on_progress(done, len(items))
         logger.info(
             "internals capture: %d rows -> %s in %.1fs (dropped %s)", done, out, time.time() - t0, encoder.dropped
         )

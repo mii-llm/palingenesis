@@ -19,8 +19,12 @@ import json
 import logging
 import re
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 import torch
+from rich.console import Console
 from rich.text import Text
 
 from palingenesis import terminal
@@ -66,37 +70,87 @@ def _fmt(v, width: int = 6) -> str:
     return f"{v:{width}.3f}" if isinstance(v, (int, float)) and v == v else " " * (width - 3) + "nan"
 
 
+def _num(entry: dict, key: str) -> str:
+    """The value of `key`: "nan" if it is undefined, "-" if it was not computed."""
+    return _fmt(entry[key]).strip() if key in entry else "-"
+
+
 def _say(text: str) -> None:
     """Lines already laid out, on stdout."""
     terminal.echo(terminal.make_console(), text)
 
 
-def print_sweep(report: dict) -> None:
+def _dropped(n: int) -> str:
+    return f" ({n} dropped: longer than --max-tokens)" if n else ""
+
+
+@contextmanager
+def _steps(console: Console) -> Iterator[Callable[[str, str], Callable[[int, int], None]]]:
+    """step(what, unit) gives the on_progress(done, total) of one piece of work. Its bar goes when the work is done:
+    what the library logs next must not land on a live line."""
+    with ExitStack() as shown:
+
+        def step(what: str, unit: str) -> Callable[[int, int], None]:
+            update = None
+
+            def on_progress(done: int, total: int) -> None:
+                nonlocal update
+                if update is None:
+                    update = shown.enter_context(terminal.progress(console, what, total, unit))
+                update(done)
+                if done >= total:
+                    shown.close()
+
+            return on_progress
+
+        yield step
+
+
+def print_sweep(report: dict, saved: str | Path | None = None) -> None:
+    """The report of `sweep`; saved: the directory its probes were written to."""
     console = terminal.make_console()
-    first = next(iter(report["layers"].values()))
+    layers, best = report["layers"], report["best_layer"]
+    first = next(iter(layers.values()))
     tests = [k for k, v in first.items() if isinstance(v, dict) and k != "test"]  # the extra test sets
+    if "split" in report:
+        split, test = report["split"], first["test"]
+        rows = f"{report['n']}: train {split['train']}, validation {split['val']}, test {split['test']}"
+        if split["test"]:
+            rows += f" ({test['positives']} positive, {test['groups']} groups)"
+        kind = f"{report['kind']} at {report['position']}, {report['positive_rate']:.1%} of the rows positive"
+        terminal.facts(console, [("Probe", kind), ("Rows", rows)])
+
+    def auroc(e: dict) -> str:
+        return f"{_num(e, 'auroc')} [{_num(e, 'lo')}, {_num(e, 'hi')}]"
+
+    selected = any(_num(e, "val_auroc") != "nan" for e in layers.values())
     rows = []
-    for r, e in report["layers"].items():
-        t = e["test"]
-        numbers = [
-            e["val_auroc"],
-            None,
-            e.get("diffmean_test_auroc"),
-            e.get("control_test_auroc"),
-            e.get("selectivity"),
-        ]
-        cells = [_fmt(v).strip() for v in [*numbers, *(e[name]["auroc"] for name in tests)]]
-        cells[1] = " ".join(_fmt(t["auroc"]).split()) + f" [{_fmt(t['lo']).strip()}, {_fmt(t['hi']).strip()}]"
-        best = Text(str(r), terminal.GOOD if str(r) == str(report["best_layer"]) else "")
-        rows.append([best, str(e.get("mixer") or ""), *cells])
-    names = ("val", "test [95% CI]", "dmean", "ctrl", "sel", *tests)
-    terminal.table(console, [("r", "right"), ("mixer", "left"), *((name, "right") for name in names)], rows)
-    length = report.get("length_auroc", {})
+    for r, e in layers.items():
+        mark = Text(f"* {r}", terminal.GOOD) if selected and str(r) == str(best) else str(r)
+        controls = [_num(e, k) for k in ("diffmean_test_auroc", "control_test_auroc", "selectivity")]
+        sets = [_num(e[name], "auroc") for name in tests]
+        rows.append([mark, str(e.get("mixer") or ""), _num(e, "val_auroc"), auroc(e["test"]), *controls, *sets])
+    names = ("val", "test [95% CI]", "dmean", "control", "test-ctrl", *tests)
+    terminal.table(console, [("layer", "right"), ("mixer", "left"), *((name, "right") for name in names)], rows)
     terminal.paragraph(
         console,
-        f"best layer (validation): {report['best_layer']}   length-only AUROC: "
-        + ", ".join(f"{k} {_fmt(v).strip()}" for k, v in length.items()),
+        "AUROC. dmean: difference-of-means probe; control: probe on random labels, should be near 0.5; "
+        "test-ctrl: selectivity; -: not computed",
+        style=terminal.QUIET,
     )
+    if selected:
+        e = next(e for r, e in layers.items() if str(r) == str(best))
+        control = _num(e, "control_test_auroc")
+        terminal.paragraph(console, f"* best layer (validation): {best}   test {auroc(e['test'])}, control {control}")
+        if note := report.get("best_layer_note"):
+            terminal.paragraph(console, note, indent=4)
+    else:
+        terminal.paragraph(
+            console,
+            f"no best layer: the validation split has no AUROC (no rows, or one class); layer {best} stands in for it",
+        )
+    lengths = ", ".join(f"{k} {_fmt(v).strip()}" for k, v in report.get("length_auroc", {}).items())
+    terminal.paragraph(console, f"length-only AUROC: {lengths}")
     excluded = {k: v for k, v in report.get("excluded_seen_groups", {}).items() if v}
     if excluded:
         terminal.paragraph(
@@ -104,6 +158,9 @@ def print_sweep(report: dict) -> None:
             "left out of the test sets (rows of a group in the probe's train / validation split): "
             + ", ".join(f"{k} {v}" for k, v in excluded.items()),
         )
+    if saved:
+        files = f"{saved}/best.safetensors (layer {best}), layer_<r>.safetensors, sweep.json"
+        terminal.paragraph(console, f"saved: {files}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,16 +274,27 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(_join_negative_lists(list(argv if argv is not None else sys.argv[1:])))
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    console = terminal.make_console(sys.stderr if getattr(a, "json", False) else sys.stdout)
+    subject = {"run": "config", "probe": "acts", "score": "probe", "steer": "probe"}.get(a.cmd, "model")
+    terminal.title(
+        console, f"pgs internals {a.cmd}", f"{a.a}  vs  {a.b}" if a.cmd == "compare" else getattr(a, subject)
+    )
+    if started := terminal.log_facts(console):
+        terminal.facts(console, started)
     try:
-        return _dispatch(a)
+        with _steps(console) as step:
+            return _dispatch(a, step)
     except (ValueError, KeyError, FileNotFoundError, FileExistsError) as e:
         print(f"pgs internals: {e}", file=sys.stderr)
         return 1
 
 
-def _dispatch(a) -> int:
-    from palingenesis.internals.capture import ActivationStore, capture_dataset, load_rows
+def _dispatch(a, step: Callable[[str, str], Callable[[int, int], None]]) -> int:
+    from palingenesis.internals.capture import ActivationStore, capture_dataset, check_free, load_rows
+    from palingenesis.internals.lens import TunedLens, fit_tuned_lens, lens_report
+    from palingenesis.internals.probes import Probe
     from palingenesis.internals.run import load_model
+    from palingenesis.margins import decision_ids, load_twins
 
     if a.cmd == "run":
         from palingenesis.internals.config import InternalsConfig
@@ -235,10 +303,10 @@ def _dispatch(a) -> int:
         cfg = InternalsConfig.from_yaml(a.config, a.set)
         if a.overwrite:
             cfg.overwrite = True
-        report = run_internals(cfg)
+        report = run_internals(cfg, step)
         for name, res in report["sweeps"].items():
             _say(f"\n== {name}")
-            print_sweep(res)
+            print_sweep(res, Path(cfg.output_dir) / "probes" / name)
         for pair, res in report["compare"].items():
             _say(f"\n== compare {pair}")
             _print_compare(res)
@@ -273,19 +341,25 @@ def _dispatch(a) -> int:
             resamples=a.bootstrap,
             label_threshold=a.label_threshold,
             save_dir=a.out,
+            on_progress=step("probing", "layers"),
         )
         report.pop("probes")
         if a.json:
             print(json.dumps(report, indent=2))
         else:
-            print_sweep(report)
+            print_sweep(report, a.out)
         return 0
 
     if a.cmd == "compare":
         from palingenesis.internals.similarity import compare_stores
 
         res = compare_stores(
-            ActivationStore(a.a), ActivationStore(a.b), probe_kind=a.kind, resamples=a.bootstrap, seed=a.seed
+            ActivationStore(a.a),
+            ActivationStore(a.b),
+            probe_kind=a.kind,
+            resamples=a.bootstrap,
+            seed=a.seed,
+            on_progress=step("comparing", "layers"),
         )
         if a.json:
             print(json.dumps(res, indent=2))
@@ -296,23 +370,35 @@ def _dispatch(a) -> int:
     if a.cmd == "score":
         from palingenesis.internals.score import ProbeScorer, score_rows
 
+        rows = load_rows(a.data)
         scorer = ProbeScorer(a.probe, a.model, device=a.device, batch_size=a.batch_size)
-        rows = score_rows(scorer, load_rows(a.data), a.column, gate_at=a.gate)
+        rows = score_rows(scorer, rows, a.column, gate_at=a.gate, on_progress=step("scoring", "rows"))
         with open(a.out, "w") as f:
             for row in rows:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         scored = [r[a.column] for r in rows if r[a.column] is not None]
-        _say(f"scored {len(scored)}/{len(rows)} rows -> {a.out} (mean {sum(scored) / max(len(scored), 1):.3f})")
+        mean = f"mean {sum(scored) / len(scored):.3f}" if scored else "no mean: no row could be scored"
+        _say(f"scored {len(scored)}/{len(rows)} rows -> {a.out} ({mean})")
+        if scorer.encoder.dropped:
+            _say(f"not scored: {scorer.encoder.dropped}")
         return 0
 
-    model, tok = load_model(a.model, a.dtype, a.device)
+    # What can be wrong with the files is found before the model is loaded
     kwargs = _kwargs(a.chat_template_kwargs)
+    rows = load_rows(a.data, a.limit) if hasattr(a, "data") else []
+    probe = Probe.load(a.probe) if hasattr(a, "probe") else None
+    if a.cmd == "capture":
+        check_free(a.out, a.overwrite)
+    if a.cmd == "patch":
+        twins = load_twins(a.twins)[: a.limit or None]
+    lens = TunedLens.load(a.tuned) if a.cmd == "lens" and a.tuned else None
+    model, tok = load_model(a.model, a.dtype, a.device)
 
     if a.cmd == "capture":
         store = capture_dataset(
             model,
             tok,
-            load_rows(a.data, a.limit),
+            rows,
             a.out,
             layers=a.layers,
             position=a.position,
@@ -322,15 +408,12 @@ def _dispatch(a) -> int:
             dtype=a.store_dtype,
             overwrite=a.overwrite,
             extra_meta={"source": a.data},
+            on_progress=step("capturing", "rows"),
         )
         _say(f"{len(store)} rows x {len(store.layers)} residuals -> {a.out} (dropped {store.meta['dropped']})")
         return 0
 
     if a.cmd in ("lens", "tuned-lens"):
-        from palingenesis.internals.lens import TunedLens, fit_tuned_lens, lens_report
-        from palingenesis.margins import decision_ids
-
-        rows = load_rows(a.data, a.limit)
         if a.cmd == "tuned-lens":
             lens = fit_tuned_lens(
                 model,
@@ -342,11 +425,11 @@ def _dispatch(a) -> int:
                 batch_size=a.batch_size,
                 chat_template_kwargs=kwargs,
                 max_tokens=a.max_tokens,
+                on_progress=step("training the lens", "steps"),
             )
             lens.save(a.out)
             _say(f"tuned lens ({lens.n_layers} translators) -> {a.out}")
             return 0
-        tuned = TunedLens.load(a.tuned).to(next(model.parameters()).device) if a.tuned else None
         res = lens_report(
             model,
             tok,
@@ -354,35 +437,26 @@ def _dispatch(a) -> int:
             position=a.position,
             layers=a.layers,
             decision=decision_ids(tok, a.decision) if a.decision else None,
-            tuned=tuned,
+            tuned=lens.to(next(model.parameters()).device) if lens else None,
             chat_template_kwargs=kwargs,
             batch_size=a.batch_size,
             max_tokens=a.max_tokens,
+            on_progress=step("reading the layers", "rows"),
         )
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            _say(
-                f"{'r':>3s} {'mixer':17s} {'KL':>8s} {'top1':>6s} {'CE':>7s}"
-                + (f" {'margin':>7s}" if a.decision else "")
-            )
-            for r, e in res["layers"].items():
-                line = f"{int(r):3d} {e['mixer']:17s} {_fmt(e['kl'], 8)} {_fmt(e['top1'])} {_fmt(e['ce'], 7)}"
-                _say(line + (f" {_fmt(e['margin'], 7)}" if a.decision else ""))
-            _say(f"{res['positions']} positions ({'tuned' if res['tuned'] else 'logit'} lens)")
+            _print_lens(res)
         return 0
-
-    from palingenesis.internals.probes import Probe
 
     if a.cmd == "causal":
         from palingenesis.internals.causal import direction_effect
-        from palingenesis.margins import decision_ids
 
         res = direction_effect(
             model,
             tok,
-            load_rows(a.data, a.limit),
-            Probe.load(a.probe),
+            rows,
+            probe,
             decision_ids(tok, a.decision),
             alphas=_floats(a.alphas),
             n_random=a.n_random,
@@ -390,28 +464,17 @@ def _dispatch(a) -> int:
             batch_size=a.batch_size,
             max_tokens=a.max_tokens,
             seed=a.seed,
+            on_progress=step("steering and ablating", "passes"),
         )
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            _say(f"layer {res['layer']}, {res['n']} prompts, base margin {res['base_margin']:.3f}")
-            for al, m in zip(res["alphas"], res["margins"]):
-                _say(f"  alpha {al:+.2f}: margin {m:.3f}")
-            rs = torch.tensor(res["random_slopes"])
-            z = "n/a" if res["z"] is None else f"{res['z']:.1f}"
-            _say(f"slope {res['slope']:.3f} vs random {float(rs.mean()):.3f} ± {float(rs.std()):.3f} (z {z})")
-            if "ablation" in res:
-                ra = torch.tensor(res["ablation"]["random_deltas"])
-                _say(
-                    f"ablation: margin change {res['ablation']['delta']:.3f} vs random {float(ra.mean()):.3f} ± {float(ra.std()):.3f}"
-                )
+            _print_causal(res)
         return 0
 
     if a.cmd == "patch":
         from palingenesis.internals.causal import patching_sweep
-        from palingenesis.margins import decision_ids, load_twins
 
-        twins = load_twins(a.twins)[: a.limit] if a.limit else load_twins(a.twins)
         res = patching_sweep(
             model,
             tok,
@@ -423,24 +486,22 @@ def _dispatch(a) -> int:
             chat_template_kwargs=kwargs,
             batch_size=a.batch_size,
             max_tokens=a.max_tokens,
+            on_progress=step("patching", "forwards"),
         )
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            _say(f"{a.mode}: source margin {res['source_margin']:.3f}, base {res['base_margin']:.3f}, {res['n']} twins")
-            _say(f"{'r':>3s} {'mixer':17s}" + "".join(f" {o:>7d}" for o in res["offsets"]))
-            for r, vals in res["layers"].items():
-                _say(f"{int(r):3d} {res['mixers'][r]:17s}" + "".join(f" {_fmt(v, 7)}" for v in vals))
+            _print_patch(res)
         return 0
 
     if a.cmd == "steer":
         from palingenesis.internals.causal import generate
 
-        probe = Probe.load(a.probe)
         messages = [{"role": "user", "content": a.prompt}]
         kw = kwargs or probe.meta.get("chat_template_kwargs", {})
         for alpha in _floats(a.alpha):
             vectors = {probe.layer: alpha * probe.mean_diff} if alpha else None
+            _say(f"--- alpha {alpha:+g} (layer {probe.layer})")
             text = generate(
                 model,
                 tok,
@@ -450,17 +511,84 @@ def _dispatch(a) -> int:
                 chat_template_kwargs=kw,
                 max_new_tokens=a.max_new_tokens,
             )
-            _say(f"--- alpha {alpha:+g} (layer {probe.layer})\n{text}\n")
+            print(f"{text}\n", flush=True)  # the model's text as it is: no colour, no tab expanded
         return 0
     raise ValueError(f"unknown command {a.cmd}")
 
 
 def _print_compare(res: dict) -> None:
-    from palingenesis.internals.similarity import summarise_transfer
-
+    console = terminal.make_console()
     _say(f"{res['a']}  vs  {res['b']}  ({res['n']} rows, {res['position']})")
+    probed = any("transfer" in e for e in res["layers"].values())
+    names = ["layer", "CKA", "cosine", "norm ratio"]
+    names += ["AUROC A->A", "AUROC A->B", "AUROC B->B", "dir cos"] if probed else []
+    rows = []
     for r, e in res["layers"].items():
-        _say(f"{int(r):3d}  {summarise_transfer(e)}")
+        ratio = e["norm_ratio"]
+        row = [str(r), _num(e, "cka"), _num(e, "cosine"), "nan" if ratio is None else f"x{ratio:.2f}"]
+        if t := e.get("transfer"):
+            row += [_num(t[k], "auroc") for k in ("a_on_a", "a_on_b", "b_on_b")] + [_num(t, "direction_cosine")]
+        rows.append(row)
+    terminal.table(console, [(name, "right") for name in names], rows)
+    note = "A, B: the first and the second store. norm ratio: |B| / |A|. "
+    if probed:
+        note += "A->B: the probe fitted on A, tested on B. dir cos: cosine of the two difference-of-means directions"
+    else:
+        note += "No probe transfer: rows without a label, or one class in the train split"
+    terminal.paragraph(console, note, style=terminal.QUIET)
+
+
+def _print_lens(res: dict) -> None:
+    console = terminal.make_console()
+    decision = any("margin" in e for e in res["layers"].values())
+    keys = ["kl", "top1", "ce"] + ["margin"] * decision
+    # no next token to compare with (last_prompt): ce is None, not computed
+    rows = [
+        [str(r), e["mixer"], *("-" if e[k] is None else _num(e, k) for k in keys)] for r, e in res["layers"].items()
+    ]
+    names = ["KL", "top1", "CE", "margin"][: len(keys)]
+    terminal.table(console, [("layer", "right"), ("mixer", "left"), *((name, "right") for name in names)], rows)
+    note = "KL: nats to the final layer; top1: share with the final layer's top token; CE: of the actual next token"
+    note += "; margin: log-odds of the decision tokens" if decision else ""
+    terminal.paragraph(console, note, style=terminal.QUIET)
+    terminal.paragraph(console, f"{res['positions']} positions ({'tuned' if res['tuned'] else 'logit'} lens)")
+
+
+def _print_causal(res: dict) -> None:
+    console = terminal.make_console()
+    prompts = f"{res['n']} prompts{_dropped(res['dropped'])}"
+    terminal.paragraph(console, f"layer {res['layer']}, {prompts}, base margin {res['base_margin']:.3f}")
+    terminal.paragraph(
+        console,
+        f"alpha 1 = |mu+ - mu-| = {res['mean_diff_norm']:.3g}; mean residual norm {res['resid_norm']:.3g}; "
+        "margin: log-odds of the decision tokens",
+        style=terminal.QUIET,
+    )
+    rows = [[f"alpha {alpha:+.2f}", f"{m:.3f}"] for alpha, m in zip(res["alphas"], res["margins"])]
+    terminal.table(console, [("steering", "left"), ("margin", "right")], rows)
+    rs = torch.tensor(res["random_slopes"])
+    z = "n/a" if res["z"] is None else f"{res['z']:.1f}"
+    random = f"{float(rs.mean()):.3f} ± {float(rs.std()):.3f}"
+    terminal.paragraph(console, f"slope {res['slope']:.3f} vs random {random} (z {z})")
+    if "ablation" in res:
+        ra = torch.tensor(res["ablation"]["random_deltas"])
+        random = f"{float(ra.mean()):.3f} ± {float(ra.std()):.3f}"
+        terminal.paragraph(console, f"ablation: margin change {res['ablation']['delta']:.3f} vs random {random}")
+
+
+def _print_patch(res: dict) -> None:
+    console = terminal.make_console()
+    way = "pos into neg" if res["mode"] == "denoise" else "neg into pos"
+    margins = f"source margin {res['source_margin']:.3f}, base {res['base_margin']:.3f}"
+    terminal.paragraph(console, f"{res['mode']} ({way}): {margins}, {res['n']} twins{_dropped(res['dropped'])}")
+    rows = [[str(r), res["mixers"][r], *(_fmt(v).strip() for v in vals)] for r, vals in res["layers"].items()]
+    offsets = [(str(o), "right") for o in res["offsets"]]
+    terminal.table(console, [("layer", "right"), ("mixer", "left"), *offsets], rows)
+    terminal.paragraph(
+        console,
+        "columns: the patched token, counted from the prompt's end (-1 = last); 0 = base margin, 1 = source margin",
+        style=terminal.QUIET,
+    )
 
 
 if __name__ == "__main__":

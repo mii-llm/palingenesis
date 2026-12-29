@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch
@@ -101,6 +101,7 @@ class ProbeScorer:
                 raise ValueError("ProbeScorer: the probe records no model path; pass model=")
             device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
             dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
+            logger.info("internals: loading %s (%s, %s)", path, device, dtype)
             model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype, low_cpu_mem_usage=True).to(device)
             tok = tok or AutoTokenizer.from_pretrained(path)
         if tok is None:
@@ -113,8 +114,9 @@ class ProbeScorer:
         self._lock = threading.Lock()  # rewards run in threads; one forward at a time per scorer
 
     @torch.no_grad()
-    def logits(self, rows: Sequence[dict]) -> torch.Tensor:
-        """[N] probe logits, one per row; NaN for a row with nothing at the probe's position (or too long)."""
+    def logits(self, rows: Sequence[dict], on_progress: Callable[[int, int], None] | None = None) -> torch.Tensor:
+        """[N] probe logits, one per row; NaN for a row with nothing at the probe's position (or too long).
+        on_progress(done, total) counts the rows that have it."""
         if self.probe.position.endswith("_all"):
             raise ValueError(
                 "ProbeScorer: a *_all probe scores tokens, not rows; fit it at *_mean / *_last / last_prompt"
@@ -126,6 +128,9 @@ class ProbeScorer:
             items = [(i, e) for i, row in enumerate(rows) if (e := self.encoder.encode(row)) is not None]
             if not items:
                 return out
+            done = 0
+            if on_progress:
+                on_progress(0, len(items))
             with Recorder(self.model, [self.probe.layer], stop=True, sites=self.sites) as rec:
                 for batch_items in _batches(items, self.batch_size, self.max_batch_tokens):
                     batch = collate([e for _, e in batch_items], pad)
@@ -134,6 +139,9 @@ class ProbeScorer:
                     z = self.probe.logit(rec.take()[self.probe.layer]).cpu()
                     for (b, _), v in zip(batch.owners, z):
                         out[batch_items[b][0]] = v
+                    done += len(batch_items)
+                    if on_progress:
+                        on_progress(done, len(items))
         return out
 
     def probabilities(self, rows: Sequence[dict]) -> torch.Tensor:
@@ -151,12 +159,19 @@ class ProbeScorer:
 # -------------------------------------------------------------------------------------------- dataset labels
 
 
-def score_rows(scorer: ProbeScorer, rows: list[dict], column: str, *, gate_at: str | None = None) -> list[dict]:
+def score_rows(
+    scorer: ProbeScorer,
+    rows: list[dict],
+    column: str,
+    *,
+    gate_at: str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> list[dict]:
     """Copies of `rows` with the calibrated probability in `column` (None if unscorable) and, with gate_at, a boolean
     `<column>_flag`."""
     if gate_at is not None and gate_at not in scorer.probe.thresholds:
         raise KeyError(f"probe has no threshold {gate_at!r} (have {sorted(scorer.probe.thresholds)})")
-    z = scorer.logits(rows)
+    z = scorer.logits(rows, on_progress)
     a, b = scorer.probe.calibration
     p = torch.sigmoid(a * z + b)
     out = []

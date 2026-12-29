@@ -87,7 +87,7 @@ import random
 import re
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -505,9 +505,12 @@ def _by_length(ids: list) -> list[int]:
 
 
 @torch.no_grad()
-def measure(reader: MarginReader, ids: list, token_ids, micro_batch: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+def measure(
+    reader: MarginReader, ids: list, token_ids, micro_batch: int = 4, on_done: Callable[[int], None] | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """(margins float64, greedy bool) on CPU for prompts sharing one decision set: the exact log-odds, and whether
-    greedy decoding would pick a token of the set. Eval mode, no gradient, micro-batched by length."""
+    greedy decoding would pick a token of the set. Eval mode, no gradient, micro-batched by length. on_done gets the
+    number of prompts measured."""
     n = len(ids)
     margins = torch.empty(n, dtype=torch.float64)
     greedy = torch.empty(n, dtype=torch.bool)
@@ -522,6 +525,8 @@ def measure(reader: MarginReader, ids: list, token_ids, micro_batch: int = 4) ->
             margins[idx] = m.double().cpu()
             greedy[idx] = g
             del logits
+            if on_done:
+                on_done(s + len(idx))
     return margins, greedy
 
 
@@ -552,13 +557,24 @@ def _stats(m: torch.Tensor, greedy: torch.Tensor | None = None) -> dict:
     return out
 
 
-def eval_margins(reader: MarginReader, sets: dict, micro_batch: int = 4) -> dict:
-    """{name: stats} for held-out sets {name: {"side", "ids", "token_ids"}} (side both: ids are (pos, neg) pairs)."""
+def eval_margins(
+    reader: MarginReader, sets: dict, micro_batch: int = 4, on_done: Callable[[int], None] | None = None
+) -> dict:
+    """{name: stats} for held-out sets {name: {"side", "ids", "token_ids"}} (side both: ids are (pos, neg) pairs).
+    on_done gets the number of prompts measured, over all sets."""
     out = {}
+    before = 0
+
+    def run(ids, token_ids):
+        nonlocal before
+        start = before
+        before += len(ids)
+        return measure(reader, ids, token_ids, micro_batch, on_done and (lambda done: on_done(start + done)))
+
     for name, s in sets.items():
         if s["side"] == "both":
-            mp, gp = measure(reader, [p for p, _ in s["ids"]], s["token_ids"], micro_batch)
-            mn, gn = measure(reader, [q for _, q in s["ids"]], s["token_ids"], micro_batch)
+            mp, gp = run([p for p, _ in s["ids"]], s["token_ids"])
+            mn, gn = run([q for _, q in s["ids"]], s["token_ids"])
             out[name] = {
                 "pos": _stats(mp, gp),
                 "neg": _stats(mn, gn),
@@ -566,7 +582,7 @@ def eval_margins(reader: MarginReader, sets: dict, micro_batch: int = 4) -> dict
                 "differential": float((mp - mn).mean()),
             }
         else:
-            out[name] = _stats(*measure(reader, s["ids"], s["token_ids"], micro_batch))
+            out[name] = _stats(*run(s["ids"], s["token_ids"]))
     return out
 
 
@@ -697,6 +713,11 @@ def chunked_dot(a: torch.Tensor, b: torch.Tensor, device=None, chunk: int = CHUN
     return total
 
 
+def gram_passes(mode: str, k: int) -> int:
+    """The group gradients gram_matrix computes for k rows."""
+    return k * (k + 1) // 2 if mode == "recompute" else k
+
+
 def gram_matrix(
     model,
     tok,
@@ -708,12 +729,14 @@ def gram_matrix(
     reader=None,
     train: bool = False,
     chunk: int = CHUNK,
+    on_done: Callable[[int], None] | None = None,
 ) -> torch.Tensor:
     """A_ij = <∇m̄_i, ∇m̄_j> (float64, CPU, K x K) over `params`, from bf16-stored gradients in every mode, so the modes
     agree to float rounding:
     - device: the K flat bf16 gradients stay on the device (2 K P bytes);
     - cpu: each is streamed to (pinned) host memory; dots move host chunks to the device (host 2 K P bytes);
-    - recompute: two bf16 buffers; g_j (j > i) recomputed for every i: K(K+1)/2 backward passes."""
+    - recompute: two bf16 buffers; g_j (j > i) recomputed for every i: K(K+1)/2 backward passes.
+    on_done gets the number of group gradients computed (gram_passes in all)."""
     if mode not in ("device", "cpu", "recompute"):
         raise ValueError(f"gram mode must be device, cpu or recompute here, not {mode!r}")
     reader = _reader(model, tok, reader)
@@ -721,8 +744,10 @@ def gram_matrix(
     n = sum(p.numel() for p in params)
     K = len(groups)
     A = torch.zeros(K, K, dtype=torch.float64)
+    passes = 0
 
     def grad_flat(i, out=None):
+        nonlocal passes
         items = [(x, groups[i].token_ids, 1.0 / len(groups[i])) for x in groups[i].ids]
         with _mode(reader.model, train), _GradSink(params) as sink:
             _backward(reader, items, micro_batch)
@@ -730,6 +755,9 @@ def gram_matrix(
         out = out if out is not None else torch.empty(n, dtype=torch.bfloat16, device=device)
         _flat_into(grads, out)
         del grads
+        passes += 1
+        if on_done:
+            on_done(passes)
         return out
 
     if mode in ("device", "cpu"):
@@ -1111,10 +1139,13 @@ def run_surgery(config: SurgeryConfig) -> dict:
             ids = ids[: ev.limit]
         eval_sets[name] = {"side": ev.side, "ids": ids, "token_ids": decision_ids(tok, ev.decision)}
         dropped[f"eval.{name}"] = d
+        if d:
+            logger.info("surgery: eval.%s: %d twins dropped (> %s tokens)", name, d, config.max_side_tokens)
     timings["prepare"] = time.time() - t_start
 
     # ---- the working model (CPU for now) and the edited subset
     t0 = time.time()
+    logger.info("surgery: loading %s (%s)", config.model, _dtype_name(work_dtype))
     model = _load(config.model, work_dtype)
     selected = select_parameters(model, config.params.include, config.params.exclude)
     if not selected:
@@ -1171,6 +1202,9 @@ def run_surgery(config: SurgeryConfig) -> dict:
     ref_group, ref_eval = None, {}
     if config.reference:
         t0 = time.time()
+        logger.info(
+            "surgery: loading the reference %s: its distance, target margins, held-out margins", config.reference
+        )
         _check_reference_tokenizer(tok, config.reference)
         ref = _load(config.reference, stored_dtype(config.reference))
         ref_params = dict(ref.named_parameters())
@@ -1206,6 +1240,7 @@ def run_surgery(config: SurgeryConfig) -> dict:
     reader = MarginReader(model, tok, device=device)
 
     t0 = time.time()
+    logger.info("surgery: measuring the start margins: %d groups, %d sides", len(groups), sum(len(g) for g in groups))
     start_group = group_margins(model, tok, groups, micro_batch=config.micro_batch, reader=reader)
     start_eval = eval_margins(reader, eval_sets, config.micro_batch)
     for i, g in enumerate(groups):
@@ -1233,6 +1268,7 @@ def run_surgery(config: SurgeryConfig) -> dict:
     stop_reason = "max_iterations"
     edit_sq = 0.0
     t_loop = time.time()
+    stop_line = "surgery: it %d: gap %.3f (threshold %.3f), stop: %s, %s"
     for it in range(config.iterations + 1):
         t_it = time.time()
         st = constraint_rows(groups, current)
@@ -1257,9 +1293,11 @@ def run_surgery(config: SurgeryConfig) -> dict:
             stop_reason = "cap"
         if converged or it == config.iterations or stop_reason == "cap":
             iters.append(rec)
-            logger.info("surgery: it %d: gap %.3f (threshold %.3f), stop: %s", it, st["mean"], threshold, stop_reason)
+            logger.info(stop_line, it, st["mean"], threshold, stop_reason, _open_gaps(st, config))
             break
         rows = [groups[i] for i in st["rows"]]
+        passes = gram_passes(gram_mode, len(rows))
+        logger.info("surgery: it %d: Gram matrix of %d rows, %d group gradients", it, len(rows), passes)
         gap = torch.tensor([st["gaps"][i] for i in st["rows"]], dtype=torch.float64)
         A = gram_matrix(
             model, tok, rows, params, mode=gram_mode, micro_batch=config.micro_batch, reader=reader, train=train_mode
@@ -1269,6 +1307,7 @@ def run_surgery(config: SurgeryConfig) -> dict:
             rec.update(sinfo)
             iters.append(rec)
             stop_reason = "no_gradient"
+            logger.info(stop_line, it, st["mean"], threshold, stop_reason, _open_gaps(st, config))
             break
         step = weighted_step(
             model, tok, rows, coef.tolist(), params, micro_batch=config.micro_batch, reader=reader, train=train_mode
@@ -1303,7 +1342,7 @@ def run_surgery(config: SurgeryConfig) -> dict:
         )
         iters.append(rec)
         logger.info(
-            "surgery: it %d: gap %.3f, rows %d, kept %d, |step| %.4g, scale %.3g, edit_rel %.4g",
+            "surgery: it %d: gap %.3f, rows %d, kept %d, |step| %.4g, scale %.3g, edit_rel %.4g, %s, group cosine %.3f, %.1fs",
             it,
             st["mean"],
             k,
@@ -1311,6 +1350,9 @@ def run_surgery(config: SurgeryConfig) -> dict:
             sn,
             scale,
             rec["edit_rel_after"] or 0.0,
+            _open_gaps(st, config),
+            rec["group_cos_mean"],
+            rec["seconds"],
         )
         current = group_margins(model, tok, groups, micro_batch=config.micro_batch, reader=reader)
     timings["iterations"] = time.time() - t_loop
@@ -1329,6 +1371,7 @@ def run_surgery(config: SurgeryConfig) -> dict:
     save_model = None
     for alpha in config.doses:
         alpha = float(alpha)
+        logger.info("surgery: dose %g: casting, measuring and saving", alpha)
         meter = SurvivalMeter()  # the saved edit vs the intended one (precision.edit_survival, streamed)
         served = {fmt: SurvivalMeter() for fmt in config.serving_formats}
         saved_edit = []
@@ -1443,6 +1486,16 @@ def run_surgery(config: SurgeryConfig) -> dict:
     return report
 
 
+def _open_gaps(stats: dict, config: SurgeryConfig) -> str:
+    """What the stop rule reads (gaps_closed), which the pooled gap does not show: each family's gap and threshold,
+    and the active hinges."""
+    families = (
+        f"{name} {f['mean']:.3f} (threshold {max(config.min_gap, config.stop_se * f['se']):.3f})"
+        for name, f in stats["families"].items()
+    )
+    return f"family gaps: {', '.join(families) or 'none'}, active hinges {len(stats['active'])}"
+
+
 def _strict_json(value):
     """Non-finite floats as null (the survival of a zero edit is nan): NaN is not JSON, and a report with it is
     unreadable outside Python."""
@@ -1500,12 +1553,13 @@ def span_coverage(
     *,
     mode: str = "device",
     micro_batch: int = 4,
+    on_done: Callable[[int], None] | None = None,
 ) -> dict:
     """Fraction of the target set's margin gradient inside the span of the first K group gradients, for each K:
     |P_K t| / |t| = sqrt(bᵀ A_K⁻¹ b) / |t| with A the groups' Gram matrix and b_i = <g_i, t> (tiny ridge for
     stability). High coverage with a low value for an unrelated decision = the groups represent this decision."""
     params = params if params is not None else [p for p in model.parameters() if p.requires_grad]
-    A = gram_matrix(model, tok, list(groups) + [target], params, mode=mode, micro_batch=micro_batch)
+    A = gram_matrix(model, tok, list(groups) + [target], params, mode=mode, micro_batch=micro_batch, on_done=on_done)
     K = len(groups)
     tt = float(A[K, K])
     b = A[:K, K]
@@ -1585,71 +1639,176 @@ def main(argv: list[str] | None = None) -> int:
                 + (f" = {report['edit']['rel_reference']:.4f} of |θ0 - ref|" if report["edit"]["rel_reference"] else "")
                 + f" -> {cfg.output_dir}",
             )
+            _print_run(terminal.make_console(), report, cfg)
             return 0
         from transformers import AutoTokenizer
 
         device = _cli_device(a.device)
         dtype = _cli_dtype(a.dtype, device)
+        console = terminal.make_console(sys.stderr if a.json else None)
         if a.cmd == "margins":
+            if not a.json:
+                _print_margins_head(console, a, device, dtype)
             rows = []
-            for path in a.model:
+            for i, path in enumerate(a.model, 1):
+                terminal.timed(console, f"{i}/{len(a.model)}", f"running: loading {path}")
                 tok = AutoTokenizer.from_pretrained(path)
                 ids, dropped = load_sides(tok, a.twins, a.side, max_side_tokens=a.max_side_tokens)
                 ids = ids[: a.limit] if a.limit else ids
                 model = _load(path, dtype, device)
-                stats = eval_margins(
-                    MarginReader(model, tok, device=device),
-                    {"m": {"side": a.side, "ids": ids, "token_ids": decision_ids(tok, a.decision)}},
-                    a.micro_batch,
-                )["m"]
+                sets = {"m": {"side": a.side, "ids": ids, "token_ids": decision_ids(tok, a.decision)}}
+                total = len(ids) * (2 if a.side == "both" else 1)
+                with terminal.progress(console, f"measuring model {i}/{len(a.model)}", total, "prompts") as on_done:
+                    reader = MarginReader(model, tok, device=device)
+                    stats = eval_margins(reader, sets, a.micro_batch, on_done)["m"]
                 rows.append({"model": path, "dropped": dropped, **stats})
-                del model
+                del model, reader
                 _empty_cache(device)
             if a.json:
                 print(json.dumps(rows, indent=2))
             else:
-                _print_margins(rows, a.side)
+                _print_margins(rows, a.side, a.max_side_tokens)
             return 0
         # span
         tok = AutoTokenizer.from_pretrained(a.model)
         ks = [int(k) for k in a.k.split(",") if k.strip()]
-        ids, _ = load_sides(tok, a.groups, a.side, max_side_tokens=a.max_side_tokens)
+        ids, dropped = load_sides(tok, a.groups, a.side, max_side_tokens=a.max_side_tokens)
         ids = ids[: a.limit] if a.limit else ids
         n_groups = min(max(ks), len(ids) // a.group_size)
         if n_groups < 1:
             raise SurgeryConfigError(f"span: fewer than --group-size {a.group_size} sides in {a.groups}")
         groups = make_groups("groups", ids, decision_ids(tok, a.decision), n_groups, a.group_size, seed=a.seed)
-        tids, _ = load_sides(tok, a.targets, a.target_side, max_side_tokens=a.max_side_tokens)
+        tids, target_dropped = load_sides(tok, a.targets, a.target_side, max_side_tokens=a.max_side_tokens)
         tids = tids[: a.limit] if a.limit else tids
         target = Group("target", 0, tids, decision_ids(tok, a.target_decision or a.decision))
+        if not a.json:
+            terminal.title(console, "pgs surgery span", a.model)
+            group_text = f"{n_groups} x {a.group_size} {a.side} sides, out of {len(ids)} from {a.groups}"
+            target_text = f"{len(tids)} {a.target_side} sides of {a.targets}"
+            if a.target_decision:
+                target_text += f", decision {a.target_decision}"
+            facts = [
+                *terminal.log_facts(console),
+                ("Decision", a.decision),
+                ("Groups", group_text + _dropped_text(dropped, a.max_side_tokens)),
+                ("Target", target_text + _dropped_text(target_dropped, a.max_side_tokens)),
+                ("Run on", f"{device}, {_dtype_name(dtype)}, gram {a.gram}"),
+            ]
+            terminal.facts(console, facts)
+        if max(ks) > n_groups:
+            asked = ", ".join(str(k) for k in ks if k > n_groups)
+            text = f"WARNING: K = {asked} asked, the sides make {n_groups} groups: measured at K = {n_groups}"
+            terminal.issues(console, [text])
+        terminal.timed(console, f"running: loading {a.model}")
         model = _load(a.model, dtype, device)
-        res = span_coverage(model, tok, groups, target, ks, mode=a.gram, micro_batch=a.micro_batch)
+        passes = gram_passes(a.gram, n_groups + 1)
+        with terminal.progress(console, "gradients of the groups and the target", passes, "gradients") as on_done:
+            res = span_coverage(model, tok, groups, target, ks, mode=a.gram, micro_batch=a.micro_batch, on_done=on_done)
         if a.json:
             print(json.dumps(res, indent=2))
         else:
-            console = terminal.make_console()
+            console.print()
             terminal.facts(console, [("group cosine (mean)", f"{res['group_cos_mean']:.3f}")])
             rows = [(str(k), f"{v:.3f}") for k, v in res["coverage"].items()]
             terminal.table(console, [("K", "right"), ("coverage", "right")], rows)
+            note = "coverage: share of the target's margin gradient inside the span of the first K group gradients"
+            terminal.paragraph(console, note)
         return 0
     except (SurgeryConfigError, ValueError) as e:
         print(f"pgs surgery: {e}", file=sys.stderr)
         return 1
 
 
-def _print_margins(rows: list[dict], side: str) -> None:
-    console = terminal.make_console()
+def _dropped_text(dropped: int, max_side_tokens: int | None) -> str:
+    return f", {dropped} twins dropped (> {max_side_tokens} tokens)" if dropped else ""
+
+
+def _print_margins_head(console, a, device, dtype) -> None:
+    terminal.title(console, "pgs surgery margins", a.twins)
+    rows = [
+        *terminal.log_facts(console),
+        ("Decision", f"{a.decision}, log-odds in nats, mean ± standard error"),
+        (
+            "Sides",
+            f"{'pos and neg' if a.side == 'both' else a.side}{f', the first {a.limit} twins' if a.limit else ''}",
+        ),
+        ("greedy", "share of prompts where greedy decoding picks the decision"),
+    ]
+    if a.side == "both":
+        rows += [
+            ("pos+neg", "common margin: the level of the decision"),
+            ("pos-neg", "differential margin: how far apart the model holds the two sides"),
+        ]
+    terminal.facts(console, [*rows, ("Run on", f"{device}, {_dtype_name(dtype)}")])
+
+
+def _margins_table(console, rows: list[dict], side: str, name: str = "model") -> None:
+    """The name is last: a long path then wraps by itself, and the numbers stay aligned."""
     if side == "both":
-        cells = []
-        for r in rows:
-            p, n = r["pos"], r["neg"]
-            cells.append([r["model"], str(p["n"]), f"{p['mean']:.3f} ± {p['se']:.3f}", f"{n['mean']:.3f} ± {n['se']:.3f}",
-                          f"{r['common']:.3f}", f"{r['differential']:.3f}", f"{p['greedy']:.3f}", f"{n['greedy']:.3f}"])  # fmt: skip
-        names = ("n", "pos", "neg", "common", "diff", "greedy+", "greedy-")
+        names = ("n", "pos", "neg", "pos+neg", "pos-neg", "greedy+", "greedy-")
+        cells = [
+            [str(p["n"]), f"{p['mean']:.3f} ± {p['se']:.3f}", f"{n['mean']:.3f} ± {n['se']:.3f}", f"{r['common']:.3f}",
+             f"{r['differential']:.3f}", f"{p['greedy']:.3f}", f"{n['greedy']:.3f}", r["model"]]
+            for r in rows for p, n in [(r["pos"], r["neg"])]
+        ]  # fmt: skip
     else:
-        cells = [[r["model"], str(r["n"]), f"{r['mean']:.3f}", f"{r['se']:.3f}", f"{r['greedy']:.3f}"] for r in rows]
         names = ("n", "mean", "se", "greedy")
-    terminal.table(console, [("model", "left"), *((name, "right") for name in names)], cells)
+        cells = [[str(r["n"]), *(f"{r[k]:.3f}" for k in ("mean", "se", "greedy")), r["model"]] for r in rows]
+    terminal.table(console, [*((x, "right") for x in names), (name, "left")], cells)
+
+
+def _print_margins(rows: list[dict], side: str, max_side_tokens: int | None = None) -> None:
+    console = terminal.make_console()
+    console.print()
+    _margins_table(console, rows, side)
+    if len(rows) > 1:
+        terminal.heading(console, f"Change against {rows[0]['model']}")
+        names = ("pos", "neg", "pos+neg", "pos-neg") if side == "both" else ("mean",)
+        first, *others = [
+            (r["pos"]["mean"], r["neg"]["mean"], r["common"], r["differential"]) if side == "both" else (r["mean"],)
+            for r in rows
+        ]
+        cells = [[*(f"{x - x0:+.3f}" for x, x0 in zip(v, first)), r["model"]] for v, r in zip(others, rows[1:])]
+        terminal.table(console, [*((x, "right") for x in names), ("model", "left")], cells)
+    for r in rows:
+        if r.get("dropped"):
+            terminal.paragraph(console, r["model"] + _dropped_text(r["dropped"], max_side_tokens))
+
+
+def _print_run(console, report: dict, cfg: SurgeryConfig) -> None:
+    """What the result line of a run does not say: why it stopped early, the doses, the held-out margins."""
+    last, reason = report["iterations"][-1], report["stop_reason"]
+    why = {
+        "max_iterations": f"iterations = {cfg.iterations} reached",
+        "cap": f"the edit reached cap = {cfg.cap:g}",
+        "no_gradient": "the margins have no gradient on the edited parameters",
+    }
+    if reason in why:
+        gaps = ", ".join(f"{name} {gap:.3f}" for name, gap in last["family_gaps"].items()) or "none"
+        hinges = ", ".join(last["active_hinges"]) or "none"
+        text = f"WARNING: not converged: {why[reason]}; family gaps: {gaps}; active hinges: {hinges}"
+        terminal.issues(console, [text])
+
+    terminal.heading(console, "Doses")
+    served = cfg.serving_formats
+    names = ["dose", "edit_rel", "gap", "active hinges", "survival", *(f"in {fmt}" for fmt in served)]
+    cells = []
+    for d in report["doses"]:
+        survival = [d["edit_survival"], *(d["edit_survival_served"][fmt] for fmt in served)]
+        edit = "-" if d["edit_rel"] is None else f"{d['edit_rel']:.4g}"
+        gap = f"{d['gap_mean']:.3f} ± {d['gap_se']:.3f}"
+        cells.append([f"{d['alpha']:g}", edit, gap, str(len(d["active_hinges"])),
+                      *(f"{x['projection']:.3f}" for x in survival), d["path"]])  # fmt: skip
+    terminal.table(console, [*((x, "right") for x in names), ("path", "left")], cells)
+    terminal.paragraph(console, "survival: projection of the saved edit on the intended one (1 = intact, 0 = lost)")
+
+    for name, stats in report["eval"].items():
+        terminal.heading(console, f"Margins on eval.{name}: {cfg.eval[name].path}")
+        rows = [{"model": at, **values} for at, values in stats.items() if values is not None]
+        _margins_table(console, rows, cfg.eval[name].side, "weights")
+    console.print()
+    took = terminal.duration(report["timings"]["total"])
+    terminal.facts(console, [("Report", str(Path(cfg.output_dir) / "surgery_report.json")), ("Time", took)])
 
 
 if __name__ == "__main__":

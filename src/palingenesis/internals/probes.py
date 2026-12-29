@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -342,12 +343,14 @@ def sweep(
     control: bool = True,
     save_dir: str | Path | None = None,
     label_name: str = "label",
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     """Probe every residual of `store` (an ActivationStore): fit on its grouped train split, select the layer on
     validation AUROC, report test AUROC [CI] on the held-out groups and on every extra store in `tests` (other
     datasets, other languages: transfer; rows whose `group` is in the train or validation split are left out and
     counted in `excluded_seen_groups`), the diff-of-means AUROC next to the chosen kind, the control task, the length
     baseline. With save_dir, writes layer_<r>.safetensors for every layer and best.safetensors (the validation pick).
+    on_progress(done, total) counts layers.
     """
     tests = tests or {}
     y_all = store.labels()
@@ -405,6 +408,8 @@ def sweep(
         keep, ty = held[name][:2]
         report["length_auroc"][name] = stats.auroc(t.n_tokens()[keep], (ty >= label_threshold).float())
     probes = {}
+    if on_progress:
+        on_progress(0, len(layers))
     for r in layers:
         x = store.layer(r)
         mixer = store.meta["mixers"][store.layers.index(r)] if store.meta.get("mixers") else None
@@ -440,6 +445,8 @@ def sweep(
         probe.meta["metrics"] = _rounded({k: v for k, v in entry.items() if k not in ("mixer",)})
         report["layers"][r] = _rounded(entry)
         probes[r] = probe
+        if on_progress:
+            on_progress(len(probes), len(layers))
     best = max(probes, key=lambda r: (probes[r].meta["val_auroc"], -r))
     report["best_layer"] = best
     report["best_layer_note"] = "chosen on validation AUROC; test AUROCs of the other layers are not selection-free"

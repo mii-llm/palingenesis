@@ -833,3 +833,147 @@ def test_cli_causal_and_patch_flags(chat, tmp_path, capsys):
     assert main(["probe", "--acts", str(tmp_path / "acts"), "--layers", "-2", "--bootstrap", "0"]) == 0
     with pytest.raises(SystemExit):  # steer reads no data file: it has no --batch-size / --max-tokens / --limit
         main(["steer", "--model", chat["path"], "--probe", probe, "--prompt", "Hi", "--max-tokens", "5"])
+
+
+# ------------------------------------------------------------------------------------------------ printed reports
+
+
+def _planted(path, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    y = (torch.arange(80) % 2).float()
+    x = torch.randn(80, 8, generator=g) + 2 * y[:, None]
+    return _synthetic_store(path, x, y.tolist(), [f"g{i // 2}" for i in range(80)])
+
+
+def test_sweep_report_says_what_was_probed_and_marks_the_best_layer(tmp_path, capsys):
+    from palingenesis.internals.cli import print_sweep
+
+    store = _planted(tmp_path / "s")
+    report = sweep(store, resamples=20)
+    print_sweep(report, tmp_path / "probes")
+    out = capsys.readouterr().out
+    assert "logistic at last_prompt, 50.0% of the rows positive" in out and "80: train" in out
+    assert "* 1  attention" in out and "* best layer (validation): 1   test " in out
+    assert report["best_layer_note"] in out and "best.safetensors (layer 1)" in out
+    # no control was fitted: "-", not the "nan" of an undefined value; the table fits 80 columns
+    print_sweep(sweep(store, resamples=0, control=False))
+    out = capsys.readouterr().out
+    assert "control -" in out and "[nan, nan]" in out and "saved:" not in out
+    assert max(len(line) for line in out.splitlines() if "attention" in line) <= 80
+
+
+def test_sweep_without_a_validation_auroc_names_no_best_layer(tmp_path, capsys):
+    from palingenesis.internals.cli import main
+
+    _planted(tmp_path / "s")
+    assert main(["probe", "--acts", str(tmp_path / "s"), "--val", "0", "--bootstrap", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "no best layer" in out and "best layer (validation)" not in out and "* 1" not in out
+
+
+def test_json_is_all_of_stdout_and_progress_goes_to_stderr(tmp_path, capsys):
+    from palingenesis.internals.cli import main
+
+    _planted(tmp_path / "a")
+    _planted(tmp_path / "b", seed=1)
+    for argv, what in (
+        (["probe", "--acts", str(tmp_path / "a")], "probing"),
+        (["compare", "--a", str(tmp_path / "a"), "--b", str(tmp_path / "b")], "comparing"),
+    ):
+        assert main([*argv, "--bootstrap", "0", "--json"]) == 0
+        got = capsys.readouterr()
+        json.loads(got.out)
+        assert f"running: {what}  1 layers" in got.err
+        assert main([*argv, "--bootstrap", "0"]) == 0
+        assert f"running: {what}" in capsys.readouterr().out
+
+
+def test_compare_without_labels_says_that_no_probe_was_transferred(tmp_path, capsys):
+    from palingenesis.internals.cli import main
+
+    x = torch.randn(20, 8, generator=torch.Generator().manual_seed(0))
+    for name in ("a", "b"):
+        _synthetic_store(tmp_path / name, x, [None] * 20, [None] * 20)
+    assert main(["compare", "--a", str(tmp_path / "a"), "--b", str(tmp_path / "b")]) == 0
+    out = capsys.readouterr().out
+    assert "No probe transfer" in out and "A->B" not in out and "x1.00" in out
+
+
+def test_wrong_files_are_found_before_the_model_is_loaded(tmp_path, capsys, monkeypatch):
+    from palingenesis.internals import run
+    from palingenesis.internals.cli import main
+
+    monkeypatch.setattr(run, "load_model", lambda *a: pytest.fail("the model was loaded"))
+    data = tmp_path / "rows.jsonl"
+    data.write_text('{"messages": []}\n')
+    (tmp_path / "full").mkdir()
+    (tmp_path / "full" / "x").write_text("")
+    model, no = ["--model", "m"], str(tmp_path / "missing")
+    for argv in (
+        ["capture", *model, "--data", no, "--out", str(tmp_path / "new")],
+        ["capture", *model, "--data", str(data), "--out", str(tmp_path / "full")],
+        ["causal", *model, "--data", str(data), "--probe", no, "--decision", "x"],
+        ["patch", *model, "--twins", no, "--decision", "x"],
+        ["steer", *model, "--probe", no, "--prompt", "x"],
+    ):
+        assert main(argv) == 1, argv
+        assert "pgs internals: " in capsys.readouterr().err
+
+
+def test_steer_prints_the_models_text_as_it_is(chat, tmp_path, capsys, monkeypatch):
+    from palingenesis.internals import causal
+    from palingenesis.internals.cli import main
+
+    probe = Probe("logistic", 1, "last_prompt", torch.zeros(32), 0.0, torch.ones(32))
+    path = probe.save(tmp_path / "p.safetensors")
+    monkeypatch.setattr(causal, "generate", lambda *a, **k: "ERROR\tone\n  [two]")
+    assert main(["steer", "--model", chat["path"], "--probe", str(path), "--prompt", "Hi", "--alpha", "0,1"]) == 0
+    out = capsys.readouterr().out
+    assert "--- alpha +0 (layer 1)\nERROR\tone\n  [two]\n\n--- alpha +1 (layer 1)\n" in out
+
+
+def test_causal_and_patch_say_what_max_tokens_dropped(capsys):
+    from palingenesis.internals.cli import _print_causal, _print_patch
+
+    res = {"layer": 3, "n": 5, "dropped": 2, "base_margin": -1.2, "mean_diff_norm": 4.1, "resid_norm": 61.0}
+    res |= {"alphas": [-1.0, 1.0], "margins": [-2.0, 0.5], "slope": 1.25, "random_slopes": [0.1, 0.2], "z": 15.6}
+    _print_causal(res)
+    out = capsys.readouterr().out
+    assert "5 prompts (2 dropped: longer than --max-tokens)" in out and "ablation" not in out and "4.1" in out
+    patch = {"mode": "noise", "offsets": [-1], "n": 5, "dropped": 0, "source_margin": 1.0, "base_margin": 0.0}
+    _print_patch({**patch, "layers": {0: [0.5]}, "mixers": {0: "embedding"}})
+    out = capsys.readouterr().out
+    assert "noise (neg into pos)" in out and "dropped" not in out
+
+
+def test_progress_callbacks_end_at_their_total(chat, tmp_path):
+    from palingenesis.internals.causal import direction_effect, patching_sweep
+    from palingenesis.internals.lens import fit_tuned_lens, lens_report
+    from palingenesis.internals.score import ProbeScorer
+
+    model, tok, rows = chat["model"], chat["tok"], chat["rows"]
+    seen = []
+    watch = {"on_progress": lambda done, total: seen.append((done, total))}
+
+    def finished() -> bool:
+        ok = seen[0][0] == 0 and seen[-1][0] == seen[-1][1] > 0 and [d for d, _ in seen] == sorted(d for d, _ in seen)
+        seen.clear()
+        return ok
+
+    store = capture_dataset(model, tok, rows, tmp_path / "acts", layers=[1], dtype="float32", **watch)
+    assert finished()
+    probe = train_probe(
+        store.layer(1), store.labels(), grouped_split(store.groups(), 0.2, 0.2), layer=1, position="last_prompt"
+    )
+    lens_report(model, tok, rows[:4], **watch)
+    assert finished()
+    fit_tuned_lens(model, tok, rows[:4], steps=2, **watch)
+    assert finished()
+    ProbeScorer(probe, model, tok).logits(rows, **watch)
+    assert finished()
+    for ablation in (True, False):
+        direction_effect(model, tok, rows[:3], probe, [5], alphas=(0.0, 1.0), n_random=2, ablation=ablation, **watch)
+        assert finished()
+    twins = [{"pos": {"messages": r["messages"][:1]}, "neg": {"messages": r["messages"][:1]}} for r in rows[:3]]
+    patching_sweep(model, tok, twins, [5], offsets=(-1, -2), batch_size=2, **watch)
+    assert finished()

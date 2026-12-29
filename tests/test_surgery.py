@@ -373,7 +373,11 @@ def test_cli_run_margins_span(setup, tmp_path, capsys):
     path.write_text(yaml.safe_dump(cfg))
     argv = ["run", "--config", str(path), "--set", "iterations=1", "--set", "gram=cpu", "--set", "master=cpu"]
     assert surgery.main(argv + ["--set", "gradient_checkpointing=true"]) == 0
-    assert "surgery: 1 step(s)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "surgery: 1 step(s)" in out
+    report = json.loads((tmp_path / "cli_out" / "surgery_report.json").read_text())
+    assert ("WARNING: not converged" in out) == (report["stop_reason"] == "max_iterations")
+    assert str(tmp_path / "cli_out" / "dose_1") in out and "Margins on eval.dev" in out
     assert (tmp_path / "cli_out" / "dose_1" / "config.json").exists()
     assert surgery.main(argv) == 1  # non-empty output without --overwrite
     capsys.readouterr()
@@ -381,11 +385,19 @@ def test_cli_run_margins_span(setup, tmp_path, capsys):
     assert surgery.main(args + ["--decision", "<tool_call>", "--prefix-side", "both"]) == 0
     out = capsys.readouterr().out
     assert "common" in out and setup["shifted"][-40:] in out
+    assert f"running: loading {setup['ref']}" in out and f"Change against {setup['ref']}" in out
+    assert surgery.main(args + ["--decision", "<tool_call>", "--json"]) == 0
+    printed = capsys.readouterr()
+    assert [r["model"] for r in json.loads(printed.out)] == [setup["ref"], setup["shifted"]]
+    assert "measuring" in printed.err
     span = ["span", "--model", setup["shifted"], "--groups", setup["train"], "--targets", setup["dev"]]
     assert surgery.main(span + ["--decision", "<tool_call>", "--k", "1,2,4", "--group-size", "4", "--json"]) == 0
     res = json.loads(capsys.readouterr().out)
     cov = res["coverage"]
     assert set(cov) == {"1", "2", "4"} and 0.5 < cov["1"] <= cov["2"] + 1e-9 <= cov["4"] + 2e-9 <= 1.0 + 1e-6
+    assert surgery.main(span + ["--decision", "<tool_call>", "--k", "1,99", "--group-size", "12"]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING: K = 99 asked, the sides make 2 groups" in out and "group cosine (mean)" in out
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA: device -> host copies are synchronous on CPU")
@@ -536,3 +548,47 @@ def test_failed_run_keeps_the_previous_output(setup):
     (setup["tmp"] / "kept" / "stale.txt").write_text("x")
     surgery.run_surgery(cfg)
     assert report.exists() and not (setup["tmp"] / "kept" / "stale.txt").exists()  # replaced by a run that finishes
+
+
+def test_print_margins_names_dropped_twins_and_the_change(capsys):
+    def row(model, pos, neg, dropped=0):
+        side = {"n": 4, "se": 0.1, "greedy": 0.5}
+        sides = {"pos": {**side, "mean": pos}, "neg": {**side, "mean": neg}}
+        return {"model": model, "dropped": dropped, **sides, "common": pos + neg, "differential": pos - neg}
+
+    long = "runs/" + "x" * 150
+    surgery._print_margins([row("ref", 2.0, -1.0), row(long, 0.5, -2.5, dropped=3)], "both", 2048)
+    out = capsys.readouterr().out
+    assert "Change against ref" in out and f"-3.000   +0.000  {long}" in out
+    assert f"{long}, 3 twins dropped (> 2048 tokens)" in out
+    surgery._print_margins([{"model": "ref", "n": 4, "mean": 1.0, "se": 0.1, "greedy": 0.5}], "pos")
+    out = capsys.readouterr().out
+    assert "Change" not in out and "dropped" not in out
+
+
+def test_measuring_counts_every_prompt_and_gradient(setup):
+    model, seen = _load(setup["ref"]), []
+    ids, _ = surgery.load_sides(setup["tok"], setup["dev"], "both")
+    sets = {"a": {"side": "both", "ids": ids, "token_ids": setup["tid"]}}
+    surgery.eval_margins(MarginReader(model, setup["tok"], device="cpu"), sets, 4, seen.append)
+    assert seen == [4, 8, 12, 16]
+    groups, params = _groups(setup), list(model.parameters())
+    for mode in ("device", "recompute"):
+        seen.clear()
+        surgery.gram_matrix(model, setup["tok"], groups, params, mode=mode, on_done=seen.append)
+        assert seen == list(range(1, surgery.gram_passes(mode, len(groups)) + 1))
+
+
+@pytest.mark.parametrize("reason", ["max_iterations", "cap", "no_gradient", "converged"])
+def test_print_run_says_when_the_gaps_are_open(reason, capsys):
+    from palingenesis import terminal
+
+    cfg = SurgeryConfig(output_dir="runs/edit", iterations=6, serving_formats=["fp8_e4m3"])
+    dose = {"alpha": 1.0, "edit_rel": None, "gap_mean": 0.9, "gap_se": 0.1, "active_hinges": ["neg[0]"]}
+    dose |= {"edit_survival": {"projection": 0.99}, "edit_survival_served": {"fp8_e4m3": {"projection": 0.12}}}
+    report = {"iterations": [{"family_gaps": {"cont": 0.9}, "active_hinges": ["neg[0]"]}], "stop_reason": reason}
+    report |= {"doses": [{**dose, "path": "runs/edit/dose_1"}], "eval": {}, "timings": {"total": 192.0}}
+    surgery._print_run(terminal.make_console(), report, cfg)
+    out = capsys.readouterr().out
+    assert ("WARNING: not converged" in out) == (reason != "converged")
+    assert "0.120  runs/edit/dose_1" in out and "3m 12s" in out

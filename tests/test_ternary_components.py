@@ -518,8 +518,9 @@ def test_latent_exports_merge_by_requantising_their_mean(tmp_path):
 def test_merge_cli_and_errors(tmp_path, capsys):
     models = [str(_export(tmp_path, f"m{i}", seed=i)) for i in range(2)]
     assert merge_main(["ternary", *models, "--method", "vote", "--tie", "sign", "-o", str(tmp_path / "v")]) == 0
+    capsys.readouterr()
     assert merge_main(["ternary", "--check", str(tmp_path / "v")]) == 0
-    assert json.loads(capsys.readouterr().out.split("\n", 1)[1])["ok"] is True
+    assert json.loads(capsys.readouterr().out)["ok"] is True
     weighted = [f"{models[0]}:0.7", f"{models[1]}:0.3"]
     assert merge_main(["ternary", *weighted, "--method", "ties", "-o", str(tmp_path / "t")]) == 0
     assert merge_main(["ternary", *models, "--method", "consensus", "-o", str(tmp_path / "c")]) == 1  # no base

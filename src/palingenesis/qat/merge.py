@@ -42,7 +42,7 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
-from palingenesis.merge import Checkpoint, MergeError, MergeReport, _checkpoints, _combine, _relabel
+from palingenesis.merge import Checkpoint, MergeError, MergeReport, OnTensor, _checkpoints, _combine, _relabel
 from palingenesis.qat.ternary import TernarySpec, decode_ternary, group_view
 
 TERNARY_CONFIG = "ternary_config.json"
@@ -201,6 +201,7 @@ def merge_ternary(
     dtype=None,
     overwrite: bool = False,
     extra: str = "error",
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """Merge checkpoints into a ternary checkpoint (see the module docstring). `layout`: a ternary_config dict
     (default: the first model's `ternary_config.json`, else every 2-D tensor outside the embedding and the head with
@@ -259,6 +260,7 @@ def merge_ternary(
         overwrite=overwrite,
         extra=extra,
         per_tensor=fn,
+        on_tensor=on_tensor,
     )
     out_quantizer = dict(layout.get("quantizer") or {})
     if scale is not None:
@@ -271,14 +273,14 @@ def merge_ternary(
         **{f"{k}_share": round(v / n, 6) for k, v in stats.items() if k != "total"},
     }
     if verify:
-        check = check_ternary(report.out)
+        check = check_ternary(report.out, on_tensor=on_tensor)
         summary["ternary_verified"] = check["ok"]
         if not check["ok"]:
             raise MergeError(f"merged tensors are not ternary: {check['failed'][:3]}")
     return _relabel(report, f"ternary_{method}", summary)
 
 
-def check_ternary(model: str | Path, layout: dict | None = None, rtol: float = 1e-3) -> dict:
+def check_ternary(model: str | Path, layout: dict | None = None, rtol: float = 1e-3, on_tensor: OnTensor | None = None) -> dict:
     """Read every tensor the layout calls ternary and test it: {"ok", "checked", "failed": [names], "zero_share",
     "bits_per_weight"} (codes at log2(3) bits plus 16 bits per scale, over the ternary tensors)."""
     ck = Checkpoint(model)
@@ -286,7 +288,9 @@ def check_ternary(model: str | Path, layout: dict | None = None, rtol: float = 1
     if layout is None:
         raise MergeError(f"{ck.source} has no {TERNARY_CONFIG}: pass a layout")
     failed, zeros, total, scales, checked = [], 0, 0, 0, 0
-    for name, g in layout["tensors"].items():
+    for done, (name, g) in enumerate(layout["tensors"].items()):
+        if on_tensor is not None:
+            on_tensor("checking that the weights are ternary", done, len(layout["tensors"]))
         if name not in ck:
             continue
         decoded = decode_ternary(ck.tensor(name), g, rtol)

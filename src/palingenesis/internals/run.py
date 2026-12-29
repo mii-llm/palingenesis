@@ -14,6 +14,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -39,6 +40,7 @@ def load_model(path: str, dtype: str | None = None, device: str | None = None):
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     dt = _TORCH_DTYPES[dtype] if dtype else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
+    logger.info("internals: loading %s (%s, %s)", path, dev, dt)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=dt, low_cpu_mem_usage=True).to(dev).eval()
     tok = AutoTokenizer.from_pretrained(path)
     return model, tok
@@ -59,7 +61,12 @@ def _free() -> None:
         torch.cuda.empty_cache()
 
 
-def run_internals(config: InternalsConfig) -> dict:
+def run_internals(
+    config: InternalsConfig, on_step: Callable[[str, str], Callable[[int, int], None]] | None = None
+) -> dict:
+    """The report of `config`. on_step(what, unit) is called before each capture, sweep and comparison and returns its
+    on_progress(done, total)."""
+    step = on_step or (lambda what, unit: None)
     errors = config.validate()
     if errors:
         raise InternalsConfigError("; ".join(errors))
@@ -102,6 +109,7 @@ def run_internals(config: InternalsConfig) -> dict:
                 dtype=config.store_dtype,
                 overwrite=True,
                 extra_meta={"source": str(datasets[ds]), "max_tokens": config.max_tokens, "layers_spec": config.layers},
+                on_progress=step(f"capturing {name} on {ds}", "rows"),
             )
         del model
         _free()
@@ -120,6 +128,7 @@ def run_internals(config: InternalsConfig) -> dict:
             label_threshold=config.label_threshold,
             control=config.control,
             save_dir=out / "probes" / name,
+            on_progress=step(f"probing {name}", "layers"),
         )
         res.pop("probes")
         report["sweeps"][name] = res
@@ -133,6 +142,7 @@ def run_internals(config: InternalsConfig) -> dict:
             seed=config.seed,
             resamples=config.bootstrap,
             label_threshold=config.label_threshold,
+            on_progress=step(f"comparing {a} and {b}", "layers"),
         )
         (out / "compare").mkdir(exist_ok=True)
         (out / "compare" / f"{a}__{b}.json").write_text(json.dumps(res, indent=2))

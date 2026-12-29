@@ -56,10 +56,14 @@ from __future__ import annotations
 import json
 import logging
 import math
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -72,6 +76,8 @@ from palingenesis import terminal
 from palingenesis.precision import ROUNDINGS, SR_DTYPES, SurvivalMeter, cast_tensor
 
 logger = logging.getLogger(__name__)
+
+OnTensor = Callable[[str, int, int], None]  # called before each tensor: what is done, tensors done, tensors in all
 
 INDEX = "model.safetensors.index.json"
 SINGLE = "model.safetensors"
@@ -217,11 +223,13 @@ def _combine(
     per_tensor=None,
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """out = base + sum_i c_i (W_i - base) when base is given, else sum_i c_i W_i; tensor set and layout = template's.
     per_tensor(name, base or None, [W_i]) -> merged float32 tensor replaces the fixed-coefficient sum.
     rounding: how the float32 result is cast to the output dtype ("nearest" or "stochastic", per-tensor seed from
-    `seed` and the name); template copies are cast the same way."""
+    `seed` and the name); template copies are cast the same way. on_tensor: see OnTensor; its first call says that the
+    output directory has been emptied."""
     if rounding not in ROUNDINGS:
         raise MergeError(f"rounding must be one of {ROUNDINGS}, not {rounding!r}")
     if missing not in ("error", "template"):
@@ -247,6 +255,8 @@ def _combine(
     for shard, shard_names in template.shards().items():
         tensors: dict[str, torch.Tensor] = {}
         for name in shard_names:
+            if on_tensor is not None:
+                on_tensor("merging", written, len(names))
             ref_shape = template.shape(name)
             holders = [c for c, _ in terms if name in c] + ([base] if base is not None and name in base else [])
             complete = all(name in c for c, _ in terms) and (base is None or name in base)
@@ -356,6 +366,7 @@ def linear(
     extra: str = "error",
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """w = sum_i weights[i] * models[i]. Weights must sum to 1 (a convex or affine combination) unless unnormalized=True.
     template: whose tensor set, shard layout, dtype and files the output takes (default: the first model).
@@ -378,6 +389,7 @@ def linear(
         extra=extra,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
 
 
@@ -411,6 +423,7 @@ def task_arithmetic(
     extra: str = "error",
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """w = base + sum_i weights[i] * (models[i] - base): each model's change from the shared base, scaled and added.
     With weights [1, lam], A keeps all of its own training and gains lam of B's (a linear merge would also pull A back
@@ -432,6 +445,7 @@ def task_arithmetic(
         extra=extra,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
 
 
@@ -498,6 +512,7 @@ def transplant(
     extra: str = "error",
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """Multi-parent task arithmetic for branched lineages:
         w = anchor + sum_i weight_i * (end_i - start_i).
@@ -552,6 +567,7 @@ def transplant(
         per_tensor=fn,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
     meta = {
         "anchor": anc.source,
@@ -573,6 +589,7 @@ def delta_geometry(
     labels: list[str] | None = None,
     by_module: bool = False,
     missing: str = "error",
+    on_tensor: OnTensor | None = None,
 ) -> dict:
     """Streaming float64 geometry of task vectors (end - start) across arbitrary checkpoint pairs.
 
@@ -583,7 +600,8 @@ def delta_geometry(
     With `by_module=True`, breaks every metric down by architecture-agnostic functional block (`classify_module`),
     exposing e.g. embedding/LM-head drift vs. transformer-trunk drift in a single streaming pass.
     `missing`: "error" (default, require identical tensor key sets) or "intersect" (compare tensors present in every
-    checkpoint, e.g. when one checkpoint materializes a tied `lm_head.weight` or drops vision weights).
+    checkpoint, e.g. when one checkpoint materializes a tied `lm_head.weight` or drops vision weights; the number left
+    out is logged).
     """
     if not pairs:
         raise MergeError("delta_geometry needs at least one (start, end) pair")
@@ -599,16 +617,27 @@ def delta_geometry(
     names = labels or [f"d{i}" for i in range(k)]
     ref = ck_pairs[0][0]
     keys = ref.keys()
-    common = set(keys)
+    common, every = set(keys), set(keys)
     for s, e in ck_pairs:
         for ck in (s, e):
             ck_keys = set(ck.keys())
             if ck_keys != set(keys):
                 if missing == "error":
-                    raise MergeError(f"{ck.source}: tensor key set differs from {ref.source}")
+                    raise MergeError(
+                        f"{ck.source}: tensor key set differs from {ref.source} "
+                        "(missing='intersect' compares the tensors that all have)"
+                    )
                 common &= ck_keys
+                every |= ck_keys
     if missing == "intersect":
         keys = [k_name for k_name in keys if k_name in common]
+        if left_out := sorted(every - common):
+            logger.warning(
+                "%d of %d tensors are not in every checkpoint and are not compared (e.g. %s)",
+                len(left_out),
+                len(every),
+                ", ".join(left_out[:3]),
+            )
 
     dots = [[0.0] * k for _ in range(k)]
     active = [0] * k
@@ -621,7 +650,9 @@ def delta_geometry(
     mod_active: dict[str, list[int]] = {}
     mod_elems: dict[str, int] = {}
 
-    for name in keys:
+    for done, name in enumerate(keys):
+        if on_tensor is not None:
+            on_tensor("comparing", done, len(keys))
         t0 = ref.tensor(name)
         if not t0.is_floating_point():
             continue
@@ -772,6 +803,7 @@ def model_stock(
     extra: str = "error",
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """Model Stock (Jang et al. 2024): w = base + t (mean_i W_i - base) per tensor, t from how much the fine-tunes agree
     (mean pairwise cosine of their task vectors): agreeing models (c -> 1) give their average, disagreeing ones (c -> 0)
@@ -805,6 +837,7 @@ def model_stock(
         per_tensor=fn,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
     vals = list(ratios.values())
     summary = {
@@ -830,6 +863,7 @@ def ram(
     extra: str = "error",
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """RAM (Yuan et al. 2026, "Behavior Knowledge Merge in Reinforced Agentic Models"; mergekit `ram`): on-policy RL
     changes a sparse, model-specific subset of the weights, so averaging task vectors dilutes each model's unique
@@ -865,6 +899,7 @@ def ram(
         per_tensor=fn,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
     total = max(sum(counts.values()), 1)
     return _relabel(report, "ram", {"eps": eps, **{f"{k}_share": round(v / total, 4) for k, v in counts.items()}})
@@ -895,6 +930,7 @@ def materialize(
     overwrite: bool = False,
     rounding: str = "nearest",
     seed: int = 0,
+    on_tensor: OnTensor | None = None,
 ) -> MergeReport:
     """A partial checkpoint (e.g. a text-only training save of a multimodal model) completed into a loadable model: its
     tensors, cast to the template's dtype, plus the template's other tensors and files."""
@@ -922,6 +958,7 @@ def materialize(
         overwrite=overwrite,
         rounding=rounding,
         seed=seed,
+        on_tensor=on_tensor,
     )
     if tied_head_fill:
         out_path = Path(report.out)
@@ -942,6 +979,9 @@ def materialize(
                     src_t = cast_tensor(src_t, target_dtype, rounding, seed, head_key)
                 tensors[head_key] = src_t.contiguous()
             save_file(tensors, str(shard_file), metadata={"format": "pt"})
+        report.from_template -= len(tied_head_fill)
+        filled = {"from_template": report.from_template, "tied_head_from_embedding": sorted(tied_head_fill)}
+        return _relabel(report, "materialize", filled)
     return _relabel(report, "materialize")
 
 
@@ -1002,10 +1042,164 @@ def _pair_specs(specs: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
     return pairs, labels
 
 
+# what an error calls an argument of the Python API -> the option of the subcommands that have it
+OPTIONS = {
+    "overwrite=True": ("overwrite", "--overwrite"),
+    "missing='template'": ("template", "--missing template"),
+    "missing='intersect'": ("missing", "--missing intersect"),
+    "unnormalized=True": ("unnormalized", "--unnormalized"),
+    "pass group_size": ("group_size", "pass --group-size"),
+    "extra='drop'": ("cmd", "from Python, extra='drop'"),
+}
+
+
+def _fail(a, error: MergeError) -> int:
+    text = str(error)
+    for argument, (attribute, option) in OPTIONS.items():
+        if hasattr(a, attribute):
+            text = text.replace(argument, option)
+    print(f"pgs merge: {text}", file=sys.stderr)
+    return 1
+
+
+@contextmanager
+def _progress(console: terminal.Console) -> Iterator[OnTensor]:
+    """Shows the calls of an OnTensor callback, one bar after the other."""
+    with ExitStack() as bars:
+        update, shown = None, None
+
+        def on_tensor(what: str, done: int, total: int) -> None:
+            nonlocal update, shown
+            if what != shown:
+                bars.close()
+                update, shown = bars.enter_context(terminal.progress(console, what, total, "tensors")), what
+            update(done)
+
+        yield on_tensor
+
+
+def _merge(a, run: Callable[[OnTensor], MergeReport]) -> int:
+    """Runs a merge that writes `a.out` and prints its report."""
+    console = terminal.make_console()
+    terminal.title(console, f"pgs merge {a.cmd}", a.out)
+    if facts := terminal.log_facts(console):
+        terminal.facts(console, facts)
+    started, writing = time.monotonic(), False
+    try:
+        with _progress(console) as show:
+
+            def on_tensor(*state) -> None:
+                nonlocal writing
+                writing = True
+                show(*state)
+
+            report = run(on_tensor)
+    except BaseException as e:
+        if writing and not (Path(a.out) / "merge_config.json").exists():
+            print(f"pgs merge: stopped while writing {a.out}: it is incomplete", file=sys.stderr)
+        if isinstance(e, MergeError):
+            return _fail(a, e)
+        raise
+    print(report)
+    _print_merge(console, a, report, time.monotonic() - started)
+    return 0
+
+
+def _print_merge(console: terminal.Console, a, report: MergeReport, seconds: float) -> None:
+    out = Path(report.out)
+    config = json.loads((out / "merge_config.json").read_text())
+    files = list(out.glob("*.safetensors"))
+    size = sum(f.stat().st_size for f in files) / 1e9
+    rounding = f"{report.rounding} rounding" + (f" (seed {report.seed})" if report.rounding == "stochastic" else "")
+    written = (
+        f"{len(files)} weight file{'s' * (len(files) != 1)}, {size:.2f} GB, {report.dtype or 'dtype of the template'}"
+    )
+    rows = [*_source_facts(config), ("Template", report.template)]
+    rows.append(("Written", f"{written}, {rounding}, {terminal.duration(seconds)}"))
+    rows += _method_facts(config)
+    survival = {k: v for k, v in (report.edit_survival or {}).items() if v is not None}
+    if "projection" in survival:
+        edit = f"projection {survival['projection']:.3f}, norm ratio {survival['norm_ratio']:.3f}, "
+        edit += f"{survival['changed_frac']:.1%} of elements changed"
+        rows.append(("Edit", f"{edit}, against {report.sources[0]['model']}"))
+    rows.append(("Details", str(out / "merge_config.json")))
+    terminal.facts(console, rows)
+    if survival.get("projection", 1) < 0.5 and getattr(a, "rounding", None) == "nearest":
+        terminal.paragraph(console, "Less than half of the edit is in the saved weights. If the cast to 16 bits lost it, "
+                           "--rounding stochastic keeps it in expectation.")  # fmt: skip
+    if a.cmd == "materialize":  # the same weights as its source, which may not load without the template's
+        return
+    console.print()
+    terminal.paragraph(console, "To compare it with its first source (use your own tasks):")
+    evaluate = "pgs eval --model {} --tasks gsm8k --k 4 --modes plain --out {}"
+    terminal.command_line(console, evaluate.format(shlex.quote(report.sources[0]["model"]), "eval/source"))
+    terminal.command_line(console, evaluate.format(shlex.quote(report.out), "eval/merged"))
+    terminal.command_line(console, "pgs compare eval/source/gsm8k.plain.jsonl eval/merged/gsm8k.plain.jsonl")
+
+
+def _source_facts(config: dict) -> list[tuple[str, str]]:
+    """The models that went into a merge, with the weights the user chose."""
+    if "deltas" in config:  # transplant: the coefficients of its sources are not weights
+        rows = [f"{d['weight']:g} x ({d['end']} - {d['start']})" for d in config["deltas"]]
+        return [("Anchor", config["anchor"]), *zip(["Deltas"] + [""] * len(rows), rows)]
+    weighted = config["method"] not in ("ram", "model_stock", "materialize")
+    rows = [f"{s['coef']:.4g}  {s['model']}" if weighted else s["model"] for s in config["sources"]]
+    base = [("Base", config["base"])] if config["base"] else []
+    return [*base, *zip(["Sources"] + [""] * len(rows), rows)]
+
+
+def _method_facts(config: dict) -> list[tuple[str, str]]:
+    """What a method records about itself in merge_config.json."""
+    rows = []
+    if config.get("tied_head_from_embedding"):
+        names = ", ".join(config["tied_head_from_embedding"])
+        rows.append(("Tied head", f"{names}: the checkpoint's embedding, not the template's tensor"))
+    if config.get("t_min") is not None:
+        t = f"mean {config['t_mean']:.4f}, min {config['t_min']:.4f}, max {config['t_max']:.4f} over the tensors"
+        rows.append(("Step t", f"{t} (0 = the base, 1 = the mean of the models)"))
+    if "unique_share" in config:
+        changed = f"by one model {config['unique_share']:.2%}, by several {config['shared_share']:.2%}"
+        rows.append(
+            ("Changed", f"{changed}, by none {config['inactive_share']:.2%} of elements (eps {config['eps']:g})")
+        )
+    if "transplanted_tensors" in config:
+        text = f"{config['transplanted_tensors']} tensors with the deltas, {config['untouched_tensors']} left at the anchor"
+        text += "".join(f", {k} {' '.join(config[k])}" for k in ("include", "exclude") if k in config)
+        rows.append(("Tensors", text))
+    if "ternary_tensors" in config:
+        shares = (("conflict", "opposite signs"), ("support_split", "zero in some sources only"),
+                  ("changed", "changed from the base"), ("zeros", "zero"))  # fmt: skip
+        text = "".join(f", {label} {config[f'{k}_share']:.2%}" for k, label in shares if f"{k}_share" in config)
+        state = "verified" if config.get("ternary_verified") else "not verified"
+        rows.append(("Ternary", f"{config['ternary_tensors']} tensors, {state}{text}"))
+    return rows
+
+
+def _geometry_main(a) -> int:
+    console = terminal.make_console(sys.stderr if a.json else None)
+    try:
+        pairs, labels = _pair_specs(a.pairs)
+        terminal.title(console, "pgs merge geometry", f"{len(pairs)} delta{'s' * (len(pairs) != 1)}")
+        with _progress(console) as on_tensor:
+            res = delta_geometry(
+                pairs, eps=a.eps, labels=labels, by_module=a.by_module, missing=a.missing, on_tensor=on_tensor
+            )
+    except MergeError as e:
+        return _fail(a, e)
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_geometry(res)
+    return 0
+
+
 def _print_geometry(res: dict) -> None:
     console = terminal.make_console()
-    changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})"
-    terminal.title(console, "pgs merge geometry", changed)
+    terminal.paragraph(
+        console,
+        f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})",
+        style=terminal.NAME,
+    )
     columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right"), ("from -> to", "left")]
     rows = [
         (
@@ -1019,9 +1213,13 @@ def _print_geometry(res: dict) -> None:
     ]
     terminal.table(console, columns, rows)
     labels = [d["label"] for d in res["deltas"]]
+    square = [("", "left"), *((label, "right") for label in labels)]
     terminal.heading(console, "cosine:")
-    rows = [[label, *(f"{x:.4f}" for x in res["cosine"][i])] for i, label in enumerate(labels)]
-    terminal.table(console, [("", "left"), *((label, "right") for label in labels)], rows)
+    terminal.table(console, square, [[label, *row] for label, row in zip(labels, _cosines(res["cosine"]))])
+    if len(labels) > 1 and "sign_agreement" in res:
+        terminal.heading(console, "sign agreement, on elements active in both:")
+        rows = [["-" if x is None else f"{x:.4f}" for x in row] for row in res["sign_agreement"]]
+        terminal.table(console, square, [[label, *row] for label, row in zip(labels, rows)])
     if "by_module" in res:
         terminal.heading(console, "by_module:")
         rows = [
@@ -1032,16 +1230,110 @@ def _print_geometry(res: dict) -> None:
         names = [("module", "left"), ("parameters", "right"), ("delta", "left")]
         names += [(name, "right") for name in ("l2", "energy", "rms", "active")]
         terminal.table(console, names, rows)
+        rows = [
+            [kind, label, *row]
+            for kind, info in res["by_module"].items()
+            for label, row in zip(labels, _cosines(info.get("cosine", [])))
+        ]
+        if len(labels) > 1 and rows:
+            terminal.heading(console, "cosine by module:")
+            terminal.table(console, [("module", "left"), ("delta", "left"), *square[1:]], rows)
+
+
+def _cosines(matrix: list[list[float]]) -> list[list[str]]:
+    """A delta of norm 0 has no direction: its row and column hold 0, on the diagonal too, and are shown as "-"."""
+    return [
+        [f"{x:.4f}" if matrix[i][i] and matrix[j][j] else "-" for j, x in enumerate(row)]
+        for i, row in enumerate(matrix)
+    ]
+
+
+def _search_main(a) -> int:
+    console = terminal.make_console(sys.stderr if a.json else None)
+    terminal.title(console, "pgs merge search", f"{len(a.models)} models, highest {a.metric}")
+    if facts := terminal.log_facts(console):
+        terminal.facts(console, facts)
+    columns = [("#", 5, "left"), (a.metric, max(len(a.metric), 8), "right"), ("time", 7, "right")]
+    table = terminal.Rows(console, [*columns, ("candidate", None, "left")])
+    table.header()
+    last = time.monotonic()
+
+    def on_result(position: str, candidate: dict[str, Any]) -> None:
+        nonlocal last
+        now = time.monotonic()
+        others = "".join(f"  {k}={v:g}" for k, v in candidate["metrics"].items() if k != a.metric)
+        score = f"{candidate['primary_score']:.4f}"
+        table.row(position, score, terminal.duration(now - last), candidate["name"] + others)
+        last = now
+
+    try:
+        res = merge_search(
+            a.models,
+            _eval_cmd_runner(a.eval_cmd),
+            anchor=a.anchor,
+            lambdas=[float(x) for x in a.lambdas.split(",") if x.strip()],
+            exclude_blocks=[()] + [(b.strip(),) for b in a.exclude_blocks.split(",") if b.strip()],
+            primary_metric=a.metric,
+            pareto_metrics=[x.strip() for x in a.pareto.split(",") if x.strip()],
+            best_out=a.out,
+            dtype=a.dtype,
+            rounding=a.rounding,
+            seed=a.seed,
+            overwrite=a.overwrite,
+            step=lambda position, what: terminal.activity(console, position, what),
+            on_result=on_result,
+        )
+    except MergeError as e:
+        return _fail(a, e)
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        _print_search(res, a.out)
+    return 0
+
+
+def _print_search(res: dict[str, Any], out: str | None) -> None:
+    console, metric = terminal.make_console(), res["primary_metric"]
+    terminal.heading(console, f"winner: {res['winner']} ({metric}={res['winner_score']:.4f})")
+    if res["candidates"][0]["spec"]["op"] in ("baseline", "endpoint"):
+        terminal.paragraph(console, "It is one of the input models: no merge scored higher.")
+    if res["best_out"]:
+        terminal.paragraph(console, f"Written to {res['best_out']}")
+    elif out:
+        terminal.paragraph(console, f"Nothing was written to {out}: no candidate has a valid score.")
+    else:
+        terminal.paragraph(console, "Not written: -o OUT writes the winner.")
+    console.print()
+
+    candidates = res["candidates"]
+    others = list(dict.fromkeys(k for c in candidates for k in c["metrics"] if k != metric))
+    paired = any(c["paired_vs_base"] for c in candidates)
+    front = len(res["pareto_metrics"]) > 1  # on one metric it is the best score again
+    columns = [("candidate", "left"), (metric, "right")]
+    columns += [("vs base [95% CI]", "right"), ("p", "right"), ("items", "right")] if paired else []
+    columns += [(k, "right") for k in others]
+    columns += [("", "left")] if front else []
+    rows = []
+    for c in candidates:
+        row = [c["name"], f"{c['primary_score']:.4f}"]
+        if paired:
+            p = c["paired_vs_base"]
+            interval = f"{p['diff']:+.4f} [{p['lo']:+.4f}, {p['hi']:+.4f}]" if p else "-"
+            row += [interval, f"{p['p']:.4f}", f"{p['n']:g}"] if p else ["-", "-", "-"]
+        row += [f"{c['metrics'][k]:g}" if k in c["metrics"] else "-" for k in others]
+        rows.append(row + ["on the Pareto front" if c["pareto"] else ""] * front)
+    terminal.table(console, columns, rows)
+    if front:
+        terminal.paragraph(console, f"Pareto front over {', '.join(res['pareto_metrics'])} (higher is better).")
 
 
 def _ternary_main(a) -> int:
-    import sys
-
     from palingenesis.qat.merge import check_ternary, merge_ternary
 
     try:
         if a.check:
-            result = check_ternary(a.check)
+            with _progress(terminal.make_console(sys.stderr)) as on_tensor:
+                result = check_ternary(a.check, on_tensor=on_tensor)
             print(json.dumps(result, indent=2))
             return 0 if result["ok"] else 1
         if not a.out or len(a.models) < 2:
@@ -1050,7 +1342,11 @@ def _ternary_main(a) -> int:
             models, weights = _model_weights(a.models)
         else:
             models, weights = a.models, None
-        report = merge_ternary(
+    except MergeError as e:
+        return _fail(a, e)
+    return _merge(
+        a,
+        lambda on_tensor: merge_ternary(
             models,
             a.out,
             method=a.method,
@@ -1066,12 +1362,9 @@ def _ternary_main(a) -> int:
             refit=not a.no_refit,
             dtype=a.dtype,
             overwrite=a.overwrite,
-        )
-    except MergeError as e:
-        print(f"pgs merge: {e}", file=sys.stderr)
-        return 1
-    print(report)
-    return 0
+            on_tensor=on_tensor,
+        ),
+    )
 
 
 def _pareto_indices(rows: list[dict[str, Any]], metric_keys: list[str]) -> set[int]:
@@ -1113,6 +1406,8 @@ def merge_search(
     rounding: str = "nearest",
     seed: int = 0,
     overwrite: bool = False,
+    step: Callable[[str, str], AbstractContextManager] | None = None,
+    on_result: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Sweep soups, scalar interpolations, and block-excluded transplants over `models`, scoring each via `evaluator`.
 
@@ -1120,8 +1415,12 @@ def merge_search(
     temporary candidates immediately after evaluation (unless `keep_all=True`), copying only the winning merge to
     `best_out`. When `evaluator` returns a dict containing per-item `"scores": list[float]`, computes paired
     bootstrap 95% CIs (`evalstats.paired_bootstrap`) against the anchor/first model.
+    `step(position, what)` is entered around each merge and each evaluation (position: "2/6"); `on_result(position,
+    candidate)` gets each candidate once it is scored.
     """
     from palingenesis.evalstats import paired_bootstrap
+
+    step = step or (lambda position, what: nullcontext())
 
     if len(models) < 2:
         raise MergeError("merge_search needs at least two checkpoints")
@@ -1203,13 +1502,16 @@ def merge_search(
 
     try:
         for idx, (name, meta, build_fn) in enumerate(specs):
+            position = f"{idx + 1}/{len(specs)}"
             is_existing = meta["op"] in ("baseline", "endpoint")
             cand_dir = Path(meta["path"]) if is_existing else root / f"cand_{idx:02d}"
             if not is_existing:
                 if cand_dir.exists():
                     shutil.rmtree(cand_dir)
-                build_fn(cand_dir)
-            raw = evaluator(cand_dir)
+                with step(position, f"merging {name}"):
+                    build_fn(cand_dir)
+            with step(position, f"evaluating {name}"):
+                raw = evaluator(cand_dir)
             item_scores: list[float] | None = None
             if isinstance(raw, (int, float)):
                 metrics = {primary_metric: float(raw)}
@@ -1250,6 +1552,8 @@ def merge_search(
                     "paired_vs_base": paired,
                 }
             )
+            if on_result is not None:
+                on_result(position, results[-1])
             if rank_score > best_val:
                 best_val = rank_score
                 best_idx = idx
@@ -1265,11 +1569,12 @@ def merge_search(
             dest.parent.mkdir(parents=True, exist_ok=True)
             staging = Path(tempfile.mkdtemp(prefix=".merge_search_stage_", dir=str(dest.parent)))
             try:
-                if best_builder is not None:
-                    best_builder(staging)
-                elif best_existing_path is not None:
-                    shutil.rmtree(staging)
-                    shutil.copytree(best_existing_path, staging)
+                with step("", f"writing {specs[best_idx][0]} to {dest}"):
+                    if best_builder is not None:
+                        best_builder(staging)
+                    elif best_existing_path is not None:
+                        shutil.rmtree(staging)
+                        shutil.copytree(best_existing_path, staging)
                 if dest.exists():
                     if not overwrite:
                         raise MergeError(f"{dest} already exists (pass --overwrite)")
@@ -1332,7 +1637,6 @@ def _eval_cmd_runner(cmd_template: str) -> Callable[[Path], float | dict[str, An
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    import sys
 
     ap = argparse.ArgumentParser(
         prog="pgs merge", description="weight-space merging of checkpoints (palingenesis.merge)"
@@ -1465,79 +1769,33 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "ternary":
         return _ternary_main(a)
     if a.cmd == "search":
-        try:
-            lams = [float(x) for x in a.lambdas.split(",") if x.strip()]
-            ex_blocks = [()] + [(b.strip(),) for b in a.exclude_blocks.split(",") if b.strip()]
-            p_metrics = [x.strip() for x in a.pareto.split(",") if x.strip()]
-            res = merge_search(
-                a.models,
-                _eval_cmd_runner(a.eval_cmd),
-                anchor=a.anchor,
-                lambdas=lams,
-                exclude_blocks=ex_blocks,
-                primary_metric=a.metric,
-                pareto_metrics=p_metrics,
-                best_out=a.out,
-                dtype=a.dtype,
-                rounding=a.rounding,
-                seed=a.seed,
-                overwrite=a.overwrite,
-            )
-        except MergeError as e:
-            print(f"pgs merge: {e}", file=sys.stderr)
-            return 1
-        if a.json:
-            print(json.dumps(res, indent=2))
-        else:
-            console = terminal.make_console()
-            terminal.title(console, "winner", f"{res['winner']} ({res['primary_metric']} {res['winner_score']:.4f})")
-            rows = [
-                (c["name"], f"{c['primary_score']:.4f}", "on the Pareto front" if c.get("pareto") else "")
-                for c in res["candidates"]
-            ]
-            terminal.table(console, [("candidate", "left"), (res["primary_metric"], "right"), ("", "left")], rows)
-        return 0
+        return _search_main(a)
     if a.cmd == "geometry":
-        try:
-            pairs, labels = _pair_specs(a.pairs)
-            res = delta_geometry(pairs, eps=a.eps, labels=labels, by_module=a.by_module, missing=a.missing)
-        except MergeError as e:
-            print(f"pgs merge: {e}", file=sys.stderr)
-            return 1
-        if a.json:
-            print(json.dumps(res, indent=2))
-        else:
-            _print_geometry(res)
-        return 0
+        return _geometry_main(a)
     kw = {"dtype": a.dtype, "overwrite": a.overwrite, "rounding": a.rounding, "seed": a.seed}
     if a.cmd != "materialize":
         kw.update(template=a.template, missing=a.missing)
-    try:
-        if a.cmd == "interpolate":
-            if a.template is None:
-                kw.pop("template")
-            report = interpolate(a.start, a.end, a.lam, a.out, **kw)
-        elif a.cmd == "linear":
-            models, weights = _model_weights(a.models)
-            report = linear(models, weights, a.out, unnormalized=a.unnormalized, **kw)
-        elif a.cmd == "soup":
-            report = soup(a.models, a.out, **kw)
-        elif a.cmd == "task-arithmetic":
-            models, weights = _model_weights(a.models)
-            report = task_arithmetic(a.base, models, weights, a.out, **kw)
-        elif a.cmd == "transplant":
-            report = transplant(a.anchor, _delta_specs(a.deltas), a.out, include=a.include, exclude=a.exclude, **kw)
-        elif a.cmd == "ram":
-            report = ram(a.base, a.models, a.out, eps=a.eps, **kw)
-        elif a.cmd == "model-stock":
-            report = model_stock(a.base, a.models, a.out, filter_wise=a.filter_wise, **kw)
-        else:
-            report = materialize(a.checkpoint, a.template, a.out, **kw)
-    except MergeError as e:
-        print(f"pgs merge: {e}", file=sys.stderr)
-        return 1
-    print(report)
-    return 0
+    return _merge(a, lambda on_tensor: _run(a, {**kw, "on_tensor": on_tensor}))
+
+
+def _run(a, kw: dict) -> MergeReport:
+    if a.cmd == "interpolate":
+        return interpolate(a.start, a.end, a.lam, a.out, **kw)
+    if a.cmd == "linear":
+        models, weights = _model_weights(a.models)
+        return linear(models, weights, a.out, unnormalized=a.unnormalized, **kw)
+    if a.cmd == "soup":
+        return soup(a.models, a.out, **kw)
+    if a.cmd == "task-arithmetic":
+        models, weights = _model_weights(a.models)
+        return task_arithmetic(a.base, models, weights, a.out, **kw)
+    if a.cmd == "transplant":
+        return transplant(a.anchor, _delta_specs(a.deltas), a.out, include=a.include, exclude=a.exclude, **kw)
+    if a.cmd == "ram":
+        return ram(a.base, a.models, a.out, eps=a.eps, **kw)
+    if a.cmd == "model-stock":
+        return model_stock(a.base, a.models, a.out, filter_wise=a.filter_wise, **kw)
+    return materialize(a.checkpoint, a.template, a.out, **kw)
 
 
 if __name__ == "__main__":
