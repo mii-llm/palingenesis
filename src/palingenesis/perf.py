@@ -38,11 +38,19 @@ class CUDAPrefetcher:
             ...
     """
 
-    def __init__(self, dataloader: DataLoader, device: torch.device, *, keep_cpu: tuple[str, ...] = ()):
+    def __init__(
+        self,
+        dataloader: DataLoader,
+        device: torch.device,
+        *,
+        keep_cpu: tuple[str, ...] = (),
+        cpu_only: tuple[str, ...] = (),
+    ):
         self._loader = dataloader
         self._device = device
         self._stream = torch.cuda.Stream(device=device)
         self._keep_cpu = keep_cpu
+        self._cpu_only = cpu_only  # not sent to the GPU, nor in the batches given
         self.last_cpu: dict[str, torch.Tensor] = {}
 
     def __iter__(self):
@@ -83,7 +91,7 @@ class CUDAPrefetcher:
         yield batch
 
     def _to_device(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        return {k: v.to(self._device, non_blocking=True) for k, v in batch.items()}
+        return {k: v.to(self._device, non_blocking=True) for k, v in batch.items() if k not in self._cpu_only}
 
 
 # ==============================================================================

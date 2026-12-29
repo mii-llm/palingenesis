@@ -401,8 +401,8 @@ class OPDLoggingConfig:
     dump_groups: int = 0  # prompts (with all their rollouts) per dumped batch, drawn at random (0 = all of them)
     dump_content: bool = True  # false: counts and log-probs only (no prompts or completions)
     # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
-    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
-    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from at most
+    # 16k random positions of every tensor (up to 17 MB while the optimizer steps, one read from the GPU).
     update_ratio_every: int = 0
     # Score the held-out completions one at a time, so that dev_kl_se is the error over completions and not over
     # micro-batches. Slower evaluations; the training steps do not change.

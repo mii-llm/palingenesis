@@ -651,14 +651,15 @@ class LoggingConfig:
     rl_readiness: bool = False
     rl_entropy_floor: float = 1.0  # Warn if mean output entropy drops below this
     # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
-    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
-    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from at most
+    # 16k random positions of every tensor (up to 17 MB while the optimizer steps, one read from the GPU).
     update_ratio_every: int = 0
     # The loss on the first N training rows, the same ones at every data.eval_every (0 = off): one forward without
-    # gradient over N rows each time. The rows are kept on the CPU and in <output_dir>/train_probe.pt.
+    # gradient over N rows each time, in batches no larger than a training micro-batch. The rows are kept on the CPU and
+    # in <output_dir>/train_probe.pt.
     train_probe_rows: int = 0
-    # Every N steps (0 = off), the loss of the step's rows by data.sources entry: scored again without gradient after the
-    # update, about a third of a step's time.
+    # Every N steps (0 = off), the cross-entropy of the step's rows by data.sources entry, whatever the training objective:
+    # they are scored again without gradient after the update, which takes a third to a half of a step's time.
     source_loss_every: int = 0
 
 
@@ -1220,6 +1221,8 @@ class Config:
                 "logging.update_ratio_every: memory.gradient_release updates each weight inside the backward, so there "
                 "is no one step to measure."
             )
+        if log.update_ratio_every > 0 and (self.parallel.tp_degree > 1 or self.parallel.pp_degree > 1):
+            errors.append("logging.update_ratio_every does not support parallel.tp_degree / pp_degree.")
         for name in ("train_probe_rows", "source_loss_every"):
             if getattr(log, name) <= 0:
                 continue

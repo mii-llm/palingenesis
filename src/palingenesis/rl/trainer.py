@@ -775,7 +775,9 @@ class RLTrainer:
         if config.logging.update_ratio_every > 0:
             from palingenesis.probes import UpdateRatio
 
-            self.update_ratio = UpdateRatio(config.logging.update_ratio_every)
+            text = getattr(self.model.config, "text_config", None) or self.model.config
+            layers = getattr(text, "num_hidden_layers", 0)
+            self.update_ratio = UpdateRatio(config.logging.update_ratio_every, layers=layers)
         if config.logging.update_kl_every > 0:
             from palingenesis.probes import UpdateKL
 
@@ -1713,9 +1715,12 @@ class RLTrainer:
                     else:
                         metrics_refit = {}
                     measure_kl = self.update_kl is not None and self.update_kl.due(step + 1)
+                    kl_time = 0.0
                     if measure_kl:
+                        t2 = time.perf_counter()
                         with self.weights.lock:
                             self.update_kl.before(groups, step + 1)
+                        kl_time = time.perf_counter() - t2
                     metrics = self._train_step(groups)
                     metrics.update(metrics_refit)
                     if self.dumps is not None and batch.dump is not None:  # advantages assigned: written off-thread
@@ -1755,10 +1760,12 @@ class RLTrainer:
                                 metrics.update(self.update_ratio.after())
                         self.opt.zero_grad(set_to_none=True)
                         if measure_kl:  # the gradients are released: above the weights only this forward
+                            t2 = time.perf_counter()
                             if trained:
                                 metrics.update(self.update_kl.after())
                             else:
                                 self.update_kl.drop()
+                            kl_time += time.perf_counter() - t2
                         if self.router_balancer is not None:
                             metrics.update(self.router_balancer.metrics())
                             self.router_balancer.step()
@@ -1769,7 +1776,9 @@ class RLTrainer:
                             logger.info("KL reference reset to the policy at step %d", step + 1)
                         if self.device.startswith("cuda"):
                             torch.cuda.synchronize()
-                train_time = time.perf_counter() - t1
+                train_time = time.perf_counter() - t1 - kl_time
+                if measure_kl:
+                    metrics["time/update_kl"] = kl_time
                 stopping = self._should_stop()
                 if stopping:
                     # Stop the producer before publishing so an on-policy (max_staleness == 0)
@@ -1838,9 +1847,11 @@ class RLTrainer:
                             "reward); raise rollout.max_refill or check the rewards",
                             step + 1,
                         )
-                    if step % config.logging.log_every == 0:
+                    # a step that was measured is logged, whatever log_every: the figure is paid for
+                    logged = step % config.logging.log_every == 0 or "policy/update_kl" in metrics or "update/ratio" in metrics
+                    if logged:
                         self._log("step", metrics, step + 1)
-                    run.step(step + 1, metrics, _progress, logged=step % config.logging.log_every == 0)
+                    run.step(step + 1, metrics, _progress, logged=logged)
                     if stopping or self._should_stop():
                         if not stopping:
                             self.orchestrator.stop_event.set()

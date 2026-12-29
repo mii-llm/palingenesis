@@ -712,11 +712,12 @@ class RLLoggingConfig:
     # starting weights (CPU float32 snapshot, zero extra GPU VRAM) and warn if embed_head exceeds 40% of drift.
     drift_sentinel_every: int = 0
     # ── Measurements that cost memory or compute: all off by default (palingenesis.probes) ──
-    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from 16k
-    # random positions of every tensor (a few MB while the optimizer steps, one read from the GPU).
+    # Every N steps (0 = off), ||update|| / ||weights|| over the trained parameters, by part of the model, from at most
+    # 16k random positions of every tensor (up to 17 MB while the optimizer steps, one read from the GPU).
     update_ratio_every: int = 0
     # Every N steps (0 = off), how far the update moved the policy: KL(before || after) per token on one micro-batch
-    # of the step's rollouts, two forwards without gradient (policy/update_kl).
+    # of the step's rollouts, two forwards without gradient, one more every tenth time for what the bf16 rounding alone
+    # gives (policy/update_kl, policy/update_kl_floor, time/update_kl).
     update_kl_every: int = 0
     # Every metric of every logged step in <output_dir>/metrics.jsonl, with or without a tracker
     metrics_file: bool = True
@@ -1332,6 +1333,8 @@ class RLConfig:
         for name in ("update_ratio_every", "update_kl_every"):
             if getattr(self.logging, name) < 0:
                 errors.append(f"logging.{name} must be >= 0 (0 = off).")
+        if self.logging.update_kl_every > 0 and self.model.multimodal:
+            errors.append("logging.update_kl_every scores text rollouts only: not with model.multimodal.")
         if r.think_skip and loss.type == "gspo":
             errors.append("rollout.think_skip needs a token-level loss (its forced token has its own ratio), not gspo.")
         if loss.seq_mask < 0:

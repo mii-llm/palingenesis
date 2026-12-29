@@ -419,7 +419,9 @@ class OPDTrainer:
         if config.logging.update_ratio_every > 0:
             from palingenesis.probes import UpdateRatio
 
-            self.update_ratio = UpdateRatio(config.logging.update_ratio_every)
+            text = getattr(self.student.config, "text_config", None) or self.student.config
+            layers = getattr(text, "num_hidden_layers", 0)
+            self.update_ratio = UpdateRatio(config.logging.update_ratio_every, layers=layers)
         self.start_step, wandb_id = 0, None
         if self.resume_path:
             wandb_id = self._load_state(self.resume_path)
@@ -931,10 +933,11 @@ class OPDTrainer:
                 if dumps is not None:
                     metrics[DROPPED_METRIC] = dumps.dropped
                 self._async_results(step + 1, metrics)
-                if step % config.logging.log_every == 0:
+                logged = step % config.logging.log_every == 0 or bool(ratio)  # a measured step is logged, whatever log_every
+                if logged:
                     metrics.update(self.plugins.metrics(self.student, step + 1))
                     self._log("step", metrics, step + 1)
-                run.step(step + 1, metrics, _progress, logged=step % config.logging.log_every == 0)
+                run.step(step + 1, metrics, _progress, logged=logged)
                 if (
                     config.train.eval_every
                     and (step + 1) % config.train.eval_every == 0

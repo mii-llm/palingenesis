@@ -1211,7 +1211,12 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
     if distiller is not None:
         kd_data = {"teacher_views": distiller.teacher_views(), "tag_sources": distiller.needs_source_tags}
         kd_transform = distiller.batch_transform()
-    if config.data.sources and (config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0):
+    # The row probes need the rows' sources, on the CPU only (keys the batch does not carry to the GPU unless the
+    # distillation wants them)
+    row_probes = config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0
+    probe_keys = ("input_ids", "source_ids") if row_probes else ()
+    probe_only = () if not row_probes or kd_data.get("tag_sources") else ("source_ids",)
+    if row_probes and config.data.sources:
         kd_data["tag_sources"] = True
     if config.data.pretokenize:
         # Materialize the fully-assembled (tokenized → masked → mixed → packed)
@@ -1996,16 +2001,22 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         from palingenesis import probes
 
         if config.logging.update_ratio_every > 0:
-            update_ratio = probes.UpdateRatio(config.logging.update_ratio_every)
-        if config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0:
+            text = getattr(model.config, "text_config", None) or model.config
+            layers = getattr(text, "num_hidden_layers", 0)
+            update_ratio = probes.UpdateRatio(config.logging.update_ratio_every, layers=layers)
+        if row_probes:
 
             def _row_loss(batches: list) -> list:
                 units: list[tuple[float, int]] = []
-                _compute_eval_loss(model, batches, device, compute_dtype, config.train.bf16, per_batch=units)
+                with probes.kept_modes(model):
+                    _compute_eval_loss(model, batches, device, compute_dtype, config.train.bf16, per_batch=units)
                 return units
 
             row_scorer = probes.RowScorer(
-                _row_loss, tokenizer.pad_token_id or 0, probes.metric_names(config.data.sources)
+                _row_loss,
+                tokenizer.pad_token_id or 0,
+                probes.metric_names(config.data.sources),
+                tokens=config.train.per_device_batch_size * config.data.max_seq_length,
             )
         if config.logging.train_probe_rows > 0:
             train_probe = probes.TrainProbe(
@@ -2182,7 +2193,7 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
         )
         # Wrap windowed CPU stream with CUDA prefetcher for overlapped H2D transfer
         loader = (
-            CUDAPrefetcher(windowed, device, keep_cpu=("labels", "attention_mask", "position_ids"))
+            CUDAPrefetcher(windowed, device, keep_cpu=("labels", "attention_mask", "position_ids", *probe_keys), cpu_only=probe_only)
             if device.type == "cuda"
             else _on_device(windowed, device)
         )
@@ -2204,11 +2215,11 @@ def _train_on(config: Config, run: dict, extra_plugins, rank: int, world_size: i
             # batch is ALREADY on GPU (prefetched via CUDA stream)
             cpu_batch = getattr(loader, "last_cpu", None) or {}
             if train_probe is not None:
-                train_probe.see(batch)
+                train_probe.see(cpu_batch or batch)
             if source_every and (global_step + 1) % source_every == 0:
                 if micro_step == 0:
                     source_rows.clear()  # of a step the last epoch did not finish
-                source_rows += probes.documents(batch)
+                source_rows += probes.documents(cpu_batch or batch)
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             # Shift labels for next-token prediction: logits[t] predicts input_ids[t+1].

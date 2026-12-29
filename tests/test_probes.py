@@ -50,13 +50,70 @@ def test_update_ratio_of_a_large_tensor_is_estimated_from_random_positions():
     change = torch.randn(1500, 1000) * 1e-3 * (1 + torch.arange(1000) / 100)  # large in some columns
     ratio, state = probes.UpdateRatio(1), torch.random.get_rng_state()
     ratio.before([("w", w)])
-    assert sum(t.numel() * t.element_size() for t in ratio._before[0][2:]) == 12 * 16_384
+    assert ratio._before[0][3].numel() == 16_384 and ratio._before[0][3].element_size() == 4  # all that is kept
     w += change
     assert ratio.after()["update/ratio"] == pytest.approx(float(change.norm() / (w - change).norm()), rel=0.03)
     assert torch.equal(torch.random.get_rng_state(), state)  # the run's random numbers are not touched
 
 
+def test_update_ratio_keeps_a_bounded_sample_whatever_the_number_of_tensors():
+    named = [(f"model.layers.{i % 4}.experts.{i}.w", torch.randn(64, 32)) for i in range(600)]
+    ratio = probes.UpdateRatio(1, total=60_000)
+    ratio.before(named)
+    assert sum(old.numel() for *_, old in ratio._before) == 60_000
+    change = [torch.randn_like(w) * 1e-3 for _, w in named]
+    exact = math.sqrt(sum(float(c.square().sum()) for c in change) / sum(float(w.square().sum()) for _, w in named))
+    for (_, w), c in zip(named, change):
+        w += c
+    assert ratio.after()["update/ratio"] == pytest.approx(exact, rel=0.03)
+
+
+def test_the_parts_are_those_of_the_model_not_of_the_trained_layers():
+    ratio, w = probes.UpdateRatio(1, layers=12), torch.ones(4)
+    ratio.before([("model.layers.1.w", w)])  # the only layer that is trained
+    assert "update/ratio_first" in ratio.after()
+
+
+def test_modes_are_kept_module_by_module():
+    model = torch.nn.Sequential(torch.nn.Dropout(), torch.nn.Dropout())
+    model.train()
+    model[1].eval()  # held there by a plugin
+    with probes.kept_modes(model):
+        model.eval()
+        model.train()
+    assert model.training and model[0].training and not model[1].training
+
+
 # ─────────────────────────────────────────────────────────────── the loss on chosen rows
+
+
+def test_row_batches_are_no_larger_than_a_training_micro_batch():
+    shapes = []
+
+    def loss(batches):
+        shapes.extend(tuple(b["input_ids"].shape) for b in batches)
+        return [(1.0, 1) for _ in batches]
+
+    lengths = [10, 60, 64, 65, 100, 128, 300, 500]
+    docs = [{"input_ids": torch.ones(n, dtype=torch.long), "labels": torch.ones(n, dtype=torch.long), "source": -1} for n in lengths]  # fmt: skip
+    probes.RowScorer(loss, 0, [], tokens=256).score(docs)
+    assert shapes == [(3, 64), (2, 128), (1, 128), (1, 320), (1, 512)]  # one longer document is a batch of its own
+
+
+def test_the_probe_of_a_resumed_run_has_the_same_rows(tmp_path, caplog):
+    scorer = probes.RowScorer(lambda batches: [(float(b["input_ids"].sum()), 1) for b in batches], 0, [], tokens=64)
+    batch = {"input_ids": torch.arange(1, 9).reshape(2, 4), "labels": torch.ones(2, 4, dtype=torch.long),
+             "attention_mask": torch.ones(2, 4, dtype=torch.long)}  # fmt: skip
+    first = probes.TrainProbe(2, scorer, tmp_path / "p.pt", resumed=False)
+    first.see(batch)
+    found = first.evaluate(1)
+    assert "train_probe/loss_se" not in found  # two batches: a guess
+    again = probes.TrainProbe(3, scorer, tmp_path / "p.pt", resumed=True)
+    again.see({k: v + 1 for k, v in batch.items()})
+    assert again.evaluate(2)["train_probe/loss"] == found["train_probe/loss"]
+    assert "goes on with the 2 rows" in caplog.text
+    probes.TrainProbe(3, scorer, tmp_path / "other.pt", resumed=True)
+    assert "takes the first rows after the resume" in caplog.text
 
 
 def test_packed_rows_are_cut_into_their_documents():
@@ -77,6 +134,7 @@ def test_packed_rows_are_cut_into_their_documents():
 def test_names_of_sources_can_be_metric_names():
     found = probes.metric_names([{"dataset": "org/Some Set"}, {"name": "code"}, {"dataset": "/d/code.jsonl"}, {}])
     assert found == ["Some_Set", "code", "code_2", "source_3"]
+    assert probes.metric_names([{"name": n} for n in ("other", "a", "a", "a_2")]) == ["other_0", "a", "a_2", "a_2_3"]
 
 
 # ─────────────────────────────────────────────────────────────── pgs train
@@ -162,6 +220,23 @@ def test_a_probe_step_between_log_steps_is_logged_too(tmp_path, student):
     assert all("update/ratio" in found[s] for s in (1, 2, 3, 4)) and "train/loss" not in found[1]
 
 
+def test_probes_with_fsdp_on_two_ranks(tmp_path, student):
+    import parallel_helpers
+
+    found = {}
+    for name, options in (
+        ("off", {}),
+        ("on", {"update_ratio_every": 1, "train_probe_rows": 5, "source_loss_every": 1}),
+    ):
+        c = sft(tmp_path, student, name, **options)
+        c.parallel.fsdp = True
+        found[name] = parallel_helpers.run(c, 2), metrics_of(c)
+    assert found["on"][0]["weights"] == found["off"][0]["weights"]
+    measured = found["on"][1]
+    assert all(0 < measured[s]["update/ratio"] < 1 for s in (1, 2, 3, 4)) and measured[4]["train_probe/loss"] > 0
+    assert any(k.startswith("source/") for k in measured[3])
+
+
 def test_off_the_module_is_not_even_imported():
     code = "import sys, palingenesis.train, palingenesis.rl.trainer, palingenesis.opd.trainer, palingenesis.opd.trace_trainer;"
     code += "sys.exit('palingenesis.probes' in sys.modules)"
@@ -191,6 +266,7 @@ def test_off_the_module_is_not_even_imported():
         ({"logging.source_loss_every": 5}, "there is none"),
         ({"logging.train_probe_rows": 5, "dpo.enabled": True}, "does not support dpo.enabled"),
         ({"logging.train_probe_rows": 5, "data.eval_every": 0}, "eval_every"),
+        ({"logging.update_ratio_every": 5, "parallel.tp_degree": 2}, "tp_degree"),
     ],
 )
 def test_where_a_probe_cannot_measure_is_an_error(settings, said):
@@ -255,6 +331,7 @@ def test_update_kl_in_a_run(tmp_path, options):
     assert not any("update" in k for m in plain.values() for k in m)
     assert "policy/update_kl" not in measured[1] and "update/ratio" not in measured[3]
     assert measured[2]["policy/update_kl"] > 0 and measured[2]["policy/update_kl_se"] > 0
+    assert measured[2]["time/update_kl"] > 0 and "policy/update_kl_floor" not in measured[2]  # fp32: nothing is rounded
     assert measured[2]["update/ratio"] > 0 and measured[2]["policy/update_kl_rollouts"] in (1, 2, 4, 8)
 
 
@@ -324,6 +401,14 @@ def test_update_kl_is_zero_without_an_update_and_the_estimate_of_the_kl_with_one
         r = torch.cat([direct(t) for t in rows]) - old
         out = probe.after()
         assert out["policy/update_kl"] == pytest.approx(float((r.exp() - r - 1).mean()), rel=0.02)
+
+        # the floor: what the rounding gives without an update, and nothing of the nudge stays
+        probe.rounds, probe._measured = True, 0
+        probe.before(groups, 1)
+        out = probe.after()
+        assert out["policy/update_kl"] == 0.0 < out["policy/update_kl_floor"] < 1e-2
+        assert not model.get_input_embeddings()._forward_hooks
+        probe.rounds = False
         assert probe._rows == [] and probe._old == []
 
         # rollouts of a broken verifier, without a trained token, or of a rewritten context are not taken
@@ -335,6 +420,13 @@ def test_update_kl_is_zero_without_an_update_and_the_estimate_of_the_kl_with_one
         assert probe.choose([], 1) == []
     finally:
         trainer.pipeline.close()
+
+
+def test_a_measured_rl_step_is_logged_whatever_log_every(tmp_path):
+    trainer, logged = rl_trainer(tmp_path, "sparse", **{"logging.update_kl_every": 2, "logging.log_every": 10})
+    trainer.train()
+    steps = {step: m for kind, step, m in logged if kind == "step"}
+    assert sorted(steps) == [1, 2] and "policy/update_kl" in steps[2]
 
 
 # ─────────────────────────────────────────────────────────────── pgs distill
@@ -352,11 +444,16 @@ def test_dev_kl_per_prompt_gives_the_same_figure_with_an_error(tmp_path):
             (tmp_path / name).mkdir(exist_ok=True)
             return tmp_path / name
 
-    paths = inspect.unwrap(getattr(helpers.models, "__wrapped__", None) or helpers.models._get_wrapped_function())(Folders())
+    paths = inspect.unwrap(getattr(helpers.models, "__wrapped__", None) or helpers.models._get_wrapped_function())(
+        Folders()
+    )
     found = {}
     for alone in (False, True):
         config = helpers.make_config(
-            tmp_path, paths["qwen3"], packing="tree", **{"logging.dev_kl_per_prompt": alone, "logging.update_ratio_every": 1}
+            tmp_path,
+            paths["qwen3"],
+            packing="tree",
+            **{"logging.dev_kl_per_prompt": alone, "logging.update_ratio_every": 2, "logging.log_every": 10},
         )
         trainer = OPDTrainer(config)
         logged = []
@@ -367,7 +464,8 @@ def test_dev_kl_per_prompt_gives_the_same_figure_with_an_error(tmp_path):
     first = {alone: next(m for kind, m in logged if kind == "eval") for alone, logged in found.items()}
     assert "dev_kl_se/chat" not in first[False] and first[True]["dev_kl_se/chat"] > 0  # 4 prompts, one micro-batch
     assert first[True]["dev_kl/chat"] == pytest.approx(first[False]["dev_kl/chat"], rel=1e-3)
-    assert all(m["update/ratio"] > 0 for kind, m in found[True] if kind == "step")
+    steps = [m for kind, m in found[True] if kind == "step"]
+    assert len(steps) > 1 and all(m["update/ratio"] > 0 for m in steps[1:])  # logged whatever log_every
 
 
 # ─────────────────────────────────────────────────────────────── several ranks
@@ -389,7 +487,7 @@ def _two_ranks(rank, init, queue):
         calls.append(len(batches))
         return [(float(b["input_ids"].sum()), int((b["labels"] != IGN).sum())) for b in batches]
 
-    scorer = probes.RowScorer(loss, 0, ["a", "b"])
+    scorer = probes.RowScorer(loss, 0, ["a", "b"], tokens=256)
     docs = [{"input_ids": torch.tensor([1, 10 * rank + i]), "labels": torch.tensor([IGN, 1]), "source": rank}
             for i in range(5 if rank else 9)]  # fmt: skip
     units = scorer.score(scorer.gather(docs))
@@ -407,6 +505,8 @@ def test_probes_over_two_ranks(tmp_path):
     while not context.join():
         pass
     (_, ratio0, units0, calls0), (_, ratio1, units1, calls1) = found
-    assert ratio0 == ratio1 and ratio0["update/ratio"] == pytest.approx(0.1 * math.sqrt(8) / math.sqrt(4 + 16), rel=1e-4)
+    assert ratio0 == ratio1 and ratio0["update/ratio"] == pytest.approx(
+        0.1 * math.sqrt(8) / math.sqrt(4 + 16), rel=1e-4
+    )
     assert units0 == units1 and calls0 == calls1 == [3]  # five batches: three forwards on both ranks
     assert sum(x for x, _ in units0[0]) == 9 + sum(range(9)) and sum(n for _, n in units0[1]) == 5
