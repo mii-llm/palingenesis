@@ -169,3 +169,37 @@ def test_unified_memory_skips_host_ram_offload_candidates():
     assert not by_name["none checkpointing"].skipped
     assert not by_name["full checkpointing"].skipped
     assert not by_name["SeCO, 4096-token chunks"].skipped
+
+
+def test_measure_memory_clears_source_loss_every_with_data_sources(monkeypatch):
+    """measure_memory() wipes data.sources for synthetic rows and must also clear logging.source_loss_every."""
+    import torch
+
+    from palingenesis.agent_tooling import _pipeline, profile_memory
+    from palingenesis.train import TrainResult
+
+    cfg = _config()
+    cfg.data.sources = [{"dataset": "a.jsonl", "weight": 0.5}, {"dataset": "b.jsonl", "weight": 0.5}]
+    cfg.logging.source_loss_every = 5
+    cfg.validate()  # valid before measure_memory
+
+    seen_cfgs = []
+
+    def fake_train(c):
+        c.validate()  # must still validate cleanly after measure_memory rewrites data fields
+        seen_cfgs.append(c)
+        return TrainResult(output_dir=c.train.output_dir, global_step=2, steps_this_run=2, total_time_s=1.0, tokens_total=1024, metrics={})
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 1024)
+    monkeypatch.setattr(profile_memory, "_worst_case_rows", lambda *_a: [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}])
+    monkeypatch.setattr(_pipeline, "load_tokenizer", lambda *_a: object())
+    monkeypatch.setattr("palingenesis.train.train", fake_train)
+    monkeypatch.setattr("palingenesis.accelerator.memory_budget_bytes", lambda *_a: 16 * 2**30)
+
+    res = profile_memory.measure_memory(cfg, steps=2)
+    assert res["measured_peak_gb"] >= 0.0
+    assert len(seen_cfgs) == 1
+    assert seen_cfgs[0].data.sources == []
+    assert seen_cfgs[0].logging.source_loss_every == 0

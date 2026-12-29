@@ -2461,6 +2461,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             prompts,
             device=device,
             is_parallel=(is_fsdp or tp is not None or pipe is not None or world_size > 1),
+            chat_template_kwargs=kw.pop("chat_template_kwargs", config.data.chat_template_kwargs),
             **kw,
         )
         step_ctrl.forward_backward_fn = _sdk_fb

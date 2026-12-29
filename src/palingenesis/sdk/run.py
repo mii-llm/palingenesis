@@ -127,6 +127,7 @@ def sample_model_completions(
     temperature: float = 0.0,
     top_p: float = 1.0,
     is_parallel: bool = False,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> list[str]:
     """Generate completions from a single-process live model (refused under FSDP / TP / PP)."""
     if is_parallel:
@@ -140,14 +141,18 @@ def sample_model_completions(
     model.eval()
     outputs: list[str] = []
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    tpl_kwargs = dict(chat_template_kwargs or {})
     try:
         with torch.no_grad():
             for prompt in prompts:
-                if isinstance(prompt, list):
-                    text = tokenizer.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True)
+                is_chat = isinstance(prompt, list)
+                if is_chat:
+                    text = tokenizer.apply_chat_template(
+                        prompt, tokenize=False, add_generation_prompt=True, **tpl_kwargs
+                    )
                 else:
                     text = str(prompt)
-                enc = tokenizer(text, return_tensors="pt", add_special_tokens=True)
+                enc = tokenizer(text, return_tensors="pt", add_special_tokens=not is_chat)
                 input_ids = enc["input_ids"].to(device)
                 attention_mask = enc.get("attention_mask")
                 if attention_mask is not None:
@@ -394,14 +399,20 @@ class Run:
         max_new_tokens: int = 128,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> list[str]:
         """Sample completions from the live model at the current step boundary (single-process only)."""
         self._ensure_open()
         if self._ctrl.sample_fn is None:
             raise PalingenesisError("run.sample() is available at a step boundary.")
-        return self._ctrl.sample_fn(
-            prompts, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p
-        )
+        kw: dict[str, Any] = {
+            "max_new_tokens": max_new_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+        }
+        if chat_template_kwargs is not None:
+            kw["chat_template_kwargs"] = chat_template_kwargs
+        return self._ctrl.sample_fn(prompts, **kw)
 
     def forward_backward(
         self,

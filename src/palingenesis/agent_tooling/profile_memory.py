@@ -405,6 +405,7 @@ def measure_memory(config: Config, steps: int = 2, console: Console | None = Non
             f.writelines(json.dumps(r) + "\n" for r in rows)
         cfg.data.dataset, cfg.data.dataset_split, cfg.data.streaming = data_file, "train", False
         cfg.data.sources, cfg.data.pretrain_replay_dataset, cfg.data.pretokenize = [], "", False
+        cfg.logging.source_loss_every = 0  # worst-case rows are one synthetic file, not data.sources
         cfg.data.eval_every = steps  # the configured evaluation runs once, at the last step
         cfg.data.messages_field = "messages"
         cfg.data.num_workers = 0  # workers would split the few rows below one batch each
