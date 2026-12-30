@@ -430,7 +430,8 @@ class Distiller:
             src = torch.tensor(list(swap), device=z.device)
             dst = torch.tensor(list(swap.values()), device=z.device)
             lq = lq.index_copy(1, dst, torch.logaddexp(lq[:, dst], lq_full[:, src]))
-        lp = F.log_softmax(teacher_logits.float() / self.temperature, -1)[:, :size]
+        # a teacher on its own GPU (teachers.<name>.device) scores on that GPU: compare on the student's
+        lp = F.log_softmax(teacher_logits.to(z.device).float() / self.temperature, -1)[:, :size]
         if lp.shape[-1] < size:  # a teacher head narrower than its tokenizer: pad with no mass
             lp = torch.nn.functional.pad(lp, (0, size - lp.shape[-1]), value=-1e30)
         return lp, lq, None
