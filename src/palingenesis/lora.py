@@ -52,6 +52,7 @@ import json
 import logging
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -140,17 +141,31 @@ def use_adapter(name: str):
 
 
 class Factors(nn.Module):
-    """One named adapter of a layer: its own A [rank, in] and B [out, rank]."""
+    """One named adapter of a layer: its own A [rank, in], B [out, rank], scaling, and optional DoRA scale."""
 
-    def __init__(self, a: Tensor, b: Tensor):
+    def __init__(
+        self,
+        a: Tensor,
+        b: Tensor,
+        scaling: float | None = None,
+        magnitude: Tensor | None = None,
+        dora_scale_cached: Tensor | None = None,
+        frozen: bool = False,
+    ):
         super().__init__()
-        self.lora_A, self.lora_B = nn.Parameter(a), nn.Parameter(b)
+        self.lora_A = nn.Parameter(a, requires_grad=not frozen)
+        self.lora_B = nn.Parameter(b, requires_grad=not frozen)
+        self.scaling = None if scaling is None else float(scaling)
+        self.frozen = bool(frozen)
+        if magnitude is not None:
+            self.lora_magnitude = nn.Parameter(magnitude, requires_grad=not frozen)
+        else:
+            self.register_parameter("lora_magnitude", None)
+        self.register_buffer("dora_scale_cached", dora_scale_cached, persistent=False)
 
 
 @torch.library.custom_op("palingenesis::lora_linear_fwd", mutates_args=())
-def _lora_linear_fwd(
-    x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float
-) -> Tensor:
+def _lora_linear_fwd(x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float) -> Tensor:
     """Compute `F.linear(x, w, bias) + scaling * (h_a @ b^T)` in-place on the freshly allocated base
     output, eliminating the second `[B, S, out_features]` transient buffer while remaining purely functional
     to autograd, selective activation checkpointing (one saveable op per linear, zero mutation of cached
@@ -166,9 +181,7 @@ def _lora_linear_fwd(
 
 
 @_lora_linear_fwd.register_fake
-def _lora_linear_fwd_fake(
-    x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float
-) -> Tensor:
+def _lora_linear_fwd_fake(x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float) -> Tensor:
     return x.new_empty((*x.shape[:-1], w.shape[0]))
 
 
@@ -239,17 +252,18 @@ class _LoRAInPlaceLinearFunction(torch.autograd.Function):
 
 
 class LoRALinear(nn.Module):
-    """nn.Linear with a frozen weight and a trainable low-rank delta (optionally DoRA)."""
+    """nn.Linear with a frozen weight and a trainable (or named frozen) low-rank delta (optionally DoRA)."""
 
     def __init__(
         self,
         linear: nn.Linear,
-        rank: int,
-        alpha: float,
+        rank: int = 0,
+        alpha: float = 1.0,
         rslora: bool = False,
         dropout: float = 0.0,
         dora: bool = False,
         generator: torch.Generator | None = None,
+        has_default: bool = True,
     ):
         super().__init__()
         self.in_features, self.out_features = linear.in_features, linear.out_features
@@ -258,22 +272,30 @@ class LoRALinear(nn.Module):
         self.weight.requires_grad_(False)
         if self.bias is not None:
             self.bias.requires_grad_(False)
-        self.rank = rank
-        self.scaling = alpha / (math.sqrt(rank) if rslora else rank)
-        device = self.weight.device
-        a = torch.empty(rank, self.in_features, dtype=torch.float32)
-        nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=generator)  # nn.Linear's (and PEFT's) init
-        self.lora_A = nn.Parameter(a.to(device))
-        self.lora_B = nn.Parameter(torch.zeros(self.out_features, rank, dtype=torch.float32, device=device))
-        if dora:
-            norm = torch.linalg.vector_norm(self.weight.detach().float(), dim=1)
-            self.lora_magnitude = nn.Parameter(norm)
+        self.has_default = bool(has_default)
+        if has_default:
+            self.rank = rank
+            self.scaling = alpha / (math.sqrt(rank) if rslora else rank)
+            device = self.weight.device
+            a = torch.empty(rank, self.in_features, dtype=torch.float32)
+            nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=generator)  # nn.Linear's (and PEFT's) init
+            self.lora_A = nn.Parameter(a.to(device))
+            self.lora_B = nn.Parameter(torch.zeros(self.out_features, rank, dtype=torch.float32, device=device))
+            if dora:
+                norm = torch.linalg.vector_norm(self.weight.detach().float(), dim=1)
+                self.lora_magnitude = nn.Parameter(norm)
+            else:
+                self.register_parameter("lora_magnitude", None)
         else:
+            self.rank = 0
+            self.scaling = 0.0
+            self.register_parameter("lora_A", None)
+            self.register_parameter("lora_B", None)
             self.register_parameter("lora_magnitude", None)
         self._has_dropout = dropout > 0
         self.lora_dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         self.enabled = True  # False: the frozen base alone (LoRA.disabled: a reference policy without a copy)
-        self.roles: nn.ModuleDict | None = None  # further adapters by name (add_adapter), chosen by use_adapter
+        self.roles: nn.ModuleDict | None = None  # further adapters by name (add_adapter / add_frozen_adapter)
 
     def add_adapter(self, name: str, generator: torch.Generator | None = None) -> Factors:
         """A second (third, ...) adapter on this layer, the same rank and scaling, B zero: several policies on
@@ -285,9 +307,94 @@ class LoRALinear(nn.Module):
         a = torch.empty(self.rank, self.in_features, dtype=torch.float32)
         nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=generator)
         device = self.weight.device
-        factors = Factors(a.to(device), torch.zeros(self.out_features, self.rank, dtype=torch.float32, device=device))
+        factors = Factors(
+            a.to(device),
+            torch.zeros(self.out_features, self.rank, dtype=torch.float32, device=device),
+            scaling=self.scaling,
+        )
         self.roles[name] = factors
         return factors
+
+    @torch.no_grad()
+    def add_frozen_adapter(
+        self,
+        name: str,
+        a: Tensor,
+        b: Tensor,
+        scaling: float,
+        *,
+        magnitude: Tensor | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Factors:
+        """Attach a frozen named adapter with its own rank, scaling, and optional DoRA magnitude.
+
+        Pre-folds `scaling` into the smaller factor in float32 before casting to `dtype` (default: base weight
+        dtype) and precomputes the constant 1-D DoRA row scale once at load time, eliminating per-forward casts,
+        scaling multiplies, and norm recomputation during inference/teacher scoring.
+        """
+        if self.roles is None:
+            self.roles = nn.ModuleDict()
+        device = self.weight.device
+        target_dtype = dtype or (self.weight.dtype if self.weight.is_floating_point() else torch.float32)
+        a_f = a.detach().to(device=device, dtype=torch.float32)
+        b_f = b.detach().to(device=device, dtype=torch.float32)
+        dora_scale_cached = None
+        if magnitude is not None:
+            mag_f = magnitude.detach().to(device=device, dtype=torch.float32)
+            # Exact O(out * r) row norm of W + scaling * B @ A (zero [out, in] fp32 copy).
+            w_norm_sq = self._row_norm_sq()
+            w_at = F.linear(self.weight, a_f.to(self.weight.dtype)).float()
+            cross = (b_f * w_at).sum(dim=1)
+            quad = (b_f * (b_f @ (a_f @ a_f.T))).sum(dim=1)
+            s = float(scaling)
+            norm = (w_norm_sq + 2.0 * s * cross + (s * s) * quad).clamp_min(ROW_NORM_FLOOR**2).sqrt()
+            dora_scale_cached = (mag_f / norm).to(device=device, dtype=target_dtype)
+        # Fold scaling into the smaller factor in float32 before casting to target_dtype.
+        if scaling != 1.0:
+            if a_f.numel() <= b_f.numel():
+                a_f = a_f * float(scaling)
+            else:
+                b_f = b_f * float(scaling)
+        factors = Factors(
+            a_f.to(device=device, dtype=target_dtype).contiguous(),
+            b_f.to(device=device, dtype=target_dtype).contiguous(),
+            scaling=1.0,
+            dora_scale_cached=dora_scale_cached,
+            frozen=True,
+        )
+        self.roles[name] = factors
+        return factors
+
+    def _row_norm_sq(self) -> Tensor:
+        """Cached ||W_i||^2 computed in row chunks (zero [out, in] fp32 copy)."""
+        w_ptr = self.weight.data_ptr()
+        w_ver = self.weight._version
+        if (
+            getattr(self, "_dora_w_norm_sq", None) is None
+            or self._dora_w_norm_sq.device != self.weight.device
+            or getattr(self, "_dora_w_key", None) != (w_ptr, w_ver)
+        ):
+            out_f = self.weight.shape[0]
+            chunk = max(256, min(out_f, 4096))
+            parts = [self.weight[i : i + chunk].float().square().sum(dim=1) for i in range(0, out_f, chunk)]
+            self._dora_w_norm_sq = torch.cat(parts, dim=0)
+            self._dora_w_key = (w_ptr, w_ver)
+        return self._dora_w_norm_sq
+
+    def _resolve(self, name: str | None = None) -> tuple[Tensor, Tensor, float, Tensor | None, Tensor | None] | None:
+        """Return (A, B, scaling, magnitude, dora_scale_cached) for `name`, or None for plain base."""
+        name = active_adapter() if name is None else name
+        if name == BASE:
+            return None
+        if name:
+            if self.roles is not None and name in self.roles:
+                role = self.roles[name]
+                scale = self.scaling if role.scaling is None else role.scaling
+                return role.lora_A, role.lora_B, scale, role.lora_magnitude, role.dora_scale_cached
+            return None
+        if self.lora_A is None or self.lora_B is None:
+            return None
+        return self.lora_A, self.lora_B, self.scaling, self.lora_magnitude, None
 
     def factors(self, name: str | None = None) -> tuple[Tensor, Tensor]:
         """(A, B) of the adapter `name` (default: the one use_adapter selected; "" or a name this layer does not
@@ -300,15 +407,18 @@ class LoRALinear(nn.Module):
     def delta(self, x: Tensor, adapter: str | None = None) -> Tensor:
         """scaling * dropout(x) A^T B^T, computed in the activation's dtype (casting the tiny low-rank
         adapters instead of copying the full [B, S, D] activation tensor to float32)."""
+        resolved = self._resolve(adapter)
+        if resolved is None:
+            return x.new_zeros((*x.shape[:-1], self.out_features))
+        a, b, scaling, _, _ = resolved
         h = self.lora_dropout(x) if self._has_dropout else x
-        a, b = self.factors(adapter)
-        if self.scaling != 1.0:
+        if scaling != 1.0:
             # Fold scaling into the smaller low-rank factor in fp32 (before bf16 cast) to avoid
             # allocating a scaled [B, S, rank] activation and avoid double bf16 rounding.
             if a.numel() <= b.numel():
-                a = a * self.scaling
+                a = a * scaling
             else:
-                b = b * self.scaling
+                b = b * scaling
         if not torch.is_autocast_enabled(h.device.type) and h.dtype != a.dtype:
             a, b = a.to(h.dtype), b.to(h.dtype)
         return F.linear(F.linear(h, a), b)
@@ -316,20 +426,7 @@ class LoRALinear(nn.Module):
     def dora_scale(self) -> Tensor:
         """m / ||W + scaling B A||_row in O(out * r) memory (zero [out, in] fp32 copy), detached (DoRA, section 4.3)."""
         with torch.no_grad(), torch.autocast(self.weight.device.type, enabled=False):
-            # Cache ||W||_row^2 once (frozen base weight; invalidated if weight relocates/changes).
-            w_ptr = self.weight.data_ptr()
-            w_ver = self.weight._version
-            if (
-                getattr(self, "_dora_w_norm_sq", None) is None
-                or self._dora_w_norm_sq.device != self.weight.device
-                or getattr(self, "_dora_w_key", None) != (w_ptr, w_ver)
-            ):
-                # Compute ||W_i||^2 in row chunks to avoid materializing a full [out, in] fp32 copy.
-                out_f = self.weight.shape[0]
-                chunk = max(256, min(out_f, 4096))
-                parts = [self.weight[i : i + chunk].float().square().sum(dim=1) for i in range(0, out_f, chunk)]
-                self._dora_w_norm_sq = torch.cat(parts, dim=0)
-                self._dora_w_key = (w_ptr, w_ver)
+            w_norm_sq = self._row_norm_sq()
             a = self.lora_A.float()  # [r, in]
             b = self.lora_B.float()  # [out, r]
             s = float(self.scaling)
@@ -337,19 +434,49 @@ class LoRALinear(nn.Module):
             w_at = F.linear(self.weight, a.to(self.weight.dtype)).float()  # [out, r]
             cross = (b * w_at).sum(dim=1)
             quad = (b * (b @ (a @ a.T))).sum(dim=1)
-            norm = (self._dora_w_norm_sq + 2.0 * s * cross + (s * s) * quad).clamp_min(ROW_NORM_FLOOR**2).sqrt()
+            norm = (w_norm_sq + 2.0 * s * cross + (s * s) * quad).clamp_min(ROW_NORM_FLOOR**2).sqrt()
         return self.lora_magnitude / norm
 
     def forward(self, x: Tensor) -> Tensor:
         if not self.enabled:
             return F.linear(x, self.weight, self.bias)
-        adapter = active_adapter()
-        if adapter == BASE:
+        resolved = self._resolve()
+        if resolved is None:
             return F.linear(x, self.weight, self.bias)
-        if self.lora_magnitude is None:
-            if x.numel() == 0:
-                return F.linear(x, self.weight, self.bias)
-            a, b = self.factors(adapter)
+        a, b, scaling, magnitude, dora_scale_cached = resolved
+        if x.numel() == 0:
+            return F.linear(x, self.weight, self.bias)
+        rank = a.shape[0]
+        # Fast frozen DoRA inference path: in-place addmm + precomputed 1-D row scale.
+        if dora_scale_cached is not None:
+            w = self.weight
+            if x.is_floating_point() and torch.is_autocast_enabled(x.device.type):
+                dtype = torch.get_autocast_dtype(x.device.type)
+                if x.dtype != dtype:
+                    x = x.to(dtype)
+                if w.dtype != dtype:
+                    w = w.to(dtype)
+            else:
+                dtype = x.dtype
+            if a.dtype != dtype:
+                a = a.to(dtype)
+            if b.dtype != dtype:
+                b = b.to(dtype)
+            h_a = F.linear(x, a)
+            out = F.linear(x, w)
+            if out.is_contiguous():
+                out.view(-1, self.out_features).addmm_(h_a.reshape(-1, rank), b.t(), alpha=float(scaling))
+            else:
+                out = torch.addmm(
+                    out.reshape(-1, self.out_features), h_a.reshape(-1, rank), b.t(), alpha=float(scaling)
+                ).reshape(out.shape)
+            scale_vec = dora_scale_cached if dora_scale_cached.dtype == out.dtype else dora_scale_cached.to(out.dtype)
+            out.mul_(scale_vec)
+            if self.bias is not None:
+                bias = self.bias if self.bias.dtype == out.dtype else self.bias.to(out.dtype)
+                out.add_(bias)
+            return out
+        if magnitude is None:
             w, bias = self.weight, self.bias
             if not self._has_dropout and not any(
                 hasattr(t, "_local_tensor") for t in (x, w, bias, a, b) if t is not None
@@ -368,7 +495,17 @@ class LoRALinear(nn.Module):
                     a = a.to(dtype)
                 if b.dtype != dtype:
                     b = b.to(dtype)
-                return _LoRAInPlaceLinearFunction.apply(x, w, bias, a, b, float(self.scaling))
+                # Direct in-place epilogue when no grad is needed (frozen teacher scoring / eval): skips autograd ctx.
+                if not torch.is_grad_enabled():
+                    h_a = F.linear(x, a)
+                    out = F.linear(x, w, bias)
+                    if out.is_contiguous():
+                        out.view(-1, self.out_features).addmm_(h_a.reshape(-1, rank), b.t(), alpha=float(scaling))
+                        return out
+                    return torch.addmm(
+                        out.reshape(-1, self.out_features), h_a.reshape(-1, rank), b.t(), alpha=float(scaling)
+                    ).reshape(out.shape)
+                return _LoRAInPlaceLinearFunction.apply(x, w, bias, a, b, float(scaling))
             out = F.linear(x, w, bias)
             h = self.lora_dropout(x) if self._has_dropout else x
             dtype = out.dtype
@@ -381,12 +518,12 @@ class LoRALinear(nn.Module):
             h_a = F.linear(h, a)
             return torch.addmm(
                 out.reshape(-1, self.out_features),
-                h_a.reshape(-1, self.rank),
+                h_a.reshape(-1, rank),
                 b.t(),
-                alpha=self.scaling,
+                alpha=scaling,
             ).reshape(out.shape)
         out = F.linear(x, self.weight)
-        d = self.delta(x, adapter)
+        d = self.delta(x)
         y = ((out + (d if d.dtype == out.dtype else d.to(out.dtype))) * self.dora_scale()).to(out.dtype)
         return y if self.bias is None else y + self.bias
 
@@ -458,7 +595,7 @@ class LoRA(TrainerPlugin):
             raise ValueError(f"lora: invalid pattern in targets / exclude: {e}") from None
         self.rank, self.alpha, self.rslora, self.dropout, self.dora = rank, float(alpha), rslora, dropout, dora
         self.lr_ratio = float(lr_ratio)
-        self.save_adapter = save_adapter
+        self._save_adapter = bool(save_adapter)
         self.metrics_every = max(1, metrics_every)
         self.modules: dict[str, LoRALinear] = {}
         self._base_ids: set[int] = set()
@@ -476,12 +613,13 @@ class LoRA(TrainerPlugin):
         train = getattr(ctx.config, "train", None)
         if train is None:
             return
+        memory = getattr(ctx.config, "memory", None)
         refused = {
-            "train.optimizer: muon": train.optimizer == "muon",
-            "train.hyperball": train.hyperball,
-            "train.mona": train.mona,
-            "train.base_merge": train.base_merge,
-            "memory.float8_training": ctx.config.memory.float8_training,
+            "train.optimizer: muon": getattr(train, "optimizer", "") == "muon",
+            "train.hyperball": getattr(train, "hyperball", False),
+            "train.mona": getattr(train, "mona", False),
+            "train.base_merge": getattr(train, "base_merge", False),
+            "memory.float8_training": getattr(memory, "float8_training", False),
         }
         on = [k for k, v in refused.items() if v]
         if on:
@@ -490,7 +628,7 @@ class LoRA(TrainerPlugin):
                 "or norm-constrained updates, merges toward the base, float8 nn.Linear swaps) and are not defined "
                 "for a frozen base with low-rank factors. Turn them off with the LoRA plugin."
             )
-        if self.lr_ratio != 1.0 and train.llrd_decay < 1.0:
+        if self.lr_ratio != 1.0 and getattr(train, "llrd_decay", 1.0) < 1.0:
             raise PluginError(
                 "lora: lr_ratio (LoRA+) sets one learning rate for every B matrix, which would override "
                 "train.llrd_decay's per-layer rates: use one of them"
@@ -629,7 +767,9 @@ class LoRA(TrainerPlugin):
             term = (m.scaling**2) * torch.trace((a @ a.T) @ (b.T @ b))
             delta_sq = term if delta_sq is None else delta_sq + term.to(delta_sq.device)
         out = dict(self._last)
-        out["delta_rel"] = math.sqrt(float(delta_sq) / self._base_sq) if delta_sq is not None and self._base_sq > 0 else 0.0
+        out["delta_rel"] = (
+            math.sqrt(float(delta_sq) / self._base_sq) if delta_sq is not None and self._base_sq > 0 else 0.0
+        )
         if self.dora and self._magnitude0:
             change = total = 0.0
             for n, m in self.modules.items():
@@ -760,7 +900,7 @@ class LoRA(TrainerPlugin):
                     "half an ulp of its weight): the exported model differs from the trained one. Serve the base "
                     "with the adapter (save_adapter), or train with model.torch_dtype: float32"
                 )
-        if self.save_adapter and adapters and ctx.export_dir:
+        if self._save_adapter and adapters and ctx.export_dir:
             self._write_peft_adapter(Path(ctx.export_dir) / "adapter", adapters, ctx)
         return out
 
@@ -783,8 +923,12 @@ class LoRA(TrainerPlugin):
         config = {
             "peft_type": "LORA",
             "task_type": "CAUSAL_LM",
-            # the SFT config names the base model.name_or_path, the RL config model.policy
-            "base_model_name_or_path": getattr(model_cfg, "name_or_path", None) or getattr(model_cfg, "policy", None),
+            # the SFT config names the base model.name_or_path, the RL config model.policy, the OPD config model.student
+            "base_model_name_or_path": (
+                getattr(model_cfg, "name_or_path", None)
+                or getattr(model_cfg, "policy", None)
+                or getattr(model_cfg, "student", None)
+            ),
             "r": self.rank,
             "lora_alpha": self.alpha,
             "lora_dropout": self.dropout,
@@ -799,3 +943,233 @@ class LoRA(TrainerPlugin):
         }
         (path / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
         logger.info(f"lora: adapter saved (PEFT layout) -> {path}")
+
+
+# ─────────────────────────────────────────────────────────────── PEFT adapter inspection & frozen attachment
+
+_PEFT_KEY_RE = re.compile(
+    r"^(?:base_model\.model\.|base_model\.)?(.+?)\."
+    r"(lora_A|lora_B|lora_magnitude_vector)(?:\.[^.]+)?(?:\.weight)?$"
+)
+
+
+@dataclass(frozen=True)
+class PEFTAdapterInfo:
+    """Validated metadata read from a PEFT LoRA adapter's `adapter_config.json`."""
+
+    path: Path
+    rank: int
+    alpha: float
+    rslora: bool
+    dora: bool
+    bias: str
+    fan_in_fan_out: bool
+    base_model: str
+    target_modules: tuple[str, ...]
+    modules_to_save: tuple[str, ...]
+    peft_type: str
+    rank_pattern: dict[str, int]
+    alpha_pattern: dict[str, float]
+
+    @property
+    def max_rank(self) -> int:
+        return max([self.rank, *(int(v) for v in self.rank_pattern.values())])
+
+
+def _resolve_adapter_dir(path: str | Path) -> Path:
+    """Resolve a local PEFT adapter directory or download a Hugging Face Hub adapter repo."""
+    p = Path(path)
+    if p.is_dir():
+        return p.resolve()
+    try:
+        from huggingface_hub import snapshot_download
+
+        local = snapshot_download(
+            repo_id=str(path),
+            allow_patterns=["adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"],
+        )
+        return Path(local).resolve()
+    except Exception as e:
+        raise ValueError(
+            f"lora: adapter {path!r} is neither a local directory nor a downloadable Hub repo ({e})"
+        ) from e
+
+
+def inspect_peft_adapter(path: str | Path) -> PEFTAdapterInfo:
+    """Read and validate `adapter_config.json` from a local PEFT directory or Hub repo."""
+    root = _resolve_adapter_dir(path)
+    cfg_path = root / "adapter_config.json"
+    if not cfg_path.is_file():
+        raise ValueError(f"lora: {root} has no adapter_config.json (expected a PEFT LoRA adapter directory)")
+    raw = json.loads(cfg_path.read_text())
+    peft_type = str(raw.get("peft_type", "LORA")).upper()
+    if peft_type != "LORA":
+        raise ValueError(f"lora: {root} has peft_type={peft_type!r}; only LORA adapters are supported")
+    rank = int(raw.get("r", 0))
+    alpha = float(raw.get("lora_alpha", 0.0))
+    if rank < 1 or alpha <= 0:
+        raise ValueError(f"lora: {root} has invalid r={rank}, lora_alpha={alpha}")
+    bias = str(raw.get("bias", "none") or "none").lower()
+    if bias != "none":
+        raise ValueError(f"lora: {root} uses bias={bias!r}; only bias='none' adapters are supported")
+    modules_to_save = tuple(raw.get("modules_to_save") or ())
+    if modules_to_save:
+        raise ValueError(
+            f"lora: {root} has modules_to_save={list(modules_to_save)}; shared-base adapters cannot modify "
+            "saved full modules (e.g. lm_head or embeddings)"
+        )
+    targets = raw.get("target_modules") or ()
+    if isinstance(targets, str):
+        targets = (targets,)
+    return PEFTAdapterInfo(
+        path=root,
+        rank=rank,
+        alpha=alpha,
+        rslora=bool(raw.get("use_rslora", False)),
+        dora=bool(raw.get("use_dora", False)),
+        bias=bias,
+        fan_in_fan_out=bool(raw.get("fan_in_fan_out", False)),
+        base_model=str(raw.get("base_model_name_or_path") or ""),
+        target_modules=tuple(str(t) for t in targets),
+        modules_to_save=modules_to_save,
+        peft_type=peft_type,
+        rank_pattern={str(k): int(v) for k, v in (raw.get("rank_pattern") or {}).items()},
+        alpha_pattern={str(k): float(v) for k, v in (raw.get("alpha_pattern") or {}).items()},
+    )
+
+
+def _load_peft_tensors(root: Path) -> dict[str, Tensor]:
+    st_file = root / "adapter_model.safetensors"
+    if st_file.is_file():
+        from safetensors.torch import load_file
+
+        return load_file(str(st_file))
+    bin_file = root / "adapter_model.bin"
+    if bin_file.is_file():
+        return torch.load(str(bin_file), map_location="cpu", weights_only=True)
+    raise ValueError(f"lora: {root} has neither adapter_model.safetensors nor adapter_model.bin")
+
+
+def _pattern_value(module_name: str, patterns: dict, default):
+    for pat, val in patterns.items():
+        if module_name == pat or module_name.endswith(f".{pat}") or re.search(pat, module_name):
+            return val
+    return default
+
+
+@torch.no_grad()
+def attach_frozen_adapter(
+    model: nn.Module,
+    name: str,
+    path: str | Path,
+    *,
+    dtype: torch.dtype | None = None,
+) -> PEFTAdapterInfo:
+    """Attach a frozen PEFT LoRA/DoRA adapter onto `model` under named role `name` (zero base weight copies).
+
+    Plain `nn.Linear` targets are wrapped in `LoRALinear(..., has_default=False)` so existing default forwards
+    stay untouched; already-wrapped `LoRALinear` layers (e.g. a LoRA student) simply gain a new frozen entry
+    in `roles[name]`. Activates via `use_adapter(name)` with zero swap overhead.
+    """
+    if not name or name == BASE or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+        raise ValueError(
+            f"lora: frozen adapter name must be non-empty alphanumeric/underscore and not {BASE!r}: {name!r}"
+        )
+    info = inspect_peft_adapter(path)
+    saved = _load_peft_tensors(info.path)
+    if not saved:
+        raise ValueError(f"lora: {info.path} contains no adapter tensors")
+
+    grouped: dict[str, dict[str, Tensor]] = {}
+    unknown_keys: list[str] = []
+    for key, tensor in saved.items():
+        m = _PEFT_KEY_RE.match(key)
+        if m is None:
+            unknown_keys.append(key)
+            continue
+        mod_name, kind = m.group(1), m.group(2)
+        grouped.setdefault(mod_name, {})[kind] = tensor
+    if unknown_keys:
+        raise ValueError(
+            f"lora: {info.path} contains unrecognized/unsupported adapter keys {unknown_keys[:3]} "
+            "(only LoRA/DoRA A, B, and magnitude tensors are supported)"
+        )
+
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    named_mods = dict(model.named_modules())
+
+    # Validate every module before mutating `model` so failures leave the model clean.
+    resolved_mods: list[tuple[str, nn.Module, dict[str, Tensor]]] = []
+    for mod_name, parts in grouped.items():
+        if "lora_A" not in parts or "lora_B" not in parts:
+            raise ValueError(f"lora: {info.path}: module {mod_name!r} is missing lora_A or lora_B")
+        if info.dora and "lora_magnitude_vector" not in parts:
+            raise ValueError(f"lora: {info.path}: DoRA adapter module {mod_name!r} is missing lora_magnitude_vector")
+        mod = named_mods.get(mod_name)
+        if mod is None:
+            raise ValueError(
+                f"lora: {info.path}: target module {mod_name!r} was not found in {type(model).__name__} "
+                "(was this adapter trained on a different base architecture?)"
+            )
+        if mod is head or mod is embed:
+            raise ValueError(
+                f"lora: {info.path}: module {mod_name!r} is the output head or input embedding; shared-base "
+                "adapters cannot adapt lm_head or embed_tokens"
+            )
+        if not isinstance(mod, (nn.Linear, LoRALinear)):
+            raise ValueError(
+                f"lora: {info.path}: module {mod_name!r} is {type(mod).__name__}, expected nn.Linear or LoRALinear"
+            )
+        a, b = parts["lora_A"], parts["lora_B"]
+        if info.fan_in_fan_out:
+            a, b = a.T, b.T
+        if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
+            raise ValueError(
+                f"lora: {info.path}: invalid LoRA shapes on {mod_name!r}: A={tuple(a.shape)}, B={tuple(b.shape)}"
+            )
+        if a.shape[1] != mod.in_features or b.shape[0] != mod.out_features:
+            raise ValueError(
+                f"lora: {info.path}: shape mismatch on {mod_name!r}: adapter expects ({b.shape[0]}, {a.shape[1]}), "
+                f"base weight has ({mod.out_features}, {mod.in_features})"
+            )
+        if "lora_magnitude_vector" in parts and parts["lora_magnitude_vector"].shape != (mod.out_features,):
+            raise ValueError(
+                f"lora: {info.path}: DoRA magnitude mismatch on {mod_name!r}: "
+                f"got {tuple(parts['lora_magnitude_vector'].shape)}, expected ({mod.out_features},)"
+            )
+        resolved_mods.append((mod_name, mod, parts))
+
+    for mod_name, mod, parts in resolved_mods:
+        if type(mod) is nn.Linear:
+            wrapped = LoRALinear(mod, has_default=False)
+            parent_name, _, child = mod_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, child, wrapped)
+            mod = wrapped
+        a, b = parts["lora_A"], parts["lora_B"]
+        if info.fan_in_fan_out:
+            a, b = a.T, b.T
+        r = a.shape[0]
+        alpha = float(_pattern_value(mod_name, info.alpha_pattern, info.alpha))
+        scaling = alpha / (math.sqrt(r) if info.rslora else r)
+        mod.add_frozen_adapter(
+            name,
+            a,
+            b,
+            scaling,
+            magnitude=parts.get("lora_magnitude_vector"),
+            dtype=dtype,
+        )
+
+    logger.info(
+        "lora: attached frozen adapter %r from %s (%d modules, r=%d, alpha=%g%s%s)",
+        name,
+        info.path,
+        len(resolved_mods),
+        info.rank,
+        info.alpha,
+        ", rsLoRA" if info.rslora else "",
+        ", DoRA" if info.dora else "",
+    )
+    return info

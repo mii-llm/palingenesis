@@ -469,6 +469,36 @@ Same setup (Qwen3.5-4B → 0.8B, 100 steps, one seed each; one standard error on
 
 An hf teacher with `offload: true` costs time: moving Qwen3-1.7B on and off the GPU adds about 1.4 s per step in the setup above.
 
+## Multi-adapter MOPD and LoRA students
+
+When several specialist teachers are trained as PEFT LoRA adapters on the same base model, point each teacher at its adapter with `teachers.<name>.adapter` instead of duplicating the base weights:
+
+```yaml
+model:
+  student: Qwen/Qwen3.5-4B
+lora:
+  rank: 32
+  alpha: 64
+  # init_adapter: runs/math/final/adapter   # optional: initialize student LoRA from a specialist
+teachers:
+  math: {model: self, adapter: runs/math/final/adapter}
+  code: {model: self, adapter: runs/code/final/adapter}
+  sql:  {model: self, adapter: runs/sql/final/adapter}
+  base: {model: self}                       # unadapted frozen base shares the same weights
+sources:
+  math: {path: data/math.jsonl, teacher: math, weight: 0.4}
+  code: {path: data/code.jsonl, teacher: code, weight: 0.4}
+  sql:  {path: data/sql.jsonl,  teacher: sql,  weight: 0.1}
+  chat: {path: data/chat.jsonl, teacher: base, weight: 0.1}
+```
+
+How base weights are shared automatically:
+
+- **LoRA student on the same base (`lora.rank > 0`, `backend: hf`, `model: self` or `model == model.student`, same device, `offload: false`, uncompiled):** the student base stays frozen in `bf16` while student adapters train in `fp32`, and every specialist teacher attaches as a frozen `bf16` adapter directly onto the student model — **zero extra base model copies** in VRAM, with full-vocabulary `fused_full_rkl`, `train.packing: tree`, and zero-copy adapter switching. Adapters may have different ranks, scalings, rsLoRA, DoRA, and target modules.
+- **Full-weight student (or larger teacher base) with `backend: hf`:** teachers sharing `(model, device, offload, trust_remote_code)` load **one** frozen `bf16` base model instead of $N$. When `offload: true`, the shared base moves onto the GPU once per batch across all active teachers sharing it.
+- **Multi-LoRA `backend: vllm` teachers:** teachers sharing a base model (or an external `url`) share **one** vLLM server launched with `--enable-lora`, right-sized `--max-lora-rank`, `--max-loras`, and `--lora-modules`, routing each teacher's `/v1/completions` prompt-logprob scoring to its registered LoRA name. For an already-running server at `url`, `adapter` may be a pre-registered LoRA module name or a local PEFT directory loaded via `/v1/load_lora_adapter`. (DoRA and `lm_head` / `modules_to_save` adapters are refused on vLLM; use `backend: hf` for DoRA.)
+- **Rollout sync with student LoRA:** `rollout.push: fold` (default) lazily folds `W + scaling * B A` per tensor into the rollout engine for native plain-model decode speed (compatible with `rollout.sleep: true` and DoRA); `rollout.push: native` (with `rollout.backend: vllm`, `lora.dora: false`) pushes only the student PEFT adapter to vLLM's LoRA runtime (with `rollout.sleep: true`, vLLM uses level-1 sleep to offload the frozen base to host RAM instead of dropping it). Checkpoints (`step_N/` and `final/`) export folded weights plus `<checkpoint>/adapter/` without leaking any frozen teacher adapters.
+
 ## Agent traces: distill every turn of recorded trajectories
 
 Recorded agent conversations (system, user, then assistant turns with reasoning and tool calls, interleaved with tool outputs) are on-policy distillation data without any environment: at every assistant turn the student regenerates the turn from the recorded context, tool outputs included, and the teacher scores what it wrote. One trace gives one training context per assistant turn.

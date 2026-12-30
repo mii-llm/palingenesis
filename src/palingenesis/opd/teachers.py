@@ -13,6 +13,7 @@ token and optionally its top-k alternatives:
                log-prob at every prompt position, at temperature 1.
 """
 
+import contextlib
 import copy
 import logging
 import math
@@ -23,10 +24,24 @@ from torch import Tensor
 
 from palingenesis.accelerator import device_scope
 from palingenesis.logits import final_hidden_states, output_head, verify_output_head
+from palingenesis.lora import BASE, use_adapter
 from palingenesis.opd.align import TeacherView
 from palingenesis.opd.rollout import VLLMServer
 
 logger = logging.getLogger(__name__)
+
+# vLLM LoRAConfig allowed max_lora_rank buckets (right-sizing avoids wasting HBM slots).
+VLLM_LORA_RANK_BUCKETS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+
+
+def vllm_lora_rank(rank: int) -> int:
+    """Smallest vLLM-accepted `max_lora_rank` >= `rank`."""
+    for bucket in VLLM_LORA_RANK_BUCKETS:
+        if bucket >= rank:
+            return bucket
+    raise ValueError(
+        f"adapter rank {rank} exceeds vLLM's maximum supported max_lora_rank ({VLLM_LORA_RANK_BUCKETS[-1]})"
+    )
 
 
 @dataclass
@@ -120,30 +135,111 @@ class HFTeacher:
     Liger's and flash-linear-attention's Triton kernels would launch on the student's.
     """
 
-    def __init__(self, model: str, device: str, offload: bool = False, seed: int = 0, trust_remote_code: bool = False):
+    def __init__(
+        self,
+        model: str,
+        device: str,
+        offload: bool = False,
+        seed: int = 0,
+        trust_remote_code: bool = False,
+        *,
+        _shared_model=None,
+        _shared_head=None,
+        adapter: str = "",
+        shared_with_student: bool = False,
+        model_lock=None,
+    ):
         self.device = device
         self.offload = offload
-        logger.info("Loading teacher %s (bf16, frozen) on %s", model, device)
-        self.model = (
-            load_causal_lm(model, torch.bfloat16, trust_remote_code=trust_remote_code)
-            .to(device)
-            .eval()
-            .requires_grad_(False)
-        )
-        self.head = output_head(self.model)
-        with device_scope(device):
-            verify_output_head(self.model, self.head)
+        self.adapter = adapter  # "": plain model; BASE: unadapted shared base; "__teacher_<n>": frozen adapter
+        self.shared_with_student = shared_with_student
+        self.model_lock = model_lock
+        if _shared_model is not None:
+            self.model = _shared_model
+            self.head = _shared_head if _shared_head is not None else output_head(self.model)
+        else:
+            logger.info("Loading teacher %s (bf16, frozen) on %s", model, device)
+            self.model = (
+                load_causal_lm(model, torch.bfloat16, trust_remote_code=trust_remote_code)
+                .to(device)
+                .eval()
+                .requires_grad_(False)
+            )
+            self.head = output_head(self.model)
+            with device_scope(device):
+                verify_output_head(self.model, self.head)
+            if offload:
+                self.head = copy.deepcopy(self.head)
+                self.model.to("cpu")
         self.generator = torch.Generator(device=device).manual_seed(seed)  # rs_kd's draws
         self.packing = None  # train.packing varlen / tree (opd.packing.Packing): see enable_packing
         self.packing_support = None
-        if offload:
-            self.head = copy.deepcopy(self.head)
-            self.model.to("cpu")
 
-    def enable_packing(self, packing) -> None:
+    @classmethod
+    def from_shared_base(
+        cls,
+        model,
+        head,
+        device: str,
+        *,
+        adapter: str = BASE,
+        offload: bool = False,
+        seed: int = 0,
+        shared_with_student: bool = False,
+        model_lock=None,
+    ) -> "HFTeacher":
+        """A lightweight view over an already-loaded base model (shared teacher pool or student LoRA base)."""
+        return cls(
+            "",
+            device,
+            offload=offload,
+            seed=seed,
+            _shared_model=model,
+            _shared_head=head,
+            adapter=adapter,
+            shared_with_student=shared_with_student,
+            model_lock=model_lock,
+        )
+
+    @contextlib.contextmanager
+    def active(self):
+        """Run teacher forwards on `self.device` with this teacher's adapter selected and eval mode ensured.
+
+        When sharing the student's LoRA base (`shared_with_student=True`), acquires `model_lock` and switches
+        temporarily to `eval()` so gradient checkpointing and dropout are disabled without racing with training.
+        """
+        lock = self.model_lock if self.model_lock is not None else contextlib.nullcontext()
+        with lock, device_scope(self.device):
+            moved = False
+            if self.offload:
+                first_param = next(self.model.parameters(), None)
+                target = torch.device(self.device)
+                if target.type == "cuda" and target.index is None:
+                    target = torch.device("cuda", torch.cuda.current_device())
+                if first_param is not None and first_param.device != target:
+                    self.model.to(self.device)
+                    moved = True
+            was_training = self.shared_with_student and self.model.training
+            if was_training:
+                self.model.eval()
+            adapter_ctx = use_adapter(self.adapter) if self.adapter else contextlib.nullcontext()
+            try:
+                with adapter_ctx:
+                    yield
+            finally:
+                if was_training:
+                    self.model.train()
+                if moved:
+                    self.model.to("cpu")
+
+    def enable_packing(self, packing, *, support=None) -> None:
         """Score packed rows (opd.packing): the completions of a micro-batch end to end, or as the prefix trie of
         this teacher's own token sequences (its prompt forwarded once per group). Checks that the model can run
         them exactly and routes its layers (tree_packing.PackingError otherwise)."""
+        if support is not None:
+            self.packing_support = support
+            self.packing = packing
+            return
         from palingenesis.opd.packing import support_for
 
         with device_scope(self.device):
@@ -181,7 +277,7 @@ class HFTeacher:
     @torch.no_grad()
     def score(self, views: list[TeacherView], **kwargs) -> list[TeacherScores]:
         """Scores of each view's completion tokens (see `_score`), on the teacher's GPU."""
-        with device_scope(self.device):
+        with self.active():
             return self._score(views, **kwargs)
 
     def _score(
@@ -195,8 +291,6 @@ class HFTeacher:
     ) -> list[TeacherScores]:
         """Scores of each view's completion tokens: log-probs, plus top-k, hidden states or
         `sample_rounds` tokens drawn from the teacher's distribution (rs_kd), as asked."""
-        if self.offload:
-            self.model.to(self.device)
         results: list[TeacherScores | None] = [None] * len(views)
         rows = max(1, 2**27 // self.head.weight.shape[0])
         device = torch.device(self.device)
@@ -240,8 +334,6 @@ class HFTeacher:
                     *((sample_ids[sl], sample_w[sl], sample_lp[sl]) if sample_rounds else ()),
                 )
                 offset += n
-        if self.offload:
-            self.model.to("cpu")
         return results
 
     def log_probs(self, hidden: Tensor, size: int) -> Tensor:
@@ -255,10 +347,15 @@ class HFTeacher:
 
 
 class VLLMTeacher:
-    """Prefill-only scoring on a vLLM server (launched with --max-logprobs >= top_k)."""
+    """Prefill-only scoring on a vLLM server (launched with --max-logprobs >= top_k).
 
-    def __init__(self, server: VLLMServer):
+    `model`: optional served model or LoRA adapter name to target on a shared multi-LoRA server
+    (empty = the server's base model).
+    """
+
+    def __init__(self, server: VLLMServer, model: str = ""):
         self.server = server
+        self.model = model
 
     def score(
         self,
@@ -280,7 +377,8 @@ class VLLMTeacher:
     def score_targets(self, sequences: list[list[int]], targets: list, top_k: int = 0) -> list[TeacherScores]:
         """Per sequence, the teacher's log-prob of the tokens at the `targets` indices (each given the tokens
         before it) and its top-k there. One prefill-only request per sequence."""
-        choices = self.server.complete(sequences, max_tokens=1, temperature=1.0, prompt_logprobs=max(top_k, 1))
+        extra = {"model": self.model} if self.model else {}
+        choices = self.server.complete(sequences, max_tokens=1, temperature=1.0, prompt_logprobs=max(top_k, 1), **extra)
         return [
             self._parse(ids, positions, choice["prompt_logprobs"], top_k)
             for ids, positions, choice in zip(sequences, targets, choices)

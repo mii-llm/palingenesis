@@ -310,7 +310,6 @@ class VersionSpans:
         return [[r for r in run if r[0] < length or r[0] == 0] for run, length in zip(runs, lengths)]
 
 
-
 class RolloutEngine(Protocol):
     version: int  # optimizer steps reflected in the engine's weights (-1: none loaded)
     capabilities: EngineCapabilities
@@ -724,6 +723,10 @@ class VLLMColocateRollout:
         self.candidates: dict[str, int] = {}  # streaming: request id -> its Sampling.candidates (when > 0)
         self.adapters: dict = {}  # LoRA adapters by name (load_adapter), for requests that name one
         self.adapter_ids: dict[str, int] = {}
+        self.default_adapter: str = ""  # when set, generate(..., adapter="") uses this loaded adapter
+        # Native LoRA engines keep frozen base weights loaded and only hot-swap adapters: level-1 sleep
+        # offloads base weights to CPU RAM instead of level-2 discarding them (update_weights is never called).
+        self._keep_base: bool = bool((engine_kwargs or {}).get("enable_lora"))
 
     def update_weights(self, named_tensors, version: int) -> None:
         if self.version < 0:
@@ -738,14 +741,25 @@ class VLLMColocateRollout:
 
     def sleep(self) -> None:
         if self.sleep_mode and not self.asleep:
-            self.llm.sleep(level=2)
-            self.asleep, self.version = True, -1
+            if self._keep_base:
+                self.llm.sleep(level=1)
+                self.asleep = True
+            else:
+                self.llm.sleep(level=2)
+                self.asleep, self.version = True, -1
 
     def wake(self) -> None:
         if self.asleep:
-            if self.version < 0:
-                raise RuntimeError("the vLLM engine dropped its weights while asleep: update_weights before wake")
-            self._wake_up("kv_cache")
+            if self._keep_base:
+                self._wake_up("weights")
+                self._wake_up("kv_cache")
+                self.llm.reset_prefix_cache()
+                if hasattr(self.llm, "reset_mm_cache"):
+                    self.llm.reset_mm_cache()
+            else:
+                if self.version < 0:
+                    raise RuntimeError("the vLLM engine dropped its weights while asleep: update_weights before wake")
+                self._wake_up("kv_cache")
             self.asleep = False
 
     def _wake_up(self, tag: str) -> None:
@@ -779,19 +793,21 @@ class VLLMColocateRollout:
         )
         request = LoRARequest(lora_name=f"{name}-v{version}", lora_int_id=number * 1_000_000 + version, lora_path=path)
         self.adapters[name] = request
-        self.llm.reset_prefix_cache()
-        if hasattr(self.llm, "reset_mm_cache"):
-            self.llm.reset_mm_cache()
+        if not self.asleep:
+            self.llm.reset_prefix_cache()
+            if hasattr(self.llm, "reset_mm_cache"):
+                self.llm.reset_mm_cache()
 
     def _lora(self, adapter: str) -> dict:
-        if not adapter or adapter == "base":
+        name = adapter or getattr(self, "default_adapter", "")
+        if not name or name == "base":
             return {}
-        if adapter not in self.adapters:
+        if name not in self.adapters:
             raise KeyError(
-                f"the adapter {adapter!r} was not loaded into this engine (loaded: {sorted(self.adapters)}): "
+                f"the adapter {name!r} was not loaded into this engine (loaded: {sorted(self.adapters)}): "
                 "adapters reach an engine with the trainer's weight updates (rollout.push native)."
             )
-        return {"lora_request": self.adapters[adapter]}
+        return {"lora_request": self.adapters[name]}
 
     def generate(self, prompts, max_new_tokens, temperature, images=None, adapter: str = ""):
         """One completion per prompt. Identical requests (a GRPO group's rollouts) become one
@@ -1037,7 +1053,13 @@ class VLLMServer:
     """
 
     def __init__(
-        self, model: str, url: str = "", args: tuple[str, ...] = (), log_path: str = "", startup_timeout: float = 900.0
+        self,
+        model: str,
+        url: str = "",
+        args: tuple[str, ...] = (),
+        log_path: str = "",
+        startup_timeout: float = 900.0,
+        extra_env: dict[str, str] | None = None,
     ):
         self.model = model
         self.process = None
@@ -1047,7 +1069,17 @@ class VLLMServer:
         else:
             port = _free_port()
             self.url = f"http://127.0.0.1:{port}"
-            env = {**os.environ, "VLLM_SERVER_DEV_MODE": "1", "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+            bin_dir = os.path.dirname(sys.executable)
+            cur_path = os.environ.get("PATH", "")
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{cur_path}"
+                if bin_dir and bin_dir not in cur_path.split(os.pathsep)
+                else cur_path,
+                "VLLM_SERVER_DEV_MODE": "1",
+                "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+                **(extra_env or {}),
+            }
             cmd = [
                 sys.executable,
                 "-m",
@@ -1111,15 +1143,49 @@ class VLLMServer:
             raise RuntimeError(
                 f"vLLM server {path}: HTTP {e.code}: {e.read().decode(errors='replace')[:2000]}"
             ) from None
-        return json.loads(body) if body else {}
+        if not body:
+            return {}
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return {"message": body.decode(errors="replace")}
 
-    def complete(self, prompts: list[list[int]], parallel: int = 4, **params) -> list[dict]:
+    def get(self, path: str, timeout: float = 30.0) -> dict:
+        request = urllib.request.Request(f"{self.url}{path}", method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(
+                f"vLLM server {path}: HTTP {e.code}: {e.read().decode(errors='replace')[:2000]}"
+            ) from None
+        if not body:
+            return {}
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return {"message": body.decode(errors="replace")}
+
+    def loaded_models(self) -> set[str]:
+        """Model and LoRA adapter names currently served by this vLLM server (`GET /v1/models`)."""
+        data = self.get("/v1/models")
+        return {str(m["id"]) for m in data.get("data", []) if isinstance(m, dict) and "id" in m}
+
+    def load_lora_adapter(self, name: str, path: str, *, inplace: bool = False) -> None:
+        """Dynamically register a PEFT LoRA adapter on a running server (`VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)."""
+        payload: dict = {"lora_name": name, "lora_path": str(path)}
+        if inplace:
+            payload["load_inplace"] = True
+        self.post("/v1/load_lora_adapter", payload)
+
+    def complete(self, prompts: list[list[int]], parallel: int = 4, model: str | None = None, **params) -> list[dict]:
         """POST /v1/completions for token-id prompts, split over `parallel` requests; choices in order."""
+        target = model or self.model
         size = max(1, -(-len(prompts) // parallel))
         parts = [prompts[i : i + size] for i in range(0, len(prompts), size)]
 
         def send(part):
-            choices = self.post("/v1/completions", {"model": self.model, "prompt": part, **params})["choices"]
+            choices = self.post("/v1/completions", {"model": target, "prompt": part, **params})["choices"]
             return sorted(choices, key=lambda c: c["index"])
 
         with ThreadPoolExecutor(len(parts)) as pool:

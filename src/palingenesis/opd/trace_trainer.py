@@ -42,7 +42,6 @@ import numpy as np
 import torch
 
 from palingenesis import runstats
-from palingenesis.accelerator import device_scope
 from palingenesis.opd import losses
 from palingenesis.opd.fused_rkl import fused_full_rkl
 from palingenesis.opd.orchestrator import Pipeline
@@ -295,22 +294,16 @@ class TracePipeline(Pipeline):
                 layout.append((len(sequences), len(sample.completions), len(seqs) > len(sample.completions)))
                 sequences += [bridge.to_teacher(ids) for ids in seqs]
                 wanted += rows
-            if teacher.offload:
-                teacher.model.to(teacher.device)
-            try:
-                with device_scope(teacher.device):
-                    hidden = packed_hidden(
-                        teacher.model,
-                        teacher.packing_support,
-                        self.packing,
-                        sequences,
-                        wanted,
-                        self.score_micro_seqs,
-                        teacher.device,
-                    )
-            finally:
-                if teacher.offload:
-                    teacher.model.to("cpu")
+            with teacher.active():
+                hidden = packed_hidden(
+                    teacher.model,
+                    teacher.packing_support,
+                    self.packing,
+                    sequences,
+                    wanted,
+                    self.score_micro_seqs,
+                    teacher.device,
+                )
             for sample, (start, branches, trunk) in zip(group, layout):
                 out[id(sample)] = (hidden[start : start + branches], hidden[start + branches] if trunk else None)
         return out
@@ -396,9 +389,7 @@ class TracePipeline(Pipeline):
         [len(completion), H], and at the trunk `positions` [P, H]."""
         teacher = self.routes[sample.teacher].teacher
         device = teacher.device
-        if teacher.offload:
-            teacher.model.to(device)
-        try:
+        with teacher.active():
             bridge = self.routes[sample.teacher].aligner.bridge
             trunk = torch.tensor([trunk_ids], device=device)
             inputs = [bridge.to_teacher(ids) for ids in branch_inputs(sample.plan, sample.completions)]
@@ -419,9 +410,6 @@ class TracePipeline(Pipeline):
                 )
             rows = completion_rows(sample.plan, sample.completions)
             return [h[0, r] for h, r in zip(hidden, rows)], kd
-        finally:
-            if teacher.offload:
-                teacher.model.to("cpu")
 
     def _score_vllm(self, sample: TraceSample, positions: list[int], scored: list[int]):
         """Prefill-only scoring: one request per regenerated turn (its context and completion) and, when trunk
@@ -710,7 +698,9 @@ class TraceTrainer(OPDTrainer):
             if self.config.loss.token_weighting != "none":
                 beh = (
                     torch.tensor(sample.behaviour_lp[i], device=device, dtype=torch.float32)
-                    if sample.behaviour_lp and i < len(sample.behaviour_lp) and len(sample.behaviour_lp[i]) == h.shape[0]
+                    if sample.behaviour_lp
+                    and i < len(sample.behaviour_lp)
+                    and len(sample.behaviour_lp[i]) == h.shape[0]
                     else None
                 )
                 weights = self._token_weights(weights, h, beh)
@@ -906,7 +896,9 @@ class TraceTrainer(OPDTrainer):
                                 for k, v in found.items():
                                     stats[k] += v
                                 units.append(
-                                    tuple(sum(v for k, v in found.items() if k.startswith(p)) for p in ("k1/", "tokens/"))
+                                    tuple(
+                                        sum(v for k, v in found.items() if k.startswith(p)) for p in ("k1/", "tokens/")
+                                    )
                                 )
                         else:
                             stats = self._scores(TraceBatch(samples, batch.version, {}), train=False)

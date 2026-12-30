@@ -27,6 +27,7 @@ LOSSES = ("full_rkl", "topk_kl", "sampled_rkl", "xtok", "rs_kd")
 TOKEN_WEIGHTINGS = ("none", "sure", "entropy")
 SOURCE_FORMATS = ("messages", "mcqa", "agent_traces")
 ROLLOUT_BACKENDS = ("hf", "vllm", "vllm_server", "sglang", "sglang_server")
+ROLLOUT_PUSH_MODES = ("fold", "native")
 TEACHER_BACKENDS = ("hf", "vllm")
 PACKING_MODES = ("padded", "varlen", "tree")  # train.packing (palingenesis.opd.packing)
 
@@ -56,6 +57,12 @@ class OPDModelConfig:
 @dataclass(slots=True)
 class TeacherConfig:
     model: str = ""
+    # Optional PEFT LoRA adapter (local dir or Hub repo for hf / launched vllm; registered LoRA name or local
+    # path for an existing vllm server at `url`). Teachers sharing a base model share ONE loaded base (hf) or
+    # ONE multi-LoRA vLLM server (vllm); when the student also uses `lora.rank > 0` on the same base
+    # (`model: self` or `model == model.student`, backend hf, same device, offload false), the frozen adapter
+    # attaches directly onto the student's base model with zero extra base weight copies.
+    adapter: str = ""
     # Tokenizer to render and score with (empty = the model's).
     tokenizer: str = ""
     # "hf": in-process, frozen bf16, full-vocabulary logits (every loss).
@@ -279,6 +286,10 @@ class OPDRolloutConfig:
     weight_sync: str = "auto"
     weight_sync_dir: str = ""
     weight_bucket_mb: int = 512  # sglang backends: weights sent per update call
+    # With student lora.rank > 0 on vllm: "fold" (default) lazily folds W + s B A per tensor into the engine
+    # (plain-model decode speed, works with sleep and DoRA); "native" pushes only the student PEFT adapter to
+    # vLLM's LoRA runtime (needs backend vllm, lora.dora: false; uses level-1 sleep when rollout.sleep is true).
+    push: str = "fold"
 
 
 def rollout_max_num_seqs(config) -> int:
@@ -436,9 +447,27 @@ _MOVED = {
 }
 
 
+@dataclass(slots=True)
+class OPDLoRAConfig:
+    # Low-rank adapters on the student (palingenesis.lora): rank > 0 freezes the base in bf16 and trains float32
+    # low-rank deltas. Any hf teacher on the same base (`model: self` or `model == model.student`) attaches its
+    # frozen adapter directly onto the student's base model (zero extra base copies in VRAM). 0 = full weights.
+    rank: int = 0
+    alpha: float = 32.0
+    rslora: bool = False
+    dora: bool = False
+    lr_ratio: float = 1.0
+    targets: list = field(default_factory=list)
+    exclude: list = field(default_factory=list)
+    # Optional PEFT adapter directory to initialize the student's trainable adapter from (fresh runs only;
+    # resume loads the checkpoint's own adapter).
+    init_adapter: str = ""
+
+
 @dataclass(slots=True, repr=False)
 class OPDConfig(ConfigBase):
     model: OPDModelConfig = field(default_factory=OPDModelConfig)
+    lora: OPDLoRAConfig = field(default_factory=OPDLoRAConfig)
     teachers: dict = field(default_factory=dict)  # name -> TeacherConfig
     sources: dict = field(default_factory=dict)  # name -> SourceConfig
     rollout: OPDRolloutConfig = field(default_factory=OPDRolloutConfig)
@@ -812,6 +841,18 @@ class OPDConfig(ConfigBase):
             errors.append("rollout.temperature must be > 0 (distillation samples from the student).")
         if rollout.url and rollout.backend not in ("vllm_server", "sglang_server"):
             errors.append("rollout.url applies to the vllm_server and sglang_server backends only.")
+        if rollout.push not in ROLLOUT_PUSH_MODES:
+            errors.append(f"rollout.push must be one of {ROLLOUT_PUSH_MODES}, got {rollout.push!r}.")
+        elif rollout.push == "native":
+            if self.lora.rank <= 0:
+                errors.append("rollout.push native sends a LoRA adapter: set lora.rank > 0.")
+            elif rollout.backend != "vllm":
+                errors.append(
+                    f"rollout.push native is supported with rollout.backend 'vllm' only, got {rollout.backend!r}."
+                )
+            elif self.lora.dora:
+                errors.append("rollout.push native does not support lora.dora (use rollout.push fold).")
+        errors.extend(_lora_errors(self))
         from palingenesis.opd.sglang_rollout import config_errors as sglang_errors
 
         errors += sglang_errors(rollout, "rollout")
@@ -983,6 +1024,45 @@ def privileged_errors(source, where: str) -> list[str]:
 
 class OPDConfigError(PalingenesisError):
     """Raised when the OPD config has hard incompatibilities that prevent safe training."""
+
+
+def _lora_errors(config: OPDConfig) -> list[str]:
+    import re
+
+    c = config.lora
+    errors: list[str] = []
+    if isinstance(c.rank, bool) or not isinstance(c.rank, int) or c.rank < 0:
+        return [f"lora.rank must be an integer >= 0 (0 = full-weight distillation), got {c.rank!r}."]
+    if c.rank == 0:
+        defaults = OPDLoRAConfig()
+        changed = [
+            f
+            for f in ("alpha", "rslora", "dora", "lr_ratio", "targets", "exclude", "init_adapter")
+            if getattr(c, f) != getattr(defaults, f)
+        ]
+        if changed:
+            errors.append(
+                f"lora.{', lora.'.join(changed)} set without lora.rank: adapters are off (set lora.rank, e.g. 16)."
+            )
+        return errors
+    if not c.alpha > 0:
+        errors.append(f"lora.alpha must be > 0, got {c.alpha!r}.")
+    if not c.lr_ratio > 0:
+        errors.append(f"lora.lr_ratio must be > 0 (1 = plain LoRA), got {c.lr_ratio!r}.")
+    for option in ("targets", "exclude"):
+        for pattern in getattr(c, option):
+            try:
+                re.compile(str(pattern))
+            except re.error as error:
+                errors.append(f"lora.{option}: {pattern!r} is not a regular expression ({error}).")
+    if config.train.optimizer == "muon":
+        errors.append(
+            "lora with train.optimizer muon is not supported: Muon orthogonalises full weight matrices, which is "
+            "not defined for low-rank factors. Use adamw."
+        )
+    if config.cmr.enabled:
+        errors.append("lora with cmr is not supported: the correction is defined on the full weight matrices.")
+    return errors
 
 
 _TEMPLATE_FIELDS_REQUIRED = {"question", "options"}

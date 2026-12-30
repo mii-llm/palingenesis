@@ -117,9 +117,15 @@ class PublishedWeights:
     called, and consumed by the engine, under `lock`.
     """
 
-    def __init__(self, model: nn.Module, named: Callable[[], Any] | None = None):
+    def __init__(
+        self,
+        model: nn.Module,
+        named: Callable[[], Any] | None = None,
+        sync_fn: Callable[[RolloutEngine, int], None] | None = None,
+    ):
         self.model = model
         self.named = named
+        self.sync_fn = sync_fn
         self.version = 0
         self.lock = threading.Lock()
         self._changed = threading.Condition()
@@ -145,17 +151,20 @@ class PublishedWeights:
         with self._changed:
             self._changed.notify_all()
 
-    def sync(self, engine: RolloutEngine) -> float:
-        """Load the newest weights into `engine` if it is behind; seconds spent."""
-        if engine.version >= self.version:
+    def sync(self, engine: RolloutEngine, force: bool = False) -> float:
+        """Load the newest weights into `engine` if it is behind (or `force` is set); seconds spent."""
+        if not force and engine.version >= self.version:
             return 0.0
         start = time.perf_counter()
         cuda = next(self.model.parameters()).is_cuda
         with self.lock:
             if cuda:  # the optimizer's kernels (another stream) are done
                 torch.cuda.synchronize()
-            named = self.named() if self.named is not None else checkpoint_named_parameters(self.model)
-            engine.update_weights(named, self.version)
+            if self.sync_fn is not None:
+                self.sync_fn(engine, self.version)
+            else:
+                named = self.named() if self.named is not None else checkpoint_named_parameters(self.model)
+                engine.update_weights(named, self.version)
             if cuda:  # the copy is done before the optimizer may run again
                 torch.cuda.synchronize()
         return time.perf_counter() - start
@@ -269,9 +278,28 @@ class Pipeline:
                     )
             stats["time/align"] = time.perf_counter() - start
             start = time.perf_counter()
-            for name, route in self.routes.items():
-                group = [s for s in samples if s.teacher == name]
-                if group:
+            active_groups = [
+                (name, route, [s for s in samples if s.teacher == name]) for name, route in self.routes.items()
+            ]
+            active_groups = [(n, r, g) for n, r, g in active_groups if g]
+            # Keep offloaded bases shared by >=2 active teachers resident across their scoring passes (1 PCIe trip, not N).
+            resident: list[tuple[nn.Module, str]] = []
+            offload_counts: dict[int, int] = {}
+            for _, route, _ in active_groups:
+                t = route.teacher
+                if getattr(t, "offload", False) and hasattr(t, "model"):
+                    offload_counts[id(t.model)] = offload_counts.get(id(t.model), 0) + 1
+            seen_resident: set[int] = set()
+            try:
+                for _, route, _ in active_groups:
+                    t = route.teacher
+                    if getattr(t, "offload", False) and hasattr(t, "model") and offload_counts.get(id(t.model), 0) > 1:
+                        mid = id(t.model)
+                        if mid not in seen_resident:
+                            seen_resident.add(mid)
+                            t.model.to(t.device)
+                            resident.append((t.model, t.device))
+                for _, route, group in active_groups:
                     scores = route.teacher.score(
                         [s.view for s in group],
                         top_k=route.top_k,
@@ -282,6 +310,9 @@ class Pipeline:
                     )
                     for s, sc in zip(group, scores):
                         s.scores = sc
+            finally:
+                for mod, _ in resident:
+                    mod.to("cpu")
             stats["time/teacher"] = time.perf_counter() - start
         stats["stop_rate"] = sum(r.finish_reason == "stop" for r in rollouts) / max(1, len(rollouts))
         version = min((r.policy_version for r in rollouts), default=self.engine.version)

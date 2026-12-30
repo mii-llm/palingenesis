@@ -15,6 +15,8 @@ Launch:
     python -m palingenesis.opd.trainer --config configs/distill_math.yaml
 """
 
+import contextlib
+import copy
 import dataclasses
 import functools
 import json
@@ -25,6 +27,7 @@ import random
 import shlex
 import shutil
 import sys
+import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -35,11 +38,12 @@ from torch import Tensor
 from transformers import AutoTokenizer
 
 from palingenesis import runlog, runstats
-from palingenesis.accelerator import check_visible_devices
+from palingenesis.accelerator import check_visible_devices, device_scope
 from palingenesis.hooks import PolicyPlugins
 from palingenesis.kernels import apply_liger_kernel, model_type_of
 from palingenesis.logging import Tracker
 from palingenesis.logits import final_hidden_states, output_head, verify_output_head
+from palingenesis.lora import BASE, attach_frozen_adapter, inspect_peft_adapter
 from palingenesis.memory import trim_host_memory
 from palingenesis.moe import RouterBalancer, checkpoint_contexts
 from palingenesis.opd import fused_rkl, losses
@@ -72,6 +76,7 @@ from palingenesis.opd.teachers import (
     end_of_turn_id,
     load_causal_lm,
     right_pad,
+    vllm_lora_rank,
 )
 from palingenesis.opd.token_bridge import TokenBridge, TokenBridgeError, check_compatible
 from palingenesis.optim import clip_or_measure_grad_norm_, lr_scale_at
@@ -177,6 +182,9 @@ class OPDTrainer:
     """
 
     plugins = PolicyPlugins([], None, "distill")  # replaced in __init__ (a default for partly built trainers)
+    adapters = None  # PolicyAdapters when config.lora.rank > 0
+    _student_lock = None
+    _has_shared_student_teacher = False
     lr_scales: tuple[float, ...] = ()  # per optimizer group, relative to train.learning_rate (see __init__)
 
     # measurements with a cost (palingenesis.probes): None unless their logging option is on
@@ -247,7 +255,7 @@ class OPDTrainer:
 
         # vLLM servers start before the trainer's models: they claim their share of free GPU memory.
         self.servers: list[VLLMServer | SGLangServer] = []
-        teachers = {name: self._vllm_teacher(name, t) for name, t in config.teachers.items() if t.backend == "vllm"}
+        teachers = self._build_vllm_teachers()
         rollout = config.rollout
         server = None
         if rollout.backend == "vllm_server":
@@ -294,7 +302,6 @@ class OPDTrainer:
             ):
                 apply_liger_kernel(model_type)
         self.resume_path = resolve_resume(config.train.resume_from, config.train.output_dir)
-        student_path = self.resume_path or config.model.student
         # trainer plugins (palingenesis.hooks.PolicyPlugins): e.g. quantisation-aware training
         self.plugins = PolicyPlugins(
             config.plugins.custom,
@@ -304,12 +311,46 @@ class OPDTrainer:
             output_dir=config.train.output_dir,
             total_steps=config.train.steps,
         )
-        logger.info("Loading student %s (fp32 master weights, bf16 autocast) on %s", student_path, self.device)
-        with runlog.phase(logger, "loading the student"):
-            student = load_causal_lm(student_path, torch.float32, trust_remote_code=config.model.trust_remote_code).to(
-                self.device
+        self.adapters = None
+        if config.lora.rank > 0:
+            from palingenesis.lora import LoRA as _LoRAPlugin
+            from palingenesis.rl.adapters import PolicyAdapters
+
+            if any(isinstance(p, _LoRAPlugin) for p in self.plugins.mgr.plugins):
+                raise OPDConfigError(
+                    "lora.rank > 0 and a custom LoRA plugin cannot both be active: configure student LoRA in `lora:`."
+                )
+            self.adapters = PolicyAdapters(config, device=self.device)
+            student_path = config.model.student
+            student_dtype = torch.bfloat16 if not self.plugins else torch.float32
+            logger.info(
+                "Loading student %s (%s base + fp32 LoRA rank %d) on %s",
+                student_path,
+                "bf16" if student_dtype == torch.bfloat16 else "fp32",
+                config.lora.rank,
+                self.device,
             )
-        self.student = self.plugins.transform_model(student)
+            with runlog.phase(logger, "loading the student"):
+                student = load_causal_lm(student_path, student_dtype, trust_remote_code=config.model.trust_remote_code)
+            try:
+                student = self.adapters.apply(student, resume=self.resume_path)
+            except Exception as e:
+                raise OPDConfigError(str(e)) from e
+            if self.resume_path is None and config.lora.init_adapter:
+                self.adapters.plugin.load_adapter(config.lora.init_adapter)
+            if student_dtype != torch.bfloat16:
+                self.adapters.lower_base_precision(student, torch.bfloat16)
+            student = student.to(self.device)
+            self.student = self.plugins.transform_model(student)
+            self.adapters.start(self.student)
+        else:
+            student_path = self.resume_path or config.model.student
+            logger.info("Loading student %s (fp32 master weights, bf16 autocast) on %s", student_path, self.device)
+            with runlog.phase(logger, "loading the student"):
+                student = load_causal_lm(
+                    student_path, torch.float32, trust_remote_code=config.model.trust_remote_code
+                ).to(self.device)
+            self.student = self.plugins.transform_model(student)
         if config.train.freeze_embeddings:
             _freeze_embeddings(self.student)
         # MoE students: router balancing and routing statistics. No routing replay: the loss scores the student's
@@ -327,22 +368,16 @@ class OPDTrainer:
             self.student.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs=moe_kwargs if self.router_balancer is not None else None
             )
-            if config.train.freeze_embeddings and hasattr(self.student, "enable_input_require_grads"):
+            if (config.train.freeze_embeddings or self.adapters is not None) and hasattr(
+                self.student, "enable_input_require_grads"
+            ):
                 self.student.enable_input_require_grads()
         self.head = output_head(self.student)
         verify_output_head(self.student, self.head)
         use_chunk_attention(self.student)  # fused attention under autocast (fp32 master weights)
-        for name, teacher in config.teachers.items():
-            if teacher.backend == "hf":
-                with runlog.phase(logger, f"loading teacher {name}"):
-                    teachers[name] = HFTeacher(
-                        teacher.model,
-                        teacher.device or self.device,
-                        teacher.offload,
-                        seed=config.train.seed,
-                        trust_remote_code=teacher.trust_remote_code,
-                    )
-                use_chunk_attention(teachers[name].model)
+        self._student_lock = threading.RLock()
+        self._build_hf_teachers(teachers)
+        self._has_shared_student_teacher = any(getattr(t, "shared_with_student", False) for t in teachers.values())
         self._enable_packing(teachers)
         if config.model.compile:
             from palingenesis.kernels import compile_layers
@@ -353,6 +388,13 @@ class OPDTrainer:
         if rollout.backend == "hf":
             engine = HFRollout(self.student, self.stop_ids, self.pad_id, rollout.micro_seqs)
         elif rollout.backend == "vllm":
+            vllm_kwargs = None
+            if self.adapters is not None and rollout.push == "native":
+                vllm_kwargs = {
+                    "enable_lora": True,
+                    "max_loras": 2,
+                    "max_lora_rank": vllm_lora_rank(config.lora.rank),
+                }
             with runlog.phase(logger, "starting the rollout engine (vllm)"):
                 engine = VLLMColocateRollout(
                     config.model.student,
@@ -364,6 +406,7 @@ class OPDTrainer:
                     sleep_mode=rollout.sleep and rollout.max_staleness == 0,
                     prefix_caching=rollout.prefix_caching,
                     max_num_seqs=rollout_max_num_seqs(config),
+                    engine_kwargs=vllm_kwargs,
                 )
         elif rollout.backend == "sglang":
             try:
@@ -424,7 +467,14 @@ class OPDTrainer:
             if isinstance(a, ByteChunkAligner)
         }
         named = None
-        if self.plugins.transforms_rollout_weights():  # the engine samples from what the student computes with
+        sync_fn = None
+        if self.adapters is not None:
+            if self.plugins.transforms_rollout_weights():
+                raise OPDConfigError("lora.rank > 0 cannot be combined with a plugin that transforms rollout weights.")
+            named = lambda: self.adapters.engine_parameters(self.student)  # noqa: E731
+            if rollout.backend == "vllm" and rollout.push == "native":
+                sync_fn = self._sync_native_adapter
+        elif self.plugins.transforms_rollout_weights():  # the engine samples from what the student computes with
             from palingenesis.opd.rollout import checkpoint_named_parameters
 
             def named():
@@ -432,7 +482,7 @@ class OPDTrainer:
                     self.student, self.plugins.rollout_weights(self.student.named_parameters())
                 )
 
-        self.weights = PublishedWeights(self.student, named)
+        self.weights = PublishedWeights(self.student, named, sync_fn=sync_fn)
         self.rollout_engine = engine
         # Rollouts overlapping training run on their own CUDA stream (see Pipeline), except
         # with the in-process vLLM engine: next to the trainer's default-stream kernels it
@@ -446,8 +496,30 @@ class OPDTrainer:
         self.source = source
         self.skipped_long = 0  # prompts too long for rollout.max_model_len (see _draw)
         self.orchestrator = Orchestrator(self.pipeline, self._draw, rollout.temperature, rollout.max_staleness)
-        trainable = [p for p in self.student.parameters() if p.requires_grad]
-        if config.train.optimizer == "adamw":
+        trainable_pairs = [(n, p) for n, p in self.student.named_parameters() if p.requires_grad]
+        trainable = [p for _, p in trainable_pairs]
+        if self.adapters is not None:
+            groups, scales = self.adapters.param_groups(trainable, [n for n, _ in trainable_pairs])
+            opt_groups = (
+                [
+                    {**g, "lr": config.train.learning_rate * s}
+                    if isinstance(g, dict)
+                    else {"params": g, "lr": config.train.learning_rate * s}
+                    for g, s in zip(groups, scales)
+                ]
+                if isinstance(groups[0], dict)
+                else [{"params": groups, "lr": config.train.learning_rate}]
+            )
+            if config.train.optimizer == "adamw":
+                self.opt = torch.optim.AdamW(
+                    opt_groups, lr=config.train.learning_rate, weight_decay=0.0, fused=self.device == "cuda"
+                )
+            else:
+                import bitsandbytes as bnb
+
+                cls = bnb.optim.PagedAdamW8bit if config.train.optimizer == "paged_adamw8bit" else bnb.optim.AdamW8bit
+                self.opt = cls(opt_groups, lr=config.train.learning_rate, weight_decay=0.0)
+        elif config.train.optimizer == "adamw":
             self.opt = torch.optim.AdamW(
                 trainable, lr=config.train.learning_rate, weight_decay=0.0, fused=self.device == "cuda"
             )
@@ -519,6 +591,8 @@ class OPDTrainer:
             self.packing_support = support_for(self.student, self.device)
         except PackingError as error:
             raise OPDConfigError(f"train.packing {packing.mode}: the student: {error}") from error
+        # Route each distinct teacher base model at most once (shared bases & student-sharing reuse support).
+        seen_support = {id(self.student): self.packing_support}
         for name, teacher in teachers.items():
             if not isinstance(teacher, HFTeacher):
                 logger.info(
@@ -527,8 +601,13 @@ class OPDTrainer:
                     name,
                 )
                 continue
+            mid = id(teacher.model)
             try:
-                teacher.enable_packing(packing)
+                if mid in seen_support:
+                    teacher.enable_packing(packing, support=seen_support[mid])
+                else:
+                    teacher.enable_packing(packing)
+                    seen_support[mid] = teacher.packing_support
             except PackingError as error:
                 raise OPDConfigError(f"train.packing {packing.mode}: teachers.{name}: {error}") from error
 
@@ -586,26 +665,293 @@ class OPDTrainer:
         self.servers.append(server)
         return server
 
-    def _vllm_teacher(self, name: str, teacher: TeacherConfig) -> VLLMTeacher:
-        top_k = max(self.config.loss.top_k, 1)
-        return VLLMTeacher(
-            self._server(
-                teacher.model,
-                teacher.url,
-                f"teacher_{name}",
-                [
-                    "--gpu-memory-utilization",
-                    str(teacher.gpu_memory_utilization),
-                    "--max-model-len",
-                    str(self.config.rollout.max_model_len + 512),
-                    "--max-logprobs",
-                    str(top_k + 1),
-                    "--enforce-eager",
-                    *(["--trust-remote-code"] if teacher.trust_remote_code else []),
-                    *map(str, teacher.vllm_args),
-                ],
+    def _sync_native_adapter(self, engine, version: int) -> None:
+        """Push the student's PEFT adapter to a native-LoRA vLLM engine (rollout.push: native)."""
+        root = Path(self.config.train.output_dir) / "_rollout_adapter"
+        dest = root / f"v{version}"
+        self.adapters.plugin.save_adapter(dest, self.adapters.ctx)
+        engine.load_adapter("student", str(dest), version)
+        engine.default_adapter = "student"
+        engine.version = version
+        keep = max(2, self.config.rollout.max_staleness + 2)
+        stale = root / f"v{version - keep}"
+        if stale.exists():
+            shutil.rmtree(stale, ignore_errors=True)
+
+    def _build_hf_teachers(self, teachers: dict) -> None:
+        """Instantiate all `backend: hf` teachers, sharing one loaded base model per distinct base.
+
+        When the student uses LoRA (`lora.rank > 0`, uncompiled) and a teacher targets the same base on the
+        student's device without offload, its frozen adapter attaches directly onto `self.student` (zero extra
+        base weight copies). Other teachers sharing `(model, device, offload, trust_remote_code)` share one
+        frozen bf16 base model with their adapters attached under distinct roles.
+        """
+        config = self.config
+        hf_items = [(name, t) for name, t in config.teachers.items() if t.backend == "hf"]
+        if not hf_items:
+            return
+
+        # 1. Zero-copy sharing directly on the student's frozen bf16 LoRA base.
+        remaining: list[tuple[str, TeacherConfig]] = []
+        for name, teacher in hf_items:
+            dev = teacher.device or self.device
+            can_share_student = (
+                self.adapters is not None
+                and teacher.model == config.model.student
+                and dev == self.device
+                and not teacher.offload
+                and not config.model.compile
             )
-        )
+            if can_share_student:
+                if teacher.adapter:
+                    role = f"__teacher_{name}"
+                    try:
+                        attach_frozen_adapter(self.student, role, teacher.adapter, dtype=torch.bfloat16)
+                    except ValueError as e:
+                        raise OPDConfigError(f"teachers.{name}.adapter: {e}") from e
+                    logger.info(
+                        "teacher %s: attached frozen adapter %s onto student base (zero extra base VRAM)",
+                        name,
+                        teacher.adapter,
+                    )
+                else:
+                    role = BASE
+                    logger.info("teacher %s: sharing student's unadapted frozen base (zero extra base VRAM)", name)
+                teachers[name] = HFTeacher.from_shared_base(
+                    self.student,
+                    self.head,
+                    self.device,
+                    adapter=role,
+                    offload=False,
+                    seed=config.train.seed,
+                    shared_with_student=True,
+                    model_lock=self._student_lock,
+                )
+            else:
+                remaining.append((name, teacher))
+
+        # 2. Group remaining HF teachers by shared base (model, device, offload, trust_remote_code).
+        groups: dict[tuple, list[tuple[str, TeacherConfig]]] = defaultdict(list)
+        for name, teacher in remaining:
+            key = (teacher.model, teacher.device or self.device, bool(teacher.offload), bool(teacher.trust_remote_code))
+            groups[key].append((name, teacher))
+
+        for (model_id, dev, offload, trust), members in groups.items():
+            has_adapters = any(t.adapter for _, t in members)
+            if len(members) == 1 and not has_adapters:
+                name, teacher = members[0]
+                with runlog.phase(logger, f"loading teacher {name}"):
+                    teachers[name] = HFTeacher(
+                        model_id,
+                        dev,
+                        offload,
+                        seed=config.train.seed,
+                        trust_remote_code=trust,
+                    )
+                use_chunk_attention(teachers[name].model)
+                continue
+
+            names_str = ", ".join(n for n, _ in members)
+            with runlog.phase(logger, f"loading shared teacher base ({names_str})"):
+                logger.info("Loading shared teacher base %s (bf16, frozen) on %s for [%s]", model_id, dev, names_str)
+                base_model = (
+                    load_causal_lm(model_id, torch.bfloat16, trust_remote_code=trust)
+                    .to(dev)
+                    .eval()
+                    .requires_grad_(False)
+                )
+                head = output_head(base_model)
+                with device_scope(dev):
+                    verify_output_head(base_model, head)
+                for name, teacher in members:
+                    if teacher.adapter:
+                        try:
+                            attach_frozen_adapter(
+                                base_model, f"__teacher_{name}", teacher.adapter, dtype=torch.bfloat16
+                            )
+                        except ValueError as e:
+                            raise OPDConfigError(f"teachers.{name}.adapter: {e}") from e
+                use_chunk_attention(base_model)
+                if offload:
+                    head = copy.deepcopy(head)
+                    base_model.to("cpu")
+            for name, teacher in members:
+                teachers[name] = HFTeacher.from_shared_base(
+                    base_model,
+                    head,
+                    dev,
+                    adapter=f"__teacher_{name}" if teacher.adapter else BASE,
+                    offload=offload,
+                    seed=config.train.seed,
+                )
+
+    def _vllm_teacher(self, name: str, teacher: TeacherConfig) -> VLLMTeacher:
+        """Build a single unadapted `backend: vllm` teacher (connecting to `teacher.url` or launching a server)."""
+        config = self.config
+        if teacher.url:
+            server = self._server(teacher.model, teacher.url.rstrip("/"), f"teacher_{name}", [])
+            return VLLMTeacher(server, model=teacher.model)
+        top_k = max(config.loss.top_k, 1)
+        args = [
+            "--gpu-memory-utilization",
+            str(teacher.gpu_memory_utilization),
+            "--max-model-len",
+            str(config.rollout.max_model_len + 512),
+            "--max-logprobs",
+            str(top_k + 1),
+            "--enforce-eager",
+            *(["--trust-remote-code"] if teacher.trust_remote_code else []),
+            *map(str, teacher.vllm_args),
+        ]
+        server = self._server(teacher.model, "", f"teacher_{name}", args)
+        return VLLMTeacher(server, model=teacher.model)
+
+    def _build_vllm_teachers(self) -> dict[str, VLLMTeacher]:
+        """Build `backend: vllm` teachers, sharing one multi-LoRA vLLM server per base/URL group."""
+        config = self.config
+        vllm_items = [(name, t) for name, t in config.teachers.items() if t.backend == "vllm"]
+        if not vllm_items:
+            return {}
+
+        top_k = max(config.loss.top_k, 1)
+        out: dict[str, VLLMTeacher] = {}
+
+        # Group external servers by URL; launched servers by (model, vllm_args, trust_remote_code).
+        url_groups: dict[str, list[tuple[str, TeacherConfig]]] = defaultdict(list)
+        launch_groups: dict[tuple, list[tuple[str, TeacherConfig]]] = defaultdict(list)
+        for name, teacher in vllm_items:
+            if teacher.url:
+                url_groups[teacher.url.rstrip("/")].append((name, teacher))
+            else:
+                key = (teacher.model, tuple(map(str, teacher.vllm_args)), bool(teacher.trust_remote_code))
+                launch_groups[key].append((name, teacher))
+
+        for url, members in url_groups.items():
+            if len(members) == 1 and not members[0][1].adapter:
+                name, teacher = members[0]
+                out[name] = self._vllm_teacher(name, teacher)
+                continue
+            primary_model = members[0][1].model
+            server = self._server(primary_model, url, f"teacher_{members[0][0]}", [])
+            loaded: set[str] | None = None
+            try:
+                loaded = server.loaded_models()
+            except Exception as e:
+                logger.warning("Could not query %s/v1/models (%s); skipping adapter check", url, e)
+            for name, teacher in members:
+                if not teacher.adapter:
+                    out[name] = VLLMTeacher(server, model=teacher.model)
+                    continue
+                if Path(teacher.adapter).is_dir():
+                    try:
+                        info = inspect_peft_adapter(teacher.adapter)
+                    except ValueError as e:
+                        raise OPDConfigError(f"teachers.{name}.adapter: {e}") from e
+                    if info.dora:
+                        raise OPDConfigError(
+                            f"teachers.{name}.adapter: DoRA adapters are not supported by vLLM; use backend: hf."
+                        )
+                    lora_name = f"teacher_{name}"
+                    if loaded is None or lora_name not in loaded:
+                        try:
+                            server.load_lora_adapter(lora_name, str(info.path))
+                        except RuntimeError as e:
+                            raise OPDConfigError(
+                                f"teachers.{name}.adapter: failed to load {info.path} onto {url} ({e}). "
+                                "Start the server with --enable-lora and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True, "
+                                "or pre-register it via --lora-modules and pass its registered name."
+                            ) from None
+                        if loaded is not None:
+                            loaded.add(lora_name)
+                    out[name] = VLLMTeacher(server, model=lora_name)
+                else:
+                    if loaded is not None and teacher.adapter not in loaded:
+                        raise OPDConfigError(
+                            f"teachers.{name}.adapter: {teacher.adapter!r} is not served by {url} "
+                            f"(served models: {sorted(loaded)})."
+                        )
+                    out[name] = VLLMTeacher(server, model=teacher.adapter)
+
+        for (model_id, extra_args, trust), members in launch_groups.items():
+            if len(members) == 1 and not members[0][1].adapter:
+                name, teacher = members[0]
+                out[name] = self._vllm_teacher(name, teacher)
+                continue
+            gpu_util = max(t.gpu_memory_utilization for _, t in members)
+            args: list[str] = [
+                "--gpu-memory-utilization",
+                str(gpu_util),
+                "--max-model-len",
+                str(config.rollout.max_model_len + 512),
+                "--max-logprobs",
+                str(top_k + 1),
+                "--enforce-eager",
+                *(["--trust-remote-code"] if trust else []),
+            ]
+            flag_set = {a.split("=", 1)[0] for a in extra_args}
+            adapter_specs: dict[str, str] = {}  # lora_name -> resolved path
+            path_to_name: dict[str, str] = {}
+            teacher_target: dict[str, str] = {}
+            max_rank = 0
+            for name, teacher in members:
+                if not teacher.adapter:
+                    teacher_target[name] = model_id
+                    continue
+                try:
+                    info = inspect_peft_adapter(teacher.adapter)
+                except ValueError as e:
+                    raise OPDConfigError(f"teachers.{name}.adapter: {e}") from e
+                if info.dora:
+                    raise OPDConfigError(
+                        f"teachers.{name}.adapter: DoRA adapters are not supported by vLLM; use backend: hf."
+                    )
+                if any(t in ("lm_head", "embed_tokens", "wte") for t in info.target_modules):
+                    raise OPDConfigError(
+                        f"teachers.{name}.adapter: vLLM does not support prompt_logprobs with lm_head/embedding LoRA."
+                    )
+                max_rank = max(max_rank, info.max_rank)
+                resolved = str(info.path)
+                if resolved not in path_to_name:
+                    lora_name = f"teacher_{name}"
+                    path_to_name[resolved] = lora_name
+                    adapter_specs[lora_name] = resolved
+                teacher_target[name] = path_to_name[resolved]
+
+            if adapter_specs:
+                if "--enable-lora" not in flag_set:
+                    args.append("--enable-lora")
+                if "--max-lora-rank" not in flag_set:
+                    try:
+                        rank_bucket = vllm_lora_rank(max_rank)
+                    except ValueError as e:
+                        raise OPDConfigError(f"vLLM teacher LoRA: {e}") from None
+                    args += ["--max-lora-rank", str(rank_bucket)]
+                n_adapters = len(adapter_specs)
+                max_loras = min(n_adapters, 8)
+                if "--max-loras" not in flag_set:
+                    args += ["--max-loras", str(max_loras)]
+                if n_adapters > max_loras and "--max-cpu-loras" not in flag_set:
+                    args += ["--max-cpu-loras", str(n_adapters)]
+                if "--lora-dtype" not in flag_set:
+                    args += ["--lora-dtype", "bfloat16"]
+                args.append("--lora-modules")
+                args += [f"{lname}={lpath}" for lname, lpath in adapter_specs.items()]
+                if len(members) > 1:
+                    logger.info(
+                        "Sharing one multi-LoRA vLLM server (%s, max_lora_rank=%d) for teachers [%s]",
+                        model_id,
+                        vllm_lora_rank(max_rank),
+                        ", ".join(n for n, _ in members),
+                    )
+            args += list(extra_args)
+            role = (
+                f"teacher_{members[0][0]}" if len(members) == 1 else f"teachers_{'_'.join(n for n, _ in members[:3])}"
+            )
+            server = self._server(model_id, "", role, args)
+            for name, _ in members:
+                out[name] = VLLMTeacher(server, model=teacher_target[name])
+
+        return out
 
     # ----------------------------------------------------------------- batches
 
@@ -919,10 +1265,13 @@ class OPDTrainer:
             logger.warning("the checkpoint is at step %d, the run stops at %d: nothing to train", self.start_step, end)
         run = self.run_log = self._start_run_log(end)
         self.plugins.on_train_start(self.student, self.start_step)  # before the first rollout uses the student
-        if self.weights.named is not None and config.rollout.backend != "hf" and self.start_step == 0:
-            # the engine started from the checkpoint: it samples from the plugins' weights from the first rollout
-            with self.weights.lock:
-                self.rollout_engine.update_weights(self.weights.named(), self.weights.version)
+        if (
+            (self.weights.named is not None or self.weights.sync_fn is not None)
+            and config.rollout.backend != "hf"
+            and self.start_step == 0
+        ):
+            # the engine started from the checkpoint: it samples from the plugins' or adapter's weights from step 0
+            self.weights.sync(self.rollout_engine, force=True)
         self.orchestrator.on_wait = run.waiting
         self.orchestrator.start(end=end)
         failed = True  # until the run ends normally
@@ -969,7 +1318,14 @@ class OPDTrainer:
                     if dumps is not None and (step + 1) % every == 0:  # plain values: the batch's tensors are not kept
                         dumps.submit(step + 1, self._dump_items(batch, step + 1))
                     self.plugins.on_step_start(self.student, step)
-                    stats = self._scores(batch, train=True)
+                    _score_guard = (
+                        self._student_lock
+                        if self._has_shared_student_teacher and self._student_lock is not None
+                        else contextlib.nullcontext()
+                    )
+                    with _score_guard:
+                        self.student.train()
+                        stats = self._scores(batch, train=True)
                     with self.weights.lock:
                         self.plugins.on_before_optimizer_step(self.student, self.opt)
                         grad_norm = clip_or_measure_grad_norm_(
@@ -1038,6 +1394,8 @@ class OPDTrainer:
                     )  # a measured step is logged, whatever log_every
                     if logged:
                         metrics.update(self.plugins.metrics(self.student, step + 1))
+                        if self.adapters is not None:
+                            metrics.update(self.adapters.metrics(self.student, step + 1))
                         self._log("step", metrics, step + 1)
                     run.step(step + 1, metrics, _progress, logged=logged)
                     if (
@@ -1111,8 +1469,14 @@ class OPDTrainer:
         rollouts = f"{r.batch_prompts} prompts x {r.group_size} a step, {r.backend}, max_staleness {r.max_staleness}"
         rows = [
             ("started", job_fact()[1]),
-            ("student", config.model.student),
-            ("teachers", ", ".join(f"{name} ({x.model}, {self.kinds[name]})" for name, x in config.teachers.items())),
+            ("student", config.model.student + (f", LoRA rank {config.lora.rank}" if config.lora.rank else "")),
+            (
+                "teachers",
+                ", ".join(
+                    f"{name} ({x.model}" + (f" + {x.adapter}" if x.adapter else "") + f", {self.kinds[name]})"
+                    for name, x in config.teachers.items()
+                ),
+            ),
             ("output", str(t.output_dir)),
             ("steps", f"{steps}, learning rate {t.learning_rate:g} ({t.lr_scheduler})"),
             ("rollouts", rollouts),
@@ -1392,7 +1756,17 @@ class OPDTrainer:
         if getattr(self, "run_log", None) is not None:
             self.run_log.at = f"saving {path}"
         with self.weights.lock:  # a rollout engine may be copying the weights (max_staleness > 0)
-            if not self.plugins:
+            if self.adapters is not None:
+                save_hf_model(
+                    self.student,
+                    self.tok,
+                    path,
+                    self.adapters.export(path)(hf_state_dict(self.student.state_dict())),
+                    True,
+                )
+                if self.plugins and step is not None:
+                    self.plugins.save_state(path, main=True)
+            elif not self.plugins:
                 save_hf_model(self.student, self.tok, path, source_layout=True)
             elif step is None:  # the final export: the plugins' export (e.g. quantised weights and a packed copy)
                 export = self.plugins.export(self.student, path)

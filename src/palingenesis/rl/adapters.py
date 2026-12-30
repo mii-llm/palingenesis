@@ -135,19 +135,21 @@ class PolicyAdapters:
             raise RLConfigError(f"{path} has no {PEFT_CONFIG_FILE}: not a checkpoint of a run with adapters.")
         saved = json.loads(file.read_text())
         p = self.plugin
+        base_model = getattr(self.ctx.config.model, "policy", None) or getattr(self.ctx.config.model, "student", None)
+        base_key = "model.policy" if hasattr(self.ctx.config.model, "policy") else "model.student"
         now = {
             "r": p.rank,
             "lora_alpha": p.alpha,
             "use_rslora": p.rslora,
             "use_dora": p.dora,
-            "base_model_name_or_path": self.ctx.config.model.policy,
+            "base_model_name_or_path": base_model,
         }
         names = {
             "r": "lora.rank",
             "lora_alpha": "lora.alpha",
             "use_rslora": "lora.rslora",
             "use_dora": "lora.dora",
-            "base_model_name_or_path": "model.policy",
+            "base_model_name_or_path": base_key,
         }
         changed = [f"{names[k]} (saved {saved.get(k)!r}, now {v!r})" for k, v in now.items() if saved.get(k) != v]
         if changed:
@@ -180,7 +182,7 @@ class PolicyAdapters:
         A and B are decayed as configured, which shrinks the delta towards the base). `params` are the tensors
         the optimizer steps under the module names `names`."""
         split_b = self.lr_ratio != 1.0
-        split_m = self.plugin.dora and self.ctx.config.train.weight_decay > 0
+        split_m = self.plugin.dora and getattr(self.ctx.config.train, "weight_decay", 0.0) > 0
         if self.names:  # one group per adapter: each is clipped by itself (adapter_of names a parameter's adapter)
             order = ([""] if self.default_trains else []) + self.names
             self.group_names = [name or "policy" for name in order]  # the optimizer groups' adapters, in order
@@ -374,7 +376,7 @@ class PolicyAdapters:
 
 def adapter_of(parameter_name: str) -> str:
     """The named adapter a parameter belongs to ("" for the default adapter and for base weights)."""
-    found = re.search(r"\.roles\.([A-Za-z0-9_]+)\.lora_[AB]$", parameter_name)
+    found = re.search(r"\.roles\.([A-Za-z0-9_]+)\.", parameter_name)
     return found.group(1) if found else ""
 
 
