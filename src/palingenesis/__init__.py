@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 # on its first steps, 370 autotunings and a 180-200 s first RL step on Qwen3.5 (37 s cached).
 os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
 
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 
 # NOTE: Never export functions named `train`, `distill`, `eval`, or `merge` here — those are
 # submodule/subpackage names, and importing them would shadow a top-level function of the same name.

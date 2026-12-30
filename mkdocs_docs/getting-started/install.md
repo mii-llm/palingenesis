@@ -124,7 +124,7 @@ pgs version
 Expected (versions from `uv.lock`):
 
 ```
-palingenesis  0.3.7
+palingenesis  0.3.8
   Installed in            /home/me/palingenesis/src/palingenesis
   Commit                  3c5e05a2f1d0
   Python                  3.11.15, Linux-6.8.0-136-generic-x86_64-with-glibc2.39
