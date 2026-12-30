@@ -74,6 +74,9 @@ class Trajectory:
     advantage: float = 0.0
     # Optional per-assistant-turn modulated advantages (AEM, arXiv:2605.00425); empty = uniform t.advantage.
     turn_advantages: list[float] = field(default_factory=list)
+    # Optional per-prefix-segment advantages (CIPS, arXiv:2612.36549v1); empty = fall back to turn_advantages / scalar.
+    prefix_starts: list[int] = field(default_factory=list)
+    prefix_advantages: list[float] = field(default_factory=list)
     # Optional per-assistant-turn additive reward/penalty offsets (e.g. deterministic tool/hygiene penalties on the
     # exact offending turn); scaled by the same advantage denominator and added into turn_advantages by assign_advantages.
     turn_rewards: list[float] = field(default_factory=list)
@@ -264,10 +267,20 @@ class Trajectory:
                     candidates=segment.candidates,
                     turn_versions=segment.turn_versions,
                     turn_advantages=seg_adv,
+                    prefix_starts=[],
+                    prefix_advantages=[],
                 )
             )
         rem_adv = self.turn_advantages[turn_offset:] if self.turn_advantages else []
-        views.append(dataclasses.replace(self, segments=[], turn_advantages=rem_adv))
+        views.append(
+            dataclasses.replace(
+                self,
+                segments=[],
+                turn_advantages=rem_adv,
+                prefix_starts=[],
+                prefix_advantages=[],
+            )
+        )
         return [v for v in views if any(v.mask)]
 
     @property
@@ -321,7 +334,17 @@ class Trajectory:
         return out
 
     def token_advantages(self, sampled: list[int]) -> list[float]:
-        """Advantage of each sampled token index in `sampled`: per-turn when `turn_advantages` is set, else scalar."""
+        """Advantage of each sampled token index in `sampled`: per-prefix (CIPS), per-turn (AEM), or scalar."""
+        if self.prefix_advantages and self.prefix_starts:
+            import bisect
+
+            starts = self.prefix_starts
+            padv = self.prefix_advantages
+            n_adv = len(padv)
+            return [
+                padv[idx] if 0 <= (idx := bisect.bisect_right(starts, j) - 1) < n_adv else self.advantage
+                for j in sampled
+            ]
         if not self.turn_advantages or not self.turn_starts:
             return [self.advantage] * len(sampled)
         import bisect

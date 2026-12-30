@@ -327,6 +327,13 @@ class RLPipeline:
                 counts["verifier_failed"] += 1  # a broken verifier, not a failure of the policy (the queue skips it)
             if group_is_informative(group, pass_k=self.config.loss.pass_k):
                 return True
+            if (
+                self.config.loss.baseline == "cips"
+                and self.config.loss.cips_train_all_incorrect
+                and any(t.scored and t.reward < self.config.loss.cips_reward_threshold for t in group)
+                and all(t.reward < self.config.loss.cips_reward_threshold for t in group if t.scored)
+            ):
+                return True
             counts["zero_variance"] += 1
             dropped_tokens += sum(t.sampled_tokens for t in group)
             if dumping:

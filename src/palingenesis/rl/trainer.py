@@ -574,6 +574,14 @@ class RLTrainer:
                 "multiplier or soft-capping) so that the trained policy is the sampled one; use temperature 1."
             )
         self.reference = None
+        self.cips_coef = None
+        if config.loss.baseline == "cips":
+            from palingenesis.rl.cips import CIPSCoefficient
+
+            self.cips_coef = CIPSCoefficient(
+                value=config.loss.cips_init_coef,
+                beta=config.loss.cips_beta,
+            )
         if config.loss.kl_ref:
             from palingenesis.rl.reference import ReferencePolicy
 
@@ -1188,6 +1196,18 @@ class RLTrainer:
                 sequence_level=loss_config.type == "gspo",
                 reduce=reduce,
             )
+        elif loss_config.baseline == "cips":
+            advantage_stats = self._assign_cips_advantages(groups, reduce=reduce)
+            weights = token_weights(
+                groups,
+                loss_config.aggregation,
+                self.config.completion_budget,
+                sequence_level=loss_config.type == "gspo",
+                reduce=reduce,
+                family_balance=loss_config.family_balance,
+                family_keys=self.config.data.metrics_key,
+                families=getattr(self, "_families", ()),
+            )
         else:
             advantage_stats = assign_advantages(
                 groups,
@@ -1447,6 +1467,75 @@ class RLTrainer:
             if values.get("observation_tokens"):
                 metrics["loss/observation"] = values["observation_nll"] / values["observation_tokens"]
         return metrics
+
+    def _assign_cips_advantages(
+        self,
+        groups: list[list[Trajectory]],
+        *,
+        reduce=None,
+    ) -> dict[str, float]:
+        """Score prefix boundaries with a frozen base scorer (zero-VRAM adapter disable with LoRA,
+        else reference policy if configured, else detached current policy) and assign CIPS advantages."""
+        from palingenesis.rl.cips import (
+            CIPSCoefficient,
+            assign_cips_advantages,
+            prefill_prompt_cache_hf,
+            score_answer_logprobs_hf,
+        )
+
+        loss_config = self.config.loss
+        if self.cips_coef is None:
+            self.cips_coef = CIPSCoefficient(
+                value=loss_config.cips_init_coef,
+                beta=loss_config.cips_beta,
+            )
+
+        reference = getattr(self, "reference", None)
+        if self.adapters is not None:
+            scorer = self.model
+            ctx = self.adapters.disabled()
+        elif reference is not None and hasattr(reference, "model"):
+            scorer = reference.model
+            ctx = contextlib.nullcontext()
+        else:
+            scorer = self.model
+            ctx = contextlib.nullcontext()
+
+        # Share prompt KV/state prefill across all K rollouts in each group (K-fold prompt savings)
+        cached_prompt_key: tuple[int, ...] | None = None
+        cached_prompt_state: tuple[Any, Any] | None = None
+
+        def score_fn(traj: Trajectory, boundaries: list[int], answers: list[str]) -> dict[str, list[float]]:
+            nonlocal cached_prompt_key, cached_prompt_state
+            key = tuple(traj.prompt_ids)
+            if key != cached_prompt_key:
+                cached_prompt_state = prefill_prompt_cache_hf(scorer, traj.prompt_ids, device=self.device)
+                cached_prompt_key = key
+            return score_answer_logprobs_hf(
+                scorer,
+                self.tok,
+                traj.prompt_ids,
+                traj.tokens,
+                boundaries,
+                answers,
+                device=self.device,
+                answer_prefix=loss_config.cips_answer_prefix,
+                answer_suffix=loss_config.cips_answer_suffix,
+                prompt_cache=cached_prompt_state,
+            )
+
+        with ctx:
+            return assign_cips_advantages(
+                groups,
+                score_fn=score_fn,
+                tokenizer=self.tok,
+                coef=self.cips_coef,
+                gold_field=loss_config.cips_gold_field,
+                reward_threshold=loss_config.cips_reward_threshold,
+                answer_mode=loss_config.cips_answer_mode,
+                max_boundaries=loss_config.cips_max_boundaries,
+                reduce=reduce,
+            )
 
     def _packed_forward(self, support, packed: PackedRow, ids: torch.Tensor, kwargs: dict) -> torch.Tensor:
         """The final hidden states [1, N, H] of a packed row. transformers builds no attention mask for it
@@ -2382,6 +2471,7 @@ class RLTrainer:
                     "stale_groups": self.stale_groups,
                     "wandb_id": self.tracker.run_id,  # the tracker's run id (key kept for older checkpoints)
                     "sentinel": self.sentinel.state_dict() if getattr(self, "sentinel", None) is not None else None,
+                    "cips_coef": self.cips_coef.state_dict() if getattr(self, "cips_coef", None) is not None else None,
                 }
                 torch.save(state, path / (TRAINER_STATE_FILE + ".tmp"))
                 os.replace(path / (TRAINER_STATE_FILE + ".tmp"), path / TRAINER_STATE_FILE)
@@ -2421,6 +2511,8 @@ class RLTrainer:
         self.stale_groups = state["stale_groups"]
         if getattr(self, "sentinel", None) is not None and state.get("sentinel"):
             self.sentinel.load_state_dict(state["sentinel"])
+        if getattr(self, "cips_coef", None) is not None and state.get("cips_coef"):
+            self.cips_coef.load_state_dict(state["cips_coef"])
         logger.info("Resumed from %s at step %d", path, self.start_step)
         return state["wandb_id"]
 

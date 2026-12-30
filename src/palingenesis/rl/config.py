@@ -25,7 +25,7 @@ from palingenesis.eval.config import EvalTasksConfig
 from palingenesis.hooks import PolicyPluginsConfig
 
 LOSSES = ("masked_is", "cispo", "aspo", "icepop", "gspo", "ipo", "reinforce", "decoupled")
-BASELINES = ("mean", "leave_one_out")
+BASELINES = ("mean", "leave_one_out", "cips")
 ADVANTAGE_STD = ("batch", "group", "none", "role", "family")
 AGGREGATIONS = ("prompt", "token", "constant", "sqrt_prompt")
 TRUNCATION = ("score", "mask")
@@ -519,6 +519,17 @@ class RLLossConfig:
     # negative push on hard low-pass-rate tasks to stabilize CISPO / exploration).
     pos_adv_scale: float = 1.0
     neg_adv_scale: float = 1.0
+    # CIPS prefix-dependent baseline (arXiv:2612.36549v1; active when loss.baseline == "cips"):
+    # contrasts LME log-likelihood of correct vs peer incorrect answers at reasoning paragraph boundaries.
+    cips_beta: float = 0.95
+    cips_init_coef: float = 0.045
+    cips_max_boundaries: int = 16
+    cips_gold_field: str = "answer"
+    cips_answer_mode: str = "auto"  # "auto" | "boxed" | "after_think"
+    cips_answer_prefix: str = ""
+    cips_answer_suffix: str = ""
+    cips_reward_threshold: float = 0.5
+    cips_train_all_incorrect: bool = False  # keep all-incorrect groups (CIPS still provides prefix signal)
 
 
 @dataclass(slots=True)
@@ -1241,6 +1252,19 @@ class RLConfig(ConfigBase):
             )
         if loss.baseline not in BASELINES:
             errors.append(f"loss.baseline must be one of {BASELINES}, got {loss.baseline!r}.")
+        if loss.baseline == "cips":
+            if loss.cips_answer_mode not in ("auto", "boxed", "after_think"):
+                errors.append(
+                    f"loss.cips_answer_mode must be 'auto', 'boxed', or 'after_think', got {loss.cips_answer_mode!r}."
+                )
+            if not (0.0 <= loss.cips_beta < 1.0):
+                errors.append(f"loss.cips_beta must be in [0, 1), got {loss.cips_beta!r}.")
+            if loss.cips_max_boundaries < 1:
+                errors.append(f"loss.cips_max_boundaries must be >= 1, got {loss.cips_max_boundaries!r}.")
+            if self.scenario.type:
+                errors.append("loss.baseline cips is not supported with a multi-role scenario (scenario.type).")
+            if m.multimodal:
+                errors.append("loss.baseline cips scores text prefixes only: not supported with model.multimodal yet.")
         if loss.baseline == "leave_one_out" and loss.advantage_std == "group":
             errors.append(
                 "loss.baseline leave_one_out with loss.advantage_std group does nothing: the leave-one-out advantage "
@@ -1337,6 +1361,8 @@ class RLConfig(ConfigBase):
         sharded = t.fsdp or t.cpu_offload or in_world
         if loss.kl_ref and sharded:
             errors.append("loss.kl_ref is not supported with FSDP yet (train.fsdp, train.cpu_offload, torchrun).")
+        if loss.baseline == "cips" and sharded:
+            errors.append("loss.baseline cips is not supported with FSDP yet (train.fsdp, train.cpu_offload, torchrun).")
         if not 0 < loss.eps_low < 1 or loss.eps_high <= 0:
             errors.append("loss.eps_low must be in (0, 1) and loss.eps_high > 0.")
         if loss.is_cap < 1:
