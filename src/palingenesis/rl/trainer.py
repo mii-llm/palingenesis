@@ -2084,7 +2084,11 @@ class RLTrainer:
                                 step + 1,
                             )
                     # a step that was measured is logged, whatever log_every: the figure is paid for
-                    logged = step % config.logging.log_every == 0 or "policy/update_kl" in metrics or "update/ratio" in metrics
+                    logged = (
+                        step % config.logging.log_every == 0
+                        or "policy/update_kl" in metrics
+                        or "update/ratio" in metrics
+                    )
                     if logged:
                         self._log("step", metrics, step + 1)
                     run.step(step + 1, metrics, _progress, logged=logged)
@@ -2475,8 +2479,10 @@ class RLTrainer:
 
                 dcp_save({"optimizer": get_optimizer_state_dict(self.model, self.opt)}, checkpoint_id=str(path / "dcp"))
         if step is not None:
+            duet = getattr(self.pipeline, "duet", None)
             local = {
                 "sampler": self.sampler.state(),
+                "duet": duet.state_dict() if duet is not None else None,
                 "rng": self.rng.getstate(),
                 "torch_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state_all() if self.device.startswith("cuda") else None,
@@ -2534,6 +2540,9 @@ class RLTrainer:
         else:
             self.opt.load_state_dict(local["optimizer"])
         self.sampler.load_state(local["sampler"])
+        duet = getattr(self.pipeline, "duet", None)
+        if duet is not None and local.get("duet"):
+            duet.load_state_dict(local["duet"])
         self.rng.setstate(local["rng"])
         torch.set_rng_state(local["torch_rng"])
         if local["cuda_rng"] is not None and self.device.startswith("cuda"):

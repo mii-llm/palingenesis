@@ -209,6 +209,7 @@ class PromptSampler:
         self.served_revisits = 0
         self.cooldown_overrides = 0
         self.last_revisit = False  # whether the last draw came from the queue
+        self.last_revisit_failed = False  # whether that queued row's last group fully failed
         self.pending: list[tuple[int, float, int]] = []  # (due version, tie key, row index), a heap
         self.queued: dict[int, tuple[int, float, int]] = {}  # row -> its live heap entry (others are skipped at pop)
         self.last_served: dict[int, int] = {}  # row -> version of its last draw
@@ -250,6 +251,11 @@ class PromptSampler:
             self.draws += 1
             index = self._pop_revisit()
             self.last_revisit = index is not None
+            if self.last_revisit:
+                hist = self.history.get(index)
+                self.last_revisit_failed = bool(hist and hist[-1][1] <= 0.0)
+            else:
+                self.last_revisit_failed = False
             if index is None:
                 index = self._pop_epoch()
             else:

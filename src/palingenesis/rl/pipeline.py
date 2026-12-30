@@ -72,12 +72,19 @@ class RLBatch:
 
 
 class DuetAllocator:
-    """DUET (NeurIPS 2026, arXiv:2605.08441) variance-proportional rollout allocator.
+    """DUET-style rollout allocation (inspired by arXiv:2605.08441; early stopping is not included).
 
-    Tracks an online EMA of within-prompt reward standard deviation sigma_q per prompt index and
-    allocates n_q = clamp(round(base_group * (sigma_q + eps) / (mean_sigma + eps)), min_group, max_group).
-    Unseen prompts receive `base_group`; zero-variance (solved / impossible) prompts shrink to `min_group`,
-    freeing rollout budget for high-variance frontier prompts up to `max_group`.
+    Tracks an online EMA of each prompt's within-group reward spread (standard deviation) and, once per
+    batch (`calibrate`), fits a single scale so that the clamped allocations across all tracked prompts
+    average `base_group`:
+
+      - Unseen prompts receive `base_group`.
+      - Zero-variance prompts (solved or fully failed) stay at `min_group`.
+      - Positive-variance prompts receive clamp(round(scale * sigma_q), min_group, max_group).
+      - When `max_group` prevents the tracked mean from reaching `base_group`, positive-variance prompts
+        use `max_group` and the expected average is logged.
+      - Retry-queue draws of prompts whose last group fully failed (`retry_failed=True`) launch at least
+        `base_group` rollouts instead of `min_group` (`revisit_max_failed` bounds the cost).
     """
 
     def __init__(self, base_group: int, min_group: int = 2, max_group: int = 0, ema: float = 0.5, eps: float = 1e-3):
@@ -87,6 +94,9 @@ class DuetAllocator:
         self.ema = float(ema)
         self.eps = float(eps)
         self.std_by_prompt: dict[int, float] = {}
+        self._scale: float | None = None
+        self.expected_mean: float = float(self.base_group)
+        self.capped: bool = False
 
     def observe(self, index: int, rewards: list[float]) -> None:
         if len(rewards) < 2:
@@ -96,13 +106,73 @@ class DuetAllocator:
         prev = self.std_by_prompt.get(index)
         self.std_by_prompt[index] = sd if prev is None else (1.0 - self.ema) * prev + self.ema * sd
 
-    def group_size(self, index: int) -> int:
+    def calibrate(self) -> float:
+        """Fit one scale across all tracked prompts once per batch so clamped sizes average `base_group`."""
+        n_total = len(self.std_by_prompt)
+        if n_total == 0:
+            self._scale = 0.0
+            self.expected_mean = float(self.base_group)
+            self.capped = False
+            return self.expected_mean
+
+        pos = [sd for sd in self.std_by_prompt.values() if sd > 0.0]
+        n_zero = n_total - len(pos)
+        min_g, max_g, target = self.min_group, self.max_group, float(self.base_group)
+        if not pos:
+            self._scale = 0.0
+            self.expected_mean = float(min_g)
+            self.capped = min_g < target
+            return self.expected_mean
+
+        max_mean = (n_zero * min_g + len(pos) * max_g) / n_total
+        hi = (max_g + 0.5) / min(pos)
+        if max_mean < target - 1e-9:
+            self._scale = hi
+            self.expected_mean = max_mean
+            self.capped = True
+            logger.warning(
+                "duet: expected mean group size %.2f < target %d (capped by rollout.duet_max_group=%d)",
+                max_mean,
+                self.base_group,
+                max_g,
+            )
+            return max_mean
+
+        lo = 0.0
+        for _ in range(48):
+            mid = 0.5 * (lo + hi)
+            mean_c = (n_zero * min_g + sum(min(max_g, max(min_g, mid * sd)) for sd in pos)) / n_total
+            if mean_c < target:
+                lo = mid
+            else:
+                hi = mid
+        scale = 0.5 * (lo + hi)
+        self._scale = scale
+        self.expected_mean = (n_zero * min_g + sum(max(min_g, min(max_g, round(scale * sd))) for sd in pos)) / n_total
+        self.capped = False
+        return self.expected_mean
+
+    def group_size(self, index: int, *, retry_failed: bool = False) -> int:
         sd = self.std_by_prompt.get(index)
-        if sd is None or not self.std_by_prompt:
+        if sd is None:
             return self.base_group
-        mean_sd = sum(self.std_by_prompt.values()) / len(self.std_by_prompt)
-        ratio = (sd + self.eps) / (mean_sd + self.eps)
-        return max(self.min_group, min(self.max_group, round(self.base_group * ratio)))
+        if self._scale is None:
+            self.calibrate()
+        if sd <= 0.0:
+            n = self.min_group
+        else:
+            n = max(self.min_group, min(self.max_group, round(self._scale * sd)))
+        if retry_failed:
+            n = max(n, self.base_group)
+        return n
+
+    def state_dict(self) -> dict:
+        return {"std_by_prompt": {int(k): float(v) for k, v in self.std_by_prompt.items()}}
+
+    def load_state_dict(self, state: dict) -> None:
+        raw = state.get("std_by_prompt") or {}
+        self.std_by_prompt = {int(k): float(v) for k, v in raw.items()}
+        self._scale = None
 
 
 _EFFORT_ESCALATION: dict[str, str] = {
@@ -311,6 +381,8 @@ class RLPipeline:
 
         finished: list[list[Trajectory]] = []  # every finished group (kept or not): unbiased pass@k / family stats
         duet_sizes: list[int] = []
+        if self.duet is not None:
+            self.duet.calibrate()
 
         self.groups_finished = 0
 
@@ -353,8 +425,13 @@ class RLPipeline:
                 # the policy version is the retry queue's clock (delays and the cooldown count training steps)
                 index, row = self.sampler.draw(self.weights.version)
                 revisit = bool(getattr(self.sampler, "last_revisit", False))
+                revisit_failed = bool(getattr(self.sampler, "last_revisit_failed", False))
                 counts["revisits"] += revisit
-                group_n = self.duet.group_size(index) if self.duet is not None else r.group_size
+                group_n = (
+                    self.duet.group_size(index, retry_failed=revisit and revisit_failed)
+                    if self.duet is not None
+                    else r.group_size
+                )
                 if self.duet is not None:
                     duet_sizes.append(group_n)
                 in_flight.add(asyncio.create_task(self._group_tagged(index, row, temperature, group_n, True, revisit)))
@@ -408,6 +485,7 @@ class RLPipeline:
         )
         if self.duet is not None and duet_sizes:
             stats["duet/mean_group_size"] = sum(duet_sizes) / len(duet_sizes)
+            stats["duet/expected_mean_group_size"] = self.duet.expected_mean
             stats["duet/min_group_size"] = float(min(duet_sizes))
             stats["duet/max_group_size"] = float(max(duet_sizes))
             stats["duet/tracked_prompts"] = float(len(self.duet.std_by_prompt))

@@ -310,9 +310,10 @@ class RLRolloutConfig:
     # their lengths are known. Set it when requests end far below max_model_len: the cap then starts at
     # kv_usage_high x KV-cache tokens / this.
     concurrency_request_tokens: int = 0
-    # DUET (NeurIPS 2026, arXiv:2605.08441): variance-proportional rollout budget per prompt (n_q proportional to
-    # estimated within-prompt reward std). Unseen prompts get group_size; low-variance (solved / zero-signal) prompts
-    # shrink toward duet_min_group, high-variance frontier prompts expand toward duet_max_group (0 = 2 * group_size).
+    # DUET-style rollout allocation (inspired by arXiv:2605.08441; early stopping is not included): uses the spread
+    # of rewards (within-prompt reward std EMA) to allocate rollouts in [duet_min_group, duet_max_group], calibrated
+    # once per batch toward group_size across tracked prompts. Unseen prompts get group_size; zero-variance prompts
+    # stay at duet_min_group (except retry-queue revisits of fully failed prompts, which get at least group_size).
     duet: bool = False
     duet_min_group: int = 2
     duet_max_group: int = 0
@@ -1227,6 +1228,11 @@ class RLConfig(ConfigBase):
                 )
             if not 0.0 < r.duet_ema <= 1.0:
                 errors.append(f"rollout.duet_ema must be in (0, 1] (got {r.duet_ema}).")
+            if loss.aggregation != "prompt":
+                warnings.append(
+                    f"rollout.duet with loss.aggregation={loss.aggregation!r}: prompts allocated larger groups "
+                    "weigh more heavily in the loss (use loss.aggregation: prompt for equal per-prompt weight)."
+                )
         from palingenesis.components import is_known_or_custom_component
 
         if not is_known_or_custom_component("sandboxes", s.backend):

@@ -956,7 +956,9 @@ def test_linear_target_logprobs_zero_grad_compaction_and_weight_dtype(softcap, m
     head_bf16 = torch.nn.Linear(hidden_dim, vocab, bias=False, dtype=torch.bfloat16)
     h_bf16 = h_ref.detach().to(torch.bfloat16).requires_grad_(True)
     head_b = Head(head_bf16.weight, mult, softcap or 0.0)
-    lp_b, _ = _LinearTargetLogProbs.apply(h_bf16, head_bf16.weight, targets, head_b, head_bf16.weight.detach(), 5, False)
+    lp_b, _ = _LinearTargetLogProbs.apply(
+        h_bf16, head_bf16.weight, targets, head_b, head_bf16.weight.detach(), 5, False
+    )
     lp_b.backward(g)
     assert head_bf16.weight.grad.dtype == torch.bfloat16
     assert h_bf16.grad.dtype == torch.bfloat16
@@ -2227,19 +2229,96 @@ def test_aem_turn_modulation_scales_turns_by_confidence():
     assert win0.token_advantages(sampled) == [win0.advantage] * 4
 
 
-def test_duet_allocator_scales_group_size_by_reward_variance():
+def test_duet_allocator_scales_group_size_by_reward_variance(caplog):
     from palingenesis.rl.config import RewardConfig
+    from palingenesis.rl.data import PromptSampler
     from palingenesis.rl.pipeline import DuetAllocator
 
     duet = DuetAllocator(base_group=8, min_group=2, max_group=16, ema=1.0)
     # Unseen prompt receives base_group
     assert duet.group_size(0) == 8
-    # Prompt 0: zero variance (all solved); Prompt 1: maximum binary variance (50/50)
+    # Prompt 0: zero variance (all solved); Prompt 1: half-solved (sd = 0.5)
+    # Clamped sizes average base_group=8: (2 + 14) / 2 = 8.0
     duet.observe(0, [1.0, 1.0, 1.0, 1.0])
     duet.observe(1, [0.0, 1.0, 0.0, 1.0])
+    duet.calibrate()
     assert duet.group_size(0) == 2
-    assert duet.group_size(1) == 16
-    # Config validation checks
+    assert duet.group_size(1) == 14
+
+    # 1. A 0/8 prompt on a normal visit gets duet_min_group; from the retry queue it gets at least group_size.
+    duet.observe(2, [0.0] * 8)
+    duet.calibrate()
+    assert duet.group_size(2) == 2
+    assert duet.group_size(2, retry_failed=True) == 8
+
+    # End-to-end with PromptSampler retry queue: fully failed revisit flags last_revisit_failed=True,
+    # partial-solve revisit flags last_revisit_failed=False, normal draw flags last_revisit=False.
+    rows = [{"prompt": f"p{i}"} for i in range(4)]
+    sampler = PromptSampler(rows, seed=0, revisit_after_steps=1, revisit_max_failed=1, revisit_max_partial=2)
+    idx0, _ = sampler.draw(version=0)
+    assert not sampler.last_revisit and not sampler.last_revisit_failed
+    sampler.observe(idx0, mean_reward=0.0, solved=0.0, version=0)  # 0/8 failed -> queued
+    idx1, _ = sampler.draw(version=0)
+    sampler.observe(idx1, mean_reward=0.5, solved=0.5, version=0)  # 4/8 partial -> queued
+    # Advance to version 1 so queued revisits become due; pop both and check flags
+    seen_flags = {}
+    for _ in range(4):
+        idx, _ = sampler.draw(version=1)
+        if sampler.last_revisit:
+            seen_flags[idx] = sampler.last_revisit_failed
+    assert seen_flags[idx0] is True
+    assert seen_flags[idx1] is False
+    duet_q = DuetAllocator(base_group=8, min_group=2, max_group=16, ema=1.0)
+    duet_q.observe(idx0, [0.0] * 8)
+    duet_q.observe(idx1, [0.0, 1.0] * 4)
+    duet_q.calibrate()
+    assert duet_q.group_size(idx0, retry_failed=False) == 2
+    assert duet_q.group_size(idx0, retry_failed=seen_flags[idx0]) >= 8
+
+    # 2. 60% solved (0 var), 20% failed (0 var), 20% half-solved (sd=0.5), base 8, min 2:
+    #    - cap 32 averages 8.0 (0.8 * 2 + 0.2 * 32 = 8.0)
+    #    - cap 16 averages 4.8 (0.8 * 2 + 0.2 * 16 = 4.8) and logs it
+    def _populate(alloc: DuetAllocator) -> None:
+        for i in range(60):
+            alloc.observe(i, [1.0] * 8)
+        for i in range(60, 80):
+            alloc.observe(i, [0.0] * 8)
+        for i in range(80, 100):
+            alloc.observe(i, [0.0, 1.0] * 4)
+
+    d32 = DuetAllocator(base_group=8, min_group=2, max_group=32, ema=1.0)
+    _populate(d32)
+    mean32 = d32.calibrate()
+    sizes32 = [d32.group_size(i) for i in range(100)]
+    assert mean32 == pytest.approx(8.0)
+    assert sum(sizes32) / len(sizes32) == pytest.approx(8.0)
+    assert all(d32.group_size(i) == 2 for i in range(80))
+    assert all(d32.group_size(i) == 32 for i in range(80, 100))
+    assert not d32.capped
+
+    d16 = DuetAllocator(base_group=8, min_group=2, max_group=16, ema=1.0)
+    _populate(d16)
+    with caplog.at_level("WARNING"):
+        mean16 = d16.calibrate()
+    sizes16 = [d16.group_size(i) for i in range(100)]
+    assert mean16 == pytest.approx(4.8)
+    assert sum(sizes16) / len(sizes16) == pytest.approx(4.8)
+    assert d16.capped
+    assert "4.80" in caplog.text and "duet_max_group=16" in caplog.text
+
+    # 3. A single-row refill launch of one solved prompt still gets 2 (never refits per launch).
+    assert d32.group_size(0) == 2
+    assert d16.group_size(0) == 2
+
+    # 4. State survives save and resume (state_dict / load_state_dict).
+    saved = d32.state_dict()
+    restored = DuetAllocator(base_group=8, min_group=2, max_group=32, ema=1.0)
+    restored.load_state_dict(saved)
+    assert restored.std_by_prompt == d32.std_by_prompt
+    assert restored.calibrate() == pytest.approx(8.0)
+    assert [restored.group_size(i) for i in range(100)] == sizes32
+
+    # 5. Config validation & loss.aggregation warning checks.
     cfg = RLConfig()
     cfg.model.policy = "dummy"
     cfg.data.dataset = "dummy.jsonl"
@@ -2248,7 +2327,14 @@ def test_duet_allocator_scales_group_size_by_reward_variance():
     cfg.rollout.duet = True
     cfg.rollout.duet_min_group = 2
     cfg.rollout.duet_max_group = 12
-    cfg.validate()
+    warnings_prompt = cfg.validate()
+    assert not any("loss.aggregation" in w for w in warnings_prompt)
+
+    cfg.loss.aggregation = "token"
+    warnings_token = cfg.validate()
+    assert any("loss.aggregation" in w and "rollout.duet" in w for w in warnings_token)
+
+    cfg.loss.aggregation = "prompt"
     cfg.loss.aem_strength = 1.0
     with pytest.raises(RLConfigError, match="aem_strength"):
         cfg.validate()
@@ -2259,3 +2345,52 @@ def test_duet_allocator_scales_group_size_by_reward_variance():
         cfg.validate()
     cfg.rollout.duet_min_group = 5
     cfg.validate()
+
+
+def test_duet_state_survives_trainer_checkpoint_resume(tmp_path):
+    """RLTrainer saves DuetAllocator.std_by_prompt in rank0.pt and restores it on resume."""
+    from palingenesis.rl.trainer import RLTrainer
+
+    rows = [{"prompt": f"What is {i} plus {i + 1}?", "answer": str(2 * i + 1)} for i in range(16)]
+    (tmp_path / "data.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def length(completion):
+        return len(completion) / 40
+
+    def make(steps, resume=""):
+        config = RLConfig()
+        for key, value in {
+            "model.policy": tiny_policy(tmp_path),
+            "model.use_liger_kernel": False,
+            "model.chat_template_kwargs": {"enable_thinking": False},
+            "data.dataset": str(tmp_path / "data.jsonl"),
+            "data.eval_size": 2,
+            "rollout.backend": "hf",
+            "rollout.batch_prompts": 2,
+            "rollout.group_size": 4,
+            "rollout.duet": True,
+            "rollout.duet_min_group": 2,
+            "rollout.duet_max_group": 8,
+            "rollout.max_new_tokens": 8,
+            "rewards.m.fn": "math",
+            "rewards.m.weight": 0.0,
+            "train.output_dir": str(tmp_path / "run_duet"),
+            "train.steps": steps,
+            "train.learning_rate": 1e-3,
+            "train.save_steps": 1,
+            "train.resume_from": resume,
+            "model.gradient_checkpointing": "none",
+        }.items():
+            config.set(key, value)
+        return RLTrainer(config, rewards=[length])
+
+    trainer = make(1)
+    trainer.train()
+    assert trainer.pipeline.duet is not None
+    saved_std = dict(trainer.pipeline.duet.std_by_prompt)
+    assert len(saved_std) >= 2
+
+    resumed = make(2, resume="auto")
+    assert resumed.pipeline.duet is not None
+    assert resumed.pipeline.duet.std_by_prompt == pytest.approx(saved_std)
+    resumed.train()

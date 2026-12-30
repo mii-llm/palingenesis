@@ -618,18 +618,22 @@ a 20-step `pgs rl` smoke per mode:
 PGS_PY=.venv/bin/python PGS_SRC=src bash scripts/gpu_checks/rl_packing.sh /tmp/rl_packing_check
 ```
 
-### Variance-adaptive rollout budgeting (DUET)
+### DUET-style rollout allocation
 
 ```yaml
 rollout:
   group_size: 8            # target mean rollouts per prompt
-  duet: true               # allocate rollouts proportionally to online reward std
+  duet: true               # allocate rollouts from online reward spread (std EMA)
   duet_min_group: 2        # floor per prompt (>= 2 so variance stays defined)
   duet_max_group: 12       # ceiling per prompt (0 = 2 * group_size)
   duet_ema: 0.3            # EMA smoothing of within-prompt reward std
 ```
 
-Fixed `group_size` spends the same rollout compute on prompts the policy already solves 100% of the time (zero variance, zero gradient) and on frontier prompts where outcomes vary widely. DUET ([arXiv:2605.08441](https://arxiv.org/abs/2605.08441)) tracks an online exponential moving average $\hat\sigma_q$ of each prompt's within-group reward standard deviation and allocates $n_q \propto \hat\sigma_q$ within `[duet_min_group, duet_max_group]`, normalised so the batch preserves its target mean budget `rollout.group_size`. Unseen prompts default to `group_size` on their first visit and adapt on subsequent epochs / revisits. Steps log `duet/mean_group_size`, `duet/min_group_size`, `duet/max_group_size` and `duet/tracked_prompts`.
+Fixed `group_size` spends the same rollout compute on prompts the policy already solves 100% of the time (zero variance, zero gradient) and on frontier prompts where outcomes vary widely. **DUET-style rollout allocation** (inspired by [arXiv:2605.08441](https://arxiv.org/abs/2605.08441); the paper's early stopping is not included) tracks an online exponential moving average $\hat\sigma_q$ of each prompt's within-group reward spread (standard deviation) as its signal.
+
+- **Once-per-batch budget calibration:** at the start of each batch, one scale is fitted across all tracked prompts so their clamped allocations in `[duet_min_group, duet_max_group]` average `rollout.group_size` (never refitted per launch, so single-row refills do not distort the sizes). Zero-variance prompts stay at `duet_min_group` and unseen prompts get `group_size`. If `duet_max_group` prevents the tracked average from reaching `group_size`, positive-variance prompts use the cap and the expected average is logged.
+- **Retries of hard tasks:** when the retry queue (`data.revisit_after_steps`) brings back a prompt whose last group fully failed, it launches at least `group_size` rollouts instead of `duet_min_group` (`data.revisit_max_failed` already bounds the cost).
+- **Loss weighting & checkpoints:** use `loss.aggregation: prompt` (the default) so larger groups do not weigh more heavily in the loss (a warning is emitted otherwise). Tracked prompt spread (`std_by_prompt`) is saved and restored with checkpoints. Steps log `duet/mean_group_size`, `duet/expected_mean_group_size`, `duet/min_group_size`, `duet/max_group_size`, and `duet/tracked_prompts`.
 
 ### Rollout concurrency
 

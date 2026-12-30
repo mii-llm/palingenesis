@@ -36,7 +36,7 @@ This configuration combines:
 
 - **CISPO** (`loss.type: cispo`) with `kl_ref: start` for stable policy updates,
 - **AEM** (`loss.aem_strength: 0.35`) for turn-level advantage modulation from rollout surprisal (zero extra forward pass),
-- **DUET** (`rollout.duet: true`) for variance-adaptive rollout budgeting across epochs,
+- **DUET-style rollout allocation** (`rollout.duet: true`) using reward spread across epochs (early stopping not included),
 - **Tree packing** (`train.packing: tree`) so shared multi-turn prefixes are forwarded once, and
 - **Harbor multi-harness training** (`harness_profiles`) so the agent does not overfit to one tool wrapper.
 
