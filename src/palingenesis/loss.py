@@ -376,6 +376,7 @@ def _fused_chunked_linear_ce(
     accumulated_grad = grad_buffer.view_as(hidden_states)
     return _FusedLinearCEBridge.apply(hidden_states, w_param, accumulated_grad, grad_w_out, total_loss, in_place_w)
 
+
 # Try importing Cut Cross-Entropy (optional dependency)
 _CCE_AVAILABLE = False
 try:
@@ -793,3 +794,77 @@ def chunked_cross_entropy_loss(
     # Bridge: connect accumulated gradient back to decoder's autograd graph
     accumulated_grad = grad_buffer.view_as(hidden_states)
     return _BackwardBridge.apply(hidden_states, accumulated_grad, total_loss)
+
+
+def repeat_unlikelihood(
+    hidden: torch.Tensor | None,
+    targets: torch.Tensor | None,
+    lm_head: nn.Module | None,
+    scale: float,
+    stats: list | None = None,
+    *,
+    logits: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    sync_head: bool = False,
+    defer_stats: bool = False,
+) -> torch.Tensor:
+    """`scale * sum(-log(1 - p(target)))` over the positions carrying an unlikelihood target.
+
+    Accepts either `hidden` + `lm_head` (chunked / SeCO paths — only the target rows are projected) or
+    ready-made `logits` (plain path). Pass precomputed 1-D `positions` (built from CPU targets) and
+    `defer_stats=True` to avoid per-microbatch GPU-to-CPU syncs. With `sync_head=True` (FSDP2), a rank
+    with no targets still calls `lm_head` on one dummy token multiplied by 0 so all-gathers stay in lockstep.
+    """
+    ref = logits if logits is not None else hidden
+    if ref is None:
+        raise ValueError("repeat_unlikelihood requires either `hidden` or `logits`.")
+
+    if targets is None:
+        has_targets = False
+        flat_targets = None
+        pos = None
+    else:
+        flat_targets = targets.reshape(-1)
+        if positions is not None:
+            pos = positions
+            has_targets = pos.numel() > 0
+        else:
+            pos = (flat_targets != IGNORE_INDEX).nonzero(as_tuple=False).flatten()
+            has_targets = pos.numel() > 0
+
+    if not has_targets:
+        if sync_head and logits is None and lm_head is not None and hidden is not None and hidden.numel() > 0:
+            dummy = lm_head(hidden.reshape(-1, hidden.shape[-1])[:1])
+            return dummy.float().sum() * 0.0
+        return ref.new_zeros((), dtype=torch.float32)
+
+    assert flat_targets is not None and pos is not None
+    if pos.device != ref.device:
+        pos = pos.to(ref.device, non_blocking=True)
+    if logits is not None:
+        sel_logits = logits.reshape(-1, logits.shape[-1]).index_select(0, pos).float()
+    else:
+        assert hidden is not None and lm_head is not None
+        sel_hidden = hidden.reshape(-1, hidden.shape[-1]).index_select(0, pos)
+        sel_logits = lm_head(sel_hidden).float()
+
+    sel_targets = flat_targets.index_select(0, pos)
+    logp = torch.log_softmax(sel_logits, dim=-1)
+    p = logp.gather(-1, sel_targets.unsqueeze(-1)).squeeze(-1).exp()
+    term = scale * -torch.log1p(-p.clamp(max=1 - 1e-6)).sum()
+
+    if stats is not None:
+        count = int(sel_targets.numel())
+        if defer_stats:
+            p_sum = p.detach().float().sum()
+            stats[0] = p_sum if (not torch.is_tensor(stats[0]) and stats[0] == 0.0) else (stats[0] + p_sum)
+            stats[1] += count
+            if len(stats) >= 3:
+                t_val = term.detach().float()
+                stats[2] = t_val if (not torch.is_tensor(stats[2]) and stats[2] == 0.0) else (stats[2] + t_val)
+        else:
+            stats[0] += float(p.detach().sum())
+            stats[1] += count
+            if len(stats) >= 3:
+                stats[2] += float(term.detach())
+    return term

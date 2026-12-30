@@ -417,18 +417,58 @@ def test_repeat_targets_stay_fast_on_long_reasoning():
     assert time.perf_counter() - t0 < 2.0
 
 
-def test_repeat_unlikelihood_needs_seco():
+@pytest.mark.parametrize("knob", ["repeat_unlikelihood", "stop_unlikelihood"])
+def test_repeat_unlikelihood_works_without_seco_and_validates_combinations(knob):
     from palingenesis.config import Config, ConfigError
 
+    def _check_valid(cfg):
+        try:
+            cfg.validate()
+        except ConfigError as e:  # other settings of a default config may object; unlikelihood must not
+            assert knob not in str(e), str(e)
+
+    # Works on normal paths (chunked_loss=True and False) without SeCO
+    for chunked in (True, False):
+        cfg = Config()
+        cfg.memory.seco = False
+        cfg.memory.chunked_loss = chunked
+        setattr(cfg.data, knob, 5.0)
+        _check_valid(cfg)
+
+    # Still works with SeCO
     cfg = Config()
-    cfg.data.repeat_unlikelihood = 5.0
-    with pytest.raises(ConfigError, match="repeat_unlikelihood"):
-        cfg.validate()
     cfg.memory.seco = True
-    try:
+    setattr(cfg.data, knob, 5.0)
+    _check_valid(cfg)
+
+    # Still fails with pretokenize
+    cfg = Config()
+    cfg.data.pretokenize = True
+    setattr(cfg.data, knob, 5.0)
+    with pytest.raises(ConfigError, match="pretokenize"):
         cfg.validate()
-    except ConfigError as e:  # other settings of a default config may object; this one must not
-        assert "repeat_unlikelihood" not in str(e)
+
+    # Clear errors for every unsupported combination
+    unsupported_cases = [
+        ("dpo.enabled", lambda c: setattr(c.dpo, "enabled", True)),
+        ("distill.enabled", lambda c: setattr(c.distill, "enabled", True)),
+        ("parallel.context_parallel", lambda c: setattr(c.parallel, "context_parallel", True)),
+        ("parallel.tp_degree > 1", lambda c: setattr(c.parallel, "tp_degree", 2)),
+        ("parallel.pp_degree > 1", lambda c: setattr(c.parallel, "pp_degree", 2)),
+        ("multimodal.enabled", lambda c: setattr(c.multimodal, "enabled", True)),
+        ("plugins.dft", lambda c: setattr(c.plugins, "dft", True)),
+        ("plugins.cadft", lambda c: setattr(c.plugins, "cadft", True)),
+        ("plugins.deft", lambda c: setattr(c.plugins, "deft", True)),
+        ("plugins.info_sft", lambda c: setattr(c.plugins, "info_sft", True)),
+        ("plugins.pre_rl", lambda c: setattr(c.plugins, "pre_rl", True)),
+    ]
+    for label, mutate in unsupported_cases:
+        cfg = Config()
+        setattr(cfg.data, knob, 5.0)
+        mutate(cfg)
+        with pytest.raises(ConfigError) as exc:
+            cfg.validate()
+        assert knob in str(exc.value) and label in str(exc.value), (label, str(exc.value))
 
 
 @needs_tok

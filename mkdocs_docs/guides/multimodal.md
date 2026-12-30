@@ -88,7 +88,8 @@ Image tokens are ordinary tokens for the language model, so `data.max_seq_length
 | Off-policy distillation, online teacher | Supported: the teacher is loaded in its multimodal architecture and must read images as the student's processor writes them (same image token, patch and merge sizes) |
 | Off-policy distillation, cached teacher | Refused: the cache is keyed by tokens, and the same tokens with other pixels have other targets |
 | Teacher views (context distillation) | Refused |
-| SeCO (`memory.seco`), and with it the unlikelihood terms | Refused: the chunked forward runs the language model on token ids |
+| SeCO (`memory.seco`) | Refused: the chunked forward runs the language model on token ids |
+| Unlikelihood terms (`data.repeat_unlikelihood`, `data.stop_unlikelihood`) | Refused: incompatible with `multimodal.enabled` |
 | Context parallel | Refused: an image cannot be split across the ranks of a sequence |
 | Pretokenized cache (`data.pretokenize`) | Refused: it stores tokens, not pixels |
 | RL (`pgs rl`) | Supported with the `hf` engine; the in-process `vllm` engine is wired but has not been run with images ([status](../reference/status.md)); see below |

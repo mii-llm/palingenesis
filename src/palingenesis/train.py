@@ -118,6 +118,7 @@ from palingenesis.loss import (
     counted_tokens,
     cross_entropy_loss,
     cut_cross_entropy_loss,
+    repeat_unlikelihood,
     shift_labels,
     shift_weights,
 )
@@ -546,9 +547,7 @@ def _materialize_in_memory_dataset(data, label: str = "data"):
         from datasets import Dataset
 
         return Dataset.from_list(list(data))
-    raise ConfigError(
-        f"{label}= must be a list of dicts or a HuggingFace Dataset, got {type(data).__name__}."
-    )
+    raise ConfigError(f"{label}= must be a list of dicts or a HuggingFace Dataset, got {type(data).__name__}.")
 
 
 def train(
@@ -1334,9 +1333,13 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         if config.preprocess.enabled:
             raise ConfigError("data= cannot be combined with preprocess.enabled (preprocess replaces the dataset).")
         if config.data.pretokenize:
-            raise ConfigError("data= cannot be combined with data.pretokenize; disable data.pretokenize for in-memory data.")
+            raise ConfigError(
+                "data= cannot be combined with data.pretokenize; disable data.pretokenize for in-memory data."
+            )
         if config.data.sources:
-            raise ConfigError("data= cannot be combined with data.sources; clear data.sources or pass a single dataset.")
+            raise ConfigError(
+                "data= cannot be combined with data.sources; clear data.sources or pass a single dataset."
+            )
         dataset = _materialize_in_memory_dataset(in_memory_data, "data")
         dataset_id = "<python>"
         streaming_shuffle_buffer = 0
@@ -1658,6 +1661,9 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
     _compiled_loss = torch.cuda.is_available() and config.parallel.tp_degree <= 1
     lm_head = None
 
+    _has_unlikelihood = config.data.repeat_unlikelihood > 0 or config.data.stop_unlikelihood > 0
+    _unlikely_keys = ("repeat_targets", "stop_targets") if _has_unlikelihood else ()
+
     # Determine which loss backend to use:
     # Priority: CCE (if available & no token-weighting plugins) > chunked CE > standard CE
     _needs_logits = (
@@ -1762,6 +1768,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             cce_available()
             and not config.model.compile
             and not _needs_logits
+            and not _has_unlikelihood
             and type(lm_head) is torch.nn.Linear
             and not isinstance(lm_head, PostProcessedHead)
             and _cce_supported(config.memory.float32_matmul_precision)
@@ -2176,7 +2183,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
 
     # Measurements with a cost (palingenesis.probes): None, and the module not imported, unless one is on
     update_ratio = train_probe = row_scorer = None
-    if config.logging.update_ratio_every > 0 or config.logging.train_probe_rows > 0 or config.logging.source_loss_every > 0:
+    if (
+        config.logging.update_ratio_every > 0
+        or config.logging.train_probe_rows > 0
+        or config.logging.source_loss_every > 0
+    ):
         from palingenesis import probes
 
         if config.logging.update_ratio_every > 0:
@@ -2216,7 +2227,10 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 measured.update(row_scorer.by_source(row_scorer.score(row_scorer.gather(source_rows)), "source"))
             source_rows.clear()
         if train_probe is not None and (step % config.data.eval_every == 0 or step == total_steps):
-            with _phase(run, f"scoring the probe's training rows at step {step}", "progress", "evaluation"), _averaged_weights():
+            with (
+                _phase(run, f"scoring the probe's training rows at step {step}", "progress", "evaluation"),
+                _averaged_weights(),
+            ):
                 measured.update(train_probe.evaluate(step))
 
     # The model before any update: the baseline every later eval compares against.
@@ -2447,7 +2461,9 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 gn = clip_grad_norm_(model.parameters(), config.train.max_grad_norm)
             else:
                 gn = clip_or_measure_grad_norm_(model.parameters(), config.train.max_grad_norm)
-            gn_f = float(gn.full_tensor().item() if hasattr(gn, "full_tensor") else (gn.item() if torch.is_tensor(gn) else gn))
+            gn_f = float(
+                gn.full_tensor().item() if hasattr(gn, "full_tensor") else (gn.item() if torch.is_tensor(gn) else gn)
+            )
             if _hyperball is not None:
                 _hyperball.step()
             else:
@@ -2519,7 +2535,12 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         )
         # Wrap windowed CPU stream with CUDA prefetcher for overlapped H2D transfer
         loader = (
-            CUDAPrefetcher(windowed, device, keep_cpu=("labels", "attention_mask", "position_ids", *probe_keys), cpu_only=probe_only)
+            CUDAPrefetcher(
+                windowed,
+                device,
+                keep_cpu=("labels", "attention_mask", "position_ids", *_unlikely_keys, *probe_keys),
+                cpu_only=probe_only,
+            )
             if device.type == "cuda"
             else _on_device(windowed, device)
         )
@@ -2676,6 +2697,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             loss_tensor = None
             backward_done = False
             hidden = None
+            logits = None
             kd_targets = None
             student_features = None
             if plugin_mgr:
@@ -3003,6 +3025,45 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         compiled=_compiled_loss,
                     )
 
+                # ── Repeat / stop unlikelihood (normal chunked & plain paths; SeCO applies it inside chunkwise) ──
+                if _has_unlikelihood and not backward_done:
+                    if use_cce:
+                        raise ConfigError(
+                            "data.repeat_unlikelihood / data.stop_unlikelihood are not supported with Cut Cross-Entropy."
+                        )
+                    # Keep logged loss equal to CE alone (matching SeCO) so loss curves stay comparable.
+                    if loss_val is None and loss_tensor is None:
+                        loss_tensor = loss.detach().float()
+                    _cpu_pos_u = cpu_batch.get("position_ids") if position_ids is not None else None
+                    for term_idx, (tname, weight) in enumerate(
+                        (
+                            ("repeat_targets", config.data.repeat_unlikelihood),
+                            ("stop_targets", config.data.stop_unlikelihood),
+                        )
+                    ):
+                        if weight <= 0:
+                            continue
+                        raw_targets = batch.get(tname)
+                        shifted_targets = shift_labels(raw_targets, position_ids) if raw_targets is not None else None
+                        pos_idx = None
+                        if raw_targets is not None:
+                            cpu_raw = cpu_batch.get(tname)
+                            if cpu_raw is not None:
+                                cpu_shifted = shift_labels(cpu_raw, _cpu_pos_u)
+                                pos_cpu = (cpu_shifted.reshape(-1) != IGNORE_INDEX).nonzero(as_tuple=False).flatten()
+                                pos_idx = pos_cpu.to(device, non_blocking=True) if pos_cpu.numel() > 0 else pos_cpu
+                        loss = loss + repeat_unlikelihood(
+                            hidden,
+                            shifted_targets,
+                            lm_head,
+                            weight / loss_denom,
+                            accum_unlikely[term_idx],
+                            logits=logits if hidden is None else None,
+                            positions=pos_idx,
+                            sync_head=is_fsdp,
+                            defer_stats=True,
+                        )
+
             PACKED_VARLEN.reset(_varlen)
 
             # ── Plugin loss terms (palingenesis.hooks: scaled by 1 / (GA x data-parallel ranks)) ──
@@ -3089,7 +3150,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 and (position_ids is None or "position_ids" in cpu_batch)
             ):
                 _cpu_pos = cpu_batch.get("position_ids") if position_ids is not None else None
-                _cpu_lbl_s = shift_labels(cpu_batch["labels"], _cpu_pos) if _cpu_pos is not None else shift_labels(cpu_batch["labels"])
+                _cpu_lbl_s = (
+                    shift_labels(cpu_batch["labels"], _cpu_pos)
+                    if _cpu_pos is not None
+                    else shift_labels(cpu_batch["labels"])
+                )
                 _cpu_mask = cpu_batch["attention_mask"]
                 if position_ids is not None:
                     _cpu_lbl_s = _flatten_rows(_cpu_lbl_s)
@@ -3172,7 +3237,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         global_step += 1
                         logger.log(  # the norm is the global one: every rank skips, one says it
                             logging.WARNING if is_main() else logging.DEBUG,
-                            f"step={global_step} SPIKE SKIPPED (grad_norm={gn_val:.1f}, avg={_spike_detector.mean:.2f})"
+                            f"step={global_step} SPIKE SKIPPED (grad_norm={gn_val:.1f}, avg={_spike_detector.mean:.2f})",
                         )
                         skipped_in_a_row = 0 if math.isfinite(gn_val) else skipped_in_a_row + 1
                         if skipped_in_a_row == SKIPPED_IN_A_ROW and is_main():
@@ -3285,7 +3350,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     loss_avg = (earlier_loss + step_loss) / loss_n
                     ce_loss = accum_ce / accum_ce_tokens if accum_ce_tokens else None
                     token_gate = accum_gate / accum_ce_tokens if accum_ce_tokens else None
-                    unlikely = [list(sums) for sums in accum_unlikely]
+                    unlikely = [[float(sums[0]), sums[1]] for sums in accum_unlikely]
                     tok_s_all, read_all, trained_all = tok_s, tokens_total, trained_tokens_total
                     if is_distributed:
                         # Every rank's loss is already its share of the global window-normalized
@@ -3295,7 +3360,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                             [step_loss, accum_ce, accum_gate, float(accum_ce_tokens), loss_avg]
                             + [accum_tokens, tokens_total]
                             + [trained_tokens_total / (input_replicas if pipe is not None else 1)]
-                            + [float(v) for sums in accum_unlikely for v in sums],
+                            + [float(v) for sums in unlikely for v in sums],
                             device=device,
                             dtype=torch.float64,
                         )

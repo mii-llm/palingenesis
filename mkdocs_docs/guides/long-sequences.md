@@ -14,7 +14,6 @@ Before enabling SeCO on a single GPU, try **`train.gradient_checkpointing: full`
   - **Hybrid linear-attention models (e.g. Qwen3.5, Qwen3-Next)** at very long contexts where even a single linear-attention layer's non-tiled $O(S)$ intermediates exceed GPU VRAM (only a fraction of layers store K/V while linear layers pass bounded chunk states).
   - **Unified-memory GPUs** where host/device activation offload cannot free memory.
   - **SpaCO (`memory.spaco_budget`)** when backward compute is the bottleneck and a stochastic gradient estimate is acceptable.
-  - **SeCO-only objectives** (`data.repeat_unlikelihood`, `data.stop_unlikelihood`).
 
 On multiple GPUs, prefer [Context Parallel](multi-gpu.md#context-parallel) (`allgather`, `ring`, or `ulysses`) instead of SeCO. Measure your own model and length on your hardware with `pgs fit` or `pgs bench`.
 

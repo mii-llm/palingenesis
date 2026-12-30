@@ -274,7 +274,7 @@ This shows you exactly what the model sees: tokenized text, which tokens have lo
 
 <p class="pg-fact" markdown><span>Diagnosis</span> `loop_share` and `truncated_share` in the `pgs eval` summary, at deployment sampling and in each thinking mode</p>
 
-<p class="pg-fact" markdown><span>Fix</span> `data.loop_recovery`, `data.reasoning_loop_recovery`; `data.repeat_unlikelihood`, `data.stop_unlikelihood` (with `memory.seco`); on-policy distillation on the model's own episodes</p>
+<p class="pg-fact" markdown><span>Fix</span> `data.loop_recovery`, `data.reasoning_loop_recovery`; `data.repeat_unlikelihood`, `data.stop_unlikelihood`; on-policy distillation on the model's own episodes</p>
 
 <p class="pg-more" markdown>[Agentic training](guides/agentic-training.md) [Distillation](guides/distillation.md)</p>
 

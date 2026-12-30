@@ -139,7 +139,7 @@ class DataConfig:
     # repeat, or late in a near-repeat), added to the CE sum with the same denominator (one target counts like this many
     # tokens). Distilled students fall back on copying their context at hard decision points (arxiv:2512.12895); plain
     # CE never pushes that option down. Only these few positions: legitimate copying (paths, code) is untouched,
-    # unlike token-level unlikelihood. Needs memory.seco, no pretokenize. 0 = off.
+    # unlike token-level unlikelihood. Works on standard SFT (chunked or plain) and SeCO; no pretokenize. 0 = off.
     repeat_unlikelihood: float = 0.0
     # The same for stopping: at the final reply of an agent trace, the ways a tool call could start instead (the call
     # opener at the reply's first token and after paragraph breaks, the paragraph break at its end); the summed term is
@@ -799,9 +799,7 @@ class Config(ConfigBase):
         try:
             if isinstance(self.train.learning_rate, (int, float)) and not isinstance(self.train.learning_rate, bool):
                 if not math.isfinite(self.train.learning_rate) or self.train.learning_rate <= 0:
-                    errors.append(
-                        f"train.learning_rate must be a finite number > 0, got {self.train.learning_rate!r}."
-                    )
+                    errors.append(f"train.learning_rate must be a finite number > 0, got {self.train.learning_rate!r}.")
             if isinstance(self.train.max_grad_norm, (int, float)) and not isinstance(self.train.max_grad_norm, bool):
                 if not math.isfinite(self.train.max_grad_norm) or self.train.max_grad_norm < 0:
                     errors.append(
@@ -1130,10 +1128,33 @@ class Config(ConfigBase):
                 )
 
         for knob in ("repeat_unlikelihood", "stop_unlikelihood"):
-            if getattr(self.data, knob) < 0:
-                errors.append(f"data.{knob} must be >= 0, got {getattr(self.data, knob)}.")
-            elif getattr(self.data, knob) > 0 and (not self.memory.seco or self.data.pretokenize):
-                errors.append(f"data.{knob} is implemented on the memory.seco path without pretokenize.")
+            val = getattr(self.data, knob)
+            if val < 0:
+                errors.append(f"data.{knob} must be >= 0, got {val}.")
+            elif val > 0:
+                if self.data.pretokenize:
+                    errors.append(
+                        f"data.{knob} does not support data.pretokenize (the cache stores tokens only, not targets)."
+                    )
+                unsupported = [
+                    name
+                    for name, on in (
+                        ("dpo.enabled", self.dpo.enabled),
+                        ("distill.enabled", self.distill.enabled),
+                        ("parallel.context_parallel", self.parallel.context_parallel),
+                        ("parallel.tp_degree > 1", self.parallel.tp_degree > 1),
+                        ("parallel.pp_degree > 1", self.parallel.pp_degree > 1),
+                        ("multimodal.enabled", self.multimodal.enabled),
+                        ("plugins.dft", self.plugins.dft),
+                        ("plugins.cadft", self.plugins.cadft),
+                        ("plugins.deft", self.plugins.deft),
+                        ("plugins.info_sft", self.plugins.info_sft),
+                        ("plugins.pre_rl", self.plugins.pre_rl),
+                    )
+                    if on
+                ]
+                if unsupported:
+                    errors.append(f"data.{knob} does not support {', '.join(unsupported)}.")
         for knob in ("loop_recovery", "reasoning_loop_recovery"):
             if not 0.0 <= getattr(self.data, knob) <= 1.0:
                 errors.append(f"data.{knob} must be in [0, 1], got {getattr(self.data, knob)}.")
@@ -1495,9 +1516,7 @@ class Config(ConfigBase):
         if p.cp_degree < 0:
             errors.append(f"parallel.cp_degree must be >= 0 (got {p.cp_degree}; 0 = automatic).")
         if p.cp_rotate_method not in ("allgather", "ring", "ulysses"):
-            errors.append(
-                f"parallel.cp_rotate_method={p.cp_rotate_method!r} must be one of allgather, ring, ulysses."
-            )
+            errors.append(f"parallel.cp_rotate_method={p.cp_rotate_method!r} must be one of allgather, ring, ulysses.")
         if p.cpu_offload:
             unsupported = {
                 "memory.seco (its chunked backward runs on a plain module)": self.memory.seco,
@@ -1938,7 +1957,9 @@ def _check_typed_value(section_name: str, key: str, value, hint, where: str) -> 
     if value is None:
         if allows_none:
             return None
-        raise ConfigError(f"{where}: {section_name}.{key} cannot be null (expected {_type_label(allows_none, allowed, literals)}).")
+        raise ConfigError(
+            f"{where}: {section_name}.{key} cannot be null (expected {_type_label(allows_none, allowed, literals)})."
+        )
     if literals is not None:
         # Match literals (avoiding Python's True == 1 / False == 0 equality trap)
         for lit in literals:

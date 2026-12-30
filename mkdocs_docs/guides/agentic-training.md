@@ -189,10 +189,9 @@ A small student trained on a stronger teacher's traces often repeats a failed to
 
 Two levels of fix:
 
-- **During SFT** (`data` keys, all opt-in): `loop_recovery` and `reasoning_loop_recovery` paste untrained copies of a call or a sentence so the model sees itself mid-loop and is trained on the gold way out; `repeat_unlikelihood` lowers the probability of continuing a repeat exactly where the gold escapes, and `stop_unlikelihood` lowers the probability of another tool call in the final reply. The two unlikelihood terms need `memory.seco: true` without `data.pretokenize`; the two recovery shares work on any path (`reasoning_loop_recovery` needs a fast tokenizer). Watch `train/repeat_p` and `train/stop_p`: both should fall. These remove the loop forms they target; they do not teach recovery from states the teacher's traces never contain.
+- **During SFT** (`data` keys, all opt-in): `loop_recovery` and `reasoning_loop_recovery` paste untrained copies of a call or a sentence so the model sees itself mid-loop and is trained on the gold way out; `repeat_unlikelihood` lowers the probability of continuing a repeat exactly where the gold escapes, and `stop_unlikelihood` lowers the probability of another tool call in the final reply. The two unlikelihood terms work on standard SFT (chunked or plain loss) and SeCO, without `data.pretokenize`; the two recovery shares work on any path (`reasoning_loop_recovery` needs a fast tokenizer). Watch `train/repeat_p` and `train/stop_p`: both should fall. These remove the loop forms they target; they do not teach recovery from states the teacher's traces never contain.
 
   ```yaml
-  memory: {seco: true}
   data:
     loop_recovery: 0.2
     reasoning_loop_recovery: 0.2

@@ -78,6 +78,7 @@ from transformers import cache_utils as cu
 
 from palingenesis.logits import output_head, verify_output_head
 from palingenesis.loss import chunked_cross_entropy_loss, shift_labels, shift_weights
+from palingenesis.loss import repeat_unlikelihood as _repeat_unlikelihood
 from palingenesis.moe import routing_active, sync_routing, token_window
 from palingenesis.seco_attention import (
     KVStore,
@@ -865,21 +866,6 @@ def _sweep(
     if defer_sync and logged_gpu is not None:
         return logged_gpu.float() + logged, k, len(order)
     return logged + (float(logged_gpu) if logged_gpu is not None else 0.0), k, len(order)
-
-
-def _repeat_unlikelihood(hidden: torch.Tensor, targets: torch.Tensor, lm_head: nn.Module, scale: float, stats: list):
-    """scale * sum of -log(1 - p(target)) over the positions with a target (a handful per row: only their logits are
-    computed); stats accumulates [sum of p, count, value] for logging (stage 2 only: each chunk once)."""
-    where = (targets != IGNORE_INDEX).nonzero(as_tuple=True)
-    if where[0].numel() == 0:
-        return hidden.new_zeros(())
-    logp = torch.log_softmax(lm_head(hidden[where]).float(), -1)
-    p = logp.gather(-1, targets[where].unsqueeze(-1)).squeeze(-1).exp()
-    term = scale * -torch.log1p(-p.clamp(max=1 - 1e-6)).sum()
-    stats[0] += float(p.detach().sum())
-    stats[1] += int(p.numel())
-    stats[2] += float(term.detach())
-    return term
 
 
 # ── cache plumbing ─────────────────────────────────────────────────────────────

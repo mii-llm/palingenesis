@@ -43,7 +43,6 @@ It is tempting to turn on `memory.seco: true` as soon as sequences grow past 8kâ
   1. **Hybrid linear-attention / Gated DeltaNet models** (such as Qwen3.5 or Qwen3-Next) at very long contexts where a **single linear-attention layer's** non-tiled $O(S)$ activations exceed GPU memory. Because only a fraction of layers keep a K/V cache (the rest pass bounded Markov states across chunk boundaries), SeCO + `full` GC + `seco_kv_offload` fits sequences that `full + tiled_mlp + activation_offload` cannot hold.
   2. **Unified-memory GPUs** (such as DGX Spark), where `activation_offload` does not free memory because host and device share one pool â€” SeCO can still cut activation footprint on hybrid or high-GQA models at extreme lengths.
   3. **SpaCO (`memory.spaco_budget < chunks`)**, when backward compute is the bottleneck and a stochastic gradient estimate over sampled chunks is acceptable.
-  4. **SeCO-only objectives**, specifically `data.repeat_unlikelihood` and `data.stop_unlikelihood`.
 
 When in doubt, measure on your own GPU, model, and sequence length with `pgs fit --config my.yaml` (for the fastest setting that fits) or `pgs bench --config my.yaml --variant ...` (to compare exact step time and peak memory side by side).
 

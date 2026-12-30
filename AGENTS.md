@@ -110,11 +110,15 @@ Training issue?
 │   └── Layers too large for FSDP alone (32B+, long sequences on many GPUs): parallel.tp_degree (inside a node),
 │       parallel.pp_degree (across nodes); per-rank memory: pgs profile --config ... --world_size N
 ├── Trained model loops, rambles to the token limit, or never stops calling tools
-│   ├── Measure: the loop share and how episodes end (stop / length limit / turn limit) at deployment sampling,
-│   │   in both thinking modes; during SFT watch train/repeat_p and train/stop_p
+│   ├── Measure: pgs loops find <rollouts_or_eval_dir> (tool-call loops, starts/ends, thinking loops, pair count);
+│   │   in eval summaries watch loop_share and thinking_loop_share; during SFT watch train/repeat_p and train/stop_p
 │   ├── Likely cause: exposure bias: teacher-forced data never shows the student its own failure states
+│   ├── Tool-call loops (DeLoop, no teacher/reward needed): pgs loops pairs <rollouts> -o loops/actions.jsonl,
+│   │   pgs train --config configs/loops_actions.yaml (plain DPO, sft_weight: 0.0, freeze_embeddings: true),
+│   │   verify with pgs loops check eval/base eval/fixed (checks loops fell, score & healthy re-tests kept);
+│   │   during RL also rollout.branch_at_loop: true (forks before the first repeating turn)
 │   ├── SFT fix (removes the loop forms it enumerates): data.loop_recovery, data.reasoning_loop_recovery;
-│   │   data.repeat_unlikelihood and data.stop_unlikelihood also, these two need memory.seco and no pretokenize
+│   │   data.repeat_unlikelihood and data.stop_unlikelihood also (no data.pretokenize)
 │   ├── Root-cause fix: OPD on the student's own episodes (agent_traces source) with onset_branches,
 │   │   error_patterns / error_weight / first_error_weight, cutoff_logp (see the distillation guide)
 │   └── Stopgap at inference: presence_penalty (sampling)
@@ -281,7 +285,7 @@ Use `--json` flag (where available) for structured output suitable for programma
 | Long seq OOM | `parallel.context_parallel: true` (multi-GPU, with `parallel.fsdp: true`; `parallel.cp_degree` GPUs per sequence); one GPU: `memory.seco: true` |
 | Context parallel refused (recurrent layers other than Gated DeltaNet, e.g. Mamba) | `memory.seco: true` for long sequences, or FSDP without context parallel (Qwen3.5 / Qwen3-Next are supported) |
 | Images in the data are ignored (Qwen-VL family) | `multimodal.enabled: true` (+ `multimodal.max_pixels` to bound tokens per image; not with SeCO, context parallel, `data.pretokenize`, cached teachers); RL: `model.multimodal: true`, tools return `ToolOutput(text, images=[...])`, `env.image_results: tool`/`user`, `env.max_images` (see the multimodal guide) |
-| Repetition loops after SFT | `data.loop_recovery: 0.2`, `data.reasoning_loop_recovery: 0.2`; `data.repeat_unlikelihood: 20`, `data.stop_unlikelihood: 5` (these two need `memory.seco: true`, without `data.pretokenize`) |
+| Repetition loops after SFT | `data.loop_recovery: 0.2`, `data.reasoning_loop_recovery: 0.2`; `data.repeat_unlikelihood: 20`, `data.stop_unlikelihood: 5` (without `data.pretokenize`) |
 | Agent drifts on its own errors | OPD `sources.<name>.format: agent_traces` on the student's episodes + `onset_branches`, `error_patterns`, `cutoff_logp` |
 | DPO steps slow, pairs share long prompts (each prompt is forwarded four times) | `dpo.packing: tree` (+ `dpo.micro_tokens`), with `model.attn_implementation: sdpa`, `model.compile: false`; watch `train/dpo/forwarded_share`; check on your setup with `scripts/gpu_checks/dpo_tree.sh` (see the DPO guide) |
 | Agent repeats failing tool calls / stagnates in multi-turn preference distillation | `dpo.loss_type: prod` (reference-free ProD, `dpo.prod_c0`, `dpo.prod_alpha`, `dpo.sft_weight: 0.3`, `data.last_turn_only: false`; works with `dpo.packing: tree`, use `model.torch_dtype: float32`) |
