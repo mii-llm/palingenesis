@@ -144,23 +144,41 @@ Context parallelism helps when one sequence's activations do not fit on one GPU 
 
 ```yaml
 parallel:
-  fsdp: true             # required: FSDP sums the gradients of the GPUs that split a sequence
+  strategy: auto               # uses 3D HSDP+CP across nodes (dp_shard x cp inside NVLink)
+  fsdp: true                   # required: FSDP/HSDP sums gradients across the CP group
   context_parallel: true
-  cp_degree: 4           # GPUs per sequence; 0 (default): min(ranks, 8) when that divides the ranks,
-                         # else all of them (ranks: the processes divided by tp_degree x pp_degree)
+  cp_degree: 4                 # GPUs per sequence; 0 (default): capped to local GPUs per node (stays on NVLink)
+  cp_rotate_method: allgather  # allgather | ring | ulysses
+  reduce_dtype: bfloat16       # optional: halves both FSDP/HSDP and CP K/V gradient traffic
 ```
 
-With 8 GPUs and `cp_degree: 4` the mesh is 2 (data) x 4 (context). Each group of 4 GPUs reads the same rows and holds a quarter of each. FSDP shards the parameters over all 8.
+With 8 GPUs and `cp_degree: 4` the mesh is 2 (data) x 4 (context). Each group of 4 GPUs reads the same rows and holds a quarter of each. On a single node FSDP shards parameters over all 8 ranks; across multiple nodes with `strategy: hsdp` (or `auto` when `local_world_size % cp_degree == 0`), palingenesis builds a **3-D `(dp_replicate, dp_shard, cp)` mesh** so both FSDP sharding (`dp_shard`) and context parallelism (`cp`) stay inside each node's NVLink domain while `dp_replicate` replicates across nodes. Context parallelism also composes with `parallel.expert_parallel: true` on MoE models (under 1-D FSDP).
 
-**Computation.** Embeddings, MLPs, norms and the loss are computed per token, so each GPU runs them on its own tokens. Attention needs the whole sequence:
+### Choosing `parallel.cp_rotate_method`
 
-- Every attention layer all-gathers the sequence's K/V from the group. This is the all-gather form of context parallelism, as in Llama 3 training. Grouped-query attention keeps K/V small.
-- Each GPU attends its own queries to the gathered K/V, causally, using its tokens' global positions.
-- The backward gathers K/V again and reduce-scatters the K/V gradients (in fp32) back to the GPUs that own those tokens. So no layer keeps the whole sequence's K/V between forward and backward.
+Palingenesis supports three exact context-parallelism schedules. All three produce the exact same loss and gradients as an unsplit sequence:
 
-The result is exact: loss and gradients equal those of the unsplit sequence. The tests check this with several processes, end to end through the trainer.
+| Method | Layout | Attention K/V memory | Overlap & communication | Packing (`data.packing: true`) | Special capabilities |
+|---|---|---|---|---|---|
+| **`allgather`** (default) | Head-tail ($2c$ chunks) | $O(T)$ transient K/V per layer | All-gather K/V in fwd; reuses gathered K/V during `full` GC recompute (-33% gathers); fused `reduce_dtype` reduce-scatter in bwd | No | P2P sliding-window halo exchange (`window - 1 <= chunk`, 0 full gathers); Gated DeltaNet state passing |
+| **`ring`** | Head-tail ($2c$ chunks) | **$O(T / c)$** K/V & dK/dV | Async P2P ring (`batch_isend_irecv`) with $(c-1)/c$ comm/compute overlap in both fwd and bwd; 0 wasted causal blocks | No | Lowest K/V memory at ultra-long sequences; MLA (`D_k != D_v`) support |
+| **`ulysses`** | Contiguous ($c$ chunks) | $O(T)$ over $H / c$ heads | Single fused sequence↔head `all_to_all_single` per attention layer (no backward K/V re-gather) | **Yes** (varlen `cu_seq_lens_q/k`) | **Native 1×-width Gated DeltaNet** (zero state gather); Gemma 2/3 logit soft-capping & sliding windows; MHA, GQA, and extreme GQA ($H_{kv} < c$) / MQA |
 
-**Layout.** Each sequence is cut into $2c$ chunks, where $c$ is `cp_degree`, and GPU $r$ holds chunks $r$ and $2c - 1 - r$ (head-tail load balancing). Every GPU then does the same amount of causal attention work. Rows are right-padded to a multiple of $2c$. This padding carries no label, and causal attention keeps it inert. Labels are shifted on the whole row before it is split, so the token that predicts across a chunk boundary keeps its target.
+How to choose:
+
+- Start with **`allgather`** for dense unpacked sequences when K/V fits comfortably (especially with GQA or sliding-window models where the P2P halo skips full-sequence gathers).
+- Switch to **`ring`** when full-sequence K/V buffers become a memory bottleneck or when you want forward and backward communication overlapped with FlashAttention compute.
+- Switch to **`ulysses`** whenever you need **`data.packing: true`**, **Gemma 2/3 attention soft-capping**, or **hybrid Gated DeltaNet models** at high `cp_degree` (each rank holds the full sequence for its share of heads, so DeltaNet runs at native 1× width with zero state gathering). Ulysses requires `cp_degree` to divide `num_attention_heads` (and `linear_num_value_heads` on Gated DeltaNet models).
+
+**Computation (`allgather` / `ring`).** Embeddings, MLPs, norms and the loss are computed per token, so each GPU runs them on its own tokens. Attention needs the whole sequence:
+
+- Under **`allgather`**, every attention layer all-gathers the sequence's K/V from the group, attends its own queries causally using global positions, and reduce-scatters K/V gradients in `parallel.reduce_dtype` (default `float32`). Under `train.gradient_checkpointing: full`, the gathered K/V from backward recomputation is reused immediately by the layer's backward pass, eliminating the third K/V all-gather per layer.
+- Under **`ring`**, K/V blocks rotate around the CP group asynchronously via P2P transfers while each rank computes causal sub-blocks and merges them via exact online log-sum-exp, keeping K/V and dK/dV memory strictly $O(T/c)$.
+- Under **`ulysses`**, an all-to-all transposes `(seq/c, H)` into `(seq, H/c)` before attention and back afterward, so standard causal or packed variable-length attention runs locally on the full sequence for each rank's heads.
+
+The result is exact: loss and gradients equal those of the unsplit sequence. The tests verify all three modes (including packed varlen Ulysses, sliding-window halo, Gated DeltaNet, 3-D HSDP+CP, and CP+EP) across multiple ranks.
+
+**Layout.** Under `allgather` and `ring`, each sequence is cut into $2c$ chunks, where $c$ is `cp_degree`, and GPU $r$ holds chunks $r$ and $2c - 1 - r$ (head-tail load balancing) so every GPU does equal causal attention work. Rows are right-padded to a multiple of $2c$ (or $c$ for `ulysses`, which uses contiguous slices because every rank attends over the full sequence). Padding carries no label, and labels are shifted on the whole row before sharding so cross-boundary tokens keep their targets.
 
 <figure class="pg-figure">
 <div class="pg-figure__canvas">
@@ -274,14 +292,16 @@ The result is exact: loss and gradients equal those of the unsplit sequence. The
 
 | Layer | Status |
 |---|---|
-| Full causal attention (Llama, Qwen2/3, Mistral, Gemma 3 global layers) | Supported. Fused path: flash on CUDA for bf16 / fp16, exact math kernel otherwise. |
-| Sliding-window attention (Gemma 3 local layers, Qwen3 / Mistral windows) | Supported. Only the keys within the window are attended, through SDPA with a band mask. |
-| Gated DeltaNet linear attention and its causal convolution (Qwen3.5, Qwen3.5-MoE, Qwen3-Next) | Supported, by state passing (below). On flash-linear-attention and causal-conv1d when installed, transformers' torch kernels otherwise. |
+| Full causal attention (Llama, Qwen2/3, Mistral, Gemma 3 global layers) | Supported across `allgather`, `ring`, and `ulysses`. Fused flash kernel on CUDA (bf16 / fp16), exact math kernel otherwise. |
+| Sliding-window attention (Gemma 3 local layers, Qwen3 / Mistral windows) | Supported. Under `allgather`, uses P2P boundary halo exchange (0 full gathers) whenever `sliding_window - 1 <= chunk_size`; native sliding-window attention under `ulysses`. |
+| Attention logit soft-capping (Gemma 2 / 3) | Supported under `cp_rotate_method: ulysses`; refused under `allgather` / `ring`. |
+| Gated DeltaNet linear attention and its causal convolution (Qwen3.5, Qwen3.5-MoE, Qwen3-Next) | Supported. Under `ulysses`, runs at native 1× width over each rank's heads with P2P conv1d halo (works with `data.packing: true`). Under `allgather` / `ring`, uses exact state passing (below). |
 | Other recurrent / linear-attention layers (Mamba, OLMo hybrid's Gated DeltaNet, other short convolutions) | Refused at startup. |
-| Chunked attention (Llama 4), attention soft-capping (Gemma 2), attention sinks, ALiBi | Refused. |
-| Packing, left padding, DPO, SeCO | Refused by config validation or at the first batch. |
+| Chunked attention (Llama 4), attention sinks, ALiBi | Refused. |
+| `data.packing: true` | Supported with `cp_rotate_method: ulysses`; refused with `allgather` / `ring`. |
+| Left padding, DPO, SeCO | Refused by config validation or at the first batch. |
 
-**Linear attention.** A Gated DeltaNet layer carries a state $S$ (per head, key dim $\times$ value dim) along the sequence:
+**Linear attention (`allgather` / `ring` state passing).** A Gated DeltaNet layer carries a state $S$ (per head, key dim $\times$ value dim) along the sequence:
 
 $$
 S_t = A_t S_{t-1} + B_t, \qquad A_t = g_t \left(I - \beta_t k_t k_t^{\top}\right), \qquad B_t = \beta_t k_t v_t^{\top}
@@ -289,18 +309,18 @@ $$
 
 where $k_t$, $v_t$ are the token's key and value, $g_t$ its decay gate and $\beta_t$ its write strength. Over a chunk, the final state and the outputs are therefore affine in the state entering it. Each GPU:
 
-- runs the layer's kernel once on its two chunks, with the values extended by zero columns and the initial state $[\,0 \mid I\,]$. That one call gives the outputs from a zero state, each chunk's map $S \mapsto AS + B$ (its final state), and the term that carries an entering state into the outputs;
-- all-gathers every chunk's $(A, B)$ (one collective per layer, as in LASP-2, [arXiv:2502.07563](https://arxiv.org/abs/2502.07563), here with the matrix transitions of the delta rule), composes the state entering each of its chunks in sequence order, and corrects its outputs.
+- runs the layer's kernel on its chunks with the values extended by zero columns and initial state $[\,0 \mid I\,]$ — except on rank 0's first chunk (where the entering state is identically zero, so it runs at native 1× value width) and skipping the outgoing state computation on the final chunk $2c - 1$;
+- all-gathers each chunk's $(A, B)$ (one collective per layer, as in LASP-2, [arXiv:2502.07563](https://arxiv.org/abs/2502.07563), here with the matrix transitions of the delta rule), composes the entering state in sequence order, and corrects its outputs in the layer's compute dtype.
 
-The backward is autograd through the composition and the kernel; the gathered states' gradients are reduce-scattered back to the GPUs that own those chunks. The short causal convolution in front of the delta rule reads the last $\text{kernel} - 1$ inputs of the previous chunk (a halo, also all-gathered; its gradient goes back the same way). Cost per linear-attention layer: the kernel's value width grows from the value head dim to value + key head dim, and the gathered states are $2c \times \text{heads} \times d_k \times (d_k + d_v)$ fp32 values per row ($d_k$, $d_v$: key and value head dims) (about 67 MB per row and layer for 32 heads of 128 at `cp_degree: 8`). Unsupported under context parallelism: packed rows (`cu_seqlens`), cached states (generation runs without context parallelism), and chunks shorter than the convolution's look-back ($\text{kernel} - 1$ tokens).
+The backward is autograd through the composition and the kernel; the gathered states' gradients are reduce-scattered back to the GPUs that own those chunks. The short causal convolution in front of the delta rule exchanges only the $\text{kernel} - 1$ boundary tokens with its neighbor rank via P2P halo transfer and passes them directly as `initial_states` to `causal_conv1d_fn` when supported (avoiding full-chunk concatenation copies). Under `cp_rotate_method: ulysses`, Gated DeltaNet avoids state passing altogether: after an all-to-all across heads, each rank runs the standard 1×-width DeltaNet kernel across the full sequence (including packed `cu_seqlens`) for its share of heads.
 
-Gated DeltaNet: [arXiv:2412.06464](https://arxiv.org/abs/2412.06464); the chunkwise delta rule: [arXiv:2406.06484](https://arxiv.org/abs/2406.06484). flash-linear-attention ships a context-parallel path of its own (`fla.ops.cp`, single varlen rows); this one uses only the public kernel, so it works with any batch size, on the torch fallback, and with the same head-tail layout as attention.
+Gated DeltaNet: [arXiv:2412.06464](https://arxiv.org/abs/2412.06464); the chunkwise delta rule: [arXiv:2406.06484](https://arxiv.org/abs/2406.06484). flash-linear-attention ships a context-parallel path of its own (`fla.ops.cp`, single varlen rows); palingenesis's paths use only the public kernel, so they work with any batch size, on the torch fallback, and across all CP methods.
 
 A runtime check backs up the startup checks. Under context parallelism every decoder layer must have run its sequence mixer through it in each forward (attention, or both the convolution and the delta rule of a Gated DeltaNet layer), or the step raises. A model whose layers bypass transformers' attention interface therefore fails loudly instead of silently attending within one GPU's slice.
 
-**Cost.** Per attention layer, the forward all-gathers K/V, and the backward does one all-gather plus a reduce-scatter. Keep the context-parallel group within a node (NVLink). The default `cp_degree` gives groups of 8 when 8 divides the number of ranks (after tensor and pipeline parallelism), and otherwise one group over all of them, which then spans nodes: with GPUs per node other than 8, set `cp_degree` to a divisor of the GPUs per node. Communication is not overlapped with the attention kernels.
+**Placement and cost.** Keep the context-parallel group within a node (NVLink). When `cp_degree: 0` (the default), palingenesis caps `cp_degree` to `LOCAL_WORLD_SIZE` (picking the largest divisor within a single node rather than assuming 8 GPUs per node), so 2-GPU or 4-GPU nodes never silently span CP across InfiniBand. Across multiple nodes, `strategy: hsdp` (or `auto`) builds a 3-D `(dp_replicate, dp_shard, cp)` mesh so both FSDP sharding and CP traffic stay on intra-node NVLink. Under `allgather`, communication is not overlapped with attention (use `ring` to overlap P2P K/V transfers with compute, or `ulysses` for a single all-to-all without backward K/V re-gathers).
 
-For a single GPU, use [SeCO](long-sequences.md) instead: it trains sequences of any length chunk by chunk.
+For a single GPU, see [Single GPU](single-gpu.md#choosing-a-single-gpu-memory-stack) (`full` checkpointing + `tiled_mlp` + boundary `activation_offload` + `cache_attention_outputs`, and [SeCO](long-sequences.md) for hybrid models or unified memory at extreme lengths).
 
 ---
 

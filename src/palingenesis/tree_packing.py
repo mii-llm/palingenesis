@@ -106,6 +106,7 @@ class _Trie:
         # K/V rows the tree attention gathers: every segment's root-to-segment path, i.e. the sum of the segments'
         # end depths (PackedRow.gathered_tokens of the trie's layout)
         self.gathered = 0
+        self.two_level = True  # True while every root-to-leaf path has at most 2 segments (Cascade-eligible)
 
     def match(self, seq: np.ndarray) -> int:
         """How many leading tokens of `seq` the trie already holds."""
@@ -115,25 +116,34 @@ class _Trie:
         """A root's key: its first token, within the sequence's group when sharing stays inside groups."""
         return token if self.groups is None else (self.groups[s], token)
 
+    def _probe_impl(self, seq: np.ndarray, s: int | None = None) -> tuple[int, int, bool]:
+        """What inserting `seq` would cost: (match, added_gathered_rows, stays_two_level)."""
+        if not self.share:
+            return 0, len(seq), True
+        pos, children, depth = 0, self.roots, 0
+        while pos < len(seq):
+            node = children.get(self._key(s, int(seq[pos])) if pos == 0 else int(seq[pos]))
+            if node is None:
+                return pos, len(seq), self.two_level and depth < 2
+            tokens = self.sequences[node.seq][node.lo : node.hi]
+            common = _common(tokens, seq[pos:])
+            pos += common
+            if common < len(tokens):
+                if pos == len(seq):
+                    return pos, 0, self.two_level
+                stays_two = self.two_level and depth == 0 and not node.children
+                return pos, len(seq) + pos, stays_two
+            children = node.children
+            depth += 1
+        return pos, 0, self.two_level
+
     def probe(self, seq: np.ndarray, s: int | None = None) -> tuple[int, int]:
         """What inserting `seq` would cost: (the leading tokens the trie already holds, the K/V rows the insertion
         adds to `gathered`). The new tokens are len(seq) - match. A new segment gathers its whole path (len(seq)
         rows); when it leaves an existing segment midway, that segment is split and its upper part gathers its own
         path as well. `s` (tries with groups): the sequence's index, which names its group."""
-        if not self.share:
-            return 0, len(seq)
-        pos, children = 0, self.roots
-        while pos < len(seq):
-            node = children.get(self._key(s, int(seq[pos])) if pos == 0 else int(seq[pos]))
-            if node is None:
-                return pos, len(seq)
-            tokens = self.sequences[node.seq][node.lo : node.hi]
-            common = _common(tokens, seq[pos:])
-            pos += common
-            if common < len(tokens):
-                return (pos, 0) if pos == len(seq) else (pos, len(seq) + pos)
-            children = node.children
-        return pos, 0
+        match, gathered, _ = self._probe_impl(seq, s)
+        return match, gathered
 
     def insert(self, s: int) -> None:
         seq = self.sequences[s]
@@ -142,7 +152,7 @@ class _Trie:
             self.unique += len(seq)
             self.gathered += len(seq)
             return
-        pos, children, parent = 0, self.roots, None
+        pos, children, parent, depth = 0, self.roots, None, 0
         while pos < len(seq):
             key = self._key(s, int(seq[pos])) if pos == 0 else int(seq[pos])
             node = children.get(key)
@@ -150,15 +160,19 @@ class _Trie:
                 children[key] = _Node(s, pos, len(seq), parent)
                 self.unique += len(seq) - pos
                 self.gathered += len(seq)
+                if depth >= 2:
+                    self.two_level = False
                 return
             tokens = self.sequences[node.seq][node.lo : node.hi]
             common = _common(tokens, seq[pos:])
             if common == len(tokens):
-                pos, children, parent = pos + common, node.children, node
+                pos, children, parent, depth = pos + common, node.children, node, depth + 1
                 continue
             if pos + common == len(seq):  # the sequence ends inside the segment: nothing new
                 return
             # the sequence leaves the segment after `common` tokens: split it there
+            if depth >= 1 or node.children:
+                self.two_level = False
             upper = _Node(node.seq, node.lo, node.lo + common, parent)
             children[key] = upper
             node.lo += common
@@ -224,9 +238,50 @@ class PackedRow:
         self.levels = levels
         self.sequence_positions = sequence_positions  # per input sequence: packed position of each of its tokens
         self._device_cache: dict = {}
+        self._cascade_meta = self._build_cascade_meta()
         # layers that served this row in the current forward (checked by the caller: packing must not be ignored)
         self.attention_layers: set = set()
         self.linear_layers: set = set()
+
+    def _build_cascade_meta(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int, int, int] | None:
+        """Precompute 2-level Cascade FlashAttention metadata when level-0 parent roots occupy contiguous
+        [0 : n_parent_root_tokens] and level-1 leaves occupy [n_root_tokens : N] ordered by parent root."""
+        if len(self.levels) != 2:
+            return None
+        s0 = len(self.levels[0].lengths)
+        lvl1_parents = self.seg_parents[s0:]
+        if len(lvl1_parents) == 0:
+            return None
+        if int(lvl1_parents[0]) != 0 or bool(np.any(np.diff(lvl1_parents) < 0)):
+            return None
+        r_parent = int(lvl1_parents[-1]) + 1
+        if r_parent > s0:
+            return None
+        lvl1_lengths = np.diff(self.seg_starts[s0:])
+        q_cross_lens = np.bincount(lvl1_parents, weights=lvl1_lengths, minlength=r_parent).astype(np.int64)
+        if bool(np.any(q_cross_lens == 0)):
+            return None
+        cu_q_cross = np.concatenate([[0], np.cumsum(q_cross_lens)])
+        cu_k_cross = self.seg_starts[: r_parent + 1]
+        n_root_tokens = int(self.levels[0].hi)
+        n_parent_root_tokens = int(self.seg_starts[r_parent])
+        if n_parent_root_tokens <= 0 or n_root_tokens >= self.num_tokens:
+            return None
+        max_seg = int(np.diff(self.seg_starts).max())
+        max_q_cross = int(q_cross_lens.max())
+        max_k_cross = int(np.diff(cu_k_cross).max())
+        return (
+            self.seg_starts,
+            cu_q_cross,
+            cu_k_cross,
+            max_seg,
+            max_q_cross,
+            max_k_cross,
+            n_root_tokens,
+            n_parent_root_tokens,
+        )
 
     def __repr__(self) -> str:
         return f"PackedRow(tokens={self.num_tokens}, segments={self.num_segments}, levels={len(self.levels)})"
@@ -281,6 +336,7 @@ class PackedRow:
         slot_of: dict[int, int] = {}
         while frontier:
             lo_level, lengths, slots, following, slot_next = cursor, [], [], [], {}
+            level_nodes: list[tuple[_Node, int, int]] = []
             queue = collections.deque(frontier)
             while queue:
                 node, start, parent = queue.popleft()
@@ -290,6 +346,12 @@ class PackedRow:
                     node.index = -1
                     queue.extendleft(reversed([(child, lo, parent) for child in node.children.values()]))
                     continue
+                level_nodes.append((node, lo, parent))
+            if not levels:
+                # Level 0: place roots with children before childless roots so parent-roots occupy contiguous
+                # [0 : N_0_parent] and level-1 leaves occupy [N_0 : N] grouped and ordered by parent 0..R_parent-1.
+                level_nodes.sort(key=lambda item: 0 if item[0].children else 1)
+            for node, lo, parent in level_nodes:
                 node.index, node.start = index, cursor
                 n = node.hi - lo
                 tokens.append(arrays[node.seq][lo : node.hi])  # (the node's sequence runs through its ancestors)
@@ -349,6 +411,34 @@ class PackedRow:
     def flat(self) -> bool:
         """Every segment a root (varlen, or a tree that shares nothing): no ancestors to read."""
         return len(self.levels) == 1
+
+    @property
+    def cascade_eligible(self) -> bool:
+        """True when this row is a 2-level tree eligible for zero-gather Cascade FlashAttention."""
+        return self._cascade_meta is not None
+
+    def cascade_tensors(
+        self, device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int, int]:
+        """Device tensors for 2-level Cascade FlashAttention:
+        (cu_seg, cu_q_cross, cu_k_cross, max_seg, max_q_cross, max_k_cross, n_root_tokens, n_parent_root_tokens)."""
+        if self._cascade_meta is None:
+            raise PackingError("cascade_tensors requires a 2-level cascade-eligible PackedRow")
+
+        def make():
+            _, cu_q_cross, cu_k_cross, max_seg, max_q_cross, max_k_cross, n_root, n_parent_root = self._cascade_meta
+            return (
+                self.cu_seqlens_q(device),
+                torch.from_numpy(np.ascontiguousarray(cu_q_cross)).to(device, torch.int32),
+                torch.from_numpy(np.ascontiguousarray(cu_k_cross)).to(device, torch.int32),
+                max_seg,
+                max_q_cross,
+                max_k_cross,
+                n_root,
+                n_parent_root,
+            )
+
+        return self._cached("cascade", device, make)
 
     @property
     def gathered_tokens(self) -> int:
@@ -615,10 +705,11 @@ class PackedRow:
         self.linear_layers.clear()
 
 
-def pack(sequences: list[list[int]] | list[np.ndarray], share: bool) -> PackedRow:
+def pack(sequences: list[list[int]] | list[np.ndarray], share: bool, min_saved: int | None = None) -> PackedRow:
     """The packed row the trainer forwards: end to end (share False), or the prefix tree of the runs worth sharing
-    (TREE_MIN_SAVED)."""
-    return PackedRow.build(sequences, share, min_saved=TREE_MIN_SAVED if share else 0)
+    (default TREE_MIN_SAVED, or a model-aware `min_saved` from PackingSupport)."""
+    threshold = TREE_MIN_SAVED if min_saved is None else min_saved
+    return PackedRow.build(sequences, share, min_saved=threshold if share else 0)
 
 
 def group_cost(sequences: list[list[int]] | list[np.ndarray]) -> tuple[int, int]:
@@ -631,28 +722,39 @@ def group_cost(sequences: list[list[int]] | list[np.ndarray]) -> tuple[int, int]
     return trie.unique, trie.gathered
 
 
-def pack_groups(sequences: list[list[int]] | list[np.ndarray], groups: list, share: bool = True) -> PackedRow:
+def pack_groups(
+    sequences: list[list[int]] | list[np.ndarray],
+    groups: list,
+    share: bool = True,
+    min_saved: int | None = None,
+) -> PackedRow:
     """The packed row of sequences that share prefixes only inside their group (preference pairs: the prompt of a
     pair's chosen and rejected answers, and whatever their answers start with in common, forwarded once). The exact
     trie of every group: the levels are those of one group's trie (two for pairs), whatever the number of groups,
     so the decision is taken for the row: when all its groups together save less than a tree level costs
-    (TREE_MIN_SAVED forwarded tokens per level below the roots), the row is laid out flat (varlen)."""
+    (`min_saved` or TREE_MIN_SAVED forwarded tokens per level below the roots), the row is laid out flat (varlen)."""
+    threshold = TREE_MIN_SAVED if min_saved is None else min_saved
     if share:
         row = PackedRow.build(sequences, True, groups=groups)
         saved = sum(len(s) for s in sequences) - row.num_tokens
-        if saved >= TREE_MIN_SAVED * (len(row.levels) - 1):  # (one level: nothing below the roots to pay for)
+        if saved >= threshold * (len(row.levels) - 1):  # (one level: nothing below the roots to pay for)
             return row
     return PackedRow.build(sequences, False)
 
 
-def pack_amortized(sequences: list[list[int]] | list[np.ndarray], share: bool = True) -> PackedRow:
-    """The packed row of sequences whose shared runs are short one by one and many together (on-policy
-    distillation: the prompts of a micro-batch's groups, a few hundred tokens each under their k completions). pack
-    asks every shared run to save a tree level's cost by itself; here the levels are paid for by the row: the
-    layout is the one with the lowest cost (forwarded tokens + TREE_MIN_SAVED per level below the roots) among the
-    tries that keep the runs saving at least TREE_MIN_SAVED, a quarter of it, a sixteenth, ... forwarded tokens
-    (shorter runs copied into their branches: the first tokens completions happen to agree on would each add a
-    level). A row that no tree makes cheaper is laid out flat (varlen)."""
+def pack_amortized(
+    sequences: list[list[int]] | list[np.ndarray],
+    share: bool = True,
+    min_saved: int | None = None,
+) -> PackedRow:
+    """The packed row of sequences whose shared runs are short one by one and many together (GRPO / on-policy
+    distillation: the prompts of a micro-batch's groups under their k completions). `pack` asks every shared run
+    to save a tree level's cost by itself; here the levels are paid for by the row: the layout is the one with the
+    lowest cost (forwarded tokens + `level_cost` per level below the roots) among the tries that keep the runs
+    saving at least `level_cost`, a quarter of it, a sixteenth, ... forwarded tokens (shorter runs copied into
+    their branches: the first tokens completions happen to agree on would each add a level). A row that no tree
+    makes cheaper is laid out flat (varlen)."""
+    level_cost = TREE_MIN_SAVED if min_saved is None else min_saved
     if share:
         arrays = [np.asarray(s, dtype=np.int64) for s in sequences]
         if not arrays or any(len(a) == 0 for a in arrays):
@@ -660,11 +762,13 @@ def pack_amortized(sequences: list[list[int]] | list[np.ndarray], share: bool = 
         trie = _Trie(arrays, share=True)
         for i in range(len(arrays)):
             trie.insert(i)
+        if level_cost <= 0:
+            return PackedRow._layout(trie, 0)
         total = sum(len(a) for a in arrays)
-        best, best_cost, threshold = None, total, TREE_MIN_SAVED
+        best, best_cost, threshold = None, total, level_cost
         while threshold >= 1:
             row = PackedRow._layout(trie, threshold)
-            cost = row.num_tokens + TREE_MIN_SAVED * (len(row.levels) - 1)
+            cost = row.num_tokens + level_cost * (len(row.levels) - 1)
             if cost < best_cost:
                 best, best_cost = row, cost
             threshold //= 4
@@ -695,6 +799,44 @@ def forward_packed(model: nn.Module, support: PackingSupport, row: PackedRow, de
 # ── planning micro-batches ─────────────────────────────────────────────────────
 
 
+def _enforce_packed_budget(
+    bin_indices: list[int],
+    arrays: list[np.ndarray],
+    groups: list,
+    budget: int,
+    min_saved: int,
+) -> list[list[int]]:
+    """Split `bin_indices` if un-sharing under `min_saved` pushes `pack_amortized(...).num_tokens` above `budget`.
+    Guarantees every returned multi-sequence bin satisfies `row.num_tokens <= budget`."""
+    if len(bin_indices) <= 1:
+        return [bin_indices]
+    row = pack_amortized([arrays[i] for i in bin_indices], share=True, min_saved=min_saved)
+    if row.num_tokens <= budget:
+        return [bin_indices]
+    # Keep groups / shared-prefix families contiguous when splitting so prefix sharing is preserved where possible.
+    clusters: dict[tuple, list[int]] = {}
+    for idx in bin_indices:
+        key = (groups[idx], int(arrays[idx][0]))
+        clusters.setdefault(key, []).append(idx)
+    cluster_list = list(clusters.values())
+    if len(cluster_list) > 1:
+        target = len(bin_indices) / 2
+        best_k, best_diff, acc = 1, float("inf"), 0
+        for k in range(1, len(cluster_list)):
+            acc += len(cluster_list[k - 1])
+            diff = abs(acc - target)
+            if diff < best_diff:
+                best_k, best_diff = k, diff
+        left = [i for c in cluster_list[:best_k] for i in c]
+        right = [i for c in cluster_list[best_k:] for i in c]
+    else:
+        mid = len(bin_indices) // 2
+        left, right = bin_indices[:mid], bin_indices[mid:]
+    return _enforce_packed_budget(left, arrays, groups, budget, min_saved) + _enforce_packed_budget(
+        right, arrays, groups, budget, min_saved
+    )
+
+
 def plan(
     sequences: list[list[int]] | list[np.ndarray],
     groups: list,
@@ -702,21 +844,20 @@ def plan(
     budget: int,
     share: bool,
     gather_budget: int | None = None,
+    min_saved: int = 0,
+    cascade: bool = False,
 ) -> list[list[int]]:
     """Micro-batches (lists of sequence indices) of at most `budget` packed tokens and `budget` loss terms.
 
     varlen (share False): first-fit decreasing on the sequences' lengths.
     tree (share True): a group at a time, longest groups first; each sequence goes to the micro-batch whose trie
     already holds the longest prefix of it, among those it fits (its new tokens counted, not its length).
-    A sequence longer than the budget gets a micro-batch of its own. The tree's budget counts the exact trie's
-    tokens: the row the trainer packs (pack) copies short shared runs into their branches, which adds less than
-    TREE_MIN_SAVED tokens per run.
+    A sequence longer than the budget gets a micro-batch of its own. When `min_saved > 0`, a post-layout check
+    splits any bin whose `pack_amortized(..., min_saved=min_saved)` row exceeds `budget` due to un-shared nodes.
 
-    `gather_budget` (tree): at most this many gathered K/V rows per micro-batch (None: no bound). The packed
-    tokens count a shared prefix once, but every segment's attention reads its whole root-to-segment path, so a
-    layer gathers about (sequences x shared prefix) K/V rows: a 12k-token prompt with 32 completions is ~13k
-    packed tokens and ~390k gathered rows. A group that exceeds it is spread over several micro-batches (its
-    prefix is then forwarded once in each)."""
+    `gather_budget` (tree): at most this many gathered K/V rows per micro-batch (None: no bound). When
+    `cascade=True`, 2-level tries (served by zero-gather Cascade FlashAttention) are exempt from `gather_budget`
+    so large-G groups are not unnecessarily split; 3+ level tries still honor `gather_budget`."""
     arrays = [np.asarray(s, dtype=np.int64) for s in sequences]
     if not share:
         order = sorted(range(len(arrays)), key=lambda i: len(arrays[i]), reverse=True)
@@ -744,11 +885,16 @@ def plan(
         for i in sorted(members, key=lambda i: len(arrays[i]), reverse=True):
             best, best_match = -1, -1
             for b, trie in enumerate(tries):
-                match, gathered = trie.probe(arrays[i])
+                match, gathered, stays_two_level = trie._probe_impl(arrays[i])
+                gather_ok = (
+                    gather_budget is None
+                    or (cascade and stays_two_level)
+                    or trie.gathered + gathered <= gather_budget
+                )
                 if (
                     trie.unique + len(arrays[i]) - match <= budget
                     and terms[b] + trained[i] <= budget
-                    and (gather_budget is None or trie.gathered + gathered <= gather_budget)
+                    and gather_ok
                     and match > best_match
                 ):
                     best, best_match = b, match
@@ -760,6 +906,11 @@ def plan(
             tries[best].insert(i)
             terms[best] += trained[i]
             bins[best].append(i)
+    if min_saved > 0:
+        checked: list[list[int]] = []
+        for b in bins:
+            checked.extend(_enforce_packed_budget(b, arrays, groups, budget, min_saved))
+        return checked
     return bins
 
 
@@ -861,6 +1012,268 @@ class TreeFlashAttention(torch.autograd.Function):
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None, None, None, None, None
 
 
+def _cascade_flash_capable(row: PackedRow) -> bool:
+    """Whether 2-level Cascade FlashAttention can run `row`: requires a 2-level cascade-eligible row and NVIDIA
+    FlashAttention varlen LSE layout [H, total_q] (ROCm uses 3D [B, H, max_q] and falls back to TreeFlashAttention)."""
+    return not torch.version.hip and row.cascade_eligible
+
+
+class _CascadeTreeFlashAttention(torch.autograd.Function):
+    """Split-prefix (Cascade) variable-length FlashAttention for 2-level prefix trees: ZERO K/V gather and ZERO
+    atomic `index_add_` in backward.
+
+    Layout invariant (guaranteed by `PackedRow._layout` + `cascade_tensors`):
+      * Parent roots occupy contiguous `[0 : n_parent_root]` (childless roots in `[n_parent_root : n_root]`).
+      * Leaves occupy contiguous `[n_root : N]`, grouped and ordered by parent root `0 .. R_parent - 1`.
+
+    Forward:
+      1. Causal self-attention on all segments `[0 : N]` (`cu_seg`). Roots `[0 : n_root]` are final.
+      2. Non-causal cross-attention of leaves `q[n_root:]` against parent roots `k[:n_parent_root], v[:n_parent_root]`
+         (`cu_q_cross`, `cu_k_cross`).
+      3. Exact online LSE merge on `[n_root : N]` (without mutating `out_self`/`lse_self` in-place so selective
+         activation checkpointing caches remain untouched).
+
+    Backward:
+      1. Causal self-attention backward on `[0 : N]` with `(out_merged, lse_merged)` -> `(dq, dk, dv)`.
+      2. Non-causal cross-attention backward on leaves vs parent roots with `(dout[n_root:], out_merged[n_root:],
+         lse_merged[:, n_root:].contiguous())` -> `(dq_c, dk_c, dv_c)` already reduced across all sibling leaves.
+      3. Three contiguous in-place adds: `dq[n_root:] += dq_c`, `dk[:n_parent_root] += dk_c`, `dv[:n_parent_root] += dv_c`."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q,
+        k,
+        v,
+        cu_seg,
+        cu_q_cross,
+        cu_k_cross,
+        max_seg: int,
+        max_q_cross: int,
+        max_k_cross: int,
+        n_root: int,
+        n_parent_root: int,
+        scale: float,
+    ):
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        out_s, lse_s, rng_s, unused_s, _ = torch.ops.aten._flash_attention_forward(
+            q, k, v, cu_seg, cu_seg, max_seg, max_seg, 0.0, True, False, scale=scale
+        )
+        out_c, lse_c, rng_c, unused_c, _ = torch.ops.aten._flash_attention_forward(
+            q[n_root:],
+            k[:n_parent_root],
+            v[:n_parent_root],
+            cu_q_cross,
+            cu_k_cross,
+            max_q_cross,
+            max_k_cross,
+            0.0,
+            False,
+            False,
+            scale=scale,
+        )
+        lse_s_leaf = lse_s[:, n_root:]  # [H, N_leaf] float32
+        lse_leaf = torch.logaddexp(lse_s_leaf, lse_c)  # [H, N_leaf] float32
+        w_s = torch.exp(lse_s_leaf - lse_leaf).transpose(0, 1).unsqueeze(-1)  # [N_leaf, H, 1]
+        w_c = torch.exp(lse_c - lse_leaf).transpose(0, 1).unsqueeze(-1)  # [N_leaf, H, 1]
+        out_leaf = (out_s[n_root:].float() * w_s + out_c.float() * w_c).to(q.dtype)
+        out = torch.cat([out_s[:n_root], out_leaf], dim=0)
+        lse = torch.cat([lse_s[:, :n_root], lse_leaf], dim=1)
+        ctx.save_for_backward(
+            q, k, v, out, lse, rng_s, unused_s, rng_c, unused_c, cu_seg, cu_q_cross, cu_k_cross
+        )
+        ctx.max_seg = max_seg
+        ctx.max_q_cross = max_q_cross
+        ctx.max_k_cross = max_k_cross
+        ctx.n_root = n_root
+        ctx.n_parent_root = n_parent_root
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k, v, out, lse, rng_s, unused_s, rng_c, unused_c, cu_seg, cu_q_cross, cu_k_cross = ctx.saved_tensors
+        n_root = ctx.n_root
+        n_parent_root = ctx.n_parent_root
+        dout = dout.contiguous()
+        dq, dk, dv = torch.ops.aten._flash_attention_backward(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_seg,
+            cu_seg,
+            ctx.max_seg,
+            ctx.max_seg,
+            0.0,
+            True,
+            rng_s,
+            unused_s,
+            scale=ctx.scale,
+        )
+        dq_c, dk_c, dv_c = torch.ops.aten._flash_attention_backward(
+            dout[n_root:],
+            q[n_root:],
+            k[:n_parent_root],
+            v[:n_parent_root],
+            out[n_root:],
+            lse[:, n_root:].contiguous(),
+            cu_q_cross,
+            cu_k_cross,
+            ctx.max_q_cross,
+            ctx.max_k_cross,
+            0.0,
+            False,
+            rng_c,
+            unused_c,
+            scale=ctx.scale,
+        )
+        dq[n_root:].add_(dq_c)
+        dk[:n_parent_root].add_(dk_c)
+        dv[:n_parent_root].add_(dv_c)
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None
+
+
+def _varlen_math_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_k: torch.Tensor,
+    causal: bool,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact varlen attention forward in fp32/fp64 returning (out [N_q, H, D], lse [H, N_q])."""
+    dtype = torch.promote_types(q.dtype, torch.float32)
+    h, h_kv = q.shape[1], k.shape[1]
+    groups = h // h_kv
+    out = torch.empty_like(q)
+    lse = torch.empty((h, q.shape[0]), dtype=dtype, device=q.device)
+    cu_q_list = cu_q.tolist()
+    cu_k_list = cu_k.tolist()
+    for b in range(len(cu_q_list) - 1):
+        q_lo, q_hi = cu_q_list[b], cu_q_list[b + 1]
+        k_lo, k_hi = cu_k_list[b], cu_k_list[b + 1]
+        qb = q[q_lo:q_hi].transpose(0, 1).to(dtype)
+        kb = k[k_lo:k_hi].repeat_interleave(groups, 1).transpose(0, 1).to(dtype)
+        vb = v[k_lo:k_hi].repeat_interleave(groups, 1).transpose(0, 1).to(dtype)
+        s = (qb @ kb.transpose(-1, -2)) * scale
+        if causal:
+            s = s.masked_fill(torch.ones_like(s, dtype=torch.bool).triu(1), float("-inf"))
+        lse_b = torch.logsumexp(s, dim=-1)
+        p_b = torch.exp(s - lse_b.unsqueeze(-1))
+        out[q_lo:q_hi] = (p_b @ vb).transpose(0, 1).to(q.dtype)
+        lse[:, q_lo:q_hi] = lse_b
+    return out, lse
+
+
+def _varlen_math_backward(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_k: torch.Tensor,
+    causal: bool,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact varlen attention backward using merged `(out, lse)` (mirrors `_flash_attention_backward`)."""
+    dtype = torch.promote_types(q.dtype, torch.float32)
+    h, h_kv = q.shape[1], k.shape[1]
+    groups = h // h_kv
+    dq = torch.zeros_like(q)
+    dk = torch.zeros_like(k)
+    dv = torch.zeros_like(v)
+    cu_q_list = cu_q.tolist()
+    cu_k_list = cu_k.tolist()
+    for b in range(len(cu_q_list) - 1):
+        q_lo, q_hi = cu_q_list[b], cu_q_list[b + 1]
+        k_lo, k_hi = cu_k_list[b], cu_k_list[b + 1]
+        qb = q[q_lo:q_hi].transpose(0, 1).to(dtype)
+        kb = k[k_lo:k_hi].repeat_interleave(groups, 1).transpose(0, 1).to(dtype)
+        vb = v[k_lo:k_hi].repeat_interleave(groups, 1).transpose(0, 1).to(dtype)
+        ob = out[q_lo:q_hi].transpose(0, 1).to(dtype)
+        dob = dout[q_lo:q_hi].transpose(0, 1).to(dtype)
+        lse_b = lse[:, q_lo:q_hi].to(dtype)
+        s = (qb @ kb.transpose(-1, -2)) * scale
+        if causal:
+            s = s.masked_fill(torch.ones_like(s, dtype=torch.bool).triu(1), float("-inf"))
+        p = torch.exp(s - lse_b.unsqueeze(-1))
+        dv_b = p.transpose(-1, -2) @ dob
+        dp = dob @ vb.transpose(-1, -2)
+        ds = p * (dp - (dob * ob).sum(-1, keepdim=True))
+        dq_b = (ds @ kb) * scale
+        dk_b = (ds.transpose(-1, -2) @ qb) * scale
+        if groups > 1:
+            dk_b = dk_b.view(h_kv, groups, k_hi - k_lo, -1).sum(1)
+            dv_b = dv_b.view(h_kv, groups, k_hi - k_lo, -1).sum(1)
+        dq[q_lo:q_hi] = dq_b.transpose(0, 1).to(q.dtype)
+        dk[k_lo:k_hi] = dk_b.transpose(0, 1).to(k.dtype)
+        dv[k_lo:k_hi] = dv_b.transpose(0, 1).to(v.dtype)
+    return dq, dk, dv
+
+
+class _CascadeTreeMathAttention(torch.autograd.Function):
+    """CPU/math exact mirror of `_CascadeTreeFlashAttention` using identical Cascade metadata, LSE merge,
+    and 2-pass backward accumulation."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, cu_seg, cu_q_cross, cu_k_cross, n_root: int, n_parent_root: int, scale: float):
+        dtype = torch.promote_types(q.dtype, torch.float32)
+        out_s, lse_s = _varlen_math_forward(q, k, v, cu_seg, cu_seg, True, scale)
+        out_c, lse_c = _varlen_math_forward(
+            q[n_root:], k[:n_parent_root], v[:n_parent_root], cu_q_cross, cu_k_cross, False, scale
+        )
+        lse_s_leaf = lse_s[:, n_root:]
+        lse_leaf = torch.logaddexp(lse_s_leaf, lse_c)
+        w_s = torch.exp(lse_s_leaf - lse_leaf).transpose(0, 1).unsqueeze(-1)
+        w_c = torch.exp(lse_c - lse_leaf).transpose(0, 1).unsqueeze(-1)
+        out_leaf = (out_s[n_root:].to(dtype) * w_s + out_c.to(dtype) * w_c).to(q.dtype)
+        out = torch.cat([out_s[:n_root], out_leaf], dim=0)
+        lse = torch.cat([lse_s[:, :n_root], lse_leaf], dim=1)
+        ctx.save_for_backward(q, k, v, out, lse, cu_seg, cu_q_cross, cu_k_cross)
+        ctx.n_root = n_root
+        ctx.n_parent_root = n_parent_root
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k, v, out, lse, cu_seg, cu_q_cross, cu_k_cross = ctx.saved_tensors
+        n_root, n_parent_root = ctx.n_root, ctx.n_parent_root
+        dout = dout.contiguous()
+        dq, dk, dv = _varlen_math_backward(dout, q, k, v, out, lse, cu_seg, cu_seg, True, ctx.scale)
+        dq_c, dk_c, dv_c = _varlen_math_backward(
+            dout[n_root:],
+            q[n_root:],
+            k[:n_parent_root],
+            v[:n_parent_root],
+            out[n_root:],
+            lse[:, n_root:].contiguous(),
+            cu_q_cross,
+            cu_k_cross,
+            False,
+            ctx.scale,
+        )
+        dq[n_root:].add_(dq_c)
+        dk[:n_parent_root].add_(dk_c)
+        dv[:n_parent_root].add_(dv_c)
+        return dq, dk, dv, None, None, None, None, None, None
+
+
+def _cascade_math_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, row: PackedRow, scale: float
+) -> torch.Tensor:
+    """Exact CPU-testable Cascade attention over a 2-level `PackedRow` using the same metadata and LSE merge
+    as `_CascadeTreeFlashAttention`."""
+    cu_seg, cu_q_c, cu_k_c, _, _, _, n_root, n_parent_root = row.cascade_tensors(q.device)
+    return _CascadeTreeMathAttention.apply(q, k, v, cu_seg, cu_q_c, cu_k_c, n_root, n_parent_root, scale)
+
+
 def _math_attention(q, k, v, mask, scale):
     """q [N, H, D], k / v [N, Hkv, D], mask [N, N] -> [N, H, D] (at least fp32 inside)."""
     groups = q.shape[1] // k.shape[1]
@@ -889,37 +1302,72 @@ def _device_key(device) -> str:
 
 
 def verify_flash_tree(device, dtype=torch.bfloat16) -> None:
-    """The flash tree path against the math path on a small random tree, forward and backward; once per device
-    and dtype, outside any model forward. The causal alignment of the variable-length kernel (bottom-right) is
-    what makes a segment see its ancestors: a kernel that aligned it top-left would silently compute something
-    else."""
+    """The flash tree paths (3-level general TreeFlashAttention and 2-level Cascade _CascadeTreeFlashAttention)
+    against the math path on small random trees, forward and backward; once per device and dtype, outside any
+    model forward. The causal alignment of the variable-length kernel (bottom-right) is what makes a segment see
+    its ancestors: a kernel that aligned it top-left would silently compute something else."""
     key = (_device_key(device), dtype)
     if key in _VERIFIED:
         return
-    gen = torch.Generator().manual_seed(0)
-    seqs = [[1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 10, 11, 12], [1, 2, 3, 4, 10, 13], [20, 21, 22]]
-    row = PackedRow.build(seqs, share=True)
-    n = row.num_tokens
-    with torch.enable_grad(), torch.autocast("cuda", enabled=False):
-        q = torch.randn(n, 4, 64, generator=gen).to(device, dtype).requires_grad_(True)
-        k = torch.randn(n, 2, 64, generator=gen).to(device, dtype).requires_grad_(True)
-        v = torch.randn(n, 2, 64, generator=gen).to(device, dtype).requires_grad_(True)
-        grad = torch.randn(n, 4, 64, generator=gen).to(device, dtype)
-        scale = 0.125
-        q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
-        out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
-        got = torch.autograd.grad(out, (q, k, v), grad)
-        qf, kf, vf = (t.detach().double().requires_grad_(True) for t in (q, k, v))
-        ref = _math_attention(qf, kf, vf, row.attention_mask(device), scale)
-        want = torch.autograd.grad(ref, (qf, kf, vf), grad.double())
-    errors = [(out.double() - ref).abs().max().item()]
-    errors += [(a.double() - b).abs().max().item() for a, b in zip(got, want)]
+
+    def _check_against_math(row: PackedRow, seed: int, use_cascade: bool) -> list[float]:
+        gen = torch.Generator().manual_seed(seed)
+        n = row.num_tokens
+        with torch.enable_grad(), torch.autocast("cuda", enabled=False):
+            q = torch.randn(n, 4, 64, generator=gen).to(device, dtype).requires_grad_(True)
+            k = torch.randn(n, 2, 64, generator=gen).to(device, dtype).requires_grad_(True)
+            v = torch.randn(n, 2, 64, generator=gen).to(device, dtype).requires_grad_(True)
+            grad = torch.randn(n, 4, 64, generator=gen).to(device, dtype)
+            scale = 0.125
+            if use_cascade:
+                cu_seg, cu_q_c, cu_k_c, max_seg, max_q_c, max_k_c, n_root, n_parent_root = row.cascade_tensors(device)
+                out = _CascadeTreeFlashAttention.apply(
+                    q, k, v, cu_seg, cu_q_c, cu_k_c, max_seg, max_q_c, max_k_c, n_root, n_parent_root, scale
+                )
+            else:
+                q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
+                out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
+            got = torch.autograd.grad(out, (q, k, v), grad)
+            qf, kf, vf = (t.detach().double().requires_grad_(True) for t in (q, k, v))
+            ref = _math_attention(qf, kf, vf, row.attention_mask(device), scale)
+            want = torch.autograd.grad(ref, (qf, kf, vf), grad.double())
+        errs = [(out.double() - ref).abs().max().item()]
+        errs += [(a.double() - b).abs().max().item() for a, b in zip(got, want)]
+        return errs
+
+    # 1. 3-level general tree (GQA, childless root, branching grandchildren)
+    row_3 = PackedRow.build(
+        [[1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 10, 11, 12], [1, 2, 3, 4, 10, 13], [20, 21, 22]],
+        share=True,
+    )
+    errors = _check_against_math(row_3, seed=0, use_cascade=False)
     if max(errors) > 5e-2:
         raise PackingError(
             f"the flash tree attention disagrees with the reference on {device} ({dtype}): max errors {errors}. "
             "The variable-length flash kernel behind torch must align its causal mask bottom-right (FlashAttention "
             ">= 2.1). Use train.packing padded or varlen."
         )
+    # 2. 2-level Cascade tree (GQA, multiple parent roots, childless roots interleaved, 1-token leaves)
+    if not torch.version.hip:
+        row_2 = PackedRow.build(
+            [
+                [30, 31, 32],  # childless root before parent roots
+                [1, 2, 3, 4, 5, 6],
+                [1, 2, 3, 4, 7],  # 1-token leaf
+                [1, 2, 3, 4, 8, 9, 10],
+                [40],  # 1-token childless root between parent roots
+                [50, 51, 52, 60, 61],
+                [50, 51, 52, 70],  # 1-token leaf on second parent root
+            ],
+            share=True,
+        )
+        cascade_errors = _check_against_math(row_2, seed=1, use_cascade=True)
+        if max(cascade_errors) > 5e-2:
+            raise PackingError(
+                f"the cascade flash tree attention disagrees with the reference on {device} ({dtype}): "
+                f"max errors {cascade_errors}. Use train.packing padded or varlen."
+            )
+        errors = [max(a, b) for a, b in zip(errors, cascade_errors)]
     _VERIFIED[key] = errors
 
 
@@ -949,8 +1397,14 @@ def packed_attention(module, query, key, value, row: PackedRow, scaling, dropout
                 raise PackingError(
                     "the flash tree attention runs after its self-check: call prepare_model(model, device) first"
                 )
-            q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
-            out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
+            if _cascade_flash_capable(row):
+                cu_seg, cu_q_c, cu_k_c, max_seg, max_q_c, max_k_c, n_root, n_parent_root = row.cascade_tensors(device)
+                out = _CascadeTreeFlashAttention.apply(
+                    q, k, v, cu_seg, cu_q_c, cu_k_c, max_seg, max_q_c, max_k_c, n_root, n_parent_root, scale
+                )
+            else:
+                q_idx, kv_idx, cu_q, cu_k, max_q, max_k = row.attention_chains(device)
+                out = TreeFlashAttention.apply(q, k, v, kv_idx, cu_q, cu_k, max_q, max_k, scale, q_idx)
         return out.unsqueeze(0)
     if row.num_tokens > MATH_ATTENTION_WARN_TOKENS and not _WARNED.is_set():
         _WARNED.set()
@@ -1123,6 +1577,8 @@ class PackingSupport:
 
     attention: set  # ids of the softmax-attention modules
     linear: set  # ids of the Gated DeltaNet modules
+    min_saved: int = TREE_MIN_SAVED  # model-aware level threshold for pack / pack_groups / pack_amortized
+    cascade: bool = False  # True on NVIDIA CUDA where 2-level Cascade FlashAttention avoids K/V gather
 
     def check(self, row: PackedRow) -> None:
         missing_attention = self.attention - row.attention_layers
@@ -1134,6 +1590,46 @@ class PackingSupport:
                 "must be configured for sdpa (rerouted by palingenesis), and its recurrent layers must be "
                 "transformers' Gated DeltaNet."
             )
+
+
+def _active_params(model: nn.Module) -> float:
+    """Estimated active parameters per token (accounts for MoE routed-expert sparsity when configured)."""
+    cfg = getattr(model, "config", None)
+    text = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+    num_experts = (
+        getattr(text, "num_experts", None)
+        or getattr(text, "num_local_experts", None)
+        or getattr(text, "n_routed_experts", None)
+        or 0
+    )
+    top_k = getattr(text, "num_experts_per_tok", None) or 0
+    expert_scale = (top_k / num_experts) if (num_experts > 1 and 0 < top_k < num_experts) else 1.0
+    total = 0.0
+    seen: set[int] = set()
+    for name, p in model.named_parameters():
+        if id(p) in seen:
+            continue
+        seen.add(id(p))
+        n = p.numel()
+        if expert_scale < 1.0 and "experts" in name and "shared_expert" not in name:
+            total += n * expert_scale
+        else:
+            total += n
+    return total
+
+
+def _compute_min_saved(model: nn.Module, n_linear: int) -> int:
+    """Model-aware tree level threshold (forwarded tokens saved to justify a tree level).
+    Pure-attention models pay no DeltaNet level overhead (64 tokens); hybrid DeltaNet models scale
+    proportionally to `n_linear` and inversely with active parameter count (clamped to [64, 2048],
+    capped by `TREE_MIN_SAVED`)."""
+    cap = TREE_MIN_SAVED
+    floor = min(64, cap)
+    if n_linear == 0:
+        return floor
+    active = _active_params(model)
+    raw = round(cap * (n_linear / 18) / max(active / 0.8e9, 0.25))
+    return max(floor, min(cap, raw))
 
 
 def _attention_modules(model: nn.Module, linear: set) -> set:
@@ -1221,4 +1717,9 @@ def prepare_model(model: nn.Module, device=None) -> PackingSupport:
     if on_cuda:
         for dtype in (torch.bfloat16, torch.float16):
             verify_flash_tree(device, dtype)
-    return PackingSupport(attention=_attention_modules(model, linear), linear=linear)
+    return PackingSupport(
+        attention=_attention_modules(model, linear),
+        linear=linear,
+        min_saved=_compute_min_saved(model, len(linear)),
+        cascade=on_cuda and not torch.version.hip,
+    )

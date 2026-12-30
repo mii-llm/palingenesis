@@ -542,36 +542,25 @@ micro-batch forwards: padded tokens, the trajectories' tokens (`varlen`) or the 
 keeps at most `micro_tokens` trained tokens per micro-batch, the head's work). The `tree` planner sends a trajectory to the
 micro-batch whose trie already holds the longest prefix of it, so a group is not split while it fits.
 
-Not every shared token is worth sharing. Each segment boundary is a tree level, and a level costs every Gated DeltaNet
-layer one more kernel call (forward and backward) and the attention a gathered path, whatever the segments hold: about
-0.08 s per level and micro-batch on the A100 run below, the time of ~1500 forwarded tokens. So a shared run becomes a
-segment of its own only when that saves at least 2048 forwarded tokens (its length x the copies it replaces - 1;
-`tree_packing.TREE_MIN_SAVED`); a run that saves less (the first tokens a group's rollouts happen to agree on, a chat
-template's opening tokens, a short prompt) is copied into its branches. A micro-batch in which nothing is worth a
-level is laid out end to end, exactly as `varlen`: with short prompts `tree` is `varlen`. `train.micro_tokens` counts
-the exact trie; the copies add less than 2048 tokens per run.
+Not every shared token is worth sharing. Each segment boundary is a tree level, and on hybrid linear-attention models a level costs every Gated DeltaNet layer one more kernel call (forward and backward). `prepare_model()` therefore computes a **model-aware sharing threshold** (`PackingSupport.min_saved`):
 
-`micro_tokens` counts a shared prefix once, but each branch's attention reads its whole root-to-branch path, so a layer
-gathers about (trajectories x shared prefix) key / value rows: a 12k-token prompt with 32 completions is ~13k packed
-tokens and ~390k gathered rows. These rows are transient (one layer at a time, forward and backward), and
-`train.packing_gather_tokens` bounds them per micro-batch (0, the default: 8 x `micro_tokens`). A group above the bound is
-spread over several micro-batches, its prefix forwarded once in each: with long prompts and large groups, raise it as far
-as memory allows to keep the whole group in one tree.
+- **Pure-attention models** (no linear-attention layers): low threshold (`64` saved tokens), so even moderate prompts are shared without leaving speed on the table.
+- **Hybrid Gated DeltaNet models**: scales with the number of linear-attention layers and inversely with active parameter count (up to `TREE_MIN_SAVED = 2048` on small 0.8B hybrids, and progressively lower on larger hybrids where per-token FLOPs dominate kernel launch overhead).
+
+Shared runs saving fewer tokens than `min_saved` are copied into their branches rather than creating a new level. The `tree` planner (`plan()`) accounts for `min_saved` up front and enforces `row.num_tokens <= train.micro_tokens` as a hard invariant (recursively splitting a bin if un-sharing would push it past the budget).
+
+For **2-level trees** (shared prompt → sibling completions, which covers almost all GRPO and DPO micro-batches), palingenesis uses **Cascade / Split-Prefix FlashAttention** (`_CascadeTreeFlashAttention` on CUDA):
+
+- **Zero K/V gather and zero atomic scatter:** runs one causal varlen FlashAttention pass on all segments (finalizing the shared root prefixes), one non-causal varlen FlashAttention pass of all sibling leaves directly against their un-copied root K/V, and merges them via exact fp32 online log-sum-exp. Backward runs two matching FlashAttention backward passes whose prefix gradients are summed directly into the root K/V tensors without `index_select` gathers, `dkg/dvg` scratch buffers, or contended `index_add_` atomics.
+- **Exempt from `train.packing_gather_tokens`:** because 2-level Cascade trees never materialize gathered `(trajectories × prefix)` K/V buffers, `plan()` keeps large-`group_size` prompt groups intact in one micro-batch.
+- **3+ level trees (and ROCm):** fall back seamlessly to the general gathered `TreeFlashAttention`, where `train.packing_gather_tokens` (0, the default: 8 × `micro_tokens`) bounds transient gathered rows per micro-batch.
 
 How it is computed:
 
 - **Layout.** The trie is cut into segments, runs of tokens that end where trajectories branch or end, laid out level by
-  level. Every token keeps its position in its trajectories as position id, so rotary embeddings see what the unpacked
-  forward sees.
-- **Attention.** Each segment's queries attend to the keys and values of their root-to-segment path, gathered by index, in
-  one variable-length flash call whose causal mask is aligned bottom-right: a query sees every ancestor token and its own
-  causal past, nothing of its siblings. The kernel is torch's own FlashAttention-2 (`aten._flash_attention_forward`, the
-  variable-length kernel SFT packing uses): no flash-attn package is needed. The backward gathers the paths again
-  instead of saving them, and sums the gradients of shared keys and values in fp32. Because a top-left aligned kernel would silently compute something else, the trainer
-  checks the tree path against an exact reference at startup and refuses to train if they disagree. Without a flash kernel
-  (CPU, fp32) an explicit `[N, N]` ancestor mask computes the same attention (the reference path; memory grows with `N^2`).
-  On a GPU there is no fallback to it: a model whose head dims the kernel does not take (above 256, not a multiple of 8,
-  or query / key dims other than the value's, as in multi-head latent attention) is refused at startup.
+  level (with parent-roots ordered before childless roots so 2-level Cascade accesses contiguous root slices). Every token keeps its position in its trajectories as position id, so rotary embeddings see what the unpacked forward sees.
+- **Attention.** On CUDA (non-ROCm) 2-level trees use Cascade FlashAttention; 3+ level trees (and ROCm) gather each segment's root-to-segment K/V path in one bottom-right causal varlen FlashAttention call (`aten._flash_attention_forward`, torch's built-in FlashAttention-2 — no external `flash-attn` package needed). Both paths are verified at startup (`verify_flash_tree`, forward and backward) against an exact math reference and refused if they disagree. Without a flash kernel (CPU, fp32) an explicit `[N, N]` ancestor mask computes the same attention (reference path; memory grows with `N^2`). On a GPU there is no fallback to it: head dims the kernel does not take (above 256, not a multiple of 8, or `D_q != D_v`) are refused at startup.
+- **KL reference scoring.** When `train.packing` is `varlen` or `tree`, both standalone `ReferencePolicy` and LoRA `AdapterFreeReference` score trajectories in the same packed / tree layout (and reuse the policy's `PackingSupport` for LoRA, avoiding redundant prompt prefills and `torch.compile` shape recompilations).
 - **Gated DeltaNet** (Qwen3.5, Qwen3-Next). The short convolution of a segment reads the last inputs of its ancestors;
   the chunked delta rule runs once per tree level over the level's segments with the layer's own kernel, each segment
   starting from its parent's final state, and the state's gradient flows back to the parent through autograd. With

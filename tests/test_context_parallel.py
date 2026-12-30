@@ -400,8 +400,11 @@ def test_config_validation_of_context_parallel():
     with pytest.raises(ConfigError, match="needs parallel.fsdp"):
         c.validate()
     c.parallel.fsdp = True
+    for method in ("allgather", "ring", "ulysses"):
+        c.parallel.cp_rotate_method = method
+        c.validate()
     c.parallel.cp_rotate_method = "alltoall"
-    with pytest.raises(ConfigError, match="only allgather"):
+    with pytest.raises(ConfigError, match="allgather, ring, ulysses"):
         c.validate()
     c.parallel.cp_rotate_method = "allgather"
     c.parallel.cp_degree = -1

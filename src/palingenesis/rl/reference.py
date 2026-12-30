@@ -19,36 +19,122 @@ import torch
 from palingenesis.logits import final_hidden_states, output_head
 from palingenesis.opd.teachers import load_causal_lm, right_pad
 from palingenesis.rl.losses import target_logprobs
+from palingenesis.tree_packing import PackingSupport, forward_packed, pack_amortized, plan, prepare_model
 
 
 class ReferencePolicy:
-    def __init__(self, path: str, device: str, pad_id: int, micro_tokens: int, temperature: float = 1.0):
+    def __init__(
+        self,
+        path: str,
+        device: str,
+        pad_id: int,
+        micro_tokens: int,
+        temperature: float = 1.0,
+        packing: str = "padded",
+        packing_support: PackingSupport | None = None,
+        gather_budget: int | None = None,
+    ):
         self.path = path
         self.inv_temperature = 1.0 / temperature  # scored like the policy: logits / rollout.temperature
         self.device = device
         self.pad_id = pad_id
         self.micro_tokens = micro_tokens
+        self.packing = packing
+        self.gather_budget = gather_budget
         self.model = load_causal_lm(path, torch.bfloat16).to(device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
         self.head = output_head(self.model)
+        if packing_support is not None:
+            self.packing_support: PackingSupport | None = packing_support
+        elif packing != "padded":
+            self.packing_support = prepare_model(self.model, device)
+        else:
+            self.packing_support = None
 
     @classmethod
     def of(
-        cls, model: torch.nn.Module, device: str, pad_id: int, micro_tokens: int, temperature: float = 1.0
+        cls,
+        model: torch.nn.Module,
+        device: str,
+        pad_id: int,
+        micro_tokens: int,
+        temperature: float = 1.0,
+        packing: str = "padded",
+        packing_support: PackingSupport | None = None,
+        gather_budget: int | None = None,
     ) -> ReferencePolicy:
         """The scoring of a reference applied to a model that is there already (the policy itself: probes.UpdateKL)."""
         self = cls.__new__(cls)
         self.path, self.inv_temperature = "the policy", 1.0 / temperature
         self.device, self.pad_id, self.micro_tokens = device, pad_id, micro_tokens
         self.model, self.head = model, output_head(model)
+        self.packing = packing
+        self.packing_support = packing_support
+        self.gather_budget = gather_budget
         return self
 
     @torch.no_grad()
     def logprobs(self, trajectories: list[Any]) -> dict[int, torch.Tensor]:
         """{id(trajectory): log π_ref of its trained (sampled) tokens, on the device}."""
+        if not trajectories:
+            return {}
+        if self.packing_support is not None and not any(getattr(t, "images", None) for t in trajectories):
+            return self._logprobs_packed(trajectories)
+        return self._logprobs_padded(trajectories)
+
+    def _logprobs_packed(self, trajectories: list[Any]) -> dict[int, torch.Tensor]:
+        support = self.packing_support
+        assert support is not None
+        share = self.packing == "tree"
+        sequences = [t.prompt_ids + t.tokens[:-1] for t in trajectories]
+        groups = [getattr(t, "group", idx) for idx, t in enumerate(trajectories)]
+        trained = [sum(1 for flag in t.mask if flag) for t in trajectories]
+        parts = plan(
+            sequences,
+            groups,
+            trained,
+            self.micro_tokens,
+            share=share,
+            gather_budget=self.gather_budget if share else None,
+            min_saved=support.min_saved if share else 0,
+            cascade=support.cascade if share else False,
+        )
+        out: dict[int, torch.Tensor] = {}
+        device_type = torch.device(self.device).type
+        cuda = device_type == "cuda"
+        for part in parts:
+            micro = [trajectories[i] for i in part]
+            row = pack_amortized([sequences[i] for i in part], share=share, min_saved=support.min_saved)
+            flat_pos: list[int] = []
+            targets: list[int] = []
+            counts: list[int] = []
+            for local_idx, t in enumerate(micro):
+                sampled = [j for j, flag in enumerate(t.mask) if flag]
+                if sampled:
+                    pos = row.positions(local_idx)
+                    flat_pos.extend(pos[[len(t.prompt_ids) + j - 1 for j in sampled]].tolist())
+                    targets.extend(t.tokens[j] for j in sampled)
+                counts.append(len(sampled))
+            if not targets:
+                for t in micro:
+                    out[id(t)] = torch.empty(0, dtype=torch.float32, device=self.device)
+                continue
+            pos_t = torch.tensor(flat_pos, dtype=torch.long, device=self.device)
+            tgt_t = torch.tensor(targets, dtype=torch.long, device=self.device)
+            with torch.autocast(device_type, dtype=torch.bfloat16, enabled=cuda):
+                states = forward_packed(self.model, support, row, self.device)[0]
+                hidden = states.index_select(0, pos_t)
+            lp, _ = target_logprobs(hidden, self.head, tgt_t, scale=self.inv_temperature)
+            for t, piece in zip(micro, torch.split(lp.detach(), counts)):
+                out[id(t)] = piece
+        return out
+
+    def _logprobs_padded(self, trajectories: list[Any]) -> dict[int, torch.Tensor]:
         out: dict[int, torch.Tensor] = {}
         ordered = sorted(trajectories, key=lambda t: len(t.prompt_ids) + len(t.tokens), reverse=True)
+        device_type = torch.device(self.device).type
+        cuda = device_type == "cuda"
         i = 0
         while i < len(ordered):
             width = len(ordered[i].prompt_ids) + len(ordered[i].tokens) - 1
@@ -56,20 +142,26 @@ class ReferencePolicy:
             micro = ordered[i : i + rows]
             i += rows
             ids, _ = right_pad([t.prompt_ids + t.tokens[:-1] for t in micro], self.pad_id, self.device)
-            positions = torch.zeros(ids.shape, dtype=torch.bool)
-            targets, counts = [], []
-            for row, t in enumerate(micro):
+            seq_width = ids.shape[1]
+            flat_idx: list[int] = []
+            targets: list[int] = []
+            counts: list[int] = []
+            for row_idx, t in enumerate(micro):
                 sampled = [j for j, trained in enumerate(t.mask) if trained]
-                positions[row, [len(t.prompt_ids) + j - 1 for j in sampled]] = True
-                targets += [t.tokens[j] for j in sampled]
+                base = row_idx * seq_width + len(t.prompt_ids) - 1
+                flat_idx.extend(base + j for j in sampled)
+                targets.extend(t.tokens[j] for j in sampled)
                 counts.append(len(sampled))
-            with torch.autocast(
-                self.device.split(":")[0], dtype=torch.bfloat16, enabled=self.device.startswith("cuda")
-            ):
-                hidden = final_hidden_states(self.model, ids, None)[positions.to(self.device)]
-            lp, _ = target_logprobs(
-                hidden, self.head, torch.tensor(targets, device=self.device), scale=self.inv_temperature
-            )
+            if not targets:
+                for t in micro:
+                    out[id(t)] = torch.empty(0, dtype=torch.float32, device=self.device)
+                continue
+            idx_t = torch.tensor(flat_idx, dtype=torch.long, device=self.device)
+            tgt_t = torch.tensor(targets, dtype=torch.long, device=self.device)
+            with torch.autocast(device_type, dtype=torch.bfloat16, enabled=cuda):
+                states = final_hidden_states(self.model, ids, None)
+                hidden = states.reshape(-1, states.shape[-1]).index_select(0, idx_t)
+            lp, _ = target_logprobs(hidden, self.head, tgt_t, scale=self.inv_temperature)
             for t, piece in zip(micro, torch.split(lp.detach(), counts)):
                 out[id(t)] = piece
         return out
@@ -102,6 +194,9 @@ class AdapterFreeReference(ReferencePolicy):
         pad_id: int,
         micro_tokens: int,
         temperature: float = 1.0,
+        packing: str = "padded",
+        packing_support: PackingSupport | None = None,
+        gather_budget: int | None = None,
     ):
         self.path = "the policy's frozen base (adapters off)"
         self.inv_temperature = 1.0 / temperature
@@ -111,6 +206,9 @@ class AdapterFreeReference(ReferencePolicy):
         self.model = model
         self.adapters = adapters
         self.head = output_head(model)
+        self.packing = packing
+        self.packing_support = packing_support
+        self.gather_budget = gather_budget
 
     @torch.no_grad()
     def logprobs(self, trajectories: list[Any]) -> dict[int, torch.Tensor]:

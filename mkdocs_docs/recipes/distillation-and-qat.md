@@ -69,7 +69,7 @@ sources:
   traces:
     format: agent_traces
     path: data/agent_traces.jsonl
-    onset_branches: true                # branch from the student's first error
+    onset_branches: 2                   # up to 2 extra turns regenerated mid-turn where repetition starts
     teacher: strong
 
 train:

@@ -83,6 +83,7 @@ from palingenesis.seco_attention import (
     KVStore,
     attention_cache_active,
     cached_causal_attention,
+    cached_varlen_causal_attention,
     check_host_budget,
     chunk_attention,
     reset_host_budget,
@@ -161,7 +162,25 @@ def _mask(*args, **kwargs):
     return None if plain_causal else sdpa_mask(*args, **kwargs)
 
 
-def _varlen_attention(query, key, value, cu_seqlens, max_len, scaling):
+def _to_blhd(out: torch.Tensor) -> torch.Tensor:
+    out = out.transpose(1, 2)
+    return out if out.is_contiguous() else out.contiguous()
+
+
+def _use_cached_attn(module) -> bool:
+    if getattr(module, "sliding_window", None) is not None:
+        return False
+    cfg = getattr(module, "config", None)
+    if cfg is not None and getattr(cfg, "attn_logit_softcapping", None) is not None:
+        return False
+    if getattr(module, "_pgs_cache_attn", False):
+        return True
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return False
+    return attention_cache_active()
+
+
+def _varlen_attention(query, key, value, cu_seqlens, max_len, scaling, *, use_cache: bool = False):
     """Causal attention within each packed document of a flattened [1, H, L, D] row: the
     flash kernel's variable-length form (cu_seqlens), grouped K/V heads natively. Each
     document attends only to itself, with no mask; the cost is the sum of the documents'
@@ -179,11 +198,24 @@ def _varlen_attention(query, key, value, cu_seqlens, max_len, scaling):
         and key.shape[-1] == value.shape[-1] == head
     ):
         return None
-    q, k, v = (t[0].transpose(0, 1).contiguous() for t in (query, key, value))  # [L, heads, D]
-    cu = cu_seqlens.to(device=q.device, dtype=torch.int32)
+    q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [L, heads, D]
+    q, k, v = (t if t.stride(-1) == 1 else t.contiguous() for t in (q, k, v))
+    cu = (
+        cu_seqlens
+        if (cu_seqlens.device == q.device and cu_seqlens.dtype == torch.int32)
+        else cu_seqlens.to(device=q.device, dtype=torch.int32)
+    )
     if max_len is None:
         max_len = int((cu[1:] - cu[:-1]).max())
-    out = torch.ops.aten._flash_attention_forward(q, k, v, cu, cu, max_len, max_len, 0.0, True, False, scale=scaling)[0]
+    elif isinstance(max_len, torch.Tensor):
+        max_len = int(max_len.item())
+    if use_cache:
+        scale = float(scaling) if scaling is not None else 1.0 / math.sqrt(head)
+        out = cached_varlen_causal_attention(q, k, v, cu, int(max_len), scale)
+    else:
+        out = torch.ops.aten._flash_attention_forward(
+            q, k, v, cu, cu, max_len, max_len, 0.0, True, False, scale=scaling
+        )[0]
     return out.unsqueeze(0)  # [1, L, heads, D]: the layout attention interfaces return
 
 
@@ -211,13 +243,16 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     q_len, kv_len = query.shape[2], key.shape[2]
     causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
     special = any(kwargs.get(k) is not None for k in ("position_bias", "s_aux", "sinks"))
+    cache_attn = _use_cached_attn(module)
     cu_seqlens = kwargs.get("cu_seq_lens_q")
     # packed documents of a flattened row (cu_seq_lens from packing.PackedBatch): variable-length
     # flash attention is exactly the packed block-diagonal causal mask, with or without the mask
     # built (it is not, under PACKED_VARLEN), and activation checkpointing's recompute replays the
     # same arguments, so forward and recompute take the same path
     if cu_seqlens is not None and causal and not special and not dropout and q_len == kv_len:
-        out = _varlen_attention(query, key, value, cu_seqlens, kwargs.get("max_length_q"), scaling)
+        out = _varlen_attention(
+            query, key, value, cu_seqlens, kwargs.get("max_length_q"), scaling, use_cache=cache_attn
+        )
         if out is not None:
             return out, None
     entry = _ACTIVE.get(getattr(module, "layer_idx", None)) if _ACTIVE else None
@@ -228,7 +263,7 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
             query, key, value = query.to(dtype), key.to(dtype), value.to(dtype)
         if attention_mask is None and causal and not special and not dropout:
             out = chunk_attention(query, key, value, store, prefix, scaling, block)
-            return out.transpose(1, 2).contiguous(), None
+            return _to_blhd(out), None
         # Anything else: materialise the prefix (exactly the previous behaviour),
         # routing its gradient into the store's buffer.
         if prefix:
@@ -256,10 +291,10 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     flash_capable = (
         query.is_cuda and query.dtype in (torch.float16, torch.bfloat16) and key.shape[-1] == value.shape[-1] <= 256
     )
-    if attention_cache_active() and flash_capable and q_len == kv_len and not dropout and query.shape[-1] % 8 == 0:
-        scale = scaling if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
+    if cache_attn and flash_capable and q_len == kv_len and not dropout and query.shape[-1] % 8 == 0:
+        scale = float(scaling) if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
         out = cached_causal_attention(query, key, value, scale)
-        return out.transpose(1, 2).contiguous(), None
+        return _to_blhd(out), None
     if flash_capable and q_len == kv_len and not dropout and query.shape[-1] > 128 and query.shape[-1] % 8 == 0:
         # Plain causal self-attention: the flash kernel itself, grouped K/V heads natively.
         # SDPA's dispatcher rules flash out for some shapes it supports (Qwen3.5: head_dim 256
@@ -268,7 +303,7 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
         # torch.compile and selective activation checkpointing see the native flash op without
         # extra transpose/contiguous copies.
         out = chunk_attention(query, key, value, None, 0, scaling, KV_BLOCK)
-        return out.transpose(1, 2).contiguous(), None
+        return _to_blhd(out), None
     extra = {}
     if key.shape[1] != query.shape[1]:
         if flash_capable:
@@ -287,7 +322,7 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     out = torch.nn.functional.scaled_dot_product_attention(
         query, key, value, attn_mask=bias, dropout_p=dropout, scale=scaling, is_causal=q_len == kv_len, **extra
     )
-    return out.transpose(1, 2).contiguous(), None
+    return _to_blhd(out), None
 
 
 def use_chunk_attention(model: nn.Module) -> bool:

@@ -4,6 +4,20 @@
 
 ---
 
+## When to use SeCO (and when not to)
+
+Before enabling SeCO on a single GPU, try **`train.gradient_checkpointing: full` + `memory.tiled_mlp: -1` + `memory.activation_offload: true`** (plus `memory.cache_attention_outputs: true` for long documents; see [Single GPU](single-gpu.md#choosing-a-single-gpu-memory-stack)).
+
+- **Dense full-attention models on discrete GPUs:** full checkpointing with sequence-tiled MLP and boundary offload is typically **both faster and lower GPU memory** than SeCO across moderate-to-long contexts, because SeCO runs an extra Stage-1 forward pass across multiple chunks and always holds the K/V gradient buffer on GPU (even with `seco_kv_offload: true`).
+- **Always pair SeCO with `train.gradient_checkpointing: full` when memory is tight.** Without checkpointing inside each chunk, SeCO holds all layers' full activations for one chunk simultaneously — which often uses more VRAM than full checkpointing over the whole sequence.
+- **Where SeCO genuinely pays off on one GPU:**
+  - **Hybrid linear-attention models (e.g. Qwen3.5, Qwen3-Next)** at very long contexts where even a single linear-attention layer's non-tiled $O(S)$ intermediates exceed GPU VRAM (only a fraction of layers store K/V while linear layers pass bounded chunk states).
+  - **Unified-memory GPUs** where host/device activation offload cannot free memory.
+  - **SpaCO (`memory.spaco_budget`)** when backward compute is the bottleneck and a stochastic gradient estimate is acceptable.
+  - **SeCO-only objectives** (`data.repeat_unlikelihood`, `data.stop_unlikelihood`).
+
+On multiple GPUs, prefer [Context Parallel](multi-gpu.md#context-parallel) (`allgather`, `ring`, or `ulysses`) instead of SeCO. Measure your own model and length on your hardware with `pgs fit` or `pgs bench`.
+
 ## The problem
 
 Backpropagation keeps every layer's activations for the whole sequence until the backward pass. Activation checkpointing shrinks that, but memory still grows with length. The chunked loss removes the logits from the picture, not the activations. A single agentic-coding trace of 200k tokens is therefore out of reach on one GPU, even for a small model.

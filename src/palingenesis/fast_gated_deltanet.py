@@ -18,6 +18,7 @@ when the installed source is not the one recorded here, so a transformers upgrad
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import inspect
 import logging
@@ -35,6 +36,7 @@ SOURCE_SHA256 = "e870fce55f85f0d08c50eb678858d14274004b0c25158a2e09e6bfee2add3c7
 CLASS_NAMES = ("Qwen3_5GatedDeltaNet", "Qwen3_5MoeGatedDeltaNet")
 
 
+@functools.lru_cache(maxsize=64)
 def source_sha256(cls) -> str | None:
     try:
         return hashlib.sha256(textwrap.dedent(inspect.getsource(cls.forward)).encode()).hexdigest()
@@ -212,9 +214,10 @@ def matching_layers(model: torch.nn.Module) -> tuple[list[torch.nn.Module], list
         cls = type(module)
         if cls.__name__ not in CLASS_NAMES:
             continue
-        if source_sha256(cls) == SOURCE_SHA256 and getattr(module, "causal_conv1d_fn", None) is not None:
+        sha = source_sha256(cls)
+        if sha == SOURCE_SHA256 and getattr(module, "causal_conv1d_fn", None) is not None:
             layers.append(module)
-        elif source_sha256(cls) != SOURCE_SHA256:
+        elif sha != SOURCE_SHA256:
             differ.add(cls.__name__)
     return layers, sorted(differ)
 

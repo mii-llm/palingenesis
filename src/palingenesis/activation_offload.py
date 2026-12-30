@@ -80,6 +80,43 @@ def _in_backward() -> bool:
     return task is not None and task() != -1
 
 
+def module_has_active_dropout(module: nn.Module) -> bool:
+    """Whether `module` has any active dropout or router jitter requiring RNG preservation across recompute."""
+    for m in module.modules():
+        if isinstance(
+            m, (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, nn.AlphaDropout, nn.FeatureAlphaDropout)
+        ):
+            if float(getattr(m, "p", 0.0) or 0.0) > 0.0:
+                return True
+        for attr in (
+            "attention_dropout",
+            "dropout",
+            "hidden_dropout",
+            "resid_pdrop",
+            "attn_pdrop",
+            "dropout_p",
+            "drop_path_rate",
+            "jitter_noise",
+        ):
+            val = getattr(m, attr, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0.0:
+                return True
+        cfg = getattr(m, "config", None)
+        if cfg is not None:
+            for attr in (
+                "attention_dropout",
+                "dropout",
+                "hidden_dropout",
+                "resid_pdrop",
+                "attn_pdrop",
+                "router_jitter_noise",
+            ):
+                val = getattr(cfg, attr, None)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0.0:
+                    return True
+    return False
+
+
 def host_limit_bytes() -> int | None:
     """Pinned host memory this process may hold for offloaded activations: the share of RAM SeCO's K/V offload may
     use (palingenesis.seco_attention.HOST_BUDGET_FRACTION), split between the processes of this node."""
@@ -264,6 +301,20 @@ class StreamCopies:
                 dev.record_stream(self.stream)
         return self.stream.record_event()
 
+    def to_device_each(self, pairs: list[tuple[torch.Tensor, torch.Tensor]], *, record_stream: bool = True) -> list:
+        """Copy each (host, dev) pair on the side stream, recording a separate event per tensor so earlier
+        tensors (e.g. boundary hidden_states) unblock compute while later ones (e.g. cached attn_out) finish H2D."""
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        events = []
+        with torch.cuda.stream(self.stream):
+            for host, dev in pairs:
+                dev.copy_(host, non_blocking=True)
+                events.append(self.stream.record_event())
+        if record_stream:
+            for _, dev in pairs:
+                dev.record_stream(self.stream)
+        return events
+
     def wait(self, event) -> None:
         if event is not None:
             torch.cuda.current_stream(self.device).wait_event(event)
@@ -280,6 +331,9 @@ class SyncCopies:
         for host, dev in pairs:
             dev.copy_(host)
         return None
+
+    def to_device_each(self, pairs: list[tuple[torch.Tensor, torch.Tensor]], *, record_stream: bool = True) -> list:
+        return [self.to_device([(host, dev)]) for host, dev in pairs]
 
     def wait(self, event) -> None:
         return None
@@ -735,7 +789,9 @@ class BoundaryOffloadManager:
     def offload(self, layer_idx: int, t: torch.Tensor) -> _BoundaryHandle:
         if self._phase == "backward":
             self._new_pass()
-        self.finalize(layer_idx - self.options.in_flight)
+        # Keep at most `in_flight - 1` earlier layers pending before queueing `layer_idx` so total
+        # in-flight layers never exceed `in_flight` (e.g. `in_flight=1` holds at most 1 layer on GPU).
+        self.finalize(layer_idx - self.options.in_flight + 1)
         nbytes = t.numel() * t.element_size()
         buf, chunk = self.arena.take(nbytes)
         stride = _layout(t)
@@ -750,12 +806,18 @@ class BoundaryOffloadManager:
 
     def _fetch(self, handles: list[_BoundaryHandle]) -> None:
         pairs = [(h.host, torch.empty_strided(h.shape, h.stride, dtype=h.dtype, device=h.device)) for h in handles]
+        # Separate event per tensor so boundary `h_i` unblocks layer recompute while `attn_out_i` finishes H2D.
         # Skip unconditional record_stream(self.stream): fetch() orders compute_stream via wait_event(event)
         # before releasing dev, avoiding cross-stream allocator pinning across pipelined layers; abandoned
         # handles guard dev in _BoundaryHandle.__del__.
-        event = self.copies.to_device(pairs, record_stream=False)
+        if isinstance(self.copies, StreamCopies):
+            events = self.copies.to_device_each(pairs, record_stream=False)
+        elif hasattr(self.copies, "to_device_each"):
+            events = self.copies.to_device_each(pairs)
+        else:
+            events = [self.copies.to_device([(host, dev)]) for host, dev in pairs]
         stream = getattr(self.copies, "stream", None)
-        for h, (_, dev) in zip(handles, pairs):
+        for h, (_, dev), event in zip(handles, pairs, events):
             h.dev, h.event, h._stream = dev, event, stream
 
     def _prefetch_layer(self, layer_idx: int) -> None:
@@ -881,7 +943,7 @@ class OffloadedCheckpointFunction(torch.autograd.Function):
             handle = manager.offload(layer_idx, real_tensors[primary_idx])
             saved = [None if i == primary_idx else t for i, t in enumerate(real_tensors)]
         else:
-            manager.finalize(layer_idx - manager.options.in_flight)
+            manager.finalize(layer_idx - manager.options.in_flight + 1)
             handle = None
             saved = list(real_tensors)
         ctx.handle = handle
@@ -908,6 +970,9 @@ class OffloadedCheckpointFunction(torch.autograd.Function):
             ctx.attn_store = None
             with torch.no_grad(), fwd_ctx:
                 out = module(*args, **kwargs)
+        # Free GPU refs for layers whose D2H has overlapped with `in_flight` layer forwards
+        # (for `in_flight=1`, layer `layer_idx`'s D2H ran during this layer's compute and frees now).
+        manager.finalize(layer_idx - manager.options.in_flight + 2)
 
         if isinstance(out, torch.Tensor):
             out_meta["single"] = True
@@ -1006,15 +1071,21 @@ class OffloadedCheckpointWrapper(nn.Module):
         manager: BoundaryOffloadManager,
         layer_idx: int,
         *,
-        preserve_rng_state: bool = True,
+        preserve_rng_state: bool | None = None,
         context_fn=None,
     ):
         super().__init__()
         self._checkpoint_wrapped_module = module
         self._offload_manager = manager
         self._layer_idx = layer_idx
-        self._preserve_rng_state = preserve_rng_state
+        self._preserve_rng_state = (
+            module_has_active_dropout(module) if preserve_rng_state is None else preserve_rng_state
+        )
         self._context_fn = context_fn
+        if manager.cache_attention:
+            for sub in module.modules():
+                if sub is not module and (hasattr(sub, "layer_idx") or "attn" in type(sub).__name__.lower()):
+                    sub._pgs_cache_attn = True
 
     def __getattr__(self, name: str):
         try:

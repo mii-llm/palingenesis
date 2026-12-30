@@ -15,12 +15,11 @@ The interconnect changes. Inside a node, GPUs communicate over NVLink (600-900 G
 - A single network hiccup can timeout the entire job
 - Checkpoint saving must go to a shared filesystem (which has its own latency)
 
-Two layouts keep the heavy traffic inside the node (see
-[Tensor and pipeline parallelism](multi-gpu.md#tensor-and-pipeline-parallelism)): `parallel.tp_degree` up to the
-GPUs per node (its per-layer all-gathers / reduce-scatters stay on NVLink, consecutive ranks are one node's), and
-`parallel.pp_degree` across nodes (only one micro-batch's activations cross InfiniBand per stage boundary, instead
-of FSDP's per-layer weight gathers). For example, 4 nodes x 8 GPUs, a 70B model: `tp_degree: 8`, `pp_degree: 2`,
-the remaining 2 data parallel.
+Three layouts keep the heavy traffic inside the node (see
+[Multi-GPU](multi-gpu.md#context-parallel)):
+
+- **3-D HSDP + Context Parallel** (`parallel.strategy: hsdp` or `auto` with `parallel.context_parallel: true`): when `cp_degree` divides the GPUs per node (the default `cp_degree: 0` automatically caps to `LOCAL_WORLD_SIZE`), palingenesis builds a `(dp_replicate, dp_shard, cp)` mesh so both FSDP2 weight sharding and CP attention traffic stay on intra-node NVLink while only gradient AllReduces cross InfiniBand.
+- **Tensor + Pipeline parallelism** ([Tensor and pipeline parallelism](multi-gpu.md#tensor-and-pipeline-parallelism)): `parallel.tp_degree` up to the GPUs per node (its per-layer all-gathers / reduce-scatters stay on NVLink, consecutive ranks are one node's), and `parallel.pp_degree` across nodes (only one micro-batch's activations cross InfiniBand per stage boundary, instead of FSDP's per-layer weight gathers). For example, 4 nodes x 8 GPUs, a 70B model: `tp_degree: 8`, `pp_degree: 2`, the remaining 2 data parallel.
 
 ---
 

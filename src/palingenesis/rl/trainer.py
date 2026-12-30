@@ -124,7 +124,7 @@ from palingenesis.rl.trajectory import Trajectory
 from palingenesis.rollouts import DROPPED_METRIC, RolloutSink, rl_record
 from palingenesis.seco import use_chunk_attention
 from palingenesis.terminal import job_fact
-from palingenesis.tree_packing import PackedRow, forward_packed, pack
+from palingenesis.tree_packing import PackedRow, PackingError, forward_packed, pack_amortized
 
 logger = logging.getLogger(__name__)
 
@@ -598,6 +598,8 @@ class RLTrainer:
             from palingenesis.rl.reference import ReferencePolicy
 
             ref_path = m.policy if config.loss.kl_ref == "start" else config.loss.kl_ref
+            pack_mode = t.packing
+            pack_gather = packing_gather_tokens(config) if pack_mode == "tree" else None
             if self.adapters is not None and config.loss.kl_ref == "start" and not config.loss.kl_ref_reset:
                 from palingenesis.rl.reference import AdapterFreeReference
 
@@ -609,13 +611,25 @@ class RLTrainer:
                     self.pad_id,
                     t.micro_tokens,
                     temperature=config.rollout.temperature,
+                    packing=pack_mode,
+                    packing_support=self._packing_support(),
+                    gather_budget=pack_gather,
                 )
                 ref_path = self.reference.path
             else:
                 with runlog.phase(logger, "loading the KL reference"):
-                    self.reference = ReferencePolicy(
-                        ref_path, self.device, self.pad_id, t.micro_tokens, temperature=config.rollout.temperature
-                    )
+                    try:
+                        self.reference = ReferencePolicy(
+                            ref_path,
+                            self.device,
+                            self.pad_id,
+                            t.micro_tokens,
+                            temperature=config.rollout.temperature,
+                            packing=pack_mode,
+                            gather_budget=pack_gather,
+                        )
+                    except PackingError as error:
+                        raise RLConfigError(f"train.packing {pack_mode}: the KL reference: {error}") from error
             logger.info(
                 "KL reference: %s (kl_coef %g, reset every %d steps)",
                 ref_path,
@@ -1134,6 +1148,7 @@ class RLTrainer:
         if mode != "padded":
             from palingenesis.tree_packing import plan
 
+            support = self._packing_support()
             sequences = [t.prompt_ids + t.tokens[:-1] for t in trajectories]
             trained = [sum(t.mask) for t in trajectories]
             # tree: the K/V rows the attention gathers (every branch's whole path) are bounded too
@@ -1144,6 +1159,8 @@ class RLTrainer:
                 budget,
                 share=mode == "tree",
                 gather_budget=packing_gather_tokens(self.config) if mode == "tree" else None,
+                min_saved=support.min_saved if mode == "tree" else 0,
+                cascade=support.cascade if mode == "tree" else False,
             )
             return [[trajectories[i] for i in part] for part in parts]
         ordered = sorted(trajectories, key=lambda t: t.context_tokens, reverse=True)  # images expanded
@@ -1300,7 +1317,11 @@ class RLTrainer:
             sequences = [t.prompt_ids + t.tokens[:-1] for t in micro]
             forward_kwargs, index, packed = {}, None, None  # images, or the packed layout
             if packing is not None:  # one row: the sequences end to end (varlen) or their prefix trie (tree)
-                packed = pack(sequences, share=self.config.train.packing == "tree")
+                packed = pack_amortized(
+                    sequences,
+                    share=self.config.train.packing == "tree",
+                    min_saved=packing.min_saved,
+                )
                 forward_kwargs = packed.forward_kwargs(device)
                 ids = forward_kwargs.pop("input_ids")
                 real = torch.ones(ids.shape, dtype=torch.bool)

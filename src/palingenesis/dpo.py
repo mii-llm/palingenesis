@@ -733,12 +733,20 @@ class PackedPairs:
 
     @classmethod
     def build(
-        cls, input_ids: torch.Tensor, attention_mask: torch.Tensor, labels: torch.Tensor, share: bool = True
+        cls,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        labels: torch.Tensor,
+        share: bool = True,
+        min_saved: int | None = None,
+        support=None,
     ) -> "PackedPairs":
         """input_ids / attention_mask / labels: the collated batch (chosen rows first, right-padded, labels
         unshifted). share: tree (True) or varlen (False)."""
         if input_ids.shape[0] % 2:
             raise PackingError(f"a preference batch holds chosen and rejected rows, got {input_ids.shape[0]} rows")
+        if min_saved is None and support is not None:
+            min_saved = support.min_saved
         device = labels.device
         # Run all small index bookkeeping on CPU to avoid ~6 CUDA host syncs (bool/tolist/nonzero/unique).
         mask_cpu = attention_mask.detach().to("cpu", dtype=torch.bool)
@@ -748,7 +756,7 @@ class PackedPairs:
         lengths = mask_cpu.sum(dim=1).tolist()
         num_pairs = ids.shape[0] // 2
         sequences = [ids[b, :n] for b, n in enumerate(lengths)]
-        row = pack_groups(sequences, [b % num_pairs for b in range(len(sequences))], share)
+        row = pack_groups(sequences, [b % num_pairs for b in range(len(sequences))], share, min_saved=min_saved)
         where = np.zeros(ids.shape, dtype=np.int64)
         for b, n in enumerate(lengths):
             where[b, :n] = row.positions(b)

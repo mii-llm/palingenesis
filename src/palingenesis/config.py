@@ -307,12 +307,15 @@ class ParallelConfig:
     # "float32" (exact accumulation, default) or "bfloat16" (halves gradient comms bandwidth).
     reduce_dtype: str = "float32"
     # Split every sequence over a group of ranks (palingenesis.context_parallel): exact attention
-    # across them (K/V all-gather), head-tail load balancing. Needs fsdp: true.
+    # across them (allgather, zigzag ring, or Ulysses all-to-all). Needs fsdp: true.
     context_parallel: bool = False
-    # Ranks per context-parallel group; 0 = min(world_size, 8) when it divides world_size, else all.
+    # Ranks per context-parallel group; 0 = largest divisor of world_size within LOCAL_WORLD_SIZE (intra-node).
     cp_degree: int = 0
-    # How K/V reach the other ranks: allgather (the only method implemented).
-    cp_rotate_method: Literal["allgather"] = "allgather"
+    # How sequence mixing communicates across the context-parallel group:
+    # - "allgather": K/V all-gather with head-tail load balancing (Llama 3 recipe; default)
+    # - "ring": zigzag ring attention via async P2P (O(T/N) K/V memory, overlapped comm/compute)
+    # - "ulysses": DeepSpeed-Ulysses sequence<->head all-to-all (supports data.packing, native 1x DeltaNet, softcap)
+    cp_rotate_method: Literal["allgather", "ring", "ulysses"] = "allgather"
     cpu_offload: bool = False
     reshard_after_forward: bool = True
     # MoE models: every rank keeps experts / ranks experts of each layer and the tokens are sent to
@@ -1056,12 +1059,12 @@ class Config(ConfigBase):
         errors += self._model_parallel_errors()
         errors += self.moe.validate()
 
-        if self.data.packing and self.parallel.context_parallel:
+        if self.data.packing and self.parallel.context_parallel and self.parallel.cp_rotate_method != "ulysses":
             errors.append(
-                "packing=true is incompatible with context_parallel=true. "
-                "Context Parallel needs full-length sequences for correct Ring Attention. "
-                "Packed sequences break the attention boundary assumptions. "
-                "Disable one: use packing for short conversations, CP for long single sequences."
+                "packing=true is incompatible with context_parallel=true when "
+                f"cp_rotate_method={self.parallel.cp_rotate_method!r}. "
+                "Use parallel.cp_rotate_method: ulysses (each rank holds the full packed sequence for its "
+                "attention heads), or disable packing."
             )
 
         if self.train.mona and self.plugins.schedule_free:
@@ -1480,7 +1483,7 @@ class Config(ConfigBase):
             ]
         elif p.strategy == "hsdp":
             hsdp_unsupported = {
-                "parallel.context_parallel": p.context_parallel,
+                "parallel.expert_parallel": p.expert_parallel,
                 "parallel.tp_degree > 1": p.tp_degree > 1,
                 "parallel.pp_degree > 1": p.pp_degree > 1,
             }
@@ -1491,10 +1494,9 @@ class Config(ConfigBase):
             ]
         if p.cp_degree < 0:
             errors.append(f"parallel.cp_degree must be >= 0 (got {p.cp_degree}; 0 = automatic).")
-        if p.cp_rotate_method != "allgather":
+        if p.cp_rotate_method not in ("allgather", "ring", "ulysses"):
             errors.append(
-                f"parallel.cp_rotate_method={p.cp_rotate_method!r}: only allgather is implemented (each attention "
-                "layer gathers the sequence's K/V from the context-parallel group)."
+                f"parallel.cp_rotate_method={p.cp_rotate_method!r} must be one of allgather, ring, ulysses."
             )
         if p.cpu_offload:
             unsupported = {
@@ -1512,7 +1514,6 @@ class Config(ConfigBase):
         if p.expert_parallel:
             unsupported = {
                 "parallel.fsdp: false (the other parameters stay under FSDP)": not p.fsdp,
-                "parallel.context_parallel": p.context_parallel,
                 "memory.seco (ranks run different numbers of chunks; the token exchange is a collective)": (
                     self.memory.seco
                 ),

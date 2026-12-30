@@ -240,31 +240,31 @@ def apply_activation_checkpointing(
     sac_hooks = {}
     if respect_saved_tensors_hooks is not None and sac_routes_saved_tensors_hooks():
         sac_hooks["respect_saved_tensors_hooks"] = respect_saved_tensors_hooks
+    from palingenesis.activation_offload import OffloadedCheckpointWrapper, module_has_active_dropout
     from palingenesis.moe import checkpoint_contexts, find_moe_layers
 
     # MoE layers: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts)
     moe = bool(find_moe_layers(model))
     sac_min_dim, sac_mlp_dim = _sac_thresholds(model) if mode == "selective" else (_SAC_MIN_DIM, None)
     use_boundary_offload = mode == "full" and offload_manager is not None
-    if use_boundary_offload:
-        from palingenesis.activation_offload import OffloadedCheckpointWrapper
 
     for layer_id, layer_module in target_layers:
         if not any(True for _ in layer_module.parameters()):  # a layer of another pipeline stage: nothing to save
             continue
+        preserve_rng = module_has_active_dropout(layer_module)
         if mode == "full":
             if use_boundary_offload:
                 wrapped = OffloadedCheckpointWrapper(
                     layer_module,
                     offload_manager,
                     int(layer_id),
-                    preserve_rng_state=True,
+                    preserve_rng_state=preserve_rng,
                     context_fn=checkpoint_contexts if moe else None,
                 )
             else:
                 wrapped = ptd_checkpoint_wrapper(
                     layer_module,
-                    preserve_rng_state=True,
+                    preserve_rng_state=preserve_rng,
                     **({"context_fn": checkpoint_contexts} if moe else {}),
                 )
         elif mode == "selective":
@@ -274,7 +274,7 @@ def apply_activation_checkpointing(
                     create_selective_checkpoint_contexts(_selective_policy(min_dim=sac_min_dim, mlp_dim=sac_mlp_dim)),
                     checkpoint_contexts() if moe else None,
                 ),
-                preserve_rng_state=True,
+                preserve_rng_state=preserve_rng,
                 **sac_hooks,
             )
         else:

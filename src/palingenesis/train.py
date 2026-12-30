@@ -1071,6 +1071,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             accelerator.is_flash_varlen(config.model.attn_implementation)
             or has_linear_attention(model)
             or _sdpa_varlen_ok
+            or (config.parallel.context_parallel and config.parallel.cp_rotate_method == "ulysses")
         )
     if pipe is not None:
         pipe.flatten_packed = flatten_packed
@@ -1087,7 +1088,6 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         and not config.parallel.context_parallel
         and config.parallel.tp_degree == 1
         and config.parallel.pp_degree == 1
-        and not flatten_packed
         and (dpo is None or dpo.packing == "padded")
         and not getattr(model.config, "sliding_window", None)
         and not getattr(model.config, "attn_logit_softcapping", None)
@@ -1099,9 +1099,10 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
     )
     boundary_offloader = None
     if use_boundary_offload or cache_attn_active:
-        n_ckpt_layers = len(_find_transformer_layers(model))
+        _all_layers = len(_find_transformer_layers(model))
+        n_ckpt_layers = max(0, _all_layers - int(config.train.gradient_checkpointing_keep_layers or 0))
         if not n_ckpt_layers:
-            if use_boundary_offload:
+            if use_boundary_offload and not _all_layers:
                 raise ConfigError(
                     "memory.activation_offload: no transformer layers found in the model to offload from."
                 )
@@ -1226,18 +1227,26 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
     # ── Context Parallel: each rank holds a slice of every sequence (palingenesis.context_parallel) ──
     cp = None
     if config.parallel.context_parallel and mesh is not None and "cp" in (mesh.mesh_dim_names or ()):
-        cp = ContextParallel.from_mesh(mesh["cp"])
+        cp = ContextParallel.from_mesh(
+            mesh["cp"],
+            rotate_method=config.parallel.cp_rotate_method,
+            reduce_dtype=config.parallel.reduce_dtype,
+        )
         cp.deactivate()  # nothing left active by an earlier run in this process
         cp_models = [("the model", model)]
         if distiller is not None:
             cp_models += [(f"teacher {name}", t.model) for name, t in distiller.online.items()]
         for label, m in cp_models:
-            check_model_support(m, label)
+            check_model_support(m, label, rotate_method=cp.rotate_method, cp_size=cp.size)
             route_attention(m, _find_transformer_layers(m))
+        _cp_desc = {
+            "allgather": "K/V all-gather, head-tail load balancing",
+            "ring": "zigzag ring attention (O(T/N) K/V memory, overlapped P2P), head-tail load balancing",
+            "ulysses": "Ulysses sequence<->head all-to-all (supports packing & native 1x DeltaNet)",
+        }.get(cp.rotate_method, cp.rotate_method)
         logger.info(
             f"Context parallel: {cp.size} ranks per sequence ({_dp_world_size(mesh)} data-parallel group(s)), "
-            "attention over the whole sequence (K/V all-gather), linear attention by state passing (one "
-            "all-gather of chunk states), head-tail load balancing"
+            f"method={cp.rotate_method} ({_cp_desc})"
         )
     elif config.parallel.context_parallel:
         logger.warning("parallel.context_parallel: one process, nothing to split; training without it")
@@ -2576,6 +2585,23 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 fwd_kwargs = {"input_ids": input_ids, **packed.forward_kwargs}
                 if flatten_packed:
                     kd_reshape = _flatten_rows
+                if cp is not None:
+                    sharded = cp.shard_packed(
+                        input_ids,
+                        labels,
+                        packed.forward_kwargs["position_ids"],
+                        packed.forward_kwargs["cu_seq_lens_q"],
+                        seq_idx=packed.forward_kwargs.get("seq_idx"),
+                        loss_weights=loss_weights,
+                        observed=observed.reshape(labels.shape) if observed is not None else None,
+                    )
+                    input_ids, labels = sharded["input_ids"], sharded["labels"]
+                    loss_weights, observed = sharded["loss_weights"], sharded["observed"]
+                    if attention_mask is not None:
+                        attention_mask = cp.shard(_flatten_rows(attention_mask), pad_value=0)
+                    fwd_kwargs = sharded["forward_kwargs"]
+                    kd_reshape = lambda t, _cp=cp: _cp.shard(_flatten_rows(t))  # noqa: E731
+                    cp.activate(sharded["total_seq_len"], input_ids.device)
                 if tp is not None:  # this rank's slice of the (flattened) rows: where its hidden states are
                     observed = tp.shard(observed.reshape(labels.shape)) if observed is not None else None
                     labels = tp.shard(labels, IGNORE_INDEX)
@@ -2881,21 +2907,32 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     _ce_rows = None
                     _ce_all_valid = False
                     _cpu_lbl = cpu_batch.get("labels")
-                    if _cpu_lbl is not None and cp is None and tp is None:
+                    if _cpu_lbl is not None and tp is None:
                         _cpu_pos = cpu_batch.get("position_ids") if position_ids is not None else None
                         if position_ids is None:
                             _cpu_shifted = shift_labels(_cpu_lbl)
+                            if cp is not None:
+                                _cpu_shifted = cp.shard(_cpu_shifted, pad_value=IGNORE_INDEX)
                             if _cpu_shifted.shape == labels.shape:
-                                if labels.shape[1] > 1 and bool((_cpu_shifted[:, :-1] != IGNORE_INDEX).all()):
+                                if (
+                                    cp is None
+                                    and labels.shape[1] > 1
+                                    and bool((_cpu_shifted[:, :-1] != IGNORE_INDEX).all())
+                                ):
                                     _ce_hidden = hidden[:, :-1]
                                     _ce_labels = labels[:, :-1]
                                     _ce_weights = loss_weights[:, :-1] if loss_weights is not None else None
                                     _ce_all_valid = True
                                 else:
                                     _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
-                                    _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
+                                    if bool(_cpu_valid.all()):
+                                        _ce_all_valid = True
+                                    else:
+                                        _ce_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
                         elif _cpu_pos is not None:
                             _cpu_shifted = shift_labels(_cpu_lbl, _cpu_pos)
+                            if cp is not None:
+                                _cpu_shifted = cp.shard(_flatten_rows(_cpu_shifted), pad_value=IGNORE_INDEX)
                             if _cpu_shifted.numel() == labels.numel():
                                 _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
                                 if bool(_cpu_valid.all()):
@@ -3039,10 +3076,26 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 accum_loss_scales.append(_health_scale)
             else:
                 accum_loss += loss_val
-            # this process's tokens (under context parallel, its slice of the rows)
+            # this process's tokens (under context parallel, its slice of the rows — computed on CPU when
+            # prefetched labels/mask exist so CP never stalls the GPU with a per-microbatch .tolist() sync)
             if _local_valid_int is not None and cp is None and "attention_mask" in cpu_batch:
                 _n_valid = _local_valid_int
                 _n_input = int(cpu_batch["attention_mask"].sum().item())
+            elif (
+                cp is not None
+                and observed is None
+                and "labels" in cpu_batch
+                and "attention_mask" in cpu_batch
+                and (position_ids is None or "position_ids" in cpu_batch)
+            ):
+                _cpu_pos = cpu_batch.get("position_ids") if position_ids is not None else None
+                _cpu_lbl_s = shift_labels(cpu_batch["labels"], _cpu_pos) if _cpu_pos is not None else shift_labels(cpu_batch["labels"])
+                _cpu_mask = cpu_batch["attention_mask"]
+                if position_ids is not None:
+                    _cpu_lbl_s = _flatten_rows(_cpu_lbl_s)
+                    _cpu_mask = _flatten_rows(_cpu_mask)
+                _n_valid = int((cp.shard(_cpu_lbl_s, pad_value=IGNORE_INDEX) != IGNORE_INDEX).sum().item())
+                _n_input = int(cp.shard(_cpu_mask, pad_value=0).sum().item())
             else:
                 _input_mask = (
                     attention_mask if cp is not None and attention_mask is not None else batch["attention_mask"]
@@ -3885,10 +3938,13 @@ def _check_plugin_paths(config: Config, plugin_mgr: PluginManager) -> None:
 
 
 def _dp_world_size(mesh) -> int:
-    """Ranks that hold different data (FSDP's data-parallel dimension)."""
+    """Ranks that hold different data (FSDP's data-parallel dimension, including 3-D HSDP+CP)."""
     if mesh is None:
         return 1
-    return mesh["dp"].size() if "dp" in (mesh.mesh_dim_names or ()) else mesh.size()
+    names = mesh.mesh_dim_names or ()
+    if "dp_replicate" in names and "dp_shard" in names:
+        return mesh["dp_replicate"].size() * mesh["dp_shard"].size()
+    return mesh["dp"].size() if "dp" in names else mesh.size()
 
 
 def _is_aux(name: str) -> bool:

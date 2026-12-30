@@ -2,7 +2,9 @@
 
 import gc
 import logging
+import math
 import os
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -168,6 +170,49 @@ PARALLEL_STRATEGIES = ("auto", "fsdp", "hsdp", "ddp")
 REDUCE_DTYPES = ("float32", "bfloat16")
 
 
+def _default_cp_cap(local_world_size: int | None = None) -> int:
+    """Upper bound on automatic `cp_degree` so CP groups stay within a single node's NVLink domain.
+
+    Preference order: explicit `local_world_size`, `LOCAL_WORLD_SIZE` env var, `torch.cuda.device_count()`
+    (when CUDA devices are visible), else 8.
+    """
+    if local_world_size is not None:
+        return max(1, int(local_world_size))
+    env = os.environ.get("LOCAL_WORLD_SIZE")
+    if env is not None and env.isdigit() and int(env) > 0:
+        return int(env)
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if count > 0:
+            return count
+    return 8
+
+
+def _resolve_cp_degree(
+    world_size: int,
+    config: ParallelConfig,
+    *,
+    local_world_size: int | None = None,
+) -> int:
+    """Resolve `parallel.cp_degree` for `world_size` processes (1 when CP is disabled)."""
+    from palingenesis.config import ConfigError
+
+    if not config.context_parallel:
+        return 1
+    tp, pp = config.tp_degree, config.pp_degree
+    rest = world_size // max(tp * pp, 1) if world_size % max(tp * pp, 1) == 0 else world_size
+    if config.cp_degree:
+        cp_degree = config.cp_degree
+    else:
+        node_cap = max(1, _default_cp_cap(local_world_size) // max(tp, 1))
+        cp_degree = rest if rest <= node_cap else math.gcd(rest, node_cap)
+    if cp_degree < 1 or world_size % cp_degree:
+        raise ConfigError(
+            f"parallel.cp_degree={config.cp_degree} must divide the number of processes ({world_size})."
+        )
+    return cp_degree
+
+
 def resolve_parallel_strategy(
     config: ParallelConfig,
     world_size: int,
@@ -184,7 +229,8 @@ def resolve_parallel_strategy(
     - `'auto'` on `world_size > 1`:
       - Respects `fsdp=False` (returns `'none'`, caught as an error by the trainer unless `strategy='ddp'`).
       - Picks `'ddp'` for pure-DP LoRA when the model fits comfortably on one GPU (avoids frozen-weight AllGather).
-      - Picks `'hsdp'` across multiple nodes (`1 < local_world_size < world_size`) for pure DP.
+      - Picks `'hsdp'` across multiple nodes (`1 < local_world_size < world_size`) for pure DP, or for DP+CP when
+        `cp_degree` divides `local_world_size` (3-D `(dp_replicate, dp_shard, cp)` HSDP+CP mesh).
       - Otherwise `'fsdp'`.
     """
     strategy = getattr(config, "strategy", "auto")
@@ -205,9 +251,16 @@ def resolve_parallel_strategy(
     )
     if pure_dp and has_lora and fits_single_gpu:
         return "ddp"
+    hsdp_eligible = not (
+        config.tp_degree > 1 or config.pp_degree > 1 or config.expert_parallel or config.cpu_offload
+    )
     lws = local_world_size if local_world_size is not None else int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
-    if pure_dp and 1 < lws < world_size and world_size % lws == 0:
-        return "hsdp"
+    if hsdp_eligible and 1 < lws < world_size and world_size % lws == 0:
+        if not config.context_parallel:
+            return "hsdp"
+        cp_degree = _resolve_cp_degree(world_size, config, local_world_size=lws)
+        if lws % cp_degree == 0:
+            return "hsdp"
     return "fsdp"
 
 
@@ -225,15 +278,19 @@ def build_mesh(
     layer, palingenesis.tensor_parallel; innermost, so a group is one node's consecutive GPUs). "dp" is always
     there (FSDP2 shards over it, also when it has one rank); the others only when enabled.
 
-    For HSDP across multiple nodes (`nnodes > 1`, pure DP), builds a 2-D mesh `("dp_replicate", "dp_shard")`
-    so FSDP2 shards within each node and replicates/AllReduces across nodes. For DDP, returns None.
+    For HSDP across multiple nodes (`nnodes > 1`):
+    - Pure DP: 2-D mesh `("dp_replicate", "dp_shard")` (intra-node FSDP shard, inter-node gradient AllReduce).
+    - HSDP + CP (when `cp_degree` divides `local_world_size`): 3-D mesh `("dp_replicate", "dp_shard", "cp")`
+      where `dp_shard * cp == local_world_size` (intra-node NVLink) and `dp_replicate == world_size // local_world_size`
+      (inter-node gradient AllReduce).
+    For DDP, returns None.
 
     Without context, tensor or pipeline parallelism: a 1-D mesh ("dp",) over every rank. One process: no mesh,
     except with parallel.cpu_offload (FSDP2's CPU offload on a single GPU), which gets a mesh of one rank.
 
-    FSDP2 shards the layers over "dp" x "cp" flattened (`fsdp_mesh`): every rank of it computes gradients from
-    different tokens, and all of them are summed. `parallel.cp_degree` sets cp (0: min(world_size, 8) when that
-    divides world_size, else world_size; groups of up to 8 keep the K/V all-gathers on one node's NVLink).
+    FSDP2 shards the layers over "dp" x "cp" flattened (`fsdp_mesh`), or over `("dp_replicate", "dp_shard_cp")`
+    for 3-D HSDP+CP. `parallel.cp_degree` sets cp (0: largest divisor of `world_size` within `LOCAL_WORLD_SIZE`
+    so CP groups stay within one node's NVLink domain).
     """
     from palingenesis.config import ConfigError
     from palingenesis.parallel_dims import ParallelDims
@@ -254,22 +311,11 @@ def build_mesh(
     if world_size <= 1:  # one GPU with CPU offload: FSDP2 over a mesh of one rank
         return init_device_mesh(device, (1,), mesh_dim_names=("dp",))
 
-    cp_degree = 1
-    if config.context_parallel:
-        rest = world_size // max(tp * pp, 1) if world_size % max(tp * pp, 1) == 0 else world_size
-        cp_degree = config.cp_degree or min(rest, 8)
-        if not config.cp_degree and rest % cp_degree:
-            cp_degree = rest
-        if cp_degree < 1 or world_size % cp_degree:
-            raise ConfigError(
-                f"parallel.cp_degree={config.cp_degree} must divide the number of processes ({world_size})."
-            )
+    cp_degree = _resolve_cp_degree(world_size, config, local_world_size=local_world_size)
     dims = ParallelDims(world_size, tp=tp, pp=pp, cp=cp_degree)
     if errors := dims.errors():
         raise ConfigError(errors[0])
     if tp == 1 and pp == 1:
-        if config.context_parallel:
-            return init_device_mesh(device, (dims.dp, cp_degree), mesh_dim_names=("dp", "cp"))
         lws = (
             local_world_size
             if local_world_size is not None
@@ -278,7 +324,33 @@ def build_mesh(
         want_hsdp = eff_strategy == "hsdp" or (
             eff_strategy == "auto" and not config.expert_parallel and not config.cpu_offload
         )
-        if want_hsdp and 1 < lws < world_size and world_size % lws == 0:
+        multi_node = 1 < lws < world_size and world_size % lws == 0
+        if config.context_parallel:
+            if want_hsdp and multi_node:
+                if lws % cp_degree == 0:
+                    dp_replicate = world_size // lws
+                    dp_shard = lws // cp_degree
+                    logger.info(
+                        f"Device mesh: HSDP+CP ({dp_replicate}x{dp_shard}x{cp_degree}, "
+                        f"dp_replicate x dp_shard x cp) ({world_size} processes)"
+                    )
+                    return init_device_mesh(
+                        device,
+                        (dp_replicate, dp_shard, cp_degree),
+                        mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
+                    )
+                if eff_strategy == "hsdp":
+                    raise ConfigError(
+                        f"parallel.strategy=hsdp with parallel.context_parallel requires cp_degree={cp_degree} "
+                        f"to divide local_world_size={lws} so context-parallel groups stay inside a node."
+                    )
+            if eff_strategy == "hsdp" and not multi_node:
+                logger.info(
+                    f"parallel.strategy=hsdp on 1 node ({world_size} ranks) with cp_degree={cp_degree}: "
+                    "using 2-D (dp, cp) FSDP2 mesh"
+                )
+            return init_device_mesh(device, (dims.dp, cp_degree), mesh_dim_names=("dp", "cp"))
+        if want_hsdp and multi_node:
             dp_replicate = world_size // lws
             logger.info(f"Device mesh: HSDP ({dp_replicate}x{lws}, dp_replicate x dp_shard) ({world_size} processes)")
             return init_device_mesh(device, (dp_replicate, lws), mesh_dim_names=("dp_replicate", "dp_shard"))
@@ -294,20 +366,50 @@ def build_mesh(
     return init_device_mesh(device, tuple(shape), mesh_dim_names=tuple(names))
 
 
+_MESH_SUB_CACHE: weakref.WeakKeyDictionary[DeviceMesh, dict[tuple[str, ...], DeviceMesh]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _flat(mesh: DeviceMesh, names: tuple[str, ...]) -> DeviceMesh:
     """`mesh` restricted to the dimensions `names`, flattened to one dimension (the same one every call)."""
     if len(names) == 1:
         return mesh[names[0]] if len(mesh.mesh_dim_names or ()) > 1 else mesh
+    cache = _MESH_SUB_CACHE.setdefault(mesh, {})
+    if names in cache:
+        return cache[names]
     flat = "_".join(names)
     try:
-        return mesh[flat]  # flattened before (the student and a sharded teacher share it)
+        sub = mesh[flat]  # flattened before (the student and a sharded teacher share it)
     except (KeyError, RuntimeError, ValueError):
-        return mesh[names]._flatten(flat)
+        sub = mesh[names]._flatten(flat)
+    cache[names] = sub
+    return sub
+
+
+def dp_mesh(mesh: DeviceMesh) -> DeviceMesh:
+    """The 1-D data-parallel mesh: ranks holding different data rows (`dp`, or `dp_replicate x dp_shard`
+    flattened for HSDP / HSDP+CP)."""
+    names = mesh.mesh_dim_names or ()
+    if "dp_replicate" in names and "dp_shard" in names:
+        return _flat(mesh, ("dp_replicate", "dp_shard"))
+    if "dp" in names:
+        return mesh["dp"] if len(names) > 1 else mesh
+    return mesh
+
+
+def cp_mesh(mesh: DeviceMesh) -> DeviceMesh | None:
+    """The 1-D context-parallel sub-mesh when present, else None."""
+    names = mesh.mesh_dim_names or ()
+    return mesh["cp"] if "cp" in names else None
 
 
 def fsdp_mesh(mesh: DeviceMesh) -> DeviceMesh:
-    """The mesh FSDP2 shards the layers over: "dp" and "cp" flattened to one dimension, or the 2-D
-    HSDP mesh `("dp_replicate", "dp_shard")` directly.
+    """The mesh FSDP2 shards the layers over:
+    - 1-D `"dp"` / `"dp_cp"` (flattened) for standard FSDP2 (with or without CP),
+    - 2-D `("dp_replicate", "dp_shard")` for pure-DP HSDP,
+    - 2-D `("dp_replicate", "dp_shard_cp")` for 3-D HSDP+CP (replicates across nodes, shards intra-node
+      across `dp_shard x cp`).
 
     Under context parallelism the ranks of a "cp" group hold different tokens of the same
     sequences, so their gradients must be summed like those of data-parallel ranks; sharding over
@@ -316,18 +418,26 @@ def fsdp_mesh(mesh: DeviceMesh) -> DeviceMesh:
     pipeline ranks different layers: neither is part of it."""
     names = mesh.mesh_dim_names or ()
     if "dp_replicate" in names and "dp_shard" in names:
+        if "cp" in names:
+            key = ("dp_replicate", "dp_shard_cp")
+            cache = _MESH_SUB_CACHE.setdefault(mesh, {})
+            if key not in cache:
+                _flat(mesh, ("dp_shard", "cp"))
+                cache[key] = mesh["dp_replicate", "dp_shard_cp"]
+            return cache[key]
         return mesh["dp_replicate", "dp_shard"] if len(names) > 2 else mesh
     return _flat(mesh, tuple(n for n in ("dp", "cp") if n in names))
 
 
 def sequence_mesh(mesh: DeviceMesh) -> DeviceMesh:
     """The mesh of the parameters every rank of a pipeline stage uses whole on its own tokens: "dp", "cp" and
-    "tp" flattened. Under tensor parallelism the embeddings, final norm and output head are not split
-    (palingenesis.tensor_parallel): each tensor-parallel rank applies them to its slice of the sequence, so
-    their gradients are summed over the tensor-parallel group as well, and FSDP2 shards them over all of it."""
+    "tp" flattened (or the 2-D HSDP / HSDP+CP mesh when TP is off). Under tensor parallelism the embeddings,
+    final norm and output head are not split (palingenesis.tensor_parallel): each tensor-parallel rank applies
+    them to its slice of the sequence, so their gradients are summed over the tensor-parallel group as well,
+    and FSDP2 shards them over all of it."""
     names = mesh.mesh_dim_names or ()
-    if "dp_replicate" in names and "dp_shard" in names and "tp" not in names and "cp" not in names:
-        return mesh["dp_replicate", "dp_shard"] if len(names) > 2 else mesh
+    if "dp_replicate" in names and "dp_shard" in names and "tp" not in names:
+        return fsdp_mesh(mesh)
     return _flat(mesh, tuple(n for n in ("dp", "cp", "tp") if n in names))
 
 
@@ -337,8 +447,13 @@ def data_coordinates(mesh: DeviceMesh | None, rank: int, world_size: int) -> tup
     names = mesh.mesh_dim_names or () if mesh is not None else ()
     if mesh is None or len(names) <= 1:
         return rank, world_size
-    if "dp_replicate" in names and "dp_shard" in names and not any(n in names for n in ("cp", "tp", "pp")):
-        return rank, world_size
+    if "dp_replicate" in names and "dp_shard" in names:
+        if not any(n in names for n in ("cp", "tp", "pp")):
+            return rank, world_size
+        rep_rank = mesh["dp_replicate"].get_local_rank()
+        shard_rank = mesh["dp_shard"].get_local_rank()
+        shard_size = mesh["dp_shard"].size()
+        return rep_rank * shard_size + shard_rank, mesh["dp_replicate"].size() * shard_size
     return mesh["dp"].get_local_rank(), mesh["dp"].size()
 
 

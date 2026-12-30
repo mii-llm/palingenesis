@@ -13,7 +13,39 @@ pgs fit --config my.yaml                   # the fastest memory setting that fit
 pgs train --config my.yaml                 # train
 ```
 
-A config that already fits needs nothing else. The rest of this page explains where the memory goes and what to change when it does not fit.
+A config that already fits needs nothing else. The rest of this page explains where the memory goes, how to choose the right single-GPU memory stack for your model and sequence length, and what each technique saves and costs.
+
+---
+
+## Choosing a single-GPU memory stack
+
+Memory on a single GPU splits into two budgets: **model state** (weights, gradients, optimizer state — fixed by model size and trainable parameters) and **activations** (which grow with batch size and sequence length). Work down the ladder below and stop as soon as your run fits, then verify with `pgs fit` or `pgs bench` on your own GPU:
+
+| Step | Setting | What it shrinks | Cost / trade-off | When to use it |
+|---|---|---|---|---|
+| **1. Free baseline** | `memory.chunked_loss: true`, `train.optimizer: adamw_bf16` (or `lion8bit`) | Eliminates `[B, S, V]` full logits; cuts optimizer state vs. fp32 AdamW | Negligible; default in palingenesis | Always |
+| **2. Checkpointing** | `train.gradient_checkpointing: selective` → `full` (plus `gradient_checkpointing_keep_layers: N` to tune continuously) | Drops per-layer intermediates; `full` keeps only layer boundary hidden states ($L \cdot S \cdot H \cdot 2\text{ B}$) plus one layer's recompute | Recomputes part (`selective`) or all (`full`) of each layer in backward | First lever whenever activations push peak VRAM over budget |
+| **3. Sequence-tiled MLP** | `memory.tiled_mlp: -1` | Caps MLP gate/up intermediate peak (~256 MiB/tile across `B × S`) | Small; under `full` GC, pure pre-norm decoder layers skip the extra forward tile pass during backward recomputation (2× MLP forwards total instead of 3×) | Long sequences (`>= 16k–32k`) or large `B × S` where a single layer's MLP dominates peak VRAM |
+| **4. Boundary offload + attention cache** | `memory.activation_offload: true` (or `auto`) with `gradient_checkpointing: full`, plus `memory.cache_attention_outputs: true` (or `auto`) | Streams only layer boundary inputs to pinned host RAM; optional attention cache saves forward FlashAttention outputs & LSE (also offloaded when `activation_offload` is on) | Overlaps with layer compute over PCIe; `cache_attention_outputs` removes quadratic attention recomputation in backward (dense and `data.packing: true`) | Discrete GPUs when layer boundaries grow large (`>= 16k–32k+`), as long as host RAM can hold the boundaries |
+| **5. SeCO chunking** | `memory.seco: true` + `gradient_checkpointing: full` (+ `memory.seco_kv_offload: true`) | Bounds per-layer intermediates to `seco_chunk_size` instead of full sequence length `S` | Higher compute (Stage 1 + Stage 2 + recompute, multiple backbone passes) and keeps K/V gradients on GPU | Narrow regimes where `full + tiled_mlp + activation_offload` no longer fits (see below) |
+| **6. Model-state cuts** | LoRA (`lora.enabled: true`), `train.freeze_non_attention`, `memory.gradient_release: true`, or `parallel.cpu_offload: true` | Shrinks trainable weights, gradients, or moves weights & optimizer to host RAM | Fewer trainable params, `GA=1` (`gradient_release`), or PCIe/CPU step bound (`cpu_offload`) | When model weights + optimizer state alone exceed VRAM |
+
+### `full + tiled_mlp + activation_offload` vs. SeCO: how to decide
+
+It is tempting to turn on `memory.seco: true` as soon as sequences grow past 8k–16k tokens, but **full activation checkpointing combined with `tiled_mlp` and boundary `activation_offload` is almost always faster and lower-memory on dense models**:
+
+- **Never run SeCO without `gradient_checkpointing: full` when memory is tight.** With `gradient_checkpointing: none`, SeCO keeps all $L$ layers' full activations alive for one chunk at a time — which routinely uses *more* GPU memory than `full` checkpointing over the entire sequence.
+- **On dense full-attention models on discrete GPUs**, `full + tiled_mlp + activation_offload` beats SeCO in both throughput and peak GPU memory across most practical long-context lengths (provided host RAM can hold the offloaded boundaries):
+  - `full` checkpointing runs 2× forward compute per step (or less with `cache_attention_outputs`), whereas SeCO with `full` GC runs 3× forward compute (Stage 1 no-grad pass + Stage 2 pass + GC recompute) across $2k - 1$ separate backbone passes.
+  - SeCO's K/V gradient buffer (`grad_k`, `grad_v`) always resides on GPU — even with `seco_kv_offload: true` — so on dense models (especially low-GQA or MHA architectures) its GPU footprint grows linearly with sequence length and can exceed the GPU footprint of boundary-offloaded `full` checkpointing.
+  - With `data.packing: true`, `full` checkpointing runs a single zero-padding varlen FlashAttention pass (and supports `cache_attention_outputs`), while SeCO unpacks documents and re-batches short ones with padding.
+- **When SeCO genuinely wins on a single GPU:**
+  1. **Hybrid linear-attention / Gated DeltaNet models** (such as Qwen3.5 or Qwen3-Next) at very long contexts where a **single linear-attention layer's** non-tiled $O(S)$ activations exceed GPU memory. Because only a fraction of layers keep a K/V cache (the rest pass bounded Markov states across chunk boundaries), SeCO + `full` GC + `seco_kv_offload` fits sequences that `full + tiled_mlp + activation_offload` cannot hold.
+  2. **Unified-memory GPUs** (such as DGX Spark), where `activation_offload` does not free memory because host and device share one pool — SeCO can still cut activation footprint on hybrid or high-GQA models at extreme lengths.
+  3. **SpaCO (`memory.spaco_budget < chunks`)**, when backward compute is the bottleneck and a stochastic gradient estimate over sampled chunks is acceptable.
+  4. **SeCO-only objectives**, specifically `data.repeat_unlikelihood` and `data.stop_unlikelihood`.
+
+When in doubt, measure on your own GPU, model, and sequence length with `pgs fit --config my.yaml` (for the fastest setting that fits) or `pgs bench --config my.yaml --variant ...` (to compare exact step time and peak memory side by side).
 
 ---
 
@@ -134,8 +166,9 @@ What moves, per `train.gradient_checkpointing`:
 
 The schedule works per transformer layer, as Megatron-LM's offloading does:
 
-- **Forward.** A layer's copies may still run while the next `activation_offload_in_flight` layers compute; each of those keeps its activations on the GPU until its copies finish.
-- **Backward.** Reaching layer *i* fetches the saved tensors of layers *i-1* ... *i-*`activation_offload_prefetch` while layer *i*'s backward runs.
+- **Forward.** Each layer's boundary D2H copy starts as soon as that layer begins computing and overlaps with the next `activation_offload_in_flight` layers; under boundary offload (`gradient_checkpointing: full`), at most `in_flight` prior layers remain pinned on the GPU waiting for their transfers to complete.
+- **Backward.** Reaching layer *i* prefetches the saved tensors of layers *i-1* ... *i-*`activation_offload_prefetch` while layer *i*'s backward runs. When both a layer boundary and a cached attention output are offloaded, each tensor gets its own CUDA completion event so layer recomputation (norms, QKV projections, RoPE) starts as soon as the boundary arrives while the attention output finishes its H2D transfer.
+- **RNG state.** Layers with no active dropout skip `preserve_rng_state` automatically, avoiding unnecessary per-layer RNG save/restore overhead during checkpointing.
 - **Not offloaded:** the last layer (its backward comes first), tensors saved outside the layers (embeddings, final norm, loss), parameters and their casts, and tensors below `activation_offload_min_bytes` (1 MiB).
 - **Layout.** A tensor saved by several ops is copied once, and a dense permuted tensor keeps its strides, so the copies are plain `memcpy`s and the backward sees the same layout.
 
@@ -180,11 +213,26 @@ What the table shows:
 - **Compiled layers** (Qwen3-0.6B, selective, 4k): 0.236 s per step with offload against 0.195 s without (1.21x), and no new graph breaks.
 - **262,144-token context with boundary offload** (Qwen3-0.6B, `full` GC + `activation_offload: true`, one A100 80GB): **21.11 GiB** peak allocated VRAM at **1,213 tok/s** (2.85 GiB less reserved VRAM than saved-tensor hooks).
 
+### Attention output caching under full checkpointing (`memory.cache_attention_outputs`)
+
+Under `train.gradient_checkpointing: full`, every layer normally recomputes its full attention forward pass during backward. Because attention cost scales quadratically with document length, that recomputation becomes a major fraction of step time at long contexts.
+
+`memory.cache_attention_outputs` (`auto`, `true`, or `false`) caches each layer's forward FlashAttention output and log-sum-exp (`lse`) so the backward pass feeds them straight into FlashAttention backward without re-running attention forward:
+
+- Works with both **unpacked dense** sequences and **`data.packing: true`** variable-length packed sequences (`model.attn_implementation: sdpa`, CUDA).
+- Implemented via registered `torch.library` custom ops, so `model.compile: true` traces cleanly with **zero graph breaks**.
+- Composes with `memory.activation_offload: true`: the cached attention outputs stream to pinned host RAM alongside the layer boundaries and prefetch back with independent CUDA events, delivering faster long-context steps with virtually no extra GPU memory.
+- `auto` (the default) enables it automatically when boundary offload is active under `full` checkpointing at `data.max_seq_length >= 16384`. Set `true` explicitly to use it on GPU even without offload, or `false` to disable.
+- Automatically skipped when incompatible (e.g. sliding window, logit soft-capping, SeCO, context/tensor/pipeline parallelism, or packed DPO).
+
 ### Sequence-tiled MLP (`memory.tiled_mlp`) and partial checkpointing
 
-For very long contexts (64k–1M tokens), the MLP gate/up projections can dominate activation memory even under full checkpointing. `memory.tiled_mlp: -1` (auto, ~256 MiB/tile) or a positive token tile size splits the MLP forward/backward along the sequence dimension without changing gradients.
+For long contexts or large per-device token counts (`batch × seq`), the MLP gate/up projections can dominate single-layer peak activation memory even under full checkpointing. `memory.tiled_mlp: -1` (auto, ~256 MiB/tile) or a positive token tile size splits the MLP along the token dimension (`B × S`) without changing gradients:
 
-When full or selective checkpointing leaves spare VRAM on a GPU, `train.gradient_checkpointing_keep_layers: N` leaves the last `N` transformer layers uncheckpointed for a continuous memory/speed trade-off between checkpointed and uncheckpointed training.
+- Pre-allocates the output buffer once (avoiding a 2× `torch.cat` peak) and enforces the token budget across `batch × seq`, not just `seq`.
+- Under `gradient_checkpointing: full`, pure pre-norm decoder layers (Llama, Qwen2/3/3.5, Mistral, DeepSeek-V3, Phi-3, SmolLM3 without active dropout) elide the redundant MLP tile pass during backward recomputation — running **2× MLP forwards total instead of 3×**. Layers where downstream norms or gates consume the MLP output (such as Gemma 2/3 `post_feedforward_layernorm` or MoE `shared_expert`) automatically keep the recomputed output so gradients stay exact across all architectures.
+
+When full or selective checkpointing leaves spare VRAM on a GPU, `train.gradient_checkpointing_keep_layers: N` leaves the last `N` transformer layers uncheckpointed for a continuous memory/speed trade-off between checkpointed and uncheckpointed training (boundary offload automatically aligns its layer count with the checkpointed prefix).
 
 The 16k forward + backward without checkpointing peaks at 58.6 GiB; offloading all of it would pin about 51 GiB of host memory and was not measured.
 
