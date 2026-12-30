@@ -1,11 +1,13 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mii-llm/palingenesis/main/assets/pgs.webp" alt="palingenesis" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mii-llm/palingenesis/main/assets/pgs-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mii-llm/palingenesis/main/assets/pgs-light.svg">
+    <img src="https://raw.githubusercontent.com/mii-llm/palingenesis/main/assets/pgs-light.svg" alt="palingenesis" width="100%">
+  </picture>
 </p>
 
-<h1 align="center">palingenesis</h1>
-
-<p align="center"><b>Post-train LLMs from one config, one CLI, and one Python SDK.</b><br>
-SFT, Agentic RL, on-policy &amp; off-policy distillation, DPO/ProD, LoRA, QAT, evaluation, and merging.</p>
+<h3 align="center">Post-train LLMs from one config, one CLI, and one Python SDK.</h3>
+<p align="center">SFT, Agentic RL, on-policy &amp; off-policy distillation, DPO/ProD, LoRA, QAT, evaluation, and merging.</p>
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
