@@ -859,9 +859,20 @@ class OPDConfig(ConfigBase):
             errors.append(f"train.lr_scheduler must be 'cosine' or 'constant', got {self.train.lr_scheduler!r}.")
 
         errors.extend(self.eval_tasks.errors())
+        extra_teacher_gpus: list[dict] = []
+        if self.eval_tasks.is_async and self.eval_tasks.devices:
+            from palingenesis.eval.placement import device_gpus
+
+            extra_teacher_gpus = device_gpus(
+                [(f"teacher {n}", t.device) for n, t in self.teachers.items() if t.backend == "hf" and t.device],
+                what="holds a distillation teacher",
+            )
         errors.extend(
             self.eval_tasks.trainer_errors(
-                save_steps=self.train.save_steps, eval_every=self.train.eval_every, trainer="distill"
+                save_steps=self.train.save_steps,
+                eval_every=self.train.eval_every,
+                trainer="distill",
+                extra_gpus=extra_teacher_gpus,
             )
         )
 

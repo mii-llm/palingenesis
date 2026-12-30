@@ -297,10 +297,45 @@ class EvalTasksConfig:
             out.append(
                 f"eval_tasks.engine: unknown option(s) {', '.join(unknown)} (known: {', '.join(ASYNC_ENGINE_KEYS)})."
             )
+        if self.devices and self.engine.get("devices"):
+            out.append(
+                "eval_tasks.engine.devices cannot be combined with eval_tasks.devices: eval_tasks.devices already "
+                "selects and remaps the evaluator's GPUs."
+            )
+        eng_replicas = self.engine.get("replicas", 1)
+        eng_tp = self.engine.get("tensor_parallel_size", 1)
+        if isinstance(eng_replicas, int) and isinstance(eng_tp, int) and eng_replicas > 1 and eng_tp > 1:
+            out.append(
+                "eval_tasks.engine: replicas (several engines) and tensor_parallel_size (one engine) exclude each other."
+            )
+        if isinstance(eng_tp, int) and eng_tp > 1:
+            raw_devs = self.engine.get("devices") or self.devices
+            if raw_devs:
+                try:
+                    dev_list = (
+                        [int(d) for d in raw_devs.split(",") if d.strip()]
+                        if isinstance(raw_devs, str)
+                        else [int(d) for d in (raw_devs if isinstance(raw_devs, (list, tuple)) else [raw_devs])]
+                    )
+                    if len(dev_list) < eng_tp or len(dev_list) % eng_tp != 0:
+                        out.append(
+                            f"eval_tasks.engine.tensor_parallel_size={eng_tp} requires the evaluator GPU count "
+                            f"({len(dev_list)}) to be a positive multiple of {eng_tp}."
+                        )
+                except (TypeError, ValueError):
+                    pass
         return out
 
-    def trainer_errors(self, *, save_steps: int, eval_every: int, tp_degree: int = 1, pp_degree: int = 1,
-                       trainer: str = "") -> list[str]:  # fmt: skip
+    def trainer_errors(
+        self,
+        *,
+        save_steps: int,
+        eval_every: int,
+        tp_degree: int = 1,
+        pp_degree: int = 1,
+        trainer: str = "",
+        extra_gpus: list[dict] | tuple[dict, ...] = (),
+    ) -> list[str]:
         """Placement problems that depend on the trainer's own options."""
         if not self.is_async:
             return []
@@ -324,7 +359,7 @@ class EvalTasksConfig:
         if self.devices and not self.placement_errors():
             from palingenesis.eval.placement import local_devices_error
 
-            error = local_devices_error(self.device_list())  # checked before any model is loaded
+            error = local_devices_error(self.device_list(), extra_training=extra_gpus)  # before any model loads
             if error:
                 out.append(error)
         return out
@@ -431,6 +466,22 @@ class EvalConfig(ConfigBase):
             errors.append(
                 "engine: replicas (several engines) and tensor_parallel_size (one engine) exclude each other."
             )
+        eng_tp = self.engine.get("tensor_parallel_size", 1)
+        eng_devs = self.engine.get("devices")
+        if isinstance(eng_tp, int) and eng_tp > 1 and eng_devs:
+            try:
+                dev_list = (
+                    [int(d) for d in eng_devs.split(",") if d.strip()]
+                    if isinstance(eng_devs, str)
+                    else [int(d) for d in (eng_devs if isinstance(eng_devs, (list, tuple)) else [eng_devs])]
+                )
+                if len(dev_list) < eng_tp or len(dev_list) % eng_tp != 0:
+                    errors.append(
+                        f"engine.tensor_parallel_size={eng_tp} requires len(engine.devices) ({len(dev_list)}) "
+                        f"to be a positive multiple of {eng_tp}."
+                    )
+            except (TypeError, ValueError):
+                pass
         for key in self.engine:
             if key in ENGINE_RESERVED:
                 errors.append(f"engine.{key}: set {ENGINE_RESERVED[key]} instead (sampling is per task and mode).")

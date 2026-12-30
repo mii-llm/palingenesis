@@ -60,12 +60,26 @@ class RunInfo:
 
 
 def gather_training_gpus(local_rank: int | None = None) -> list[dict]:
-    """[{host, uuid, label}] of every rank (a collective when torch.distributed is initialized)."""
+    """[{host, uuid, label}] of every rank (a collective when torch.distributed is initialized).
+
+    When PyTorch CUDA is already initialized on this rank, reads the exact physical GPU UUID directly from
+    `torch.cuda.get_device_properties(local_rank).uuid` so heterogeneous GPU order (FASTEST_FIRST vs PCI_BUS_ID)
+    or containers without nvidia-smi still report the true device this rank trains on."""
     from palingenesis.eval.placement import rank_gpu
 
     if local_rank is None:
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     mine = rank_gpu(local_rank)
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.is_initialized() and local_rank < torch.cuda.device_count():
+            raw_uuid = getattr(torch.cuda.get_device_properties(local_rank), "uuid", None)
+            if raw_uuid:
+                s = str(raw_uuid)
+                mine["uuid"] = s if s.upper().startswith(("GPU-", "MIG-")) else f"GPU-{s}"
+    except (ImportError, RuntimeError):
+        pass
     try:
         import torch.distributed as dist
 

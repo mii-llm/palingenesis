@@ -1204,7 +1204,13 @@ class OPDTrainer:
             checkpoints={"prefix": "step_", "complete": TRAINER_STATE_FILE},
             weights_bytes=2 * sum(p.numel() for p in self.student.parameters()),
         )
-        return make_async_eval(config.eval_tasks, info, main=True, device=self.device)
+        from palingenesis.eval.placement import device_gpus
+
+        teacher_gpus = device_gpus(
+            [(f"teacher {n}", t.device) for n, t in config.teachers.items() if t.backend == "hf" and t.device],
+            what="holds a distillation teacher",
+        )
+        return make_async_eval(config.eval_tasks, info, main=True, device=self.device, extra_gpus=teacher_gpus)
 
     def _served_weights(self):
         """The student's weights under their checkpoint names, as the rollout engine gets them."""

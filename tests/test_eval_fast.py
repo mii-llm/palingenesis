@@ -341,6 +341,45 @@ def test_engine_layout_and_worker_command(monkeypatch):
     assert engines.engine_layout({"devices": "1,3"}, gpus=[0, 1, 2, 3])[1].devices == [1, 3]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,7")
     assert engines.visible_gpus() == [0, 1] and engines._device_name(1) == "7"
+    # Out-of-range index must raise rather than silently escaping CUDA_VISIBLE_DEVICES onto another GPU
+    with pytest.raises(ValueError, match="not visible"):
+        engines._device_name(2)
+    with pytest.raises(ValueError, match="not visible"):
+        engines._device_name(-1)
+
+    # Tensor-parallel device slicing: 1 TP=2 group on [0,1], 2 DPxTP groups on [0,1,2,3]
+    _, tp_one = engines.engine_layout({"devices": [0, 1], "tensor_parallel_size": 2}, gpus=[0, 1])
+    assert tp_one.device_groups() == [[0, 1]] and tp_one.engines == 1 and not tp_one.pooled
+    _, tp_two = engines.engine_layout({"tensor_parallel_size": 2}, gpus=[0, 1, 2, 3])
+    assert tp_two.device_groups() == [[0, 1], [2, 3]] and tp_two.engines == 2 and tp_two.pooled
+    # Verify start_engines assigns disjoint comma-separated CUDA_VISIBLE_DEVICES per TP worker
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    seen_envs = []
+
+    def fake_pool(commands, ports, environments, **kw):
+        seen_envs.extend(environments)
+        return "pool"
+
+    monkeypatch.setattr(engines, "EnginePool", fake_pool)
+    cfg = rl_config("some/model", load_task("gsm8k"), {"enable_thinking": False}, SamplingConfig(temperature=0.0, max_tokens=8), options)
+    engines.start_engines("some/model", cfg, None, [], tp_two, pooled=True)
+    assert seen_envs == [{"CUDA_VISIBLE_DEVICES": "4,5"}, {"CUDA_VISIBLE_DEVICES": "6,7"}]
+
+    # GpuMonitor skips nvidia-smi when CUDA_VISIBLE_DEVICES="" and keeps -i for UUIDs
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    ran_cmds = []
+    monkeypatch.setattr(engines.subprocess, "run", lambda cmd, **kw: ran_cmds.append(cmd) or type("R", (), {"stdout": "50, 1024\n"})())
+    with engines.GpuMonitor(interval=0.005) as gpu_cpu:
+        import time as _t
+
+        _t.sleep(0.02)
+    assert ran_cmds == [] and gpu_cpu.stats() == {}
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa,GPU-bbbb")
+    with engines.GpuMonitor(interval=0.005) as gpu_uuid:
+        _t.sleep(0.03)
+    assert ran_cmds and "-i" in ran_cmds[0] and ran_cmds[0][ran_cmds[0].index("-i") + 1] == "GPU-aaaa,GPU-bbbb"
+    assert gpu_uuid.stats()["gpu_util_mean"] == 50.0
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,7")
     # the engine section's evaluation keys never reach the RL config; the rest is checked by it
     options, layout = engines.engine_layout({"replicas": 2, "max_model_len": 2048, "gpu_memory_utilization": 0.8})
     config = rl_config("some/model", load_task("gsm8k"), {"enable_thinking": False}, SamplingConfig(temperature=0.0, max_tokens=8), options)

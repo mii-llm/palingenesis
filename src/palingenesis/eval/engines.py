@@ -46,16 +46,32 @@ DEFAULT_MAX_LOGPROBS = 32
 
 @dataclass
 class Layout:
-    """Where the engines of a run are: `devices` (GPU indices; empty: the process's own device), `replicas` engines
-    on each, and the next-token candidates a loglikelihood request may ask for."""
+    """Where the engines of a run are: `devices` (GPU indices; empty: the process's own device(s)), `replicas`
+    engines on each group, `tensor_parallel` GPUs per engine, and the next-token candidates a loglikelihood
+    request may ask for."""
 
     devices: list[int] = field(default_factory=list)
     replicas: int = 1
     max_logprobs: int = DEFAULT_MAX_LOGPROBS
+    tensor_parallel: int = 1
+
+    def device_groups(self) -> list[list[int] | None]:
+        """Partition `devices` into per-engine GPU slices of length `tensor_parallel` (or `[None]` when unset)."""
+        if not self.devices:
+            return [None]
+        tp = max(1, int(self.tensor_parallel))
+        if tp == 1:
+            return [[d] for d in self.devices]
+        if len(self.devices) < tp or len(self.devices) % tp != 0:
+            raise ValueError(
+                f"engine.devices {self.devices} ({len(self.devices)} GPUs) must be a non-zero multiple of "
+                f"tensor_parallel_size={tp}."
+            )
+        return [self.devices[i : i + tp] for i in range(0, len(self.devices), tp)]
 
     @property
     def engines(self) -> int:
-        return max(1, len(self.devices)) * self.replicas
+        return len(self.device_groups()) * self.replicas
 
     @property
     def pooled(self) -> bool:
@@ -98,9 +114,18 @@ def engine_layout(engine: dict, gpus: list[int] | None = None) -> tuple[dict, La
         devices = [int(d) for d in devices.split(",") if d.strip()]
     if devices is None:
         gpus = visible_gpus() if gpus is None else gpus
-        devices = gpus if len(gpus) > 1 and tensor_parallel == 1 and backend != "hf" else []
+        if backend != "hf":
+            if tensor_parallel == 1 and len(gpus) > 1:
+                devices = gpus
+            elif tensor_parallel > 1 and len(gpus) >= 2 * tensor_parallel and len(gpus) % tensor_parallel == 0:
+                # Multiple full TP groups fit on the visible GPUs -> data-parallel across TP groups
+                devices = gpus
+            else:
+                devices = []
+        else:
+            devices = []
     replicas = max(1, int(engine.get("replicas") or 1))
-    return options, Layout([int(d) for d in devices], replicas, max_logprobs)
+    return options, Layout([int(d) for d in devices], replicas, max_logprobs, tensor_parallel)
 
 
 # ----------------------------------------------------------------------- pool
@@ -235,31 +260,43 @@ def start_engines(
     """The run's engine: one in this process (palingenesis.rl.screen's), or an EnginePool of layout.engines.
     pooled: an EnginePool even for one engine (its failures stay in the worker process); updatable: the pool takes
     weight updates (EnginePool)."""
+    groups = layout.device_groups()
     if not (layout.pooled or pooled):
-        if layout.devices:
-            os.environ["CUDA_VISIBLE_DEVICES"] = _device_name(layout.devices[0])
+        if groups[0] is not None:
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(_device_name(d) for d in groups[0])
         from palingenesis.eval.runner import build_engine
 
         return build_engine(config, model, tokenizer, stop_ids)
     share = config.rollout.gpu_memory_utilization / layout.replicas
     commands, ports, environments = [], [], []
-    for device in layout.devices or [None]:
+    for group in groups:
+        env = {} if group is None else {"CUDA_VISIBLE_DEVICES": ",".join(_device_name(d) for d in group)}
         for _ in range(layout.replicas):
             port = _free_port()
             ports.append(port)
             commands.append(worker_command(model, config, port, share, chat_template_kwargs or {}, stop_tokens))
-            environments.append({} if device is None else {"CUDA_VISIBLE_DEVICES": _device_name(device)})
+            environments.append(dict(env))
     logger.info(
-        "engine pool: %d engines (%d per GPU, GPUs %s), %.2f of each GPU's memory per engine",
-        len(ports), layout.replicas, layout.devices or "default", share,
+        "engine pool: %d engines (%d per GPU group, groups %s), %.2f of each GPU's memory per engine",
+        len(ports), layout.replicas, groups if groups[0] is not None else "default", share,
     )  # fmt: skip
     return EnginePool(commands, ports, environments, updatable=updatable)
 
 
 def _device_name(index: int) -> str:
-    """The CUDA_VISIBLE_DEVICES entry of the index-th GPU this process sees."""
-    visible = [d.strip() for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d.strip()]
-    return visible[index] if index < len(visible) else str(index)
+    """The CUDA_VISIBLE_DEVICES entry of the index-th GPU this process sees.
+
+    Raises ValueError when CUDA_VISIBLE_DEVICES is set and `index` is out of range, preventing a worker
+    from silently escaping the evaluator's GPU mask onto a training GPU."""
+    env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if env is None:
+        if index < 0:
+            raise ValueError(f"GPU index must be >= 0, got {index}")
+        return str(index)
+    visible = [d.strip() for d in env.split(",") if d.strip()]
+    if index < 0 or index >= len(visible):
+        raise ValueError(f"GPU {index} is not visible (CUDA_VISIBLE_DEVICES={env!r})")
+    return visible[index]
 
 
 # -------------------------------------------------------------------- monitor
@@ -292,8 +329,12 @@ class GpuMonitor:
     def _run(self) -> None:
         query = ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"]
         visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if visible and all(d.strip().isdigit() for d in visible.split(",")):
-            query += ["-i", visible]
+        if visible is not None:
+            ids = [d.strip() for d in visible.split(",") if d.strip()]
+            if not ids:
+                return  # CUDA_VISIBLE_DEVICES="" (CPU run): do not sample unrelated host GPUs
+            if all(d.isdigit() or d.upper().startswith(("GPU-", "MIG-")) for d in ids):
+                query += ["-i", ",".join(ids)]
         while not self._stop.wait(self.interval):
             try:
                 out = subprocess.run(query, capture_output=True, text=True, timeout=5).stdout  # noqa: S603

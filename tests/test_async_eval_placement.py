@@ -6,7 +6,9 @@ import pytest
 from palingenesis.eval.config import EvalTasksConfig
 from palingenesis.eval.placement import (
     child_environment,
+    device_gpus,
     host_memory_error,
+    local_devices_error,
     overlap_error,
     parse_listing,
     rank_gpu,
@@ -132,3 +134,38 @@ def test_host_memory_check_points_to_checkpoint_transport():
     error = host_memory_error(140 * 2**30, available=200 * 2**30)
     assert "140.0 GiB" in error and "transport checkpoint" in error
     assert host_memory_error(1, available=None) in ("", host_memory_error(1))
+
+
+def test_async_engine_devices_and_tp_validation():
+    # Combining eval_tasks.devices with eval_tasks.engine.devices is rejected (avoids double-remapping escape)
+    errs = section(placement="async", devices=[6, 7], engine={"devices": [6, 7]}).errors()
+    assert any("cannot be combined with eval_tasks.devices" in e for e in errs), errs
+
+    # replicas > 1 and tensor_parallel_size > 1 rejected in async eval_tasks.engine too
+    errs = section(placement="async", service="auto", engine={"replicas": 2, "tensor_parallel_size": 2}).errors()
+    assert any("exclude each other" in e for e in errs), errs
+
+    # tensor_parallel_size must divide the evaluator GPU count
+    errs = section(placement="async", devices=[5, 6, 7], engine={"tensor_parallel_size": 2}).errors()
+    assert any("multiple of 2" in e for e in errs), errs
+    assert section(placement="async", devices=[6, 7], engine={"tensor_parallel_size": 2}).errors() == []
+    assert section(placement="async", devices=[4, 5, 6, 7], engine={"tensor_parallel_size": 2}).errors() == []
+
+
+def test_extra_teacher_gpus_overlap_and_pci_order():
+    listing = parse_listing(LISTING)
+    # Student on GPU 0, OPD teacher on cuda:1, evaluator asks for GPU 1 -> must be refused!
+    teachers = device_gpus([("teacher big", "cuda:1"), ("teacher cpu", "cpu")], what="holds a distillation teacher", environ={}, listing=listing)
+    assert len(teachers) == 1 and teachers[0]["uuid"] == "GPU-bbbb"
+    err = local_devices_error([1], environ={}, listing=listing, extra_training=teachers)
+    assert "GPU-bbbb" in err and "holds a distillation teacher" in err
+    # GPU 2 is free -> allowed
+    assert local_devices_error([2], environ={}, listing=listing, extra_training=teachers) == ""
+
+    # child_environment pins CUDA_DEVICE_ORDER=PCI_BUS_ID by default (matching nvidia-smi -L)
+    env = child_environment([1], {"CUDA_VISIBLE_DEVICES": "0,2"})
+    assert env["CUDA_VISIBLE_DEVICES"] == "2"
+    assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert child_environment([1], {"CUDA_VISIBLE_DEVICES": "0,2", "CUDA_DEVICE_ORDER": "FASTEST_FIRST"})[
+        "CUDA_DEVICE_ORDER"
+    ] == "FASTEST_FIRST"

@@ -182,6 +182,16 @@ def default_engine(spec: dict, options: dict, tokenizer, stop_ids: tuple):
                 self.version = version
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cuda":
+            from palingenesis.eval.engines import visible_gpus
+
+            n_vis = len(visible_gpus())
+            if n_vis > 1:
+                logger.warning(
+                    "eval_tasks.engine.backend hf uses 1 GPU (cuda:0) only; %d evaluator GPUs are visible "
+                    "(use backend vllm or sglang to parallelize across all of them)",
+                    n_vis,
+                )
         policy = load_causal_lm(model, torch.bfloat16 if device == "cuda" else torch.float32).to(device).eval()
         pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else stop_ids[0]
         return HFEvalEngine(policy, stop_ids, pad, int(options.get("micro_seqs", 64)))
