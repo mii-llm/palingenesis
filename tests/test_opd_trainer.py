@@ -493,3 +493,92 @@ def test_plugin_param_groups_keep_their_learning_rate(tmp_path):
     for k, lrs in enumerate(seen):
         factor = trainer._lr_at(k) / 1e-3
         assert lrs == pytest.approx([b * factor for b in built])
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [True, False])
+def test_opd_freeze_embeddings_preserves_vocab_and_trains_trunk(tmp_path, tie_word_embeddings):
+    from palingenesis.merge import is_vocab_param
+    from palingenesis.opd.config import OPDConfig
+    from palingenesis.opd.trainer import OPDTrainer
+
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    except Exception as e:  # noqa: BLE001 — offline or not cached
+        pytest.skip(f"tokenizer unavailable: {e}")
+
+    def _make(name, seed):
+        torch.manual_seed(seed)
+        cfg = transformers.Qwen3Config(
+            vocab_size=len(tok),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            max_position_embeddings=1024,
+            tie_word_embeddings=tie_word_embeddings,
+            eos_token_id=tok.eos_token_id,
+            pad_token_id=tok.pad_token_id,
+        )
+        p = tmp_path / name
+        transformers.Qwen3ForCausalLM(cfg).save_pretrained(p)
+        tok.save_pretrained(p)
+        return str(p)
+
+    student_path = _make("student", 11)
+    teacher_path = _make("teacher", 22)
+    prompts = write_prompts(tmp_path / "prompts.jsonl", 8)
+
+    config = OPDConfig()
+    for key, value in {
+        "model.student": student_path,
+        "model.use_liger_kernel": False,
+        "model.gradient_checkpointing": True,
+        "model.chat_template_kwargs": {"enable_thinking": False},
+        "teachers.same.model": teacher_path,
+        "sources.s.path": prompts,
+        "sources.s.teacher": "same",
+        "sources.s.max_new_tokens": 6,
+        "sources.s.dev_size": 2,
+        "rollout.batch_prompts": 2,
+        "rollout.group_size": 2,
+        "train.output_dir": str(tmp_path / "run"),
+        "train.steps": 2,
+        "train.save_steps": 0,
+        "train.learning_rate": 1e-2,
+        "train.warmup_steps": 0,
+        "train.eval_every": 0,
+        "train.freeze_embeddings": True,
+    }.items():
+        config.set(key, value, "test")
+
+    trainer = OPDTrainer(config)
+    opt_ids = {id(p) for g in trainer.opt.param_groups for p in g["params"]}
+    vocab_before = {}
+    trunk_before = {}
+    for name, p in trainer.student.named_parameters():
+        if is_vocab_param(name):
+            assert not p.requires_grad, f"{name} should be frozen"
+            assert id(p) not in opt_ids, f"{name} should be excluded from optimizer"
+            vocab_before[name] = p.detach().clone()
+        else:
+            assert p.requires_grad, f"{name} should remain trainable"
+            assert id(p) in opt_ids, f"{name} should be in optimizer"
+            trunk_before[name] = p.detach().clone()
+    assert vocab_before and trunk_before
+    if not tie_word_embeddings:
+        assert len(vocab_before) >= 2
+
+    trainer._log = lambda *args, **kwargs: None
+    trainer.train()
+
+    for name, before in vocab_before.items():
+        after = dict(trainer.student.named_parameters())[name].detach()
+        assert torch.equal(before, after), f"frozen vocab tensor {name} drifted!"
+    moved_trunk = sum(
+        1
+        for name, before in trunk_before.items()
+        if not torch.equal(before, dict(trainer.student.named_parameters())[name].detach())
+    )
+    assert moved_trunk > 0, "trunk parameters should update even with gradient_checkpointing + freeze_embeddings"

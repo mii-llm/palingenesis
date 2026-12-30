@@ -120,6 +120,54 @@ def shared_vocab_bridge(student_tok, teacher_tok, teacher: TeacherConfig, name: 
         return None
 
 
+def _freeze_embeddings(model: torch.nn.Module) -> None:
+    """Freeze input token embeddings and output LM head (both tied and untied).
+
+    Uses ``is_vocab_param`` plus ``get_input_embeddings`` / ``get_output_embeddings`` when available so
+    architecture-specific names are covered. Only freezes parameters; parameters frozen earlier stay frozen.
+    """
+    from palingenesis.merge import is_vocab_param
+
+    vocab_param_ids: set[int] = set()
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        fn = getattr(model, getter, None)
+        mod = fn() if callable(fn) else None
+        if mod is not None:
+            for p in mod.parameters():
+                vocab_param_ids.add(id(p))
+
+    frozen_count = trainable_count = matched = 0
+    seen: set[int] = set()
+    for name, param in model.named_parameters():
+        freeze = id(param) in vocab_param_ids or is_vocab_param(name)
+        if freeze:
+            param.requires_grad = False
+        pid = id(param)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if freeze:
+            frozen_count += param.numel()
+            matched += 1
+        elif param.requires_grad:
+            trainable_count += param.numel()
+        else:
+            frozen_count += param.numel()
+
+    total = frozen_count + trainable_count
+    if matched == 0:
+        logger.warning("train.freeze_embeddings: no embedding or LM-head parameters found; nothing was frozen.")
+        return
+    logger.info(
+        "Embedding freeze: %s trainable (%.1f%%), %s frozen (%.1f%%, %d vocab tensor(s))",
+        f"{trainable_count:,}",
+        100 * trainable_count / total,
+        f"{frozen_count:,}",
+        100 * frozen_count / total,
+        matched,
+    )
+
+
 class OPDTrainer:
     """The task-agnostic OPD engine; task-specific data lives in the sources.
 
@@ -262,6 +310,8 @@ class OPDTrainer:
                 self.device
             )
         self.student = self.plugins.transform_model(student)
+        if config.train.freeze_embeddings:
+            _freeze_embeddings(self.student)
         # MoE students: router balancing and routing statistics. No routing replay: the loss scores the student's
         # current distribution on its own samples, it has no importance ratio against the rollout engine.
         self.router_balancer = RouterBalancer.attach(self.student, config.moe)
@@ -277,6 +327,8 @@ class OPDTrainer:
             self.student.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs=moe_kwargs if self.router_balancer is not None else None
             )
+            if config.train.freeze_embeddings and hasattr(self.student, "enable_input_require_grads"):
+                self.student.enable_input_require_grads()
         self.head = output_head(self.student)
         verify_output_head(self.student, self.head)
         use_chunk_attention(self.student)  # fused attention under autocast (fp32 master weights)
@@ -394,9 +446,10 @@ class OPDTrainer:
         self.source = source
         self.skipped_long = 0  # prompts too long for rollout.max_model_len (see _draw)
         self.orchestrator = Orchestrator(self.pipeline, self._draw, rollout.temperature, rollout.max_staleness)
+        trainable = [p for p in self.student.parameters() if p.requires_grad]
         if config.train.optimizer == "adamw":
             self.opt = torch.optim.AdamW(
-                self.student.parameters(), lr=config.train.learning_rate, weight_decay=0.0, fused=self.device == "cuda"
+                trainable, lr=config.train.learning_rate, weight_decay=0.0, fused=self.device == "cuda"
             )
         elif config.train.optimizer == "muon":  # Muon on hidden matrices, AdamW on the rest (palingenesis.muon)
             from palingenesis.muon import build_muon
@@ -406,7 +459,7 @@ class OPDTrainer:
             import bitsandbytes as bnb
 
             cls = bnb.optim.PagedAdamW8bit if config.train.optimizer == "paged_adamw8bit" else bnb.optim.AdamW8bit
-            self.opt = cls(self.student.parameters(), lr=config.train.learning_rate, weight_decay=0.0)
+            self.opt = cls(trainable, lr=config.train.learning_rate, weight_decay=0.0)
         self.plugins.param_groups(self.student, self.opt)
         # Each group's rate relative to train.learning_rate (plugin groups: latent weights, scales, LoRA+ B):
         # the schedule multiplies it, as pgs train's LambdaLR does. Kept here, not in the groups: a resume
@@ -919,7 +972,9 @@ class OPDTrainer:
                     stats = self._scores(batch, train=True)
                     with self.weights.lock:
                         self.plugins.on_before_optimizer_step(self.student, self.opt)
-                        grad_norm = clip_or_measure_grad_norm_(self.student.parameters(), config.train.max_grad_norm)
+                        grad_norm = clip_or_measure_grad_norm_(
+                            [p for p in self.student.parameters() if p.requires_grad], config.train.max_grad_norm
+                        )
                         measure_ratio = self.update_ratio is not None and self.update_ratio.due(step + 1)
                         if measure_ratio:
                             self.update_ratio.before(
@@ -978,7 +1033,9 @@ class OPDTrainer:
                     if dumps is not None:
                         metrics[DROPPED_METRIC] = dumps.dropped
                     self._async_results(step + 1, metrics)
-                    logged = step % config.logging.log_every == 0 or bool(ratio)  # a measured step is logged, whatever log_every
+                    logged = step % config.logging.log_every == 0 or bool(
+                        ratio
+                    )  # a measured step is logged, whatever log_every
                     if logged:
                         metrics.update(self.plugins.metrics(self.student, step + 1))
                         self._log("step", metrics, step + 1)
@@ -1001,7 +1058,9 @@ class OPDTrainer:
                         self._log("eval", self.evaluate(), end)
                     if not (config.train.save_steps and end % config.train.save_steps == 0) and end > self.start_step:
                         self.save(f"step_{end}", end)
-                    logger.info("stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps)
+                    logger.info(
+                        "stop_at %d reached (schedule of %d steps); resume to continue", end, config.train.steps
+                    )
                     hint = resume_hint(config.train.resume_from, run.checkpoint)
                     run.end("stopped", [("resume", f"with train.stop_at above {end}, or 0, {hint}")])
                 else:
@@ -1029,7 +1088,11 @@ class OPDTrainer:
                     self.async_eval.close(wait=False)
                 self.orchestrator.stop()
                 engine = getattr(self.pipeline, "engine", None)
-                if engine is not None and engine_capabilities(engine).needs_close and callable(getattr(engine, "close", None)):
+                if (
+                    engine is not None
+                    and engine_capabilities(engine).needs_close
+                    and callable(getattr(engine, "close", None))
+                ):
                     engine.close()  # SGLang / custom engines that own external processes
                 for server in self.servers:
                     server.close()

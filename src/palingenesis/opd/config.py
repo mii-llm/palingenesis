@@ -329,6 +329,9 @@ class OPDTrainConfig:
     # "adamw" (fp32 moments, 16 bytes/param with the fp32 weights and grads) or "adamw8bit" /
     # "paged_adamw8bit" (bitsandbytes 8-bit moments): room for a large teacher on the same GPU.
     optimizer: str = "adamw"
+    # Freeze input token embeddings and output LM head (tied or untied) so vocab weights stay at L2=0 during
+    # consolidation, skipping head grad_weight GEMMs (fused_rkl) and vocab optimizer states.
+    freeze_embeddings: bool = False
     # Muon (optimizer: muon; palingenesis.muon). muon_ns: "gram" (Gram Newton-Schulz with a restart, ~half the FLOPs
     # on rectangular matrices) or "standard"; muon_scale: "moonlight" (update RMS matched to AdamW: the same learning
     # rate and weight decay apply) or "spectral" (needs a larger LR); muon_min_dim: thinner matrices stay on AdamW;
