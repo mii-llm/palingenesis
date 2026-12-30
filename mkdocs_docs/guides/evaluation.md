@@ -264,7 +264,7 @@ Per task and mode, in the output directory:
 
 | File | |
 |---|---|
-| `<task>.<mode>.jsonl` | one row per item: `{"id", "scores": [k numbers], "cluster"?}` plus per-sample `finish`, `tokens`, `loop` lists. This is the `pgs compare` format. |
+| `<task>.<mode>.jsonl` | one row per item: `{"id", "scores": [k numbers], "cluster"?}` plus per-sample `finish`, `tokens`, `loop`, and `thinking_loop` lists. This is the `pgs compare` format. |
 | `<task>.<mode>.samples.jsonl` | one row per sample: score, reward components, finish reason, tokens, the completion and its reasoning, the prompt (first sample), the turns of an episode (`--no_samples` to skip) |
 | `<task>.<mode>.summary.json` | the summary below; `summary.json` collects the run's |
 
@@ -275,12 +275,16 @@ Per task and mode, in the output directory:
 | `wilson` | the Wilson interval of the first sample's pass rate (one binomial draw per item) |
 | `completion_tokens` | mean, median, 95th percentile and maximum of the generated tokens |
 | `finish`, `truncated_share`, `turn_limit_share`, `error_share` | how samples ended; `truncated_share` is the share cut by the token budget |
-| `loop_share` | the share of samples the loop detector of the rollout dumps flags (a repeated span in the answer, or one tool call made three times) |
+| `loop_share` | share of samples flagged by the unified answer/tool loop signals (`text_loop` or `repeated_calls` via `palingenesis.loops`) |
+| `thinking_loop_share` | share of samples flagged by `reasoning_loop` (covers both `reasoning_content` and inline `<think>...</think>`); `null` (shown as `not measured`, never `0%`) on samples written before this field existed. Logged during training as `eval/tasks/<task>/<mode>/thinking_loops` when measured. |
 | `unscored_samples`, `unscored_items` | samples no reward could score (a sandbox or judge outage, an unsupported check); items with none scored are left out of the result file |
 | `stderr`, `metrics`, `categories` | the standard error of the mean score; each reward component's mean (a task with several rewards, lm-eval metrics per filter); the score per value of the task's `category_field` |
 | `sampling`, `chat_template_kwargs`, `seconds`, `tokens_per_second`, `items_per_second`, `time_to_first_result` | what was run, and how long generation and scoring took |
 
 The intervals come from `palingenesis.evalstats`, the code behind `pgs compare`. `--resume` keeps the items already in the result files whose request is unchanged (after an interruption); without it the files start over. Result files are appended item by item while a task runs and rewritten in item order when it ends.
+
+!!! note "Comparing loop numbers across versions"
+    `loop_share` and `thinking_loop_share` use the unified loop rule in `palingenesis.loops` (short back-to-back text spans from Antidoom's bounds, inline `<think>...</think>` blocks, and edit-aware `repeated_calls` from DeLoop). Loop shares measured before and after this change are not directly comparable; re-score or re-evaluate both checkpoints with the same version, or use `pgs loops check`.
 
 ## Comparing checkpoints
 

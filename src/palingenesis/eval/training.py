@@ -152,5 +152,7 @@ class TrainingEval:
                         metrics[f"{prefix}/pass@{k}"] = summary[f"pass@{k}"]["estimate"]
                 metrics[f"{prefix}/truncated"] = summary["truncated_share"]
                 metrics[f"{prefix}/loops"] = summary["loop_share"]
+                if summary.get("thinking_loop_share") is not None:
+                    metrics[f"{prefix}/thinking_loops"] = summary["thinking_loop_share"]
                 metrics[f"{prefix}/tokens"] = summary["completion_tokens"]["mean"]
         return metrics

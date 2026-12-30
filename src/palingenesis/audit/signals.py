@@ -183,8 +183,13 @@ class Repetition(Signal):
     def prepare(self, text: str) -> str:
         return text
 
+    def turn_text(self, turn) -> str:
+        return self.prepare(getattr(turn, self.text_field))
+
     def measure(self, t: Trajectory) -> Measure | None:
-        texts = [(turn.index, self.prepare(getattr(turn, self.text_field))) for turn in t.turns]
+        from palingenesis.loops import text_loop
+
+        texts = [(turn.index, self.turn_text(turn)) for turn in t.turns]
         texts = [(i, text) for i, text in texts if text.strip()]
         if not texts:
             return None
@@ -193,7 +198,17 @@ class Repetition(Signal):
             count, span = repeated_span(text, self.window, self.tail)
             if count >= self.min_count:
                 evidence.append(Evidence(index, field=self.text_field, excerpt=excerpt(span), note=f"span x{count}"))
-            best = max(best, count)
+                best = max(best, count)
+            else:
+                found = text_loop(text, min_repeats=self.min_count)
+                if found is not None:
+                    piece = text[found.start : found.start + found.period]
+                    evidence.append(
+                        Evidence(index, field=self.text_field, excerpt=excerpt(piece), note=f"span x{found.repeats}")
+                    )
+                    best = max(best, found.repeats)
+                else:
+                    best = max(best, count)
         fingerprints = {i: content_hash(text) for i, text in texts if len(text.strip()) >= self.min_length}
         same = Counter(fingerprints.values())
         top, turns = same.most_common(1)[0] if same else ("", 0)
@@ -208,28 +223,32 @@ class Repetition(Signal):
         )
 
 
-_THINK_END = "</think>"
-_TOOL_CALL = re.compile(r"<tool_call>.*?</tool_call>", re.S)
-
-
 @dataclass
 class TextLoop(Repetition):
-    """Judged like the dumps' `loop` flag (palingenesis.opd.formatting.looped): the answer after any inline
-    </think>, without text-protocol <tool_call> blocks (calls are judged as calls, by repeated_calls)."""
+    """Answer text after any inline </think>, without <think> or text-protocol <tool_call> blocks."""
 
     name: ClassVar[str] = "text_loop"
     description: ClassVar[str] = "the answer text repeats itself"
     text_field: ClassVar[str] = "content"
 
     def prepare(self, text: str) -> str:
-        return _TOOL_CALL.sub("", text.split(_THINK_END)[-1])
+        from palingenesis.loops import extract_answer
+
+        return extract_answer(text)
 
 
 @dataclass
 class ReasoningLoop(Repetition):
+    """Reasoning text: explicit `reasoning_content` plus any inline `<think>...</think>` blocks."""
+
     name: ClassVar[str] = "reasoning_loop"
     description: ClassVar[str] = "the reasoning repeats itself"
     text_field: ClassVar[str] = "reasoning"
+
+    def turn_text(self, turn) -> str:
+        from palingenesis.loops import extract_reasoning
+
+        return extract_reasoning(turn.content, turn.reasoning)
 
 
 # ------------------------------------------------------------------ tool use
@@ -237,9 +256,9 @@ class ReasoningLoop(Repetition):
 
 @dataclass
 class RepeatedCalls(Signal):
-    """One call (same tool, same arguments) that got the same result each time. Running the same test command after
-    each edit is not a loop: its results differ. A call without a recorded result is judged by its arguments alone,
-    like the dumps' own `loop` flag."""
+    """One call (same tool, same arguments) made several times with the same result since the last real change
+    (palingenesis.loops.repeating_calls). Running the same test command after a real edit is not a loop; making
+    the same edit again, or an edit that changed nothing, is."""
 
     name: ClassVar[str] = "repeated_calls"
     description: ClassVar[str] = "one call (same tool, same arguments) made several times, with the same result"
@@ -247,26 +266,42 @@ class RepeatedCalls(Signal):
     min_count: int = 3
 
     def measure(self, t: Trajectory) -> Measure | None:
+        from palingenesis.loops import repeating_calls, same_result
+
         calls = t.calls
         if not calls:
             return None
 
-        def key(call) -> tuple[str, str]:
-            if call.media:  # an image result: its text does not say whether it changed (two screenshots)
-                return call.key, f"media:{id(call)}"
-            return call.key, "" if call.result is None else f"{call.error}:{content_hash(call.result)}"
+        by_key: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for turn, k, key in repeating_calls(t):
+            by_key[key].append((turn, k))
 
-        counts = Counter(key(call) for _, _, call in calls)
-        top, count = counts.most_common(1)[0]
-        evidence = []
-        if count >= self.min_count:
-            places = [(turn, k) for turn, k, call in calls if key(call) == top]
-            same = ", the same result" if top[1] else ""
+        all_places: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for turn, k, call in calls:
+            all_places[(call.key, same_result(call))].append((turn, k))
+
+        best_key: tuple[str, str] | None = None
+        best_places: list[tuple[int, int]] = []
+        for key, reps in by_key.items():
+            # Include the initial call that immediately preceded the first repeat, so 3 identical calls
+            # report count 3 with all 3 positions (first + 2 repeats) in evidence.
+            first_rep = reps[0]
+            prior = [pos for pos in all_places.get(key, ()) if pos < first_rep]
+            places = ([prior[-1]] if prior else []) + reps
+            if len(places) > len(best_places) or (
+                len(places) == len(best_places) and best_places and places[0] < best_places[0]
+            ):
+                best_key, best_places = key, places
+
+        count = len(best_places) if best_key is not None else 1
+        evidence: list[Evidence] = []
+        if best_key is not None and count >= self.min_count:
+            same = ", the same result" if not best_key[1].startswith("True:") else ""
             evidence = [
-                Evidence(turn, k, "call", excerpt(top[0]), f"call {n + 1} of {count}{same}")
-                for n, (turn, k) in enumerate(places[:3])
+                Evidence(turn, k, "call", excerpt(best_key[0]), f"call {n + 1} of {count}{same}")
+                for n, (turn, k) in enumerate(best_places[:3])
             ]
-        return Measure(float(count), count >= self.min_count, evidence, {"distinct_calls": len(counts)})
+        return Measure(float(count), count >= self.min_count, evidence, {"distinct_calls": len(all_places)})
 
 
 @dataclass

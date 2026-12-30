@@ -40,6 +40,7 @@ it, with exit code 2, before anything is loaded. `PGS_TRACEBACK=1` shows the Pyt
 | evaluate a checkpoint on tasks (GSM8K, MATH-500, MMLU-Pro, IFEval, function calling, my own) | [`pgs eval`](#eval) |
 | compare two checkpoints' evaluations (intervals, paired tests, pass@k) | [`pgs compare`](#compare) |
 | diff two eval/rollout runs, isolate regressions, export DPO repair pairs | [`pgs diff-run`](#diff-run) |
+| find tool-call and thinking loops, build DPO action pairs, check before and after | [`pgs loops`](#loops) |
 | keep the RL prompts the policy solves sometimes (or triage zero-pass families) | [`pgs screen`](#screen) |
 | build verified Think→Plain / Best-of-K self-distillation pools | [`pgs distill-self`](#distill-self) |
 | find, audit or run an RL / evaluation environment | [`pgs env`](#env) |
@@ -582,6 +583,24 @@ setting), `--plugin` (a module or `.py` file registering more parts), `--json`, 
 `--wandb-entity`), `--trackio PROJECT` (+ `--trackio-group`; default group: the first path's directory name),
 `--list` (the signals, selectors, rules and sources). Exit codes: 0 no findings, 1 findings, 2 a usage error or a
 failed wandb / trackio export (the report is printed first).
+
+### loops
+
+Find tool-call and thinking loops across RL rollout dumps, `pgs eval` directories, and Harbor jobs; build single-turn
+DPO action pairs from escaped tool-call loops (DeLoop, [arXiv:2610.19376](https://arxiv.org/abs/2610.19376)); and
+check a candidate checkpoint against its base to verify that loops fell without hurting score or healthy re-tests.
+See [DPO loop pairs](../guides/dpo.md#tool-call-loop-pairs-pgs-loops) and [Trajectory audit](../guides/trajectory-audit.md#the-signals).
+
+```bash
+pgs loops find  runs/rl/rollouts                                    # loop shares, starts, ends, pair count, top cases
+pgs loops pairs runs/rl/rollouts -o loops/actions.jsonl             # DPO rows (chosen escape vs rejected repeat)
+pgs train --config configs/loops_actions.yaml                       # train on the pairs (plain DPO, sft_weight: 0.0)
+pgs loops check eval/base eval/fixed                                # paired bootstrap: loops fell, score & re-tests kept
+```
+
+- **`find PATH...`**: read-only report via `audit.sources.discover` (split by mode when recorded; side-by-side columns for several paths). Options: `--min_count N` (default 3), `--top N` (default 5), `--fail_over SHARE` (exit 1 above it), `--json`. Refuses dumps written with `dump_content: false` instead of printing `0%`.
+- **`pairs PATH... -o FILE`**: exports single-turn DPO rows (`prompt`, `chosen`, `rejected`, `tools`, `chat_template_kwargs`, `loop`). Options: `--max_per_loop N` (default 2), `--eval_frac X` + `--eval_out FILE` (task-disjoint split), `--seed N`, `--chat_template_kwargs JSON` (required for older dumps that did not save template kwargs), `--json`. Drops and reports unescaped loops, missing results, unparseable text-protocol calls, images, and `context_rewrites`; exits 1 when 0 pairs are produced.
+- **`check BASE CANDIDATE`**: compares two `pgs eval` directories paired by item per task and mode (`evalstats.paired_bootstrap`). Fails (exit 1) if loops did not fall, score dropped below `-margin` (`--margin 0.01`), healthy re-tests (`rechecks`) fell significantly, or items / sampling settings differ. Options: `--kind auto|tools|thinking`, `--margin X`, `--resamples N`, `--confidence X`, `--seed N`, `--json`.
 
 ### eval
 

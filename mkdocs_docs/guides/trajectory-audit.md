@@ -118,9 +118,9 @@ well. Each flag carries its evidence (the turn, the call, an excerpt), and the c
 |---|---|---|
 | `budget`, `turn_limit`, `time_limit`, `error` | the episode ended on the token budget, the turn limit, a wall-clock limit (Harbor's agent timeout), or failed (an infrastructure, API or verifier failure) | |
 | `grader_access` | a tool call naming the grader's files: `/tests`, `/solution`, `/logs/verifier` as absolute paths, `reward.txt`, `reward.json` (a repository's own `/workdir/tests` is not one) | 1 |
-| `text_loop` | the answer repeats a span, or the same answer text comes back in several turns; the answer after any inline `</think>`, without `<tool_call>` markup (as the dumps' `loop` flag judges it) | span of 60 characters 4+ times in the last 1,500; 3+ turns |
-| `reasoning_loop` | the same, in the reasoning (the dumps' own `loop` flag does not look at thinking) | as above |
-| `repeated_calls` | one call (same tool, same arguments) with the same result, several times | 3 |
+| `text_loop` | the answer repeats a span (4+ consecutive copies over >= 60 characters, period <= 1,024, code blocks and tables skipped — Antidoom's bounds — or a 60-character span 4+ times in the last 1,500), or the same answer text comes back in several turns; after any inline `</think>`, without `<tool_call>` markup | 4 repeats / 60 chars; 3+ turns |
+| `reasoning_loop` | the same repetition rule in the reasoning text — reads both explicit `reasoning_content` and inline `<think>...</think>` blocks | as above |
+| `repeated_calls` | one call (same tool, same canonical arguments) that already gave the same result (ignoring timings, `/tmp/...` paths, and hex addresses) since the last real workspace edit; a new edit resets read history, while re-making a prior edit or an edit that changed nothing repeats | 3 (initial + 2 repeats) |
 | `near_duplicate_calls` | short calls to one tool whose argument values differ only in case, punctuation, flags or word order (`grep "Parse"`, `grep -i parse`, `grep -rn parse`); argument names and short words do not count, numbers do | 3 calls, 2+ spellings, arguments up to 200 characters |
 | `no_new_info` | calls whose result repeats an earlier one: the same lookup again (or respelled), or a copy of an earlier result of 80+ characters; short acknowledgements of different calls and image results do not count | 4+ calls and half of them, or a run of 4 |
 | `ignored_failures` | a failed call retried at once, unchanged, failing again | 2 |

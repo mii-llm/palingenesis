@@ -102,13 +102,30 @@ def edit_stats(a: str, b: str) -> dict[str, float]:
     return {"changed_words": float(n), "edit": n / max(1, len(x), len(y))}
 
 
+def _dump_dir(path: Path) -> Path | None:
+    from palingenesis.rollouts import dump_files
+
+    for candidate in (path / "rollouts", path):
+        if candidate.is_dir() and dump_files(candidate):
+            return candidate
+    return None
+
+
 def _expand_jsonl_inputs(paths: list[str]) -> list[str]:
     files: list[str] = []
     for raw in paths:
         p = Path(raw)
         if p.is_dir():
+            dump = _dump_dir(p)
+            if dump is not None:
+                from palingenesis.rollouts import dump_files
+
+                files.extend(str(f) for _, _, f in dump_files(dump))
+                continue
             found = sorted(
-                str(f) for f in p.iterdir() if f.is_file() and (f.name.endswith(".jsonl") or f.name.endswith(".jsonl.gz"))
+                str(f)
+                for f in p.iterdir()
+                if f.is_file() and (f.name.endswith(".jsonl") or f.name.endswith(".jsonl.gz"))
             )
             if not found:
                 raise ValueError(f"{raw}: no *.jsonl or *.jsonl.gz files in directory")
@@ -116,6 +133,37 @@ def _expand_jsonl_inputs(paths: list[str]) -> list[str]:
         else:
             files.append(raw)
     return files
+
+
+def _load_mine_inputs(inputs: list[str]) -> tuple[list[dict], int]:
+    """Read rows for `pgs pairs mine` / `pgs dpo mine`: rollout dump directories via `read_records`
+    (deduplicating redone steps and keeping trajectory records), other files and directories via `_load`."""
+    from palingenesis.rollouts import dump_files, read_records
+
+    rows: list[dict] = []
+    file_count = 0
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir():
+            dump = _dump_dir(p)
+            if dump is not None:
+                file_count += len(dump_files(dump))
+                rows.extend(read_records(dump, kind="trajectory"))
+                continue
+            found = sorted(
+                str(f)
+                for f in p.iterdir()
+                if f.is_file() and (f.name.endswith(".jsonl") or f.name.endswith(".jsonl.gz"))
+            )
+            if not found:
+                raise ValueError(f"{raw}: no *.jsonl or *.jsonl.gz files in directory")
+            file_count += len(found)
+            for f in found:
+                rows.extend(_load(f))
+        else:
+            file_count += 1
+            rows.extend(_load(raw))
+    return rows, file_count
 
 
 def _load(path: str) -> list[dict]:
@@ -323,7 +371,7 @@ def _extract_prompt_and_response(
                     resp = [msg]
                 return prompt, resp
 
-    # Format 2: full conversation in `messages` (RL rollout dumps & `pgs eval --samples`)
+    # Format 2: full conversation in `messages` (legacy RL dumps & `pgs eval --samples`)
     msgs = row.get("messages")
     if isinstance(msgs, list) and msgs:
         # Find where generated continuation starts (explicit prompt length, or first assistant message)
@@ -335,6 +383,19 @@ def _extract_prompt_and_response(
                 if idx > 0:
                     return msgs[:idx], msgs[idx:]
                 return None
+
+    # Format 3: current RL / OPD rollout dumps (schema_version 1: `prompt` + `turns` list)
+    turns = row.get("turns")
+    if isinstance(turns, list) and turns:
+        prompt = row.get(prompt_field)
+        if prompt is not None:
+            from palingenesis.rollouts import turn_messages
+
+            info = row.get("info") if isinstance(row.get("info"), dict) else {}
+            tools = info.get("tools") if isinstance(info.get("tools"), list) else row.get("tools")
+            resp = [m for turn in turns if isinstance(turn, dict) for m in turn_messages(turn, tools=tools)]
+            if resp:
+                return prompt, resp
     return None
 
 
@@ -394,6 +455,8 @@ def mine_preference_pairs(
     skipped_unusable = 0
     skipped_finish = 0
     for row in rows:
+        if row.get("kind") not in (None, "trajectory"):
+            continue
         finish = row.get("finish") or row.get("finish_reason") or ""
         if finish == "error" or (drop_truncated and finish in ("length", "turns")):
             skipped_finish += 1
@@ -408,7 +471,9 @@ def mine_preference_pairs(
         if rlen == 0:
             skipped_unusable += 1
             continue
-        gkey = str(row[group_field]) if (group_field and row.get(group_field) is not None) else normalize(text_of(prompt))
+        gkey = (
+            str(row[group_field]) if (group_field and row.get(group_field) is not None) else normalize(text_of(prompt))
+        )
         by_prompt[gkey].append(
             {
                 "prompt": prompt,
@@ -475,15 +540,20 @@ def mine_preference_pairs(
                 "rejected_len": lo["length"],
                 "prompt_key": hashlib.sha1(gkey.encode("utf-8")).hexdigest()[:12],
             }
+            info = meta_row.get("info") if isinstance(meta_row.get("info"), dict) else {}
             for carry in ("tools", "chat_template_kwargs", "task", "category", "family"):
                 if carry in meta_row and meta_row[carry] is not None:
                     out_row[carry] = meta_row[carry]
                 elif isinstance(meta_row.get("row"), dict) and meta_row["row"].get(carry) is not None:
                     out_row[carry] = meta_row["row"][carry]
+                elif info.get(carry) is not None:
+                    out_row[carry] = info[carry]
             if balance_by and balance_by not in out_row:
                 val = meta_row.get(balance_by)
                 if val is None and isinstance(meta_row.get("row"), dict):
                     val = meta_row["row"].get(balance_by)
+                if val is None:
+                    val = info.get(balance_by)
                 if val is not None:
                     out_row[balance_by] = val
             pairs.append(out_row)
@@ -658,9 +728,7 @@ def _longer_side(rows: list[dict], args: argparse.Namespace) -> tuple[float, int
     return (sum(uneven) / len(uneven) if uneven else 0.5), len(uneven)
 
 
-def _print_check(
-    console: terminal.Console, report: dict[str, Any], args: argparse.Namespace, rows: list[dict]
-) -> None:
+def _print_check(console: terminal.Console, report: dict[str, Any], args: argparse.Namespace, rows: list[dict]) -> None:
     def found(key: str, meaning: str) -> str:
         count, examples = report[key], report["examples"][key]
         if not count:
@@ -738,15 +806,24 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("-o", "--output", required=True, help="output pairs JSONL")
     m.add_argument("--eval-out", default="", help="optional held-out eval pairs JSONL (requires --eval-frac > 0)")
     m.add_argument("--eval-frac", type=float, default=0.0, help="prompt-disjoint eval split fraction in [0, 0.5]")
-    m.add_argument("--strategy", choices=MINE_STRATEGIES, default="length_matched", help="which pair of a prompt: the closest lengths, the largest reward gap, or the shortest winner")
+    m.add_argument(
+        "--strategy",
+        choices=MINE_STRATEGIES,
+        default="length_matched",
+        help="which pair of a prompt: the closest lengths, the largest reward gap, or the shortest winner",
+    )
     m.add_argument("--reward-field", default="reward", help="the field of the reward")
     m.add_argument("--prompt-field", default="prompt", help="the field of the prompt")
     m.add_argument("--response-field", default="", help="the field of the response (default: found in the row)")
-    m.add_argument("--group-field", default="", help="row field grouping samples of the same prompt (default: prompt text)")
+    m.add_argument(
+        "--group-field", default="", help="row field grouping samples of the same prompt (default: prompt text)"
+    )
     m.add_argument("--min-margin", type=float, default=0.5, help="the least reward gap between chosen and rejected")
     m.add_argument("--min-chosen-reward", type=float, default=None, help="the least reward of a chosen response")
     m.add_argument("--max-rejected-reward", type=float, default=None, help="the largest reward of a rejected response")
-    m.add_argument("--max-len-ratio", type=float, default=0.0, help="drop pairs with max/min length above this (0 = off)")
+    m.add_argument(
+        "--max-len-ratio", type=float, default=0.0, help="drop pairs with max/min length above this (0 = off)"
+    )
     m.add_argument("--max-per-prompt", type=int, default=1, help="pairs of one prompt, at most")
     m.add_argument("--balance-by", default="", help="downsample buckets of this field to equal count")
     m.add_argument("--keep-truncated", action="store_true", help="allow length/turns-truncated candidates")
@@ -774,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
                 files = f" ({_n(len(paths), 'file')})" if paths != args.inputs else ""
                 _print_header(console, "mine", ", ".join(args.inputs) + files)
             with terminal.activity(console, "", f"reading {_n(len(paths), 'file')}"):
-                rows = [row for path in paths for row in _load(path)]
+                rows, _ = _load_mine_inputs(args.inputs)
             pairs, report = mine_preference_pairs(
                 rows,
                 strategy=args.strategy,

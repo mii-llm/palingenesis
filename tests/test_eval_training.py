@@ -110,7 +110,10 @@ def test_eval_on_the_model_in_training(tmp_path):
     hook = TrainingEval(spec, path, tok, tmp_path / "run", engine_options={"max_model_len": 512})
     metrics = hook.run_on_model(model, 5)
     assert model.training and not hook.disabled
-    assert set(metrics) == {f"tasks/plus/plain/{name}" for name in ("score", "lo", "hi", "items", "truncated", "loops", "tokens")}
+    assert set(metrics) == {
+        f"tasks/plus/plain/{name}"
+        for name in ("score", "lo", "hi", "items", "truncated", "loops", "thinking_loops", "tokens")
+    }
     assert 0 < metrics["tasks/plus/plain/tokens"] <= 6
     summary = json.loads((tmp_path / "run" / "eval_tasks" / "step_5" / "plus.plain.summary.json").read_text())
     assert summary["items"] == 3 and summary["sampling"]["temperature"] == 0.0

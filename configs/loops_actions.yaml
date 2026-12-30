@@ -1,0 +1,22 @@
+# Tool-call loops: DPO on single actions (`pgs loops pairs` writes the rows). The policy is its own reference.
+model:
+  name_or_path: Qwen/Qwen3.5-0.8B      # the checkpoint that produced the rollouts
+  torch_dtype: float32                 # updates this small round to zero in bf16
+data:
+  dataset: loops/actions.jsonl
+  last_turn_only: true                 # score the one action, not the history
+  max_seq_length: 16384                # a pair whose chosen side is longer is dropped, never cut
+dpo:
+  enabled: true
+  loss_type: sigmoid
+  beta: 0.05
+  sft_weight: 0.0                      # a likelihood term on the chosen action brought loops back
+train:
+  learning_rate: 8.0e-6
+  epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 16
+  freeze_embeddings: true
+plugins:
+  custom:
+    - {class: "palingenesis.lora:LoRA", args: {rank: 32, alpha: 64}}

@@ -31,7 +31,9 @@ from typing import Any, Callable
 
 from palingenesis.accelerator import on_current_device
 from palingenesis.audit.live import step_metrics
+from palingenesis.audit.view import from_messages
 from palingenesis.evalstats import pass_at_k
+from palingenesis.loops import action_loops
 from palingenesis.multimodal import MultimodalError, has_image_parts, load_image, split_images, vision_of
 from palingenesis.opd.orchestrator import PublishedWeights
 from palingenesis.opd.rollout import RolloutEngine, Sampling, samplings
@@ -372,10 +374,10 @@ class RLPipeline:
                 group = task.result()
                 if account(group):
                     (kept if len(kept) < target else self.carry if keep_surplus else []).append(group)
-                # Mid-episode forking / Tree-GRPO (rollout.branch_at_error): fork sibling continuations from failed
-                # multi-turn trajectories right before their first failing tool turn so shared prefixes collapse under
-                # train.packing: tree and advantages focus directly on the recovery decision.
-                if r.branch_at_error and r.branch_max_forks > 0 and self.env_pool is not None:
+                # Mid-episode forking / Tree-GRPO (rollout.branch_at_error / rollout.branch_at_loop): fork sibling
+                # continuations from failed multi-turn trajectories right before their first failing or repeating turn
+                # so shared prefixes collapse under train.packing: tree and advantages focus on the recovery decision.
+                if (r.branch_at_error or r.branch_at_loop) and r.branch_max_forks > 0 and self.env_pool is not None:
                     for fork_group in await self._branch_from_errors(group, temperature):
                         if account(fork_group):
                             (kept if len(kept) < target else self.carry if keep_surplus else []).append(fork_group)
@@ -561,26 +563,29 @@ class RLPipeline:
         )
 
     async def _branch_from_errors(self, group: list[Trajectory], temperature: Any) -> list[list[Trajectory]]:
-        """Spawn mid-episode forked groups from failed multi-turn trajectories right before their first error turn."""
+        """Spawn mid-episode forked groups from failed multi-turn trajectories right before their first error or loop turn."""
         r = self.config.rollout
+        use_error = r.branch_at_error or not r.branch_at_loop
+        use_loop = r.branch_at_loop
         threshold = self.config.data.success_threshold
-        prefixes: list[tuple[dict, list[dict]]] = []
+        prefixes: list[tuple[dict, list[dict], str]] = []
         for t in group:
             if len(prefixes) >= r.branch_max_forks:
                 break
             if not t.scored or t.info.get("raw_reward", t.reward) >= threshold:
                 continue
-            prefix = error_fork_prefix(t)
-            if prefix:
+            fork = fork_prefix_with_reason(t, branch_at_error=use_error, branch_at_loop=use_loop)
+            if fork is not None:
+                prefix, reason = fork
                 fork_row = dict(t.row)
                 # Pin the parent trajectory's drawn harness profile: a fork allocates a fresh group id, so without
                 # pinning HarnessMix would draw a different harness and _replay would fail with missing tool names.
                 profile = t.info.get("harness_profile")
                 if profile:
                     fork_row["harness_profile"] = profile
-                prefixes.append((fork_row, prefix))
+                prefixes.append((fork_row, prefix, reason))
         fork_groups: list[list[Trajectory]] = []
-        for row, prefix in prefixes:
+        for row, prefix, reason in prefixes:
             fork_gid = next(self.group_ids)
             results = await asyncio.gather(
                 *(
@@ -592,6 +597,7 @@ class RLPipeline:
             fenvs = [env for _, env in results]
             for t in fgroup:
                 t.info["forked_prefix_messages"] = len(prefix)
+                t.info["forked_reason"] = reason
             try:
                 await self._score(fgroup, fenvs)
             finally:
@@ -669,6 +675,7 @@ class RLPipeline:
             ep_info = (getattr(env, "episode_info", None) or {}) if env is not None else {}
             episode = ep_info.get("chat_template_kwargs")
             chat = self.chat.with_kwargs({**(episode or {}), **(row.get("chat_template_kwargs") or {})})
+            trajectory.info["chat_template_kwargs"] = dict(chat.kwargs)
             rendered, shown = self._split_images(messages)
             trajectory.prompt_ids = encode_prompt(self.tok, rendered, schemas, chat.kwargs)
             self._add_images(trajectory, trajectory.prompt_ids, shown)
@@ -1164,15 +1171,27 @@ class RLPipeline:
         pass@1 is the sharpening signature) and surprisal (mean -log p of sampled tokens, an entropy proxy). With
         data.metrics_key, the same per family as family/<name>/<metric>. With the retry queue, also pass@1_fresh and
         pass@1_revisit (rows drawn from the epoch order / from the queue)."""
+        # Measure loop-fork share and pass rate over ALL finished trajectories (including zero-variance forked groups
+        # where every fork passed or every fork failed), before excluding forked groups from outcome/pass@k.
+        d = self.config.data
+        threshold = d.success_threshold
+        all_ts = [t for g in groups for t in g]
+        loop_forks = [t for t in all_ts if t.info.get("forked_reason") == "loop"]
+        loop_fork_stats: dict[str, float] = {}
+        if loop_forks:
+            loop_fork_stats["rollout/loop_fork_share"] = len(loop_forks) / len(all_ts)
+            scored_loop_forks = [t for t in loop_forks if t.scored]
+            if scored_loop_forks:
+                loop_fork_stats["rollout/loop_fork_pass"] = sum(
+                    t.info.get("raw_reward", t.reward) >= threshold for t in scored_loop_forks
+                ) / len(scored_loop_forks)
         # Exclude mid-episode forked groups from outcome/pass@k (they start partway through an episode).
         groups = [g for g in groups if not any(t.info.get("forked_prefix_messages") for t in g)]
         episodes = episode_stats(groups)  # with the unscored rollouts: the failed ones are among them
         groups = [[t for t in g if t.scored] for g in groups]
         groups = [g for g in groups if g]
         if not groups:
-            return episodes
-        d = self.config.data
-        threshold = d.success_threshold
+            return {**episodes, **loop_fork_stats}
 
         k = self.config.loss.pass_k
 
@@ -1220,6 +1239,7 @@ class RLPipeline:
                 by[row_family(g[0].row, d.metrics_key)].append(g)
             for family, gs in by.items():
                 out.update({f"family/{family}/{k}": v for k, v in summarize(gs).items()})
+        out.update(loop_fork_stats)
         return out
 
     # --------------------------------------------------------------- evaluation
@@ -1519,34 +1539,63 @@ def _with_hint(row: dict[str, Any], hint_field: str, hint_template: str, prompt_
     return out
 
 
-def error_fork_prefix(trajectory: Trajectory) -> list[dict[str, Any]] | None:
-    """Return the assistant/tool message prefix immediately before the first failing tool turn of `trajectory`.
+def fork_prefix_with_reason(
+    trajectory: Trajectory,
+    *,
+    branch_at_error: bool = True,
+    branch_at_loop: bool = False,
+) -> tuple[list[dict[str, Any]], str] | None:
+    """Return `(prefix, reason)` immediately before the first failing or repeating tool turn of `trajectory`.
 
-    Only forks when at least one earlier assistant+tool exchange exists (so the forked group shares a non-empty
-    environment state prefix) and all prefix assistant turns have matching tool messages suitable for `_replay`.
+    `reason` is `"loop"` when cut before the first repeating action-loop turn (`branch_at_loop`), or `"error"` when
+    cut before the first failing tool turn or fallback last turn (`branch_at_error`). When both triggers fire on the
+    same trajectory, the earlier turn wins (ties go to `"loop"`). Only forks when at least one earlier assistant+tool
+    exchange exists and all prefix assistant turns have matching tool messages suitable for `_replay_plan`.
     """
+    if not branch_at_error and not branch_at_loop:
+        return None
     prompt_msgs = trajectory.info.get("prompt") or []
     gen_msgs = trajectory.messages[len(prompt_msgs) :]
     if not gen_msgs:
         return None
+
+    loop_turn: int | None = None
+    if branch_at_loop:
+        view = from_messages(gen_msgs, meta={"info": trajectory.info})
+        loops = action_loops(view)
+        loop_turn = next((lp.turn for lp in loops if lp.turn >= 1), None)
+
     timing_turns = (trajectory.info.get("timing") or {}).get("turns") or []
-    # Find the earliest turn index >= 1 where a tool failed, else the last turn if >= 2 turns ran.
-    err_turn = None
-    for idx, tinfo in enumerate(timing_turns):
-        if idx >= 1 and any(bool(tc.get("failed")) for tc in (tinfo.get("tools") or [])):
-            err_turn = idx
-            break
-    if err_turn is None and len(timing_turns) >= 2:
-        err_turn = len(timing_turns) - 1
-    if err_turn is None or err_turn < 1:
+    err_turn: int | None = None
+    if branch_at_error:
+        for idx, tinfo in enumerate(timing_turns):
+            if idx >= 1 and any(bool(tc.get("failed")) for tc in (tinfo.get("tools") or [])):
+                err_turn = idx
+                break
+
+    cut_turn: int | None = None
+    reason: str = "error"
+    if err_turn is not None and loop_turn is not None:
+        if loop_turn <= err_turn:
+            cut_turn, reason = loop_turn, "loop"
+        else:
+            cut_turn, reason = err_turn, "error"
+    elif loop_turn is not None:
+        cut_turn, reason = loop_turn, "loop"
+    elif err_turn is not None:
+        cut_turn, reason = err_turn, "error"
+    elif branch_at_error and len(timing_turns) >= 2:
+        cut_turn, reason = len(timing_turns) - 1, "error"
+
+    if cut_turn is None or cut_turn < 1:
         return None
 
-    # Slice gen_msgs strictly before assistant turn `err_turn`
+    # Slice gen_msgs strictly before assistant turn `cut_turn`
     seen_asst = 0
     cut = 0
     for i, m in enumerate(gen_msgs):
         if m.get("role") == "assistant":
-            if seen_asst == err_turn:
+            if seen_asst == cut_turn:
                 cut = i
                 break
             seen_asst += 1
@@ -1560,7 +1609,22 @@ def error_fork_prefix(trajectory: Trajectory) -> list[dict[str, Any]] | None:
         _replay_plan(prefix)
     except ValueError:
         return None
-    return prefix
+    return prefix, reason
+
+
+def error_fork_prefix(
+    trajectory: Trajectory,
+    *,
+    branch_at_error: bool = True,
+    branch_at_loop: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Return the assistant/tool message prefix immediately before the first failing or repeating turn of `trajectory`.
+
+    Only forks when at least one earlier assistant+tool exchange exists (so the forked group shares a non-empty
+    environment state prefix) and all prefix assistant turns have matching tool messages suitable for `_replay`.
+    """
+    fork = fork_prefix_with_reason(trajectory, branch_at_error=branch_at_error, branch_at_loop=branch_at_loop)
+    return fork[0] if fork is not None else None
 
 
 def _annealed_guided_sampling(

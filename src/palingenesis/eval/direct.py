@@ -205,21 +205,20 @@ class GenerationCache:
 
 
 async def score_samples(rewards: list, samples: list[dict]) -> list[dict]:
-    """{reward name: value} per sample (None: not applicable; SKIPPED_MARK: could not be scored), plus "_loop"."""
+    """{reward name: value} per sample (None: not applicable; SKIPPED_MARK: could not be scored), plus `_loop`
+    and `_thinking_loop` from the unified audit signals (`palingenesis.loops.message_loop_flags`)."""
+    from palingenesis.loops import message_loop_flags
     from palingenesis.rl.rewards import SKIPPED
-    from palingenesis.rollouts import loop_flags
 
     out: list[dict] = [{} for _ in samples]
     for reward in rewards:
         for values, value in zip(out, await reward.score(samples)):
             values[reward.name] = SKIPPED_MARK if value is SKIPPED else value
     for values, sample in zip(out, samples):
-        calls = [
-            json.dumps(c.get("function"), sort_keys=True, default=str)
-            for m in sample["messages"][len(sample["prompt"]) :]
-            for c in m.get("tool_calls") or []
-        ]
-        values["_loop"] = bool(loop_flags([sample["completion"]] if sample["completion"] else [], calls)["loop"])
+        turns = sample["messages"][len(sample["prompt"]) :]
+        flags = message_loop_flags(turns)
+        values["_loop"] = bool(flags["loop"])
+        values["_thinking_loop"] = bool(flags["thinking_loop"])
     return out
 
 
@@ -403,19 +402,26 @@ def _sample(request: Request, generation, tokenizer, stop_ids: set, tool_parser:
             finish = "stop"
         content, raw = cut, cut
         message = {"role": "assistant", "content": content}
+        if reasoning:
+            message["reasoning_content"] = reasoning
     else:
         from palingenesis.rl.chat import parse_assistant
 
         parsed = parse_assistant(text, request.chat, tool_parser, request.schemas, "call_0")
         message = parsed.message()
-        content, reasoning, raw = message.get("content") or "", message.get("reasoning_content") or "", parsed.raw_content
+        content, reasoning, raw = (
+            message.get("content") or "",
+            message.get("reasoning_content") or "",
+            parsed.raw_content,
+        )
         calls, errors = len(parsed.calls), len(parsed.errors)
-    record = {
+    record: dict[str, Any] = {
         "score": None,
         "rewards": {},
         "finish": finish,
         "tokens": len(ids),
         "loop": False,
+        "thinking_loop": False,
         "turns": 1,
         "tool_calls": calls,
         "tool_errors": errors,
@@ -423,6 +429,11 @@ def _sample(request: Request, generation, tokenizer, stop_ids: set, tool_parser:
         "reasoning": reasoning,
         "prompt": request.messages,
     }
+    if calls > 0:
+        if request.schemas:
+            record["tools"] = list(request.schemas.values())
+        if request.chat is not None:
+            record["chat_template_kwargs"] = dict(request.chat.kwargs)
     kwargs = {
         **request.item.row,
         "completion": content,
@@ -480,7 +491,9 @@ async def run_generate(
                 generations = cache.get(request.key) if cache is not None else None
                 if generations is None:
                     n = 1 if greedy else k
-                    outs = await asyncio.gather(*(client.generate(request.prompt, request.room, sampling) for _ in range(n)))
+                    outs = await asyncio.gather(
+                        *(client.generate(request.prompt, request.room, sampling) for _ in range(n))
+                    )
                     generations = [{"ids": list(o.ids), "finish": o.finish} for o in outs]
                     progress.engine_requests += 1
                     progress.prompt_tokens += len(request.prompt)
@@ -493,8 +506,9 @@ async def run_generate(
                     generations = generations[:1] * k
             if not generations:
                 samples = [
-                    {"score": None, "rewards": {}, "finish": "length", "tokens": 0, "loop": False, "turns": 0,
-                     "tool_calls": 0, "tool_errors": 0, "completion": "", "reasoning": "", "prompt": request.messages}
+                    {"score": None, "rewards": {}, "finish": "length", "tokens": 0, "loop": False,
+                     "thinking_loop": False, "turns": 0, "tool_calls": 0, "tool_errors": 0, "completion": "",
+                     "reasoning": "", "prompt": request.messages}
                     for _ in range(k)
                 ]  # fmt: skip
             else:
@@ -520,6 +534,7 @@ async def run_generate(
                 for record, value in zip(samples, values):
                     value = dict(value)
                     record["loop"] = bool(value.pop("_loop", False))
+                    record["thinking_loop"] = bool(value.pop("_thinking_loop", False))
                     record["score"], record["rewards"] = combine(value, weights)
         except asyncio.CancelledError:
             raise
@@ -527,9 +542,9 @@ async def run_generate(
             if progress.done < 5:
                 logger.exception("eval %s: item %s failed", task.name, request.item.id)
             samples = [
-                {"score": None, "rewards": {}, "finish": "error", "tokens": 0, "loop": False, "turns": 0,
-                 "tool_calls": 0, "tool_errors": 0, "completion": "", "reasoning": "", "prompt": request.messages,
-                 "error": f"{type(error).__name__}: {error}"}
+                {"score": None, "rewards": {}, "finish": "error", "tokens": 0, "loop": False,
+                 "thinking_loop": False, "turns": 0, "tool_calls": 0, "tool_errors": 0, "completion": "",
+                 "reasoning": "", "prompt": request.messages, "error": f"{type(error).__name__}: {error}"}
                 for _ in range(k)
             ]  # fmt: skip
         row = row_of(request.item, samples)

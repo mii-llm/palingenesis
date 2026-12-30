@@ -78,6 +78,7 @@ COMMANDS = {
         "loss": "the loss curve and its anomalies, from the log",
         "rollouts": "what the policy did: ends, rewards, tool errors, loops",
         "audit": "what changed in its behaviour, with the cases to read",
+        "loops": "find loops, build DPO action pairs, check before and after",
     },
     "Evaluate and compare": {
         "eval": "a checkpoint on benchmarks or on your own tasks",
@@ -341,6 +342,11 @@ def _run(cmd: str):
             from palingenesis.agent_tooling.audit import main as audit_main
 
             sys.exit(audit_main())
+
+        case "loops":
+            from palingenesis.loops_cli import main as loops_main
+
+            sys.exit(loops_main())
 
         case "eval":
             from palingenesis.eval.cli import main as eval_main

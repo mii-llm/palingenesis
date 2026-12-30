@@ -687,7 +687,7 @@ def test_evaluator_both_modes_and_compare(tmp_path, qwen, capsys):
     rows = [json.loads(line) for line in (out / "sums.plain.jsonl").read_text().splitlines()]
     assert [r["id"] for r in rows] == ["sums/alpha", "sums/beta", "sums/gamma", "sums/delta"]
     assert rows[1]["scores"] == [1.0, 0.0, 1.0, 0.0] and rows[3]["finish"] == ["length"] * 4
-    assert set(rows[0]) == {"id", "scores", "task", "mode", "finish", "tokens", "loop", "key"}
+    assert set(rows[0]) == {"id", "scores", "task", "mode", "finish", "tokens", "loop", "thinking_loop", "key"}
     samples = [json.loads(line) for line in (out / "sums.think.samples.jsonl").read_text().splitlines()]
     assert len(samples) == 16 and samples[0]["reasoning"] == "Let me work it out."
     assert (
@@ -847,7 +847,7 @@ def test_training_eval_hook(tmp_path, qwen):
     metrics = hook.run(before, 0)
     assert not hook.due(0, 25)  # once per step
     assert set(metrics) == {f"tasks/sums/{mode}/{name}" for mode in ("plain", "think")
-                            for name in ("score", "lo", "hi", "items", "truncated", "loops", "tokens")}  # fmt: skip
+                            for name in ("score", "lo", "hi", "items", "truncated", "loops", "thinking_loops", "tokens")}  # fmt: skip
     assert metrics["tasks/sums/plain/score"] == pytest.approx(1 / 3)
     assert hook.run(after, 10)["tasks/sums/think/score"] == 1.0
     files = sorted(p.name for p in (tmp_path / "run" / "eval_tasks" / "step_10").iterdir())

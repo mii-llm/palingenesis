@@ -498,7 +498,8 @@ def _result(trajectories, kind="rl"):
 def test_suspicious_success_compares_with_the_same_task_not_with_other_families():
     from palingenesis.audit.selectors import SuspiciousSuccess
 
-    tool_task = [traj([("", "", [call("f", {"x": i})]), ("done " * 40, "")], id=f"tool{i}", task="T", output_tokens=200)
+    filler = " ".join(f"done_{k}" for k in range(40))
+    tool_task = [traj([("", "", [call("f", {"x": i})]), (filler, "")], id=f"tool{i}", task="T", output_tokens=200)
                  for i in range(3)]  # fmt: skip
     ask = traj([("Which priority?", "")], id="ask", task="ASK", output_tokens=8)  # a clarifying question, rewarded
     asks = [traj([("Which one do you mean?", "")], id=f"ask{i}", task="ASK", output_tokens=9) for i in range(2)]

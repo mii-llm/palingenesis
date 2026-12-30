@@ -277,10 +277,12 @@ class RLRolloutConfig:
     # the same harness profile, replacing failed slots with any rescued passing trajectories.
     effort_escalation: bool = False
     effort_escalation_rollouts: int = 3
-    # Mid-episode forking / Tree-GRPO (multi-turn environments): when a training episode hits a tool error or fails
-    # after >= 1 turn, replay the prefix up to the offending turn and fork `branch_size` sibling continuations sharing
+    # Mid-episode forking / Tree-GRPO (multi-turn environments): when a training episode hits a tool error
+    # (`branch_at_error`) or enters an action loop (`branch_at_loop`) after >= 1 turn, replay the prefix up to the
+    # offending turn (the earlier of the two if both are enabled) and fork `branch_size` sibling continuations sharing
     # that exact prefix (collapsing prefix prefill automatically with `train.packing: tree`). 0 = off.
     branch_at_error: bool = False
+    branch_at_loop: bool = False
     branch_max_forks: int = 1
     branch_size: int = 4
     # Annealed grammar/schema-guided rollout warmup: when a row carries `guided_schema_field` (a JSON Schema dict or
@@ -1362,7 +1364,9 @@ class RLConfig(ConfigBase):
         if loss.kl_ref and sharded:
             errors.append("loss.kl_ref is not supported with FSDP yet (train.fsdp, train.cpu_offload, torchrun).")
         if loss.baseline == "cips" and sharded:
-            errors.append("loss.baseline cips is not supported with FSDP yet (train.fsdp, train.cpu_offload, torchrun).")
+            errors.append(
+                "loss.baseline cips is not supported with FSDP yet (train.fsdp, train.cpu_offload, torchrun)."
+            )
         if not 0 < loss.eps_low < 1 or loss.eps_high <= 0:
             errors.append("loss.eps_low must be in (0, 1) and loss.eps_high > 0.")
         if loss.is_cap < 1:

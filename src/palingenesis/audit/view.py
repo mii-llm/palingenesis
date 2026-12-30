@@ -246,19 +246,35 @@ def from_dump(record: dict) -> Trajectory:
     trainer = str(record.get("trainer") or "rl")
     raw_turns = _dicts(record.get("turns"))
     has_content = "prompt" in record or any("content" in t for t in raw_turns)
+    info = record.get("info") if isinstance(record.get("info"), dict) else {}
+    record_tools = info.get("tools") if isinstance(info.get("tools"), list) else None
     turns = []
     for i, turn in enumerate(raw_turns):
-        calls = [
-            Call(
-                name=str(c.get("gen_ai.tool.name") or "(unnamed)"),
-                arguments=canonical_arguments(c.get("gen_ai.tool.call.arguments")),
-                result=_text(c["gen_ai.tool.call.result"]) if c.get("gen_ai.tool.call.result") is not None else None,
-                error=bool(c.get("error")),
-                duration_s=_number(c.get("duration_s")),
-                media=_has_media(c.get("gen_ai.tool.call.result")),
+        raw_calls = _dicts(turn.get("tool_calls"))
+        reconstructed: list[dict[str, Any]] = []
+        if any(not c.get("gen_ai.tool.name") or c.get("gen_ai.tool.call.arguments") is None for c in raw_calls):
+            from palingenesis.loops import parse_text_tool_calls
+
+            source_text = _text(turn.get("raw_content")) or _text(turn.get("content"))
+            reconstructed = parse_text_tool_calls(source_text, record_tools)
+        calls = []
+        for k, c in enumerate(raw_calls):
+            fallback = reconstructed[k] if k < len(reconstructed) else {}
+            raw_args = c.get("gen_ai.tool.call.arguments")
+            if raw_args is None and "arguments" in fallback:
+                raw_args = fallback["arguments"]
+            calls.append(
+                Call(
+                    name=str(c.get("gen_ai.tool.name") or fallback.get("name") or "(unnamed)"),
+                    arguments=canonical_arguments(raw_args),
+                    result=_text(c["gen_ai.tool.call.result"])
+                    if c.get("gen_ai.tool.call.result") is not None
+                    else None,
+                    error=bool(c.get("error")),
+                    duration_s=_number(c.get("duration_s")),
+                    media=_has_media(c.get("gen_ai.tool.call.result")),
+                )
             )
-            for c in _dicts(turn.get("tool_calls"))
-        ]
         observations = _dicts(turn.get("observations"))
         if any(_has_media(o.get("content")) for o in observations):  # env.image_results user: the image follows
             for c in calls:
@@ -397,7 +413,9 @@ def from_eval_sample(sample: dict, *, task: str, mode: str, step: int | None, ch
     item = _key(sample.get("id"))  # None: the sample cannot be followed across checkpoints (no task)
     index = sample.get("sample", 0)
     label = checkpoint if checkpoint is not None else ("" if step is None else f"step {step}")
-    meta = {k: sample[k] for k in ("rewards", "tool_calls", "tool_errors") if k in sample}
+    meta = {
+        k: sample[k] for k in ("rewards", "tool_calls", "tool_errors", "tools", "chat_template_kwargs") if k in sample
+    }
     if sample.get("error"):
         meta["info"] = {"error": str(sample["error"])}
     fields = dict(

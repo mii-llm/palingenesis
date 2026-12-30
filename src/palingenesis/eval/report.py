@@ -21,8 +21,27 @@ from rich.text import Text
 
 from palingenesis import terminal
 
-COLUMNS = ("task", "mode", "items", "score", "95% CI", "pass@k", "tokens", "trunc", "loops", "items/s", "tok/s", "time")
+COLUMNS = (
+    "task",
+    "mode",
+    "items",
+    "score",
+    "95% CI",
+    "pass@k",
+    "tokens",
+    "trunc",
+    "loops",
+    "think loops",
+    "items/s",
+    "tok/s",
+    "time",
+)
 MANY_TRUNCATED, MANY_LOOPS = 0.2, 0.1  # shares worth a warning, those of `pgs rollouts`
+
+
+def _fmt_thinking_loops(summary: dict) -> str:
+    value = summary.get("thinking_loop_share")
+    return "not measured" if value is None else f"{value:.1%}"
 
 
 def _cells(summary: dict) -> list[str]:
@@ -40,9 +59,11 @@ def _cells(summary: dict) -> list[str]:
         f"{summary['completion_tokens']['mean']:,.0f}",
         f"{summary['truncated_share']:.1%}",
         f"{summary['loop_share']:.1%}",
+        _fmt_thinking_loops(summary),
         terminal.rate(summary.get("items_per_second", 0.0)),
         terminal.rate(summary.get("tokens_per_second", 0.0)),
-        terminal.took(seconds) + (" (cached)" if summary.get("cache_hits") and not summary.get("engine_requests") else ""),
+        terminal.took(seconds)
+        + (" (cached)" if summary.get("cache_hits") and not summary.get("engine_requests") else ""),
     ]
 
 
@@ -80,23 +101,23 @@ def table(results: list[dict], categories: bool = False, confidence: float = 0.9
     return terminal.rendered(lambda console: print_results(console, results, categories, confidence))
 
 
-def print_results(
-    console: Console, results: list[dict], categories: bool = False, confidence: float = 0.95
-) -> None:
+def print_results(console: Console, results: list[dict], categories: bool = False, confidence: float = 0.95) -> None:
     """Two tables, each narrow enough for 80 columns: the scores (a line per task and mode, and per category; the mean
     of the tasks per mode), then how the samples ended and how fast they came. Last, the run's totals."""
     scores: list[list[str | Text]] = []
     samples, marked = [], False
     for r in results:
-        task, mode, items, score, interval, passk, tokens, truncated, loops, *speed = _cells(r)
+        task, mode, items, score, interval, passk, tokens, truncated, loops, think_loops, *speed = _cells(r)
         if r.get("mean_score") and r.get("k", 1) > 1 and not passk:
             passk = f"n/a (k={r['k']})"
         scores.append([task, mode, items, score, interval, passk])
         unscored = r.get("unscored_samples", 0)
+        think_val = r.get("thinking_loop_share")
         cells = [
             (f"{unscored:,}/{r['samples']:,}" if unscored else "0", bool(unscored)),
             (truncated, r["truncated_share"] > MANY_TRUNCATED),
             (loops, r["loop_share"] > MANY_LOOPS),
+            (think_loops, think_val is not None and think_val > MANY_LOOPS),
         ]
         marked = marked or any(bad for _, bad in cells)
         samples.append([task, mode, *(_marked(*cell) for cell in cells), tokens, *speed])
@@ -114,7 +135,18 @@ def print_results(
     console.print()
     if results:
         width = max(cell_len(str(row[0])) for row in scores)  # both tables' columns start at the same place
-        names = ("task".ljust(width), "mode", "unscored", "truncated", "loops", "tokens", "items/s", "tok/s", "time")
+        names = (
+            "task".ljust(width),
+            "mode",
+            "unscored",
+            "truncated",
+            "loops",
+            "think loops",
+            "tokens",
+            "items/s",
+            "tok/s",
+            "time",
+        )
         terminal.table(console, _columns(names), samples)
         if marked:
             terminal.note(console, "! see the warnings below")
@@ -205,7 +237,9 @@ def print_details(console: Console, results: list[dict]) -> None:
             for r, c in checked
         ]  # fmt: skip
         terminal.table(
-            console, _columns(("task", "mode", "shared", "their score", "score of the others", "too short to check")), rows
+            console,
+            _columns(("task", "mode", "shared", "their score", "score of the others", "too short to check")),
+            rows,
         )
 
 
@@ -266,6 +300,8 @@ def warnings(results: list[dict]) -> list[str]:
             out.append(f"{name}: {r['truncated_share']:.1%} of the samples were cut at the token limit ({limit})")
         if r["loop_share"] > MANY_LOOPS:
             out.append(f"{name}: {r['loop_share']:.1%} of the samples repeat themselves in a loop")
+        if r.get("thinking_loop_share") is not None and r["thinking_loop_share"] > MANY_LOOPS:
+            out.append(f"{name}: {r['thinking_loop_share']:.1%} of the samples repeat themselves while thinking")
     tasks = list(dict.fromkeys(r["task"] for r in results))
     for mode in dict.fromkeys(r["mode"] for r in results if r.get("mean_score")):
         scored = {r["task"] for r in results if r["mode"] == mode and r.get("mean_score")}
@@ -285,7 +321,7 @@ def markdown(report: dict) -> str:
     lines += ["| " + " | ".join(_cells(r)) + " |" for r in results]
     total = overall(results)
     for mode, value in total["macro_mean"].items():
-        lines.append(f"| **mean of tasks** | {mode} | | **{value:.4f}** |" + " |" * 8)
+        lines.append(f"| **mean of tasks** | {mode} | | **{value:.4f}** |" + " |" * (len(COLUMNS) - 4))
     lines += ["", f"{total['items']} items, {total['seconds']:.1f} s of evaluation, "
               f"{total['tokens_per_second']:.0f} generated tokens/s.", ""]  # fmt: skip
     for r in results:
@@ -306,7 +342,9 @@ def markdown(report: dict) -> str:
             lines.append(f"- {name}: {m['mean']:.4f} ± {m['stderr']:.4f}")
         if r.get("categories"):
             lines += ["", "| category | items | score | stderr |", "| --- | ---: | ---: | ---: |"]
-            lines += [f"| {n} | {c['items']} | {c['score']:.4f} | {c['stderr']:.4f} |" for n, c in r["categories"].items()]
+            lines += [
+                f"| {n} | {c['items']} | {c['score']:.4f} | {c['stderr']:.4f} |" for n, c in r["categories"].items()
+            ]
         if r.get("contamination"):
             c = r["contamination"]
             lines.append(

@@ -37,11 +37,18 @@ def test_direct_executor_gives_the_pipeline_s_records(tmp_path, qwen, monkeypatc
             for mode in ("plain", "think"):
                 summary = evaluator.run(task, mode, k=3, out_dir=tmp_path / name, sampling=sampling)
                 rows = [json.loads(x) for x in (tmp_path / name / f"sums.{mode}.jsonl").read_text().splitlines()]
-                samples = [json.loads(x) for x in (tmp_path / name / f"sums.{mode}.samples.jsonl").read_text().splitlines()]
+                samples = [
+                    json.loads(x) for x in (tmp_path / name / f"sums.{mode}.samples.jsonl").read_text().splitlines()
+                ]
                 outputs[name, mode] = (summary, rows, sorted(samples, key=lambda s: (s["id"], s["sample"])))
     for mode in ("plain", "think"):
-        (s_direct, rows_direct, samples_direct), (s_pipe, rows_pipe, samples_pipe) = outputs["direct", mode], outputs["pipeline", mode]
-        assert [{k: v for k, v in r.items() if k != "key"} for r in rows_direct] == rows_pipe
+        (s_direct, rows_direct, samples_direct), (s_pipe, rows_pipe, samples_pipe) = (
+            outputs["direct", mode],
+            outputs["pipeline", mode],
+        )
+        assert [{k: v for k, v in r.items() if k != "key"} for r in rows_direct] == [
+            {k: v for k, v in r.items() if k != "key"} for r in rows_pipe
+        ]
         assert samples_direct == samples_pipe  # prompt, completion, reasoning, score, rewards, finish, tokens, loop
         for key in ("mean_score", "pass@1", "pass@2", "truncated_share", "loop_share", "completion_tokens", "finish"):
             assert s_direct[key] == s_pipe[key], key
@@ -128,7 +135,9 @@ def test_scorer_processes(tmp_path, qwen):  # noqa: F811
     with _evaluator(tok, ScriptedEngine(tok, eot, script), score_workers=1) as evaluator:
         summary = evaluator.run(task, "plain", k=2, sampling=SamplingConfig(temperature=0.7), out_dir=tmp_path / "out")
         assert evaluator._pool is not None and evaluator._pool.workers == 1
-    assert summary["mean_score"]["estimate"] == pytest.approx((1 + 0 + 1 + 0.5) / 4) and summary["unscored_samples"] == 0
+    assert (
+        summary["mean_score"]["estimate"] == pytest.approx((1 + 0 + 1 + 0.5) / 4) and summary["unscored_samples"] == 0
+    )
     assert direct.auto_score_workers(-1, 100) == 0 and direct.auto_score_workers(3, 1) == 3
     assert direct.combine({"a": 1.0, "b": None, "c": 0.5}, {"a": 2.0}) == (2.5, {"a": 1.0, "b": None, "c": 0.5})
     assert direct.combine({"a": 1.0, "b": direct.SKIPPED_MARK}, {})[0] is None
@@ -168,8 +177,15 @@ def test_summary_metrics_categories_and_stderr():
     ]  # fmt: skip
     s = summarize(rows, resamples=200)
     assert s["items"] == 3 and s["stderr"] == pytest.approx((2 / 9 / 2 * 3 / 3) ** 0.5, rel=1e-6)
-    assert s["metrics"]["strict"]["mean"] == pytest.approx(2 / 3) and s["metrics"]["flexible"] == {"mean": 1.0, "stderr": 0.0, "items": 3}
-    assert s["categories"] == {"a": {"items": 2, "score": 0.5, "stderr": pytest.approx(0.5)}, "b": {"items": 1, "score": 1.0, "stderr": 0.0}}
+    assert s["metrics"]["strict"]["mean"] == pytest.approx(2 / 3) and s["metrics"]["flexible"] == {
+        "mean": 1.0,
+        "stderr": 0.0,
+        "items": 3,
+    }
+    assert s["categories"] == {
+        "a": {"items": 2, "score": 0.5, "stderr": pytest.approx(0.5)},
+        "b": {"items": 1, "score": 1.0, "stderr": 0.0},
+    }
 
 
 def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
@@ -179,7 +195,9 @@ def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
     task = load_task({**_sums(tmp_path), "category_field": "qid"})
     script = {"alpha": [RIGHT], "beta": [WRONG], "gamma": [RIGHT], "delta": [RIGHT, WRONG]}
     with _evaluator(tok, ScriptedEngine(tok, eot, script)) as evaluator:
-        results = [evaluator.run(task, mode, k=2, sampling=SamplingConfig(temperature=0.7)) for mode in ("plain", "think")]
+        results = [
+            evaluator.run(task, mode, k=2, sampling=SamplingConfig(temperature=0.7)) for mode in ("plain", "think")
+        ]
     text = report.table(results, categories=True)
     lines = text.splitlines()
     assert lines[0].startswith("  task ") and "pass@k" in lines[0]
@@ -189,7 +207,11 @@ def test_report_table_and_markdown(tmp_path, qwen):  # noqa: F811
     total = report.overall(results)
     assert total["macro_mean"]["plain"] == pytest.approx(0.625) and total["items"] == 8
     md = report.markdown({"model": "m", "results": results})
-    assert md.startswith("# Evaluation of `m`") and "| sums | plain | 4 |" in md and "| category | items | score | stderr |" in md
+    assert (
+        md.startswith("# Evaluation of `m`")
+        and "| sums | plain | 4 |" in md
+        and "| category | items | score | stderr |" in md
+    )
     assert report.table([]).splitlines()[-1].startswith("  Total  0 items")
 
 
@@ -249,8 +271,23 @@ def test_report_counts_the_items_of_an_earlier_run():
 
 
 def test_report_details_judge_contamination_and_metrics():
-    judge = {"validated": True, "examples": 50, "agreement": 0.9, "kappa": 0.8, "mean_absolute_error": 0.1, "min_agreement": 0.8}
-    leak = {"ngram": 13, "files": 1, "items": 2, "too_short": 1, "flagged": 1, "flagged_score": 1.0, "clean_score": None}
+    judge = {
+        "validated": True,
+        "examples": 50,
+        "agreement": 0.9,
+        "kappa": 0.8,
+        "mean_absolute_error": 0.1,
+        "min_agreement": 0.8,
+    }
+    leak = {
+        "ngram": 13,
+        "files": 1,
+        "items": 2,
+        "too_short": 1,
+        "flagged": 1,
+        "flagged_score": 1.0,
+        "clean_score": None,
+    }
     r = _summary("essay", "plain", [_row(0, [1.0, 1.0]), _row(1, [1.0, 1.0])], judge_validation=judge, contamination=leak,
                  metrics={"style": {"mean": 0.25, "stderr": 0.01, "items": 2}})  # fmt: skip
     text = _details([r])
@@ -281,7 +318,10 @@ def test_contamination(tmp_path):
     clean = "A farmer has seventeen sheep and buys four more every week for the next twelve weeks of the season"
     train = tmp_path / "train"
     train.mkdir()
-    _write(train / "sft.jsonl", [{"messages": [{"role": "user", "content": f"Solve: {leaked}. How many?"}]}, {"text": "other"}])
+    _write(
+        train / "sft.jsonl",
+        [{"messages": [{"role": "user", "content": f"Solve: {leaked}. How many?"}]}, {"text": "other"}],
+    )
     (train / "notes.txt").write_text("nothing to see here " * 20)
     report = contamination.check([leaked + " altogether?", clean, "too short"], [train], n=13)
     assert report["flagged"] == 1 and report["overlap"][0] > 0.5 and report["overlap"][1:] == [0.0, 0.0]
@@ -307,11 +347,21 @@ def test_suites_and_new_field_sources(tmp_path):
 
     assert {"core", "quick", "multilingual", "loglikelihood"} <= set(builtin_suites())
     core = load_suite("core")
-    assert {"gsm8k", "math500", "mmlu_pro", "ifeval", "bbh", "humaneval", "mbpp", "bfcl_simple", "belebele_it"} <= {t.name for t in core}
+    assert {"gsm8k", "math500", "mmlu_pro", "ifeval", "bbh", "humaneval", "mbpp", "bfcl_simple", "belebele_it"} <= {
+        t.name for t in core
+    }
     assert next(t for t in core if t.name == "mmlu_pro").limit == 2000
     with pytest.raises(EvalConfigError, match="unknown suite 'cor'.*did you mean core"):
         load_suite("cor")
-    rows = [{"Q": "q", "Correct Answer": "right", "Incorrect Answer 1": "w1", "Incorrect Answer 2": "w2", "Incorrect Answer 3": "w3"}]
+    rows = [
+        {
+            "Q": "q",
+            "Correct Answer": "right",
+            "Incorrect Answer 1": "w1",
+            "Incorrect Answer 2": "w2",
+            "Incorrect Answer 3": "w3",
+        }
+    ]
     task = load_task({"task": "gpqa_diamond", "category_field": ""})
     (item,) = build_items(task, rows=[{**rows[0], "Question": "q"}])
     options = item.row["options"]
@@ -330,10 +380,13 @@ def test_engine_layout_and_worker_command(monkeypatch):
     assert options["prefix_caching"] is True and options["max_num_seqs"] == 512
     assert options["vllm_args"] == {"max_num_batched_tokens": 16384, "max_logprobs": 32} and layout.max_logprobs == 32
     options, layout = engines.engine_layout(
-        {"replicas": 2, "vllm_args": {"max_num_batched_tokens": 4096}, "speculative_config": {"method": "ngram"}}, gpus=[0, 1, 2]
+        {"replicas": 2, "vllm_args": {"max_num_batched_tokens": 4096}, "speculative_config": {"method": "ngram"}},
+        gpus=[0, 1, 2],
     )
     assert layout.devices == [0, 1, 2] and layout.engines == 6 and layout.pooled
-    assert options["vllm_args"]["max_num_batched_tokens"] == 4096 and options["vllm_args"]["speculative_config"] == {"method": "ngram"}
+    assert options["vllm_args"]["max_num_batched_tokens"] == 4096 and options["vllm_args"]["speculative_config"] == {
+        "method": "ngram"
+    }
     assert "replicas" not in options and "speculative_config" not in options
     options, layout = engines.engine_layout({"tensor_parallel_size": 2}, gpus=[0, 1])
     assert layout.devices == [] and options["vllm_args"]["tensor_parallel_size"] == 2  # one engine over both GPUs
@@ -361,14 +414,22 @@ def test_engine_layout_and_worker_command(monkeypatch):
         return "pool"
 
     monkeypatch.setattr(engines, "EnginePool", fake_pool)
-    cfg = rl_config("some/model", load_task("gsm8k"), {"enable_thinking": False}, SamplingConfig(temperature=0.0, max_tokens=8), options)
+    cfg = rl_config(
+        "some/model",
+        load_task("gsm8k"),
+        {"enable_thinking": False},
+        SamplingConfig(temperature=0.0, max_tokens=8),
+        options,
+    )
     engines.start_engines("some/model", cfg, None, [], tp_two, pooled=True)
     assert seen_envs == [{"CUDA_VISIBLE_DEVICES": "4,5"}, {"CUDA_VISIBLE_DEVICES": "6,7"}]
 
     # GpuMonitor skips nvidia-smi when CUDA_VISIBLE_DEVICES="" and keeps -i for UUIDs
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     ran_cmds = []
-    monkeypatch.setattr(engines.subprocess, "run", lambda cmd, **kw: ran_cmds.append(cmd) or type("R", (), {"stdout": "50, 1024\n"})())
+    monkeypatch.setattr(
+        engines.subprocess, "run", lambda cmd, **kw: ran_cmds.append(cmd) or type("R", (), {"stdout": "50, 1024\n"})()
+    )
     with engines.GpuMonitor(interval=0.005) as gpu_cpu:
         import time as _t
 
@@ -382,10 +443,19 @@ def test_engine_layout_and_worker_command(monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,7")
     # the engine section's evaluation keys never reach the RL config; the rest is checked by it
     options, layout = engines.engine_layout({"replicas": 2, "max_model_len": 2048, "gpu_memory_utilization": 0.8})
-    config = rl_config("some/model", load_task("gsm8k"), {"enable_thinking": False}, SamplingConfig(temperature=0.0, max_tokens=8), options)
+    config = rl_config(
+        "some/model",
+        load_task("gsm8k"),
+        {"enable_thinking": False},
+        SamplingConfig(temperature=0.0, max_tokens=8),
+        options,
+    )
     command = engines.worker_command("some/model", config, 7001, 0.4, {"enable_thinking": False}, [])
     assert command[1:3] == ["-m", "palingenesis.rl.pool.worker"] and "--port" in command and "7001" in command
-    assert command[command.index("--gpu-memory-utilization") + 1] == "0.4000" and command[command.index("--max-num-seqs") + 1] == "512"
+    assert (
+        command[command.index("--gpu-memory-utilization") + 1] == "0.4000"
+        and command[command.index("--max-num-seqs") + 1] == "512"
+    )
     assert json.loads(command[command.index("--vllm-args") + 1]) == {"max_num_batched_tokens": 16384}
     assert command[command.index("--max-logprobs") + 1] == "32"
     with pytest.raises(EvalConfigError, match="replicas .* and tensor_parallel_size .* exclude each other"):
@@ -412,7 +482,9 @@ def test_cli_suite_glob_and_report_files(tmp_path, qwen, monkeypatch, capsys):  
         import yaml
 
         (tasks / f"{name}.yaml").write_text(yaml.safe_dump({**_sums(tmp_path), "name": name}))
-    (tmp_path / "suite.yaml").write_text(f"tasks:\n  - {tasks / 'one.yaml'}\n  - {{task: {tasks / 'two.yaml'}, limit: 2}}\n")
+    (tmp_path / "suite.yaml").write_text(
+        f"tasks:\n  - {tasks / 'one.yaml'}\n  - {{task: {tasks / 'two.yaml'}, limit: 2}}\n"
+    )
     train = _write(tmp_path / "train.jsonl", [{"text": "Question alpha: what is 3 + 4? " * 3}])
     out = tmp_path / "out"
     argv = ["--model", "Qwen/Qwen3-0.6B", "--suite", str(tmp_path / "suite.yaml"), "--modes", "plain", "--out", str(out),
@@ -420,7 +492,9 @@ def test_cli_suite_glob_and_report_files(tmp_path, qwen, monkeypatch, capsys):  
     assert cli.main(argv) == 0
     printed = capsys.readouterr().out
     assert "mean of tasks" in printed and "report.md" in printed
-    assert "share 5 words in a row" in printed and "1/4" in printed and "Engine" in printed and "engine start" in printed
+    assert (
+        "share 5 words in a row" in printed and "1/4" in printed and "Engine" in printed and "engine start" in printed
+    )
     assert f"pgs compare OTHER_RUN/one.plain.jsonl {out / 'one.plain.jsonl'}" in printed
     report = json.loads((out / "summary.json").read_text())
     assert [(r["task"], r["items"]) for r in report["results"]] == [("one", 4), ("two", 2)]
@@ -453,7 +527,15 @@ def test_engine_pool_spreads_requests_over_worker_processes():
             s.bind(("127.0.0.1", 0))
             ports.append(s.getsockname()[1])
     commands = [
-        [sys.executable, "-m", "palingenesis.rl.pool.worker", "--engine", "tests.test_eval_loglikelihood:ToyLM", "--port", str(port)]
+        [
+            sys.executable,
+            "-m",
+            "palingenesis.rl.pool.worker",
+            "--engine",
+            "tests.test_eval_loglikelihood:ToyLM",
+            "--port",
+            str(port),
+        ]
         for port in ports
     ]
     import os
@@ -470,12 +552,17 @@ def test_engine_pool_spreads_requests_over_worker_processes():
 
         async def run():
             return await asyncio.gather(
-                *(ll.trie_loglikelihoods(ll.client_peek(client, 6), context + [i], choices, 6) for i, choices in enumerate(items))
+                *(
+                    ll.trie_loglikelihoods(ll.client_peek(client, 6), context + [i], choices, 6)
+                    for i, choices in enumerate(items)
+                )
             )
 
         scored = asyncio.run(run())
         for i, (choices, scores) in enumerate(zip(items, scored)):
-            assert scores.loglikelihoods == pytest.approx([lm.loglikelihood(context + [i], c) for c in choices], abs=1e-4)
+            assert scores.loglikelihoods == pytest.approx(
+                [lm.loglikelihood(context + [i], c) for c in choices], abs=1e-4
+            )
         assert client.calls == sum(s.requests for s in scored)
     finally:
         pool.close()

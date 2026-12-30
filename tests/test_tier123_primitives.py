@@ -16,6 +16,7 @@ import logging
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -30,13 +31,14 @@ from palingenesis.opd.config import OPDConfig
 from palingenesis.opd.rollout import Sampling
 from palingenesis.opd.self_distill import build_self_distill_rows
 from palingenesis.opd.self_distill import main as distill_self_main
-from palingenesis.rl.config import RLConfig
+from palingenesis.rl.config import RLConfig, RLConfigError
 from palingenesis.rl.pipeline import (
     RLPipeline,
     Trajectory,
     _annealed_guided_sampling,
     _with_hint,
     error_fork_prefix,
+    fork_prefix_with_reason,
 )
 from palingenesis.rl.screen import triage
 from palingenesis.rl.sentinel import DriftSentinel
@@ -361,8 +363,226 @@ def test_error_fork_prefix_and_branch_from_errors() -> None:
     assert len(fork_groups[0]) == 3
     assert all(p == prefix for p in seen_prefixes)
     assert all(t.info.get("forked_prefix_messages") == 2 for t in fork_groups[0])
+    assert all(t.info.get("forked_reason") == "error" for t in fork_groups[0])
     # All sibling forks share identical prompt_ids -> collapses under train.packing: tree
     assert len({tuple(t.prompt_ids) for t in fork_groups[0]}) == 1
+
+
+def _make_turn_trajectory(turns_spec: list[tuple[str, dict[str, Any], str, bool]]) -> Trajectory:
+    """Build a multi-turn failed Trajectory from `(tool_name, args_dict, result_text, failed)` tuples."""
+    prompt = [{"role": "user", "content": "Fix the failing tests"}]
+    msgs: list[dict[str, Any]] = list(prompt)
+    timing_turns: list[dict[str, Any]] = []
+    for idx, (name, args, result, failed) in enumerate(turns_spec):
+        cid = f"c{idx}"
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                ],
+            }
+        )
+        msgs.append({"role": "tool", "tool_call_id": cid, "name": name, "content": result})
+        timing_turns.append({"tools": [{"name": name, "failed": failed}]})
+    traj = Trajectory({"prompt": "Fix the failing tests"}, 0, [1, 2, 3], msgs)
+    traj.scored = True
+    traj.reward = 0.0
+    traj.info["raw_reward"] = 0.0
+    traj.info["prompt"] = prompt
+    traj.info["timing"] = {"turns": timing_turns}
+    return traj
+
+
+def test_branch_at_loop_prefix_selection_and_interaction_with_branch_at_error() -> None:
+    # 1) 16-turn episode with NO tool failures that loops starting at turn 5 (repeating pytest after turn 3 edit)
+    turns_16: list[tuple[str, dict[str, Any], str, bool]] = [
+        ("read", {"path": "a.py"}, "code a", False),  # turn 0
+        ("read", {"path": "b.py"}, "code b", False),  # turn 1
+        ("bash", {"command": "pytest"}, "1 failed in 0.02s", False),  # turn 2
+        ("edit", {"path": "a.py", "new_str": "fix"}, "edited", False),  # turn 3 (resets read history)
+        ("bash", {"command": "pytest"}, "1 failed in 0.03s", False),  # turn 4 (fresh check after edit)
+    ]
+    # Turns 5..15 repeat identical pytest call with same normalized output
+    for k in range(5, 16):
+        turns_16.append(("bash", {"command": "pytest"}, f"1 failed in 0.{k:02d}s", False))
+    looping_16 = _make_turn_trajectory(turns_16)
+
+    # Default branch_at_loop=False preserves exact error_fork_prefix fallback (last turn = turn 15 -> 30 msgs)
+    err_only = fork_prefix_with_reason(looping_16, branch_at_error=True, branch_at_loop=False)
+    assert err_only is not None
+    assert len(err_only[0]) == 30
+    assert err_only[1] == "error"
+    assert error_fork_prefix(looping_16) == err_only[0]
+
+    # branch_at_loop=True alone cuts strictly before turn 5 (10 messages: turns 0..4), NOT turn 15
+    loop_only = fork_prefix_with_reason(looping_16, branch_at_error=False, branch_at_loop=True)
+    assert loop_only is not None
+    assert len(loop_only[0]) == 10
+    assert loop_only[1] == "loop"
+    assert error_fork_prefix(looping_16, branch_at_error=False, branch_at_loop=True) == loop_only[0]
+
+    # Both enabled on non-failing looping episode still cuts at turn 5 (loop), not fallback turn 15
+    both_no_err = fork_prefix_with_reason(looping_16, branch_at_error=True, branch_at_loop=True)
+    assert both_no_err is not None
+    assert len(both_no_err[0]) == 10
+    assert both_no_err[1] == "loop"
+
+    # 2) Non-looping failed episode: branch_at_loop=True alone must NOT fork (returns None)
+    non_looping = _make_turn_trajectory(
+        [
+            ("read", {"path": "a.py"}, "code a", False),
+            ("read", {"path": "b.py"}, "code b", False),
+            ("edit", {"path": "a.py", "new_str": "try1"}, "edited", False),
+        ]
+    )
+    assert fork_prefix_with_reason(non_looping, branch_at_error=False, branch_at_loop=True) is None
+    assert error_fork_prefix(non_looping, branch_at_error=False, branch_at_loop=True) is None
+
+    # 3) Both enabled: loop BEFORE error -> picks earlier (loop at turn 1 < error at turn 2)
+    loop_before_error = _make_turn_trajectory(
+        [
+            ("read", {"path": "a.py"}, "code a", False),  # turn 0
+            ("read", {"path": "a.py"}, "code a", False),  # turn 1: first repeat
+            ("bash", {"command": "bad"}, "exit 1", True),  # turn 2: first tool failure
+        ]
+    )
+    res_lbe = fork_prefix_with_reason(loop_before_error, branch_at_error=True, branch_at_loop=True)
+    assert res_lbe is not None
+    assert len(res_lbe[0]) == 2  # turns 0 only (before turn 1)
+    assert res_lbe[1] == "loop"
+
+    # 4) Both enabled: error BEFORE loop -> picks earlier (error at turn 1 < loop at turn 3)
+    error_before_loop = _make_turn_trajectory(
+        [
+            ("read", {"path": "a.py"}, "code a", False),  # turn 0
+            ("bash", {"command": "bad"}, "exit 1", True),  # turn 1: first tool failure
+            ("read", {"path": "b.py"}, "code b", False),  # turn 2
+            ("read", {"path": "b.py"}, "code b", False),  # turn 3: first repeat
+        ]
+    )
+    res_ebl = fork_prefix_with_reason(error_before_loop, branch_at_error=True, branch_at_loop=True)
+    assert res_ebl is not None
+    assert len(res_ebl[0]) == 2  # turn 0 only (before turn 1)
+    assert res_ebl[1] == "error"
+
+
+def test_branch_at_loop_end_to_end_and_outcome_stats() -> None:
+    looping = _make_turn_trajectory(
+        [
+            ("read", {"path": "a.py"}, "code a", False),
+            ("read", {"path": "a.py"}, "code a", False),
+            ("read", {"path": "a.py"}, "code a", False),
+        ]
+    )
+    non_looping = _make_turn_trajectory(
+        [
+            ("read", {"path": "a.py"}, "code a", False),
+            ("read", {"path": "b.py"}, "code b", False),
+        ]
+    )
+
+    cfg = RLConfig()
+    cfg.rollout.branch_at_error = False
+    cfg.rollout.branch_at_loop = True
+    cfg.rollout.branch_max_forks = 2
+    cfg.rollout.branch_size = 3
+    cfg.data.success_threshold = 0.5
+
+    pipe = RLPipeline.__new__(RLPipeline)
+    pipe.config = cfg
+    pipe.env_pool = None
+    pipe.sampler = SimpleNamespace(queue_on=False)
+    pipe.group_ids = iter(range(10, 50))
+    seen_prefixes: list[Any] = []
+
+    async def fake_episode(row, gid, temperature, training, skip=False, replay_prefix=None):
+        seen_prefixes.append(replay_prefix)
+        t = Trajectory(row, gid, [10, 11], [{"role": "user", "content": "p"}])
+        t.append_generated([12], [-0.1], 1)
+        t.finish = "stop"
+        t.scored = True
+        # ALL loop forks pass -> zero-variance group (would be dropped from `kept`, still tracked in `_outcome_stats`)
+        t.reward = 1.0
+        t.info["raw_reward"] = 1.0
+        return t, None
+
+    async def fake_score(group, envs):
+        return None
+
+    pipe._episode = fake_episode  # type: ignore[method-assign]
+    pipe._score = fake_score  # type: ignore[method-assign]
+
+    # Only the looping trajectory forks; the non-looping trajectory is skipped
+    orig_group = [non_looping, looping]
+    fork_groups = asyncio.run(pipe._branch_from_errors(orig_group, 1.0))
+    assert len(fork_groups) == 1
+    assert len(fork_groups[0]) == 3
+    assert all(len(p) == 2 for p in seen_prefixes)
+    assert all(t.info.get("forked_reason") == "loop" for t in fork_groups[0])
+    assert all(t.info.get("forked_prefix_messages") == 2 for t in fork_groups[0])
+
+    # _outcome_stats sees ALL finished groups (including all-pass zero-variance fork groups) while keeping
+    # outcome/pass@1 uncontaminated by mid-episode forks.
+    stats = pipe._outcome_stats([orig_group, *fork_groups])
+    assert stats["rollout/loop_fork_share"] == pytest.approx(3 / 5)
+    assert stats["rollout/loop_fork_pass"] == pytest.approx(1.0)
+    assert stats["outcome/pass@1"] == pytest.approx(0.0)
+
+    # Partial solve rate (1 of 3 loop forks passes)
+    fork_groups[0][1].reward = 0.0
+    fork_groups[0][1].info["raw_reward"] = 0.0
+    fork_groups[0][2].reward = 0.0
+    fork_groups[0][2].info["raw_reward"] = 0.0
+    stats_partial = pipe._outcome_stats([orig_group, *fork_groups])
+    assert stats_partial["rollout/loop_fork_share"] == pytest.approx(3 / 5)
+    assert stats_partial["rollout/loop_fork_pass"] == pytest.approx(1 / 3)
+
+    # Error-only forks must NOT emit loop_fork metrics
+    for t in fork_groups[0]:
+        t.info["forked_reason"] = "error"
+    stats_err = pipe._outcome_stats([orig_group, *fork_groups])
+    assert "rollout/loop_fork_share" not in stats_err
+    assert "rollout/loop_fork_pass" not in stats_err
+
+
+def test_branch_at_loop_config_validation(tmp_path: Path) -> None:
+    ds = tmp_path / "train.jsonl"
+    ds.write_text('{"prompt": "hi", "answer": "1"}\n')
+
+    def _base_cfg() -> RLConfig:
+        cfg = RLConfig()
+        cfg.set("model.policy", "Qwen/Qwen3-0.6B", where="test")
+        cfg.set("data.dataset", str(ds), where="test")
+        cfg.set("rewards.exact.fn", "exact", where="test")
+        return cfg
+
+    # branch_at_loop alone validates cleanly
+    c1 = _base_cfg()
+    c1.set("rollout.branch_at_loop", True, where="test")
+    c1.validate()
+    assert c1.rollout.branch_at_loop is True
+    assert c1.rollout.branch_at_error is False
+
+    # branch_at_loop + branch_at_error together validate cleanly
+    c2 = _base_cfg()
+    c2.set("rollout.branch_at_error", True, where="test")
+    c2.set("rollout.branch_at_loop", True, where="test")
+    c2.validate()
+    assert c2.rollout.branch_at_error is True
+    assert c2.rollout.branch_at_loop is True
+
+    # Invalid branch_size rejected when branch_at_loop is enabled
+    c3 = _base_cfg()
+    c3.set("rollout.branch_at_loop", True, where="test")
+    c3.set("rollout.branch_size", 1, where="test")
+    with pytest.raises(RLConfigError, match="branch_size"):
+        c3.validate()
 
 
 # ---------------------------------------------------------------------------

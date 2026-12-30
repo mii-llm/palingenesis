@@ -190,19 +190,18 @@ def episode_sample_record(episode) -> dict[str, Any]:
 
 
 def _record(t, prompt: list[dict], turns: list[dict]) -> dict[str, Any]:
-    from palingenesis.rollouts import loop_flags
+    from palingenesis.loops import message_loop_flags
 
     answers = [m for m in turns if m.get("role") == "assistant"]
-    calls = [
-        json.dumps(c.get("function"), sort_keys=True, default=str) for m in answers for c in m.get("tool_calls") or []
-    ]
     last = answers[-1] if answers else {}
+    flags = message_loop_flags(turns)
     record = {
         "score": float(t.reward) if t.scored else None,
         "rewards": dict(t.rewards),
         "finish": t.finish or "unknown",
         "tokens": t.sampled_tokens,
-        "loop": bool(loop_flags([m["content"] for m in answers if isinstance(m.get("content"), str)], calls)["loop"]),
+        "loop": bool(flags["loop"]),
+        "thinking_loop": bool(flags["thinking_loop"]),
         "turns": t.turns,
         "tool_calls": t.tool_calls,
         "tool_errors": t.tool_errors,
@@ -212,8 +211,16 @@ def _record(t, prompt: list[dict], turns: list[dict]) -> dict[str, Any]:
     }
     if len(turns) > 1:
         record["messages"] = turns
-    if t.info.get("error"):
-        record["error"] = t.info["error"]
+    info = getattr(t, "info", None) or {}
+    if not info and getattr(t, "sessions", None):
+        info = getattr(t.sessions[0], "info", None) or {}
+    if t.tool_calls or any(m.get("tool_calls") for m in answers):
+        if info.get("tools") is not None:
+            record["tools"] = info["tools"]
+        if info.get("chat_template_kwargs") is not None:
+            record["chat_template_kwargs"] = info["chat_template_kwargs"]
+    if info.get("error"):
+        record["error"] = info["error"]
     return record
 
 
@@ -230,6 +237,8 @@ def item_row(item: EvalItem, samples: list[dict], task: str, mode: str, category
         "tokens": [s["tokens"] for s in samples],
         "loop": [s["loop"] for s in samples],
     }
+    if samples and all("thinking_loop" in s for s in samples):
+        row["thinking_loop"] = [bool(s["thinking_loop"]) for s in samples]
     if item.cluster is not None:
         row["cluster"] = item.cluster
     names = list(dict.fromkeys(name for s in samples for name in s.get("rewards") or {}))
@@ -267,6 +276,7 @@ def summarize(
     samples = sum(finishes.values()) or sum(len(r["scores"]) for r in rows)
     tokens = sorted(float(t) for r in rows for t in r.get("tokens", []))
     loops = sum(bool(x) for r in rows for x in r.get("loop", []))
+    thinking_measured = [bool(x) for r in rows if "thinking_loop" in r for x in r["thinking_loop"]]
     out: dict[str, Any] = {
         "items": len(scored),
         "unscored_items": len(rows) - len(scored),
@@ -298,6 +308,7 @@ def summarize(
     out["turn_limit_share"] = finishes.get("turns", 0) / samples if samples else 0.0
     out["error_share"] = finishes.get("error", 0) / samples if samples else 0.0
     out["loop_share"] = loops / samples if samples else 0.0
+    out["thinking_loop_share"] = (sum(thinking_measured) / len(thinking_measured)) if thinking_measured else None
     means = [sum(v["scores"]) / len(v["scores"]) for v in scored.values()]
     out["stderr"] = _stderr(means)
     names = list(dict.fromkeys(name for r in rows for name in r.get("metrics") or {}))
@@ -306,14 +317,19 @@ def summarize(
         for name in names:
             values = [sum(v) / len(v) for r in rows if (v := (r.get("metrics") or {}).get(name))]
             if values:
-                out["metrics"][name] = {"mean": sum(values) / len(values), "stderr": _stderr(values), "items": len(values)}
+                out["metrics"][name] = {
+                    "mean": sum(values) / len(values),
+                    "stderr": _stderr(values),
+                    "items": len(values),
+                }
     if any("category" in r for r in rows):
         groups: dict[str, list[float]] = {}
         for r in rows:
             if r["scores"]:
                 groups.setdefault(str(r.get("category", "")), []).append(sum(r["scores"]) / len(r["scores"]))
         out["categories"] = {
-            name: {"items": len(v), "score": sum(v) / len(v), "stderr": _stderr(v)} for name, v in sorted(groups.items())
+            name: {"items": len(v), "score": sum(v) / len(v), "stderr": _stderr(v)}
+            for name, v in sorted(groups.items())
         }
     return out
 
@@ -471,9 +487,7 @@ class Evaluator:
             from palingenesis.accelerator import on_current_device
 
             self._loop = asyncio.new_event_loop()
-            threading.Thread(
-                target=on_current_device(self._loop.run_forever), name="pgs-eval", daemon=True
-            ).start()
+            threading.Thread(target=on_current_device(self._loop.run_forever), name="pgs-eval", daemon=True).start()
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     def _generation_client(self):
@@ -600,7 +614,9 @@ class Evaluator:
                 )
                 requests[request.item.id] = request
                 resume_keys[request.item.id] = request.key
-            logger.debug("eval %s [%s]: %d prompts rendered in %.2fs", task.name, mode, len(rendered), time.perf_counter() - t0)
+            logger.debug(
+                "eval %s [%s]: %d prompts rendered in %.2fs", task.name, mode, len(rendered), time.perf_counter() - t0
+            )
         else:
             for item in items:
                 resume_keys[item.id] = direct.request_key(
@@ -817,9 +833,11 @@ def format_summary(summary: dict) -> str:
     score = f"{mean['estimate']:.4f} [{mean['lo']:.4f}, {mean['hi']:.4f}]" if mean else "no scored items"
     k = summary["k"]
     passk = f"  pass@{k} {summary[f'pass@{k}']['estimate']:.4f}" if k > 1 and f"pass@{k}" in summary else ""
+    think = summary.get("thinking_loop_share")
+    think_str = f"  think_loops {think:.1%}" if think is not None else "  think_loops not measured"
     return (
         f"{summary['task']:<16} {summary['mode']:<8} items {summary['items']:<6} score {score}{passk}  "
         f"tokens {summary['completion_tokens']['mean']:.0f}  truncated {summary['truncated_share']:.1%}  "
-        f"loops {summary['loop_share']:.1%}  {summary['seconds']:.0f}s"
+        f"loops {summary['loop_share']:.1%}{think_str}  {summary['seconds']:.0f}s"
         + (f"  unscored {summary['unscored_samples']}/{summary['samples']}" if summary["unscored_samples"] else "")
     )

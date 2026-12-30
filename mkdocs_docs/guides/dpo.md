@@ -372,6 +372,19 @@ Training metrics are averaged over the accumulation window and across ranks. The
 - **Accuracy at 1.0 within a few steps** means the pairs are easy, e.g. a clean answer against a long loop. The preference is learned quickly, and the margin then grows by suppressing the rejected side. Watch `logps/chosen`: if it falls, raise `sft_weight`.
 - **`eval/loss` rising while train loss falls** is ordinary overfitting. The best checkpoint is kept.
 
+## Tool-call loop pairs (`pgs loops`)
+
+Following **DeLoop** ([arXiv:2610.19376](https://arxiv.org/abs/2610.19376)), when an agent repeats a tool call and later escapes on its own, its own escaping turn forms the chosen side and the repeated call forms the rejected side — requiring no teacher, no labels, and no reward filter (failed episodes often supply most pairs):
+
+```bash
+pgs loops find  runs/rl/rollouts                                 # inspect loop share, starts, ends, and pair count
+pgs loops pairs runs/rl/rollouts -o loops/actions.jsonl          # build single-turn DPO rows
+pgs train --config configs/loops_actions.yaml                    # train with plain DPO (sft_weight: 0.0)
+pgs loops check eval/base eval/fixed                             # check loops fell without losing score or re-tests
+```
+
+`configs/loops_actions.yaml` trains with plain `sigmoid` DPO (`sft_weight: 0.0`, `data.last_turn_only: true`, `train.freeze_embeddings: true`, and LoRA). DeLoop's ablations report that adding an SFT likelihood term weakens loop reduction compared to plain DPO, and freezing embeddings helps avoid introducing thinking-loop regressions. Run `pgs loops check` on held-out evaluations before adopting a checkpoint: it verifies not only that loops fell and scores stayed within margin, but also that healthy post-edit re-tests (`rechecks`) did not drop. See [status](../reference/status.md) — CPU-tested, not yet GPU-validated on palingenesis checkpoints.
+
 ## Not supported with DPO
 
 `Config.validate()` rejects the following, because each assumes one SFT sequence per row or changes the token stream:

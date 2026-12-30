@@ -19,6 +19,7 @@ DETAILS = {
     "pgs scenario": "Multi-role RL scenarios: generate rows, audit verifiers, export episodes, plan a cluster layout.",
     "pgs rollouts": "Read RL / distillation rollout dumps: finish reasons, rewards, tool errors, loops, slowest, worst.",
     "pgs audit": "Audit RL / distillation trajectories: behaviour signals over steps, what to read (flips, suspicious successes, loops, failures), hypotheses; Markdown packet for people and agents, wandb export.",
+    "pgs loops": "Find tool-call and thinking loops in rollouts, eval folders, or Harbor jobs; build DeLoop DPO action pairs; check before/after evaluations.",
     "pgs internals": "Read the model's internals: capture, probes, lenses, compare checkpoints, steering, patching.",
 }
 
@@ -56,6 +57,16 @@ EXAMPLES = {
     "pgs loss": ("pgs loss train.log",),
     "pgs rollouts": ("pgs rollouts --dir runs/rl", "pgs rollouts --dir runs/rl --json | jq .summary"),
     "pgs audit": ("pgs audit runs/rl --out runs/rl/audit",),
+    "pgs loops": (
+        "pgs loops find runs/rl/rollouts",
+        "pgs loops pairs runs/rl/rollouts -o loops/actions.jsonl",
+        "pgs loops check eval/base eval/fixed",
+    ),
+    "pgs loops find": ("pgs loops find runs/rl/rollouts --fail_over 0.05",),
+    "pgs loops pairs": (
+        "pgs loops pairs runs/rl/rollouts -o loops/actions.jsonl --eval_frac 0.05 --eval_out loops/eval.jsonl",
+    ),
+    "pgs loops check": ("pgs loops check eval/base eval/fixed --margin 0.01",),
     "pgs eval": (
         "pgs eval --model runs/sft/final --tasks gsm8k,ifeval --k 4 --modes plain,think --out eval/sft",
         "pgs eval --list",

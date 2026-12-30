@@ -211,11 +211,54 @@ def pick(items: list, count: int, step: int) -> list:
 
 
 def loop_flags(texts: list[str], calls: list[str]) -> dict[str, Any]:
-    """`texts`: the assistant turns' text; `calls`: every tool call as one string (name and arguments)."""
+    """Legacy helper: `texts` (assistant turns' text) and `calls` (canonical call strings)."""
+    from palingenesis.loops import extract_answer, extract_reasoning, text_loop
     from palingenesis.opd.formatting import looped
 
     repeated = max(Counter(calls).values(), default=0)
-    return {"loop": repeated >= 3 or any(looped(text, "") for text in texts if text), "repeated_tool_calls": repeated}
+    text_hit = any((text_loop(extract_answer(text)) is not None) or looped(text, "") for text in texts if text)
+    think_hit = any(text_loop(extract_reasoning(text)) is not None for text in texts if text)
+    return {"loop": repeated >= 3 or text_hit, "thinking_loop": think_hit, "repeated_tool_calls": repeated}
+
+
+def turn_messages(turn: dict, tools: list[dict] | None = None) -> list[dict]:
+    """A dump's turn as chat messages: the assistant message, then its tool results and observations.
+
+    When a tool call is missing its recorded name or arguments (e.g. a text-protocol turn whose raw model
+    output holds `<tool_call>...</tool_call>` markup), reconstructs them from the turn's text using
+    `palingenesis.loops.parse_text_tool_calls` and the `tools` schemas."""
+    message: dict[str, Any] = {"role": "assistant", "content": turn.get("content") or ""}
+    if turn.get("reasoning_content"):
+        message["reasoning_content"] = turn["reasoning_content"]
+    raw_calls = turn.get("tool_calls") or []
+    reconstructed: list[dict[str, Any]] = []
+    if any(
+        not c.get("gen_ai.tool.name") or c.get("gen_ai.tool.call.arguments") is None
+        for c in raw_calls
+        if isinstance(c, dict)
+    ):
+        from palingenesis.loops import parse_text_tool_calls
+
+        source_text = turn.get("raw_content") or turn.get("content") or ""
+        if isinstance(source_text, str):
+            reconstructed = parse_text_tool_calls(source_text, tools)
+    results: list[dict[str, Any]] = []
+    for k, call in enumerate(raw_calls):
+        ident = call.get("gen_ai.tool.call.id") or f"call_{k}"
+        fallback = reconstructed[k] if k < len(reconstructed) else {}
+        name = call.get("gen_ai.tool.name") or fallback.get("name") or ""
+        arguments = call.get("gen_ai.tool.call.arguments")
+        if arguments is None and "arguments" in fallback:
+            arguments = fallback["arguments"]
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                pass
+        function = {"name": name, "arguments": arguments if arguments is not None else {}}
+        message.setdefault("tool_calls", []).append({"id": ident, "type": "function", "function": function})
+        results.append({"role": "tool", "tool_call_id": ident, "content": call.get("gen_ai.tool.call.result") or ""})
+    return [message, *results, *(turn.get("observations") or [])]
 
 
 def _mean(values: list[float]) -> float | None:
@@ -335,14 +378,13 @@ def rl_record(item: tuple[bool, Any], content: bool = True, family_keys: list[st
         for turn, raw in zip(turns, info.get("raw_contents") or []):
             if raw != turn.get("content"):  # as sampled, before the parser's strip
                 turn["raw_content"] = raw
-    answers = [m for m in t.messages[len(prompt) :] if m.get("role") == "assistant"]
-    calls = [
-        json.dumps(c.get("function"), sort_keys=True, default=str) for m in answers for c in m.get("tool_calls") or []
-    ]
+    from palingenesis.loops import message_loop_flags
+
     parts = (*t.segments, t)
     extras = {k: v for k, v in info.items() if k not in ("timing", "prompt", "raw_contents") and not k.startswith("_")}
     if not content:
         extras = {k: v for k, v in extras.items() if isinstance(v, bool | int | float)}
+    flags = message_loop_flags(t.messages[len(prompt) :])
     record = {
         "task": row_task(t.row) if isinstance(t.row, dict) else None,
         "group": t.group,
@@ -366,7 +408,7 @@ def rl_record(item: tuple[bool, Any], content: bool = True, family_keys: list[st
             list(itertools.chain.from_iterable(p.logprobs for p in parts)),
             list(itertools.chain.from_iterable(p.mask for p in parts)),
         ),
-        **loop_flags([m.get("content") or "" for m in answers if isinstance(m.get("content"), str)], calls),
+        **flags,
         "turns": turns,
         "info": extras,
     }
@@ -401,6 +443,8 @@ def completion_record(
     **fields: Any,
 ) -> dict:
     """A single-turn completion (on-policy distillation): `fields` are the trainer's own columns."""
+    from palingenesis.loops import message_loop_flags
+
     turn: dict[str, Any] = {
         "gen_ai.operation.name": "chat",
         "role": "assistant",
@@ -415,7 +459,7 @@ def completion_record(
         "gen_ai.usage.input_tokens": prompt_tokens,
         "gen_ai.usage.output_tokens": len(logprobs),
         "logprob_mean": turn["logprob_mean"],
-        **loop_flags([text], []),
+        **message_loop_flags([{"role": "assistant", "content": text}]),
         "turns": [turn],
     }
     if content:
