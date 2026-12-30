@@ -468,6 +468,19 @@ class RLTrainer:
             ", FSDP2" if fsdp else "",
             "cpu, then sharded" if fsdp else self.device,
         )
+        cuda = not fsdp and self.device.startswith("cuda")
+        bf16_optimizer = t.optimizer in ("adamw_bf16", "actgra")
+        # For one-GPU LoRA or bf16 optimizers (adamw_bf16 / actgra) without custom plugins, load directly in
+        # bf16 on CPU to avoid both the host RAM and startup GPU VRAM fp32 spikes. With custom plugins or
+        # multimodal, load in fp32 and lower precision on CPU before moving the model to CUDA.
+        load_dtype = (
+            torch.bfloat16
+            if cuda
+            and self.vision is None
+            and not config.plugins.custom
+            and (self.adapters is not None or bf16_optimizer)
+            else torch.float32
+        )
         with runlog.phase(logger, "loading the policy"):
             if self.vision is not None:  # the checkpoint's own architecture: language model, vision tower, projector
                 self.model = multimodal.load_model(self.resume_path or m.policy, dtype=torch.float32)
@@ -475,9 +488,9 @@ class RLTrainer:
                 multimodal.set_vision_trainable(self.model, m.train_vision_tower, m.train_projector)
             elif self.adapters is not None:
                 # the base is always the policy's own checkpoint: a resumed run adds the checkpoint's adapters to it
-                self.model = self.adapters.apply(load_causal_lm(m.policy, torch.float32), self.resume_path)
+                self.model = self.adapters.apply(load_causal_lm(m.policy, load_dtype), self.resume_path)
             else:
-                self.model = load_causal_lm(self.resume_path or m.policy, torch.float32)
+                self.model = load_causal_lm(self.resume_path or m.policy, load_dtype)
         self.model = self.plugins.transform_model(self.model)  # before sharding, masters and checkpointing
         if self.resume_path:
             # exports follow the layout of the checkpoint the model was loaded from (checkpoint.save_hf_model,
@@ -511,6 +524,17 @@ class RLTrainer:
                 )
             logger.warning("multimodal MoE policy: no routing replay (router balancing stays on)")
             self.routing_replay = False
+        # Lower precision on CPU before moving to CUDA so the GPU never holds an fp32 copy of the full model.
+        # With adapters there are no masters: the frozen base is bf16 only and the adapters stay float32 (megabytes),
+        # so nothing trained is rounded in the module (DoRA recomputes its starting magnitude from the bf16 base norm).
+        if cuda and self.adapters is not None:
+            self.adapters.lower_base_precision(self.model)
+        if cuda and bf16_optimizer:
+            # train.optimizer adamw_bf16 / actgra: the bf16 parameters are what the optimizer steps (stochastic rounding
+            # or Kahan compensation keeps the updates below a bf16 ulp): no fp32 masters, no fp32 gradients
+            for p in self.model.parameters():
+                if p.requires_grad and p.dtype != torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
         if not fsdp:
             self.model.to(self.device)
         if m.tiled_mlp != 0:
@@ -531,19 +555,7 @@ class RLTrainer:
         verify_output_head(self.model, output_head(self.model), device=self.device)
         self.parallel.reshard(self.model)
         # one GPU: bf16 parameters, fp32 masters in the optimizer (FSDP2 does this across ranks)
-        if self.adapters is not None and not fsdp and self.device.startswith("cuda"):
-            self.adapters.lower_base_precision(self.model)  # the frozen base has no master: bf16 only
-        # with adapters there are no masters: the adapters stay float32 parameters (megabytes), so nothing trained
-        # is rounded in the module (a bf16 DoRA magnitude would make the starting policy differ from the base)
-        cuda = not fsdp and self.device.startswith("cuda")
-        bf16_optimizer = t.optimizer in ("adamw_bf16", "actgra")
         self.master = MasterWeights(self.model) if cuda and self.adapters is None and not bf16_optimizer else None
-        if cuda and bf16_optimizer:
-            # train.optimizer adamw_bf16 / actgra: the bf16 parameters are what the optimizer steps (stochastic rounding
-            # or Kahan compensation keeps the updates below a bf16 ulp): no fp32 masters, no fp32 gradients
-            for p in self.model.parameters():
-                if p.requires_grad:
-                    p.data = p.data.to(torch.bfloat16)
         if self.adapters is not None:
             self.adapters.start(self.model)  # logs the trainable-parameter count
         if m.compile:

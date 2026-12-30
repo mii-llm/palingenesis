@@ -174,6 +174,77 @@ def _seed(key: int, step: int, base: int) -> int:
     return zlib.crc32(step.to_bytes(8, "little"), zlib.crc32(key.to_bytes(8, "little"), base & _MASK32))
 
 
+class _ScalarStaging:
+    """Double-buffered pinned-host + device slab for `BF16AdamW._run_bf16`.
+
+    Reuses persistent pinned host and device buffers instead of calling `pin_memory()` (`cudaHostAlloc`) twice per
+    `_run_bf16` invocation—eliminating 600-1000 sync stalls/step under `memory.gradient_release`—while guarding
+    every half-buffer wrap with a CUDA event so the host never overwrites an in-flight async H2D transfer.
+    """
+
+    _MIN_HALF_ROWS = 512
+
+    def __init__(self, device: torch.device, cap: int, pin: bool) -> None:
+        self.device = device
+        self.pin = pin
+        self._alloc(max(self._MIN_HALF_ROWS, cap))
+
+    def _alloc(self, cap: int) -> None:
+        self.cap = cap
+        self.host_hp = [torch.empty((cap, 6), dtype=torch.float32, pin_memory=self.pin) for _ in range(2)]
+        self.host_seeds = [torch.empty((cap,), dtype=torch.int64, pin_memory=self.pin) for _ in range(2)]
+        self.dev_hp = [torch.empty((cap, 6), dtype=torch.float32, device=self.device) for _ in range(2)]
+        self.dev_seeds = [torch.empty((cap,), dtype=torch.int64, device=self.device) for _ in range(2)]
+        self.events: list[torch.cuda.Event | None] = [None, None]
+        self.active = 0
+        self.pos = 0
+
+    def _new_event(self) -> torch.cuda.Event:
+        return torch.cuda.Event()
+
+    def _current_stream(self):
+        return torch.cuda.current_stream(self.device)
+
+    def copy(self, hp_rows: list[list[float]], seed_rows: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        n = len(seed_rows)
+        if n > self.cap:
+            # Rare growth: wait for prior async copies/kernels from the old slab before dropping pinned storage.
+            if self.device.type == "cuda":
+                with torch.cuda.device(self.device):
+                    ev = self._new_event()
+                    ev.record(self._current_stream())
+                    ev.synchronize()
+            self._alloc(max(self._MIN_HALF_ROWS, n))
+        elif self.pos + n > self.cap:
+            if self.device.type == "cuda":
+                with torch.cuda.device(self.device):
+                    ev = self.events[self.active]
+                    if ev is None:
+                        ev = self.events[self.active] = self._new_event()
+                    ev.record(self._current_stream())
+            self.active ^= 1
+            self.pos = 0
+            other_ev = self.events[self.active]
+            if other_ev is not None:
+                other_ev.synchronize()
+
+        h = self.active
+        start, end = self.pos, self.pos + n
+        self.pos = end
+
+        h_hp = self.host_hp[h][start:end]
+        h_seeds = self.host_seeds[h][start:end]
+        h_hp.copy_(torch.tensor(hp_rows, dtype=torch.float32))
+        h_seeds.copy_(torch.tensor(seed_rows, dtype=torch.int64))
+
+        d_hp = self.dev_hp[h][start:end]
+        d_seeds = self.dev_seeds[h][start:end]
+        non_blocking = self.device.type == "cuda"
+        d_hp.copy_(h_hp, non_blocking=non_blocking)
+        d_seeds.copy_(h_seeds, non_blocking=non_blocking)
+        return d_hp, d_seeds
+
+
 class BF16AdamW(torch.optim.Optimizer):
     """AdamW (decoupled weight decay) for bf16 parameters with bf16 moments and stochastic rounding (module
     docstring). A drop-in torch optimizer: parameter groups, LR schedulers, state_dict / load_state_dict, gradient
@@ -234,6 +305,7 @@ class BF16AdamW(torch.optim.Optimizer):
                 position += 1
         self._compiled = None
         self._key_crc: dict[int, int] = {}  # parameter -> crc32 of (its key) under the seed: the step's seed chains on
+        self._staging: dict[torch.device, _ScalarStaging] = {}
         self.multi_tensor = bool(multi_tensor)
         self.triton = False
         if self.multi_tensor:
@@ -303,27 +375,33 @@ class BF16AdamW(torch.optim.Optimizer):
         v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
         p.addcdiv_(m, (v.sqrt() * inv_bc2_sqrt).add_(eps), value=-step_size)
 
+    def _stage_cuda(
+        self, device: torch.device, hp_rows: list[list[float]], seed_rows: list[int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        buf = self._staging.get(device)
+        if buf is None:
+            from palingenesis.accelerator import should_pin_memory
+
+            buf = self._staging[device] = _ScalarStaging(device, len(seed_rows), pin=should_pin_memory(device))
+        return buf.copy(hp_rows, seed_rows)
+
     def _run_bf16(self, items: list) -> None:
-        """Step bf16 parameters: items of (param, group, state). All per-step scalars and seeds go to the device in
-        one pinned, non-blocking copy, so the loop never waits for the GPU."""
+        """Step bf16 parameters: items of (param, group, state). All per-step scalars and seeds go to the device
+        via a persistent double-buffered pinned staging slab, so the loop never allocates pinned memory or waits
+        for the GPU."""
         by_device: dict[torch.device, list] = {}
         for item in items:
             by_device.setdefault(_local(item[0]).device, []).append(item)
         for device, its in by_device.items():
-            hp = torch.tensor([self._scalars(g, s["step"]) for _, g, s in its], dtype=torch.float32)
-            seeds = torch.tensor([self._step_seed(p, s["step"]) for p, _, s in its], dtype=torch.int64)
+            hp_rows = [self._scalars(g, s["step"]) for _, g, s in its]
+            seed_rows = [self._step_seed(p, s["step"]) for p, _, s in its]
             if device.type == "cuda":
-                from palingenesis.accelerator import should_pin_memory
-
-                if should_pin_memory(device):
-                    hp, seeds = (
-                        hp.pin_memory().to(device, non_blocking=True),
-                        seeds.pin_memory().to(device, non_blocking=True),
-                    )
-                else:
-                    hp, seeds = hp.to(device, non_blocking=True), seeds.to(device, non_blocking=True)
-            elif device.type != "cpu":
-                hp, seeds = hp.to(device), seeds.to(device)
+                hp, seeds = self._stage_cuda(device, hp_rows, seed_rows)
+            else:
+                hp = torch.tensor(hp_rows, dtype=torch.float32)
+                seeds = torch.tensor(seed_rows, dtype=torch.int64)
+                if device.type != "cpu":
+                    hp, seeds = hp.to(device), seeds.to(device)
             fn = self._update_fn(device)
             update = self._update
             for i, (p, _, state) in enumerate(its):

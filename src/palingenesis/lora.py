@@ -147,6 +147,97 @@ class Factors(nn.Module):
         self.lora_A, self.lora_B = nn.Parameter(a), nn.Parameter(b)
 
 
+@torch.library.custom_op("palingenesis::lora_linear_fwd", mutates_args=())
+def _lora_linear_fwd(
+    x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float
+) -> Tensor:
+    """Compute `F.linear(x, w, bias) + scaling * (h_a @ b^T)` in-place on the freshly allocated base
+    output, eliminating the second `[B, S, out_features]` transient buffer while remaining purely functional
+    to autograd, selective activation checkpointing (one saveable op per linear, zero mutation of cached
+    tensors), and `torch.compile(fullgraph=True)`."""
+    out = F.linear(x, w, bias)
+    out_f = w.shape[0]
+    rank = b.shape[1]
+    if out.is_contiguous():
+        out.view(-1, out_f).addmm_(h_a.reshape(-1, rank), b.t(), alpha=scaling)
+    else:
+        out = torch.addmm(out.reshape(-1, out_f), h_a.reshape(-1, rank), b.t(), alpha=scaling).reshape(out.shape)
+    return out
+
+
+@_lora_linear_fwd.register_fake
+def _lora_linear_fwd_fake(
+    x: Tensor, w: Tensor, bias: Tensor | None, h_a: Tensor, b: Tensor, scaling: float
+) -> Tensor:
+    return x.new_empty((*x.shape[:-1], w.shape[0]))
+
+
+class _LoRAInPlaceLinearFunction(torch.autograd.Function):
+    """Fused in-place LoRA epilogue for standard (non-DoRA, non-dropout) LoRALinear layers.
+
+    Forward allocates one `[*, out]` output tensor and accumulates `scaling * (x @ A^T) @ B^T` in-place
+    inside `palingenesis::lora_linear_fwd`. Backward accumulates `dx = g @ W + scaling * (g @ B) @ A`
+    in-place into one `[*, in]` buffer, skips `dw`/`dbias` when base parameters are frozen, and only
+    saves the tensors actually needed by `ctx.needs_input_grad`.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: Tensor,
+        w: Tensor,
+        bias: Tensor | None,
+        a: Tensor,
+        b: Tensor,
+        scaling: float,
+    ) -> Tensor:
+        h_a = F.linear(x, a)
+        out = torch.ops.palingenesis.lora_linear_fwd(x, w, bias, h_a, b, scaling)
+        need_x, need_w, _, need_a, need_b, _ = ctx.needs_input_grad
+        ctx.save_for_backward(
+            x if (need_w or need_a) else None,
+            h_a if need_b else None,
+            w if need_x else None,
+            a if need_x else None,
+            b if (need_x or need_a) else None,
+        )
+        ctx.x_shape = x.shape
+        ctx.compute_dtype = x.dtype
+        ctx.scaling = scaling
+        ctx.has_bias = bias is not None
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        x, h_a, w, a, b = ctx.saved_tensors
+        if grad_output.dtype != ctx.compute_dtype:
+            grad_output = grad_output.to(ctx.compute_dtype)
+        s = ctx.scaling
+        g2 = grad_output.reshape(-1, grad_output.shape[-1])
+        need_x, need_w, need_bias, need_a, need_b, _ = ctx.needs_input_grad
+        gb = torch.mm(g2, b) if (need_x or need_a) else None
+        dx = dw = dbias = da = db = None
+        if need_x:
+            dx2 = torch.mm(g2, w)
+            dx2.addmm_(gb, a, alpha=s)
+            dx = dx2.view(ctx.x_shape)
+        if need_w or need_a:
+            x2 = x.reshape(-1, x.shape[-1])
+            if need_w:
+                dw = torch.mm(g2.t(), x2)
+            if need_a:
+                da = torch.mm(gb.t(), x2)
+                if s != 1.0:
+                    da.mul_(s)
+        if ctx.has_bias and need_bias:
+            dbias = g2.sum(dim=0)
+        if need_b:
+            db = torch.mm(g2.t(), h_a.reshape(-1, h_a.shape[-1]))
+            if s != 1.0:
+                db.mul_(s)
+        return dx, dw, dbias, da, db, None
+
+
 class LoRALinear(nn.Module):
     """nn.Linear with a frozen weight and a trainable low-rank delta (optionally DoRA)."""
 
@@ -256,11 +347,30 @@ class LoRALinear(nn.Module):
         if adapter == BASE:
             return F.linear(x, self.weight, self.bias)
         if self.lora_magnitude is None:
-            out = F.linear(x, self.weight, self.bias)
-            if out.numel() == 0:
-                return out
-            h = self.lora_dropout(x) if self._has_dropout else x
+            if x.numel() == 0:
+                return F.linear(x, self.weight, self.bias)
             a, b = self.factors(adapter)
+            w, bias = self.weight, self.bias
+            if not self._has_dropout and not any(
+                hasattr(t, "_local_tensor") for t in (x, w, bias, a, b) if t is not None
+            ):
+                if x.is_floating_point() and torch.is_autocast_enabled(x.device.type):
+                    dtype = torch.get_autocast_dtype(x.device.type)
+                    if x.dtype != dtype:
+                        x = x.to(dtype)
+                    if w.dtype != dtype:
+                        w = w.to(dtype)
+                    if bias is not None and bias.dtype != dtype:
+                        bias = bias.to(dtype)
+                else:
+                    dtype = x.dtype
+                if a.dtype != dtype:
+                    a = a.to(dtype)
+                if b.dtype != dtype:
+                    b = b.to(dtype)
+                return _LoRAInPlaceLinearFunction.apply(x, w, bias, a, b, float(self.scaling))
+            out = F.linear(x, w, bias)
+            h = self.lora_dropout(x) if self._has_dropout else x
             dtype = out.dtype
             if h.dtype != dtype:
                 h = h.to(dtype)
@@ -269,8 +379,6 @@ class LoRALinear(nn.Module):
             if b.dtype != dtype:
                 b = b.to(dtype)
             h_a = F.linear(h, a)
-            # Fuse `out + scaling * (h_a @ b^T)` in one GEMM epilogue: avoids allocating a scaled
-            # [B, S, rank] tensor, a separate [B, S, out] delta tensor, and an extra elementwise add.
             return torch.addmm(
                 out.reshape(-1, self.out_features),
                 h_a.reshape(-1, self.rank),

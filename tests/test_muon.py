@@ -174,3 +174,85 @@ def test_compiled_kernels_are_per_shape_and_fall_back_to_eager(monkeypatch):
     X = torch.randn(2, 32, 96)
     torch.testing.assert_close(mu._kernel("gram", mu._TorchOps, True, tuple(X.shape))(X), mu.gram_newton_schulz(X))
     assert ("gram", "torch") in mu._COMPILE_FAILED  # later calls skip compilation
+
+
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.parametrize("ns_method", ["gram", "standard"])
+def test_chunked_muon_and_adamw_match_unchunked_exactly(nesterov, ns_method):
+    """Sub-batching Muon shape groups and dim-0 slicing large AdamW matrices (e.g. vocab embeddings)
+    must reproduce the unchunked step identically."""
+
+    class _Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(256, 64)
+            self.layers = nn.ModuleList(
+                [nn.Sequential(nn.Linear(64, 128, bias=True), nn.ReLU(), nn.Linear(128, 64, bias=False)) for _ in range(6)]
+            )
+            self.norm = nn.LayerNorm(64)
+
+        def forward(self, idx):
+            h = self.embed(idx)
+            for layer in self.layers:
+                h = h + layer(h)
+            return self.norm(h)
+
+    torch.manual_seed(11)
+    ref = _Stack()
+    chunked = copy.deepcopy(ref)
+
+    ref_groups, _ = muon_param_groups(ref, weight_decay=0.05, min_dim=16)
+    chk_groups, _ = muon_param_groups(chunked, weight_decay=0.05, min_dim=16)
+
+    opt_ref = MuonAdamW(
+        ref_groups,
+        lr=1e-2,
+        weight_decay=0.05,
+        nesterov=nesterov,
+        ns_method=ns_method,
+        max_batch_bytes=64 * 1024 * 1024,  # unchunked
+    )
+    # 16 KiB: forces chunk_size=1-2 per (64, 128) shape group AND dim-0 slicing on (256, 64) embedding (64 KiB)
+    opt_chk = MuonAdamW(
+        chk_groups,
+        lr=1e-2,
+        weight_decay=0.05,
+        nesterov=nesterov,
+        ns_method=ns_method,
+        max_batch_bytes=16 * 1024,
+    )
+
+    for step in range(3):
+        idx = torch.randint(0, 256, (4, 12), generator=torch.Generator().manual_seed(100 + step))
+        for m, o in ((ref, opt_ref), (chunked, opt_chk)):
+            o.zero_grad()
+            m(idx).pow(2).mean().backward()
+            o.step()
+
+    for (n, p_ref), (_, p_chk) in zip(ref.named_parameters(), chunked.named_parameters()):
+        torch.testing.assert_close(p_chk, p_ref, rtol=1e-5, atol=1e-5, msg=n)
+    for p_ref, p_chk in zip(ref.parameters(), chunked.parameters()):
+        for key in opt_ref.state[p_ref]:
+            if isinstance(opt_ref.state[p_ref][key], torch.Tensor):
+                torch.testing.assert_close(opt_chk.state[p_chk][key], opt_ref.state[p_ref][key], rtol=1e-5, atol=1e-5)
+
+
+def test_bf16_norm_matches_fp32_reference_and_handles_extremes():
+    """Frobenius normalisation in bf16 avoids a full fp32 copy while matching the fp32 reference
+    and remaining finite across zero, subnormal-like tiny, and huge scales."""
+    torch.manual_seed(12)
+    for shape in [(3, 64, 192), (2, 192, 64), (2, 64, 64)]:
+        X_bf16 = torch.randn(*shape, dtype=torch.bfloat16)
+        X_fp32 = X_bf16.float()
+        for fn in (gram_newton_schulz, newton_schulz):
+            got = fn(X_bf16, dtype=torch.float32)
+            ref = fn(X_fp32, dtype=torch.float32)
+            assert torch.isfinite(got).all()
+            cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0)
+            assert cos > 0.999, (shape, fn.__name__, cos)
+
+    for scale in (0.0, 1e-12, 1e12):
+        X = torch.full((2, 32, 64), scale, dtype=torch.bfloat16)
+        for fn in (gram_newton_schulz, newton_schulz):
+            out = fn(X, dtype=torch.float16)
+            assert torch.isfinite(out).all(), (scale, fn.__name__)

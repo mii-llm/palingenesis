@@ -176,14 +176,15 @@ if triton is not None:
         c = tl.load(stats + 2) + tl.load(stats + 3)
         w = tl.load(weight_ptr + row)
         shared = cols < n_shared
-        ys = _transform(tl.load(zs_ptr + row * stride_s + cols, mask=valid, other=0.0), valid, mult_s, cap_s, SOFTCAP_S)
+        zs = tl.load(zs_ptr + row * stride_s + cols, mask=valid, other=0.0)
+        ys = _transform(zs, valid, mult_s, cap_s, SOFTCAP_S)
         yt = _transform(
             tl.load(zt_ptr + row * stride_t + cols, mask=shared, other=0.0), shared, mult_t, cap_t, SOFTCAP_T
         )
         lq = ys - lse_s
         g = w * tl.exp(lq) * (tl.where(shared, lq - (yt - lse_t) + 1.0, 0.0) - c)
         if SOFTCAP_S:  # dtanh(x) = 1 - tanh(x)^2 = 4 sigmoid(2x) sigmoid(-2x): no cancellation near saturation
-            x2 = 2.0 * mult_s * tl.load(zs_ptr + row * stride_s + cols, mask=valid, other=0.0) / cap_s
+            x2 = 2.0 * mult_s * zs / cap_s
             g = g * mult_s * 4.0 * tl.sigmoid(x2) * tl.sigmoid(-x2)
         else:
             g = g * mult_s
@@ -191,12 +192,27 @@ if triton is not None:
 
 
 def _slice_triton(
-    zs: Tensor, zt: Tensor, targets: Tensor, weights: Tensor, n_shared: int, grad_dtype, student: Head, teacher: Head
+    zs: Tensor,
+    zt: Tensor,
+    targets: Tensor,
+    weights: Tensor,
+    n_shared: int,
+    grad_dtype,
+    student: Head,
+    teacher: Head,
+    grad_out: Tensor | None = None,
 ):
     rows, v_s = zs.shape
+    stats = torch.empty(rows, 5, device=zs.device, dtype=torch.float32)
+    if rows == 0:
+        grad = (
+            (grad_out[:0] if grad_out is not None else torch.empty(0, v_s, device=zs.device, dtype=grad_dtype))
+            if grad_dtype is not None
+            else None
+        )
+        return stats, grad
     transforms = (student.multiplier, student.softcap or 1.0, teacher.multiplier, teacher.softcap or 1.0)
     flags = {"SOFTCAP_S": student.softcap > 0, "SOFTCAP_T": teacher.softcap > 0}
-    stats = torch.empty(rows, 5, device=zs.device, dtype=torch.float32)
     _stats_kernel[(rows,)](
         zs,
         zt,
@@ -214,7 +230,7 @@ def _slice_triton(
     )
     grad = None
     if grad_dtype is not None:
-        grad = torch.empty(rows, v_s, device=zs.device, dtype=grad_dtype)
+        grad = grad_out[:rows] if grad_out is not None else torch.empty(rows, v_s, device=zs.device, dtype=grad_dtype)
         block = 4096
         _grad_kernel[(rows, triton.cdiv(v_s, block))](
             zs,
@@ -241,7 +257,15 @@ def _apply(z: Tensor, head: Head) -> Tensor:
 
 
 def _slice_torch(
-    zs: Tensor, zt: Tensor, targets: Tensor, weights: Tensor, n_shared: int, grad_dtype, student: Head, teacher: Head
+    zs: Tensor,
+    zt: Tensor,
+    targets: Tensor,
+    weights: Tensor,
+    n_shared: int,
+    grad_dtype,
+    student: Head,
+    teacher: Head,
+    grad_out: Tensor | None = None,
 ):
     """The same statistics and gradient as the kernels, in plain torch."""
     ys, yt = _apply(zs, student), _apply(zt, teacher)
@@ -284,16 +308,24 @@ class _FusedRKL(torch.autograd.Function):
         # GEMM inputs: bf16 on the GPU (as autocast), the inputs' own precision (>= fp32) on the CPU
         dtype = torch.bfloat16 if cuda else torch.promote_types(hidden.dtype, torch.float32)
         acc = torch.float32 if cuda else dtype
-        slice_fn = _slice_triton if cuda and triton is not None else _slice_torch
+        use_triton = cuda and triton is not None
+        slice_fn = _slice_triton if use_triton else _slice_torch
         h = hidden.detach().to(dtype)
         w = weight.detach().to(dtype)
         th = teacher_hidden.to(dtype)
         tw = teacher.weight.detach().to(dtype)
         weights = weights.to(acc)
         want_hidden, want_weight = hidden.requires_grad, weight.requires_grad
+        need_grad = want_hidden or want_weight
         grad_hidden = torch.empty_like(hidden) if want_hidden else None
         grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=acc) if want_weight else None
         totals = torch.zeros(4, device=hidden.device, dtype=acc)  # loss, kl, k1, residual
+        slice_n = min(rows, h.shape[0])
+        grad_buf = (
+            torch.empty(slice_n, w.shape[0], device=hidden.device, dtype=dtype)
+            if use_triton and need_grad and slice_n > 0
+            else None
+        )
         for a in range(0, h.shape[0], rows):
             b = min(a + rows, h.shape[0])
             zs = _mm_fp32(h[a:b], w.T)
@@ -304,9 +336,10 @@ class _FusedRKL(torch.autograd.Function):
                 targets[a:b],
                 weights[a:b],
                 n_shared,
-                dtype if want_hidden or want_weight else None,
+                dtype if need_grad else None,
                 student,
                 teacher,
+                grad_buf,
             )
             del zs, zt
             kl = stats[:, 2]
@@ -318,20 +351,25 @@ class _FusedRKL(torch.autograd.Function):
                     torch.addmm(grad_weight, grad.T, h[a:b], out_dtype=torch.float32, out=grad_weight)
                 else:
                     grad_weight.addmm_(grad.T, h[a:b])
+        del h, w, th, tw, grad_buf
         stats_out.append(totals)
-        ctx.has = (want_hidden, want_weight)
-        ctx.save_for_backward(
-            grad_hidden if want_hidden else torch.empty(0),
-            grad_weight.to(weight.dtype) if want_weight else torch.empty(0),
-        )
+        ctx._grad_hidden = grad_hidden
+        ctx._grad_weight = grad_weight.to(weight.dtype) if want_weight else None
+        del grad_hidden, grad_weight
         return totals[0].clone()
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_hidden, grad_weight = ctx.saved_tensors
+        grad_hidden, grad_weight = ctx._grad_hidden, ctx._grad_weight
+        ctx._grad_hidden = None
+        ctx._grad_weight = None
+        if grad_hidden is not None:
+            grad_hidden.mul_(grad_output)
+        if grad_weight is not None:
+            grad_weight.mul_(grad_output)
         return (
-            grad_hidden * grad_output if ctx.has[0] else None,
-            grad_weight * grad_output if ctx.has[1] else None,
+            grad_hidden,
+            grad_weight,
             None,
             None,
             None,

@@ -215,10 +215,18 @@ class MasterWeights:
 
     def __init__(self, model: nn.Module, dtype: torch.dtype = torch.bfloat16):
         self.params = [p for p in model.parameters() if p.requires_grad]
-        self.master = [nn.Parameter(p.detach().float().clone()) for p in self.params]
+        self.master: list[nn.Parameter] = []
         for p in self.params:
-            p.data = p.data.to(dtype)
-        for p, m in zip(self.params, self.master):
+            if p.dtype == torch.float32:
+                # Transfer ownership of the existing fp32 storage directly to the master parameter
+                # instead of cloning all fp32 weights first (peak drops from 8 B/param to 6 B/param).
+                m = nn.Parameter(p.detach())
+                p.data = m.data.to(dtype) if dtype != torch.float32 else m.data.clone()
+            else:
+                m = nn.Parameter(p.detach().float())
+                if p.dtype != dtype:
+                    p.data = p.data.to(dtype)
+            self.master.append(m)
             p.register_post_accumulate_grad_hook(self._accumulate(m))
 
     @staticmethod

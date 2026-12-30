@@ -511,13 +511,15 @@ def _per_source_eval(metrics: dict) -> str:
 
 
 def _folds_clipping(config: Config, optimizer, world_size: int, stepped_by_wrapper: bool = False) -> bool:
-    """Whether train.fused_optimizer folds gradient clipping into the optimizer's step: one process, the Triton
-    kernels in use, and one optimizer.step() per training step. A wrapper that steps the optimizer several times
-    per training step (Hyperball: once per bucket of constrained matrices) would see the clip factor, which the
-    first step() consumes, in that call only: torch's clipping then rescales the gradients as usual."""
+    """Whether gradient clipping is folded into the multi-tensor Triton optimizer step: one process, no
+    gradient_release, the Triton kernels in use (`optimizer.triton`, enabled by `train.fused_optimizer` or
+    automatically for `adamw_bf16` on CUDA), and one `optimizer.step()` per training step. A wrapper that steps
+    the optimizer several times per training step (Hyperball: once per bucket of constrained matrices) would see
+    the clip factor, which the first step() consumes, in that call only: torch's clipping then rescales the
+    gradients as usual."""
     return bool(
-        config.train.fused_optimizer
-        and world_size == 1
+        world_size == 1
+        and not config.memory.gradient_release
         and not stepped_by_wrapper
         and getattr(optimizer, "triton", False)
         and callable(getattr(optimizer, "clip_grad_norm_", None))
@@ -1632,10 +1634,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             _grad_release.enable()
             logger.info("Gradient release enabled: optimizer steps fused into backward pass")
 
-    # train.fused_optimizer on one process: gradient clipping folded into the multi-tensor step
+    # Fold gradient clipping into the multi-tensor Triton step on one process
+    # (enabled by train.fused_optimizer or automatically for adamw_bf16 on CUDA).
     fold_clipping = _folds_clipping(config, optimizer, world_size, stepped_by_wrapper=_hyperball is not None)
     if fold_clipping and config.train.max_grad_norm > 0 and not config.train.adagc:
-        logger.info("Gradient clipping folded into the multi-tensor optimizer step (train.fused_optimizer)")
+        logger.info("Gradient clipping folded into the multi-tensor optimizer step")
 
     # ── Loss computation setup ──────────────────────────────────────────────
     use_chunked_loss = config.memory.chunked_loss
@@ -2910,6 +2913,9 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         compiled=_compiled_loss,
                         rows=_ce_rows,
                         all_valid=_ce_all_valid,
+                        in_place_weight_grad=(
+                            not is_ddp and not is_fsdp and _grad_release is None and tp is None and pipe is None
+                        ),
                     )
                 elif config.plugins.cadft:
                     outputs = model(**fwd_kwargs)

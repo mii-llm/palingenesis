@@ -334,11 +334,19 @@ def test_folded_clipping_matches_clip_then_step(kind):
 
 
 def test_clipping_is_not_folded_under_a_wrapper_that_steps_several_times():
-    """The clip factor is consumed by the first step(): Hyperball steps the base optimizer once per bucket."""
+    """Folded clipping activates automatically for any Triton multi-tensor optimizer on one process (including
+    adamw_bf16 with fused_optimizer=False), but stays off under multi-step wrappers, multi-rank, gradient_release,
+    or non-Triton fallback optimizers."""
     from palingenesis.train import _folds_clipping
 
     class Opt:
         triton = True
+
+        def clip_grad_norm_(self, max_norm):
+            return None
+
+    class CpuOpt:
+        triton = False
 
         def clip_grad_norm_(self, max_norm):
             return None
@@ -349,7 +357,12 @@ def test_clipping_is_not_folded_under_a_wrapper_that_steps_several_times():
     assert not _folds_clipping(c, Opt(), 1, stepped_by_wrapper=True)
     assert not _folds_clipping(c, Opt(), 2)  # several ranks: the norm is not reduced across them
     assert not _folds_clipping(c, torch.optim.AdamW([nn.Parameter(torch.zeros(1))]), 1)  # the fallback optimizer
+    assert not _folds_clipping(c, CpuOpt(), 1)  # Triton unavailable
+    # Auto-enabled multi-tensor adamw_bf16 folds clipping even when train.fused_optimizer is False
     c.train.fused_optimizer = False
+    assert _folds_clipping(c, Opt(), 1)
+    # Disabled under gradient_release (steps happen per-parameter inside backward)
+    c.memory.gradient_release = True
     assert not _folds_clipping(c, Opt(), 1)
 
     # what would go wrong: a second step() in the same training step runs unclipped

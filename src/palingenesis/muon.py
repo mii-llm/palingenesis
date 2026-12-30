@@ -111,6 +111,16 @@ def _quack_ops():
         return None
 
 
+def _normalize_ns(X: Tensor, eps: float, dtype: torch.dtype) -> Tensor:
+    """Frobenius-normalise a batch `(b, n, m)` in fp32 without materialising a full fp32 copy of bf16 inputs."""
+    norm = X.norm(dim=(-2, -1), keepdim=True, dtype=torch.float32) + eps
+    if X.dtype == torch.bfloat16:
+        # bf16 shares fp32's exponent range, so multiplying by the reciprocal norm in bf16 avoids a full
+        # fp32 copy and keeps entries in [-1, 1] before casting to fp16 (preventing fp16 overflow/underflow).
+        return (X * (1.0 / norm).to(torch.bfloat16)).to(dtype).contiguous()
+    return (X / norm).to(dtype).contiguous()
+
+
 def newton_schulz(
     X: Tensor, coefficients=POLAR_EXPRESS_COEFFICIENTS, eps: float = 1e-7, dtype=None, ops=_TorchOps
 ) -> Tensor:
@@ -119,8 +129,7 @@ def newton_schulz(
     tall = X.size(-2) > X.size(-1)
     if tall:
         X = X.mT
-    X = X.float()
-    X = (X / (X.norm(dim=(-2, -1), keepdim=True) + eps)).to(dtype).contiguous()
+    X = _normalize_ns(X, eps, dtype)
     for a, b, c in coefficients:
         A = ops.sym_mm(X, X.mT)
         B = ops.sym_baddbmm(A, A, A, alpha=c, beta=b)
@@ -139,8 +148,7 @@ def gram_newton_schulz(
     tall = X.size(-2) > X.size(-1)
     if tall:
         X = X.mT
-    X = X.float()
-    X = (X / (X.norm(dim=(-2, -1), keepdim=True) + eps)).to(dtype).contiguous()
+    X = _normalize_ns(X, eps, dtype)
     restarts = set(restarts)
     n = X.size(-2)
     eye = torch.eye(n, device=X.device, dtype=dtype).expand(X.size(0), n, n)
@@ -255,6 +263,41 @@ def _like(full: Tensor, ref: Tensor) -> Tensor:
     return full
 
 
+MUON_MAX_BATCH_BYTES = 64 * 1024 * 1024  # cap stacked Newton-Schulz / AdamW denom buffers to O(64-128 MiB)
+
+
+def _adamw_step_sliced(
+    p: Tensor,
+    g: Tensor,
+    m: Tensor,
+    v: Tensor,
+    lr: float,
+    wd: float,
+    b1: float,
+    b2: float,
+    eps: float,
+    t: int,
+    max_bytes: int,
+) -> None:
+    """Update a large parameter (e.g. vocab embedding / LM head) in bounded dim-0 slices so `denom`
+    never materialises a multi-GiB transient buffer."""
+    bc1 = 1.0 - b1**t
+    bc2_sqrt = math.sqrt(1.0 - b2**t)
+    step_size = -lr * bc2_sqrt / bc1
+    eps_scaled = eps * bc2_sqrt
+    row_bytes = max(1, (p.numel() // max(1, p.shape[0])) * p.element_size())
+    rows_per = max(1, max_bytes // row_bytes)
+    for start in range(0, p.shape[0], rows_per):
+        end = min(start + rows_per, p.shape[0])
+        ps, gs, ms, vs = p[start:end], g[start:end], m[start:end], v[start:end]
+        ms.lerp_(gs, 1.0 - b1)
+        vs.mul_(b2).addcmul_(gs, gs, value=1.0 - b2)
+        denom = vs.sqrt().add_(eps_scaled)
+        if wd:
+            ps.mul_(1.0 - lr * wd)
+        ps.addcdiv_(ms, denom, value=step_size)
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """Muon on parameter groups with ``use_muon=True``, AdamW on the others (decoupled weight decay on both)."""
 
@@ -272,10 +315,12 @@ class MuonAdamW(torch.optim.Optimizer):
         backend: str = "auto",
         compile: bool = False,
         distribute: bool = True,
+        max_batch_bytes: int = MUON_MAX_BATCH_BYTES,
     ):
         """backend: Newton-Schulz GEMMs ("auto": quack's symmetric kernels on sm90+ when installed, torch otherwise);
         compile: torch.compile the Newton-Schulz function (CUDA only); distribute: under torch.distributed, each rank
-        orthogonalizes 1/world of the matrices and the results are all-gathered (instead of every rank computing all)."""
+        orthogonalizes 1/world of the matrices and the results are all-gathered (instead of every rank computing all);
+        max_batch_bytes: transient buffer budget per stacked Newton-Schulz / AdamW sub-batch."""
         defaults = dict(
             lr=lr,
             weight_decay=weight_decay,
@@ -289,6 +334,7 @@ class MuonAdamW(torch.optim.Optimizer):
         )
         super().__init__(param_groups, defaults)
         self.backend, self.compile, self.distribute = backend, compile, distribute
+        self.max_batch_bytes = max(1, int(max_batch_bytes))
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -304,28 +350,47 @@ class MuonAdamW(torch.optim.Optimizer):
         return loss
 
     def _muon_group(self, group):
+        import torch.distributed as dist
+
         lr, wd, mom = group["lr"], group["weight_decay"], group["momentum"]
-        batches = defaultdict(list)
+        nesterov = group["nesterov"]
+        world = dist.get_world_size() if self.distribute and dist.is_available() and dist.is_initialized() else 1
+
+        # Group by (global shape, dtype, device) BEFORE computing momentum / gathering DTensors so
+        # transient update buffers are bounded to one sub-batch (~max_batch_bytes) instead of O(model_size).
+        shape_groups: dict[tuple, list[Tensor]] = defaultdict(list)
         for p in group["params"]:
             if p.grad is None:
                 continue
             g = p.grad
-            state = self.state[p]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(g)
-            buf = state["momentum_buffer"]
-            buf.mul_(mom).add_(g)
-            u = g.add(buf, alpha=mom) if group["nesterov"] else buf
-            full = _full(u)
-            batches[(tuple(full.shape), full.dtype, full.device)].append((p, full))
-        for (shape, _, _), items in batches.items():
-            ortho = self._orthogonalize_batch([u for _, u in items], group["ns_method"])
+            shape_groups[(tuple(g.shape), g.dtype, g.device)].append(p)
+
+        for (shape, dtype, _), params in shape_groups.items():
+            mat_bytes = math.prod(shape) * dtype.itemsize
+            chunk_size = max(1, self.max_batch_bytes // max(1, mat_bytes))
+            if world > 1 and chunk_size > world:
+                chunk_size = (chunk_size // world) * world
             s = _update_scale(shape, group["scale"])
-            for (p, _), o in zip(items, ortho.unbind(0)):
-                o = _like(o.to(p.dtype), p.grad)
-                if wd:
-                    p.mul_(1 - lr * wd)
-                p.add_(o, alpha=-lr * s)
+            for start in range(0, len(params), chunk_size):
+                chunk = params[start : start + chunk_size]
+                updates: list[Tensor] = []
+                for p in chunk:
+                    g = p.grad
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    buf = state["momentum_buffer"]
+                    buf.mul_(mom).add_(g)
+                    u = g.add(buf, alpha=mom) if nesterov else buf
+                    updates.append(_full(u))
+                ortho = self._orthogonalize_batch(updates, group["ns_method"])
+                del updates
+                for p, o in zip(chunk, ortho.unbind(0)):
+                    o = _like(o.to(p.dtype), p.grad)
+                    if wd:
+                        p.mul_(1 - lr * wd)
+                    p.add_(o, alpha=-lr * s)
+                del ortho
 
     def _orthogonalize_batch(self, updates: list[Tensor], method: str) -> Tensor:
         """Orthogonalize same-shaped full matrices; with several ranks, each takes a contiguous slice of the batch and an
@@ -335,23 +400,28 @@ class MuonAdamW(torch.optim.Optimizer):
         kw = dict(method=method, backend=self.backend, compile=self.compile)
         world = dist.get_world_size() if self.distribute and dist.is_available() and dist.is_initialized() else 1
         if world == 1 or len(updates) == 1:
-            return orthogonalize(torch.stack(updates), **kw)
+            batch = updates[0].unsqueeze(0) if len(updates) == 1 else torch.stack(updates)
+            return orthogonalize(batch, **kw)
         per = -(-len(updates) // world)
         rank = dist.get_rank()
         mine = updates[rank * per : (rank + 1) * per]
         local = torch.zeros((per, *updates[0].shape), dtype=updates[0].dtype, device=updates[0].device)
         if mine:
-            local[: len(mine)] = orthogonalize(torch.stack(mine), **kw)
+            batch = mine[0].unsqueeze(0) if len(mine) == 1 else torch.stack(mine)
+            local[: len(mine)] = orthogonalize(batch, **kw)
+            del batch
         out = torch.empty((world * per, *updates[0].shape), dtype=local.dtype, device=local.device)
         try:
             dist.all_gather_into_tensor(out, local)  # NCCL: one collective into a contiguous buffer
         except (RuntimeError, NotImplementedError):  # backends without it (e.g. some gloo builds)
             dist.all_gather(list(out.chunk(world)), local)
+        del local
         return out[: len(updates)]
 
     def _adamw_group(self, group):
-        """AdamW with multi-tensor (foreach) kernels: one launch per op for the whole group, not one per tensor."""
+        """AdamW with bounded-memory multi-tensor (foreach) kernels and dim-0 slicing for huge vocab matrices."""
         lr, wd, (b1, b2), eps = group["lr"], group["weight_decay"], group["betas"], group["eps"]
+        max_bytes = self.max_batch_bytes
         by_step = defaultdict(lambda: ([], [], [], []))  # tensors sharing a step count share bias corrections
         for p in group["params"]:
             if p.grad is None:
@@ -362,21 +432,46 @@ class MuonAdamW(torch.optim.Optimizer):
                 state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
             state["step"] += 1
-            ps, gs, ms, vs = by_step[state["step"]]
+            t = state["step"]
+            if (
+                not hasattr(p, "_local_tensor")
+                and p.ndim >= 1
+                and p.shape[0] > 0
+                and p.numel() * p.element_size() > max_bytes
+            ):
+                _adamw_step_sliced(p, p.grad, state["exp_avg"], state["exp_avg_sq"], lr, wd, b1, b2, eps, t, max_bytes)
+                continue
+            ps, gs, ms, vs = by_step[t]
             ps.append(p)
             gs.append(p.grad)
             ms.append(state["exp_avg"])
             vs.append(state["exp_avg_sq"])
         for t, (ps, gs, ms, vs) in by_step.items():
-            torch._foreach_lerp_(ms, gs, 1 - b1)
-            torch._foreach_mul_(vs, b2)
-            torch._foreach_addcmul_(vs, gs, gs, value=1 - b2)
-            denom = torch._foreach_div(vs, 1 - b2**t)
-            torch._foreach_sqrt_(denom)
-            torch._foreach_add_(denom, eps)
-            if wd:
-                torch._foreach_mul_(ps, 1 - lr * wd)
-            torch._foreach_addcdiv_(ps, ms, denom, value=-lr / (1 - b1**t))
+            bc1 = 1.0 - b1**t
+            bc2_sqrt = math.sqrt(1.0 - b2**t)
+            step_size = -lr * bc2_sqrt / bc1
+            eps_scaled = eps * bc2_sqrt
+            start = 0
+            while start < len(ps):
+                acc_bytes = 0
+                end = start
+                while end < len(ps):
+                    p_bytes = ps[end].numel() * ps[end].element_size()
+                    if end > start and acc_bytes + p_bytes > max_bytes:
+                        break
+                    acc_bytes += p_bytes
+                    end += 1
+                cps, cgs, cms, cvs = ps[start:end], gs[start:end], ms[start:end], vs[start:end]
+                torch._foreach_lerp_(cms, cgs, 1.0 - b1)
+                torch._foreach_mul_(cvs, b2)
+                torch._foreach_addcmul_(cvs, cgs, cgs, value=1.0 - b2)
+                denom = torch._foreach_sqrt(cvs)
+                torch._foreach_add_(denom, eps_scaled)
+                if wd:
+                    torch._foreach_mul_(cps, 1.0 - lr * wd)
+                torch._foreach_addcdiv_(cps, cms, denom, value=step_size)
+                del denom
+                start = end
 
 
 _ADAMW_NAMES = ("embed", "lm_head", "wte", "wpe", "output.weight")

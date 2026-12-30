@@ -568,3 +568,258 @@ def test_dora_survives_an_all_zero_row_of_the_base():
     assert torch.isfinite(
         fold_weight(layer.weight, layer.lora_A, layer.lora_B, layer.scaling, layer.lora_magnitude)
     ).all()
+
+
+# ─────────────────────────────────────────────────────────────── in-place epilogue & SAC parity
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("train_base", [False, True])
+def test_inplace_lora_linear_gradcheck(with_bias, train_base):
+    torch.manual_seed(0)
+    lin = nn.Linear(6, 5, bias=with_bias, dtype=torch.float64)
+    lora = LoRALinear(lin, rank=2, alpha=5.0)
+    with torch.no_grad():
+        lora.lora_A = nn.Parameter(lora.lora_A.double())
+        lora.lora_B = nn.Parameter(torch.randn(5, 2, dtype=torch.float64) * 0.3)
+    lora.weight.requires_grad_(train_base)
+    if lora.bias is not None:
+        lora.bias.requires_grad_(train_base)
+
+    x = torch.randn(2, 3, 6, dtype=torch.float64, requires_grad=True)
+    if train_base and with_bias:
+        inputs = (x, lora.weight, lora.bias, lora.lora_A, lora.lora_B)
+    elif train_base:
+        inputs = (x, lora.weight, lora.lora_A, lora.lora_B)
+    else:
+        inputs = (x, lora.lora_A, lora.lora_B)
+
+    def fn(*args):
+        return lora(args[0])
+
+    assert torch.autograd.gradcheck(fn, inputs, eps=1e-6, atol=1e-5, rtol=1e-4)
+
+
+def test_inplace_lora_linear_parity_edges_and_compile():
+    import torch.nn.functional as F
+
+    from palingenesis.lora import BASE, set_adapter, use_adapter
+
+    torch.manual_seed(1)
+    for with_bias in (False, True):
+        for train_base in (False, True):
+            lin = nn.Linear(12, 10, bias=with_bias)
+            lora = LoRALinear(lin, rank=4, alpha=6.0)
+            with torch.no_grad():
+                lora.lora_B.normal_(std=0.2)
+            lora.weight.requires_grad_(train_base)
+            if lora.bias is not None:
+                lora.bias.requires_grad_(train_base)
+
+            for shape, non_contig in [((12,), False), ((5, 12), False), ((2, 4, 12), False), ((2, 4, 12), True)]:
+                base_x = torch.randn(shape)
+                if non_contig:
+                    base_x = base_x.transpose(0, 1)
+                x_got = base_x.clone().requires_grad_(True)
+                x_ref = base_x.clone().requires_grad_(True)
+
+                w_ref = lora.weight.detach().clone().requires_grad_(train_base)
+                b_ref = lora.bias.detach().clone().requires_grad_(train_base) if with_bias else None
+                a_ref = lora.lora_A.detach().clone().requires_grad_(True)
+                lb_ref = lora.lora_B.detach().clone().requires_grad_(True)
+
+                lora.zero_grad(set_to_none=True)
+                y_got = lora(x_got)
+                y_ref = F.linear(x_ref, w_ref, b_ref) + lora.scaling * F.linear(F.linear(x_ref, a_ref), lb_ref)
+                torch.testing.assert_close(y_got, y_ref, rtol=1e-5, atol=1e-5)
+
+                grad_out = torch.randn_like(y_got)
+                y_got.backward(grad_out)
+                y_ref.backward(grad_out)
+                torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(lora.lora_A.grad, a_ref.grad, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(lora.lora_B.grad, lb_ref.grad, rtol=1e-5, atol=1e-5)
+                if train_base:
+                    torch.testing.assert_close(lora.weight.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+                    if with_bias:
+                        torch.testing.assert_close(lora.bias.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+                else:
+                    assert lora.weight.grad is None
+                    if with_bias:
+                        assert lora.bias.grad is None
+
+    # Edge cases: frozen x (Layer 0), frozen adapters, empty batch, autocast(bf16), multi-adapter, disabled(), compile
+    lin = nn.Linear(12, 8, bias=True)
+    lora = LoRALinear(lin, rank=3, alpha=6.0)
+    with torch.no_grad():
+        lora.lora_B.normal_(std=0.2)
+    lora.add_adapter("role_a")
+    with torch.no_grad():
+        lora.roles["role_a"].lora_B.normal_(std=0.3)
+
+    # Frozen x
+    x_frozen = torch.randn(2, 3, 12, requires_grad=False)
+    lora.zero_grad(set_to_none=True)
+    lora(x_frozen).pow(2).sum().backward()
+    assert lora.lora_A.grad is not None and lora.lora_B.grad is not None and lora.weight.grad is None
+
+    # Frozen adapters, trainable x
+    lora.lora_A.requires_grad_(False)
+    lora.lora_B.requires_grad_(False)
+    x_tr = torch.randn(2, 3, 12, requires_grad=True)
+    lora(x_tr).sum().backward()
+    assert x_tr.grad is not None and x_tr.grad.abs().sum() > 0
+    lora.lora_A.requires_grad_(True)
+    lora.lora_B.requires_grad_(True)
+
+    # Empty batch
+    x_empty = torch.empty(0, 12)
+    assert lora(x_empty).shape == (0, 8)
+
+    # Multi-adapter set_adapter / use_adapter / BASE / disabled()
+    x_probe = torch.randn(2, 12)
+    with torch.no_grad():
+        y_default = lora(x_probe)
+        lora.enabled = False
+        y_disabled = lora(x_probe)
+        lora.enabled = True
+        with use_adapter(BASE):
+            y_base = lora(x_probe)
+        with use_adapter("role_a"):
+            y_role_ctx = lora(x_probe)
+        set_adapter("role_a")
+        try:
+            y_role_set = lora(x_probe)
+        finally:
+            set_adapter("")
+    torch.testing.assert_close(y_disabled, y_base, rtol=0, atol=0)
+    torch.testing.assert_close(y_role_ctx, y_role_set, rtol=0, atol=0)
+    assert not torch.allclose(y_default, y_base, atol=1e-4)
+    assert not torch.allclose(y_default, y_role_ctx, atol=1e-4)
+
+    # Autocast bf16 with bf16 base and fp32 adapters
+    lin_bf = nn.Linear(12, 8, bias=False).to(torch.bfloat16)
+    lora_bf = LoRALinear(lin_bf, rank=3, alpha=6.0)
+    with torch.no_grad():
+        lora_bf.lora_B.normal_(std=0.2)
+    x_fp32 = torch.randn(2, 4, 12, requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        y_bf = lora_bf(x_fp32)
+    assert y_bf.dtype == torch.bfloat16
+    y_bf.float().sum().backward()
+    assert lora_bf.lora_A.grad.dtype == torch.float32 and lora_bf.lora_B.grad.dtype == torch.float32
+
+    # torch.compile fullgraph=True (zero graph breaks)
+    compiled = torch.compile(lora, backend="aot_eager", fullgraph=True)
+    x_c1 = torch.randn(2, 4, 12, requires_grad=True)
+    x_c2 = x_c1.detach().clone().requires_grad_(True)
+    lora.zero_grad(set_to_none=True)
+    lora(x_c1).pow(2).sum().backward()
+    ga1, gb1 = lora.lora_A.grad.clone(), lora.lora_B.grad.clone()
+    lora.zero_grad(set_to_none=True)
+    compiled(x_c2).pow(2).sum().backward()
+    torch.testing.assert_close(x_c2.grad, x_c1.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(lora.lora_A.grad, ga1, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(lora.lora_B.grad, gb1, rtol=1e-5, atol=1e-5)
+
+
+def test_selective_ac_shape_aware_policy_and_lora_vram_parity():
+    from torch.utils.checkpoint import CheckpointPolicy, SelectiveCheckpointContext
+
+    from palingenesis.kernels import _selective_policy, apply_activation_checkpointing, sac_routes_saved_tensors_hooks
+
+    # 1. Policy unit check at realistic LLM dimensions (D=2048, D_kv=512, I=8192, rank=16, routers/gates <= 256)
+    policy = _selective_policy(min_dim=256, mlp_dim=8192)
+    fwd = SelectiveCheckpointContext(is_recompute=False)
+    rec = SelectiveCheckpointContext(is_recompute=True)
+    mm = torch.ops.aten.mm.default
+    addmm = torch.ops.aten.addmm.default
+    lora_op = torch.ops.palingenesis.lora_linear_fwd.default
+    M = 16
+
+    for ctx in (fwd, rec):
+        # q_proj (2048 -> 2048): #1 odd -> MUST_SAVE
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 2048)) == CheckpointPolicy.MUST_SAVE
+        # LoRA A (2048 -> 16) and LoRA B addmm (16 -> 2048): skipped, must NOT shift parity!
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 16)) == CheckpointPolicy.PREFER_RECOMPUTE
+        assert (
+            policy(ctx, addmm, torch.empty(M, 2048), torch.empty(M, 16), torch.empty(16, 2048))
+            == CheckpointPolicy.PREFER_RECOMPUTE
+        )
+        # DeltaNet in_proj_a (2048 -> 32) and MoE router (2048 -> 64): skipped, must NOT shift parity!
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 32)) == CheckpointPolicy.PREFER_RECOMPUTE
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 64)) == CheckpointPolicy.PREFER_RECOMPUTE
+        # k_proj (2048 -> 512): #2 even -> PREFER_RECOMPUTE (parity intact!)
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 512)) == CheckpointPolicy.PREFER_RECOMPUTE
+        # v_proj via fused lora_linear_fwd (2048 -> 512): #3 odd -> MUST_SAVE
+        assert (
+            policy(
+                ctx,
+                lora_op,
+                torch.empty(M, 2048),
+                torch.empty(512, 2048),
+                None,
+                torch.empty(M, 16),
+                torch.empty(512, 16),
+                2.0,
+            )
+            == CheckpointPolicy.MUST_SAVE
+        )
+        # o_proj (2048 -> 2048): #4 even -> PREFER_RECOMPUTE
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 2048)) == CheckpointPolicy.PREFER_RECOMPUTE
+        # Huge MLP expansions (gate_proj / up_proj: 2048 -> 8192) & dead down_proj (8192 -> 2048): PREFER_RECOMPUTE
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 8192)) == CheckpointPolicy.PREFER_RECOMPUTE
+        assert policy(ctx, mm, torch.empty(M, 2048), torch.empty(2048, 8192)) == CheckpointPolicy.PREFER_RECOMPUTE
+        assert policy(ctx, mm, torch.empty(M, 8192), torch.empty(8192, 2048)) == CheckpointPolicy.PREFER_RECOMPUTE
+        # SDPA op: always MUST_SAVE
+        sdpa = torch.ops.aten._scaled_dot_product_flash_attention.default
+        assert policy(ctx, sdpa) == CheckpointPolicy.MUST_SAVE
+
+    # 2. End-to-end saved activation bytes: LoRA + SAC must NEVER save more activation bytes than Full FT + SAC,
+    #    and must preserve exact gradients on both dense Llama and hybrid Qwen3.5 DeltaNet (eager + compile).
+    if sac_routes_saved_tensors_hooks():
+
+        def measure_saved_bytes(model, ids):
+            param_ptrs = {p.data_ptr() for p in model.parameters()}
+            saved_bytes = 0
+
+            def pack(t):
+                nonlocal saved_bytes
+                if t.data_ptr() not in param_ptrs:
+                    saved_bytes += t.numel() * t.element_size()
+                return t
+
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                loss = model(input_ids=ids, labels=ids).loss
+            loss.backward()
+            return saved_bytes
+
+        for build_fn, vocab in [(lambda: H.tiny_llama(64, hidden=32), 64), (_hybrid, 97)]:
+            ids = _ids(vocab=vocab)
+            full_m = build_fn()
+            apply_activation_checkpointing(full_m, mode="selective", respect_saved_tensors_hooks=True)
+            full_bytes = measure_saved_bytes(full_m, ids)
+
+            for dropout in (0.0, 0.1):
+                plugin, lora_m = _adapted(LoRA(rank=4, alpha=8, dropout=dropout), build_fn())
+                _perturb(plugin)
+                apply_activation_checkpointing(lora_m, mode="selective", respect_saved_tensors_hooks=True)
+                lora_bytes = measure_saved_bytes(lora_m, ids)
+                assert lora_bytes <= full_bytes, (dropout, lora_bytes, full_bytes)
+
+    # 3. Exact gradient match under compiled selective AC on dense Llama with LoRA
+    p_ref, m_ref = _adapted(LoRA(rank=4, alpha=8), H.tiny_llama(64, hidden=32))
+    _perturb(p_ref)
+    ids = _ids()
+    m_ref(input_ids=ids, labels=ids).loss.backward()
+    ref_grads = {n: p.grad.clone() for n, p in m_ref.named_parameters() if p.requires_grad}
+
+    p_sac, m_sac = _adapted(LoRA(rank=4, alpha=8), H.tiny_llama(64, hidden=32))
+    _perturb(p_sac)
+    apply_activation_checkpointing(m_sac, mode="selective")
+    for layer in m_sac.model.layers:
+        layer.compile(backend="aot_eager", fullgraph=True)
+    m_sac(input_ids=ids, labels=ids).loss.backward()
+    for n, g_ref in ref_grads.items():
+        g_got = dict(m_sac.named_parameters())[n.replace(".self_attn.", "._checkpoint_wrapped_module.self_attn.").replace(".mlp.", "._checkpoint_wrapped_module.mlp.")].grad
+        torch.testing.assert_close(g_got, g_ref, rtol=1e-5, atol=1e-6, msg=n)

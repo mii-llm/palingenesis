@@ -112,14 +112,13 @@ def model_type_of(name_or_path: str, trust_remote_code: bool = False) -> str | N
 # ─── Activation Checkpointing ────────────────────────────────────────────────
 
 
-# Ops whose outputs are expensive to recompute: saved by the selective policy. These
-# are the ops the checkpoint's dispatch mode sees: nn.Linear reaches it as aten.mm
-# (never aten.linear), and SDPA as its backend-specific op (flash on A100/H100).
-def _save_ops() -> set:
+# Ops whose outputs are always expensive to recompute: saved unconditionally by the
+# selective policy (attention kernels and FSDP/TP reduce-scatter). Matmul ops are handled
+# separately in `_selective_policy` with shape-aware filtering so LoRA low-rank projections,
+# DeltaNet per-head gates, MoE routers, huge MLP expansions, and dead down_proj outputs do
+# not bloat activation memory or scramble parity.
+def _always_save_ops() -> set:
     names = (
-        ("aten", "mm"),
-        ("aten", "addmm"),
-        ("aten", "bmm"),
         ("aten", "_scaled_dot_product_flash_attention"),
         ("aten", "_scaled_dot_product_efficient_attention"),
         ("aten", "_scaled_dot_product_cudnn_attention"),
@@ -136,7 +135,38 @@ def _save_ops() -> set:
     return ops
 
 
-_SAVE_OPS = _save_ops()
+_ALWAYS_SAVE_OPS = _always_save_ops()
+_MM_OPS = {
+    torch.ops.aten.mm.default,
+    torch.ops.aten.addmm.default,
+    torch.ops.aten.bmm.default,
+}
+_SAVE_OPS = _ALWAYS_SAVE_OPS | _MM_OPS
+_SAC_MIN_DIM = 256
+
+
+def _lora_linear_fwd_op():
+    ns = getattr(torch.ops, "palingenesis", None)
+    packet = getattr(ns, "lora_linear_fwd", None) if ns is not None else None
+    return getattr(packet, "default", None) if packet is not None else None
+
+
+def _sac_thresholds(model: nn.Module) -> tuple[int, int | None]:
+    """Derive `(min_dim, mlp_dim)` for `_selective_policy` from `model.config` when available.
+
+    Real LLMs (`hidden_size >= 1024`) get `min_dim = 256` and `mlp_dim = intermediate_size`;
+    tiny test models scale `min_dim` proportionally (`hidden_size // 4`) so low-rank LoRA /
+    router / gate projections are still skipped while full-width attention projections remain
+    eligible for selective saving.
+    """
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        cfg = getattr(cfg, "text_config", cfg)
+    hidden = getattr(cfg, "hidden_size", None) if cfg is not None else None
+    inter = getattr(cfg, "intermediate_size", None) if cfg is not None else None
+    min_dim = min(_SAC_MIN_DIM, max(1, hidden // 4)) if isinstance(hidden, int) and hidden > 0 else _SAC_MIN_DIM
+    mlp_dim = inter if isinstance(inter, int) and isinstance(hidden, int) and inter > hidden else None
+    return min_dim, mlp_dim
 
 
 def sac_routes_saved_tensors_hooks() -> bool:
@@ -214,6 +244,7 @@ def apply_activation_checkpointing(
 
     # MoE layers: the recomputation must route as the forward did (palingenesis.moe.checkpoint_contexts)
     moe = bool(find_moe_layers(model))
+    sac_min_dim, sac_mlp_dim = _sac_thresholds(model) if mode == "selective" else (_SAC_MIN_DIM, None)
     use_boundary_offload = mode == "full" and offload_manager is not None
     if use_boundary_offload:
         from palingenesis.activation_offload import OffloadedCheckpointWrapper
@@ -240,7 +271,8 @@ def apply_activation_checkpointing(
             wrapped = ptd_checkpoint_wrapper(
                 layer_module,
                 context_fn=lambda: _combined_contexts(
-                    create_selective_checkpoint_contexts(_selective_policy()), checkpoint_contexts() if moe else None
+                    create_selective_checkpoint_contexts(_selective_policy(min_dim=sac_min_dim, mlp_dim=sac_mlp_dim)),
+                    checkpoint_contexts() if moe else None,
                 ),
                 preserve_rng_state=True,
                 **sac_hooks,
@@ -271,25 +303,59 @@ def _combined_contexts(first: tuple, second: tuple | None) -> tuple:
     return both(first[0], second[0]), both(first[1], second[1])
 
 
-def _selective_policy():
-    """Selective AC policy (torchtitan's op-level SAC): save attention outputs and every
-    other matmul, recompute the rest (norms, activations, the other matmuls).
+def _mm_kn(func, args, lora_op) -> tuple[object, object] | None:
+    """Return `(K, N)` projection dimensions for a matmul op, or `None` if unrecognized."""
+    if func is lora_op:
+        if len(args) >= 2 and isinstance(args[1], torch.Tensor) and args[1].ndim == 2:
+            return args[1].shape[1], args[1].shape[0]
+        return None
+    if func is torch.ops.aten.addmm.default:
+        if len(args) >= 3 and isinstance(args[1], torch.Tensor) and isinstance(args[2], torch.Tensor):
+            if args[1].ndim >= 2 and args[2].ndim >= 2:
+                return args[1].shape[-1], args[2].shape[-1]
+        return None
+    if len(args) >= 2 and isinstance(args[0], torch.Tensor) and isinstance(args[1], torch.Tensor):
+        if args[0].ndim >= 2 and args[1].ndim >= 2:
+            return args[0].shape[-1], args[1].shape[-1]
+    return None
 
-    The matmul parity is counted separately for the forward and for the recompute:
-    both must pick the same matmuls, and one shared counter would shift the parity
-    whenever a layer has an odd number of matmuls.
+
+def _selective_policy(min_dim: int = _SAC_MIN_DIM, mlp_dim: int | None = None):
+    """Shape- and LoRA-aware Selective AC policy.
+
+    - Always `MUST_SAVE` attention kernels (SDPA/flash/efficient/cudnn) and reduce-scatter.
+    - For `aten.mm` / `aten.addmm` / `aten.bmm` and `palingenesis::lora_linear_fwd`:
+      1. Skip tiny / low-rank projections (`K <= min_dim` or `N <= min_dim`): LoRA rank
+         projections & `addmm` epilogues, Qwen3.5 DeltaNet `in_proj_a`/`in_proj_b`, MoE
+         routers, and small head-dim attention bmms are trivially cheap to recompute and
+         must never consume cache slots or scramble parity.
+      2. Skip huge MLP expansions (`gate_proj`/`up_proj`, `N >= mlp_dim` and `N > K`, or
+         `N >= 2 * K` when `mlp_dim` is unknown) and dead MLP contractions (`down_proj`,
+         `K >= mlp_dim` and `K > N`) whose outputs are added straight into the residual.
+      3. Among remaining full-width projections, save every odd op using separate forward /
+         recompute counters so LoRA saves the exact same projections and bytes as full FT.
     """
     counts = {"forward": 0, "recompute": 0}
-    mm_ops = {torch.ops.aten.mm.default, torch.ops.aten.addmm.default, torch.ops.aten.bmm.default}
+    lora_op = _lora_linear_fwd_op()
 
     def policy(ctx, func, *args, **kwargs) -> CheckpointPolicy:
-        if func in mm_ops:
+        if func in _ALWAYS_SAVE_OPS:
+            return CheckpointPolicy.MUST_SAVE
+        if func in _MM_OPS or (lora_op is not None and func is lora_op):
+            dims = _mm_kn(func, args, lora_op)
+            if dims is not None:
+                k, n = dims
+                if (isinstance(k, int) and k <= min_dim) or (isinstance(n, int) and n <= min_dim):
+                    return CheckpointPolicy.PREFER_RECOMPUTE
+                if isinstance(k, int) and isinstance(n, int):
+                    if mlp_dim is not None:
+                        if (n >= mlp_dim and n > k) or (k >= mlp_dim and k > n):
+                            return CheckpointPolicy.PREFER_RECOMPUTE
+                    elif n >= 2 * k:
+                        return CheckpointPolicy.PREFER_RECOMPUTE
             key = "recompute" if ctx.is_recompute else "forward"
             counts[key] += 1
-            if counts[key] % 2 == 0:
-                return CheckpointPolicy.PREFER_RECOMPUTE
-        if func in _SAVE_OPS:
-            return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.MUST_SAVE if counts[key] % 2 == 1 else CheckpointPolicy.PREFER_RECOMPUTE
         return CheckpointPolicy.PREFER_RECOMPUTE
 
     return policy

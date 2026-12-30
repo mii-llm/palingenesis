@@ -890,3 +890,91 @@ def test_seco_host_budget_prefers_memavailable(monkeypatch):
     with pytest.raises(RuntimeError, match="seco_kv_offload would hold"):
         seco_attention.check_host_budget(60 * gib)
 
+
+def test_kv_store_chunked_gradients_shrink_and_match_monolithic():
+    """Per-chunk KVStore gradient buffers accumulate identically across unaligned ranges and shrink on pop_grad."""
+    from palingenesis.seco_attention import KVStore, reset_host_budget
+
+    reset_host_budget()
+    torch.manual_seed(5)
+    like = torch.empty(2, 3, 5, 8)
+    bounds = [(0, 5), (5, 11), (11, 16)]
+
+    chunked = KVStore(like, seq_len=16, offload=False)
+    chunked.start_gradients(bounds)
+    mono = KVStore(like, seq_len=16, offload=False)
+    mono.start_gradients()
+
+    assert isinstance(chunked.grad_k, list) and len(chunked.grad_k) == 3
+    assert torch.is_tensor(mono.grad_k)
+    store_bytes = 0 if chunked.k.device.type == "cpu" else 2 * chunked.k.numel() * chunked.k.element_size()
+    assert chunked.nbytes_on_device() == mono.nbytes_on_device()
+
+    # Accumulate across ranges spanning multiple chunk boundaries, plus a per-row slice
+    for start, end in [(0, 8), (8, 16), (3, 13)]:
+        dk = torch.randn(2, 3, end - start, 8)
+        dv = torch.randn(2, 3, end - start, 8)
+        chunked.add_grad(start, end, dk, dv)
+        mono.add_grad(start, end, dk, dv)
+    dk_row = torch.randn(1, 3, 9, 8)
+    dv_row = torch.randn(1, 3, 9, 8)
+    chunked.add_grad(2, 11, dk_row, dv_row, row=slice(1, 2))
+    mono.add_grad(2, 11, dk_row, dv_row, row=slice(1, 2))
+
+    # Pop chunks in reverse order (as stage 2 does) and check exact parity + shrinking device bytes
+    prev_bytes = chunked.nbytes_on_device()
+    for lo, hi in reversed(bounds):
+        gk, gv = chunked.pop_grad(lo, hi)
+        torch.testing.assert_close(gk, mono.grad_k[..., lo:hi, :], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(gv, mono.grad_v[..., lo:hi, :], atol=0.0, rtol=0.0)
+        cur_bytes = chunked.nbytes_on_device()
+        assert cur_bytes < prev_bytes
+        prev_bytes = cur_bytes
+    assert chunked.nbytes_on_device() == store_bytes
+    assert all(x is None for x in chunked.grad_k) and all(x is None for x in chunked.grad_v)
+
+
+def test_chunk_attention_non_contiguous_last_dim_unit_stride():
+    """chunk_attention handles [B, H, L, D] views from transpose(1, 2) (stride(-1)==1) with exact grads."""
+    from palingenesis.seco_attention import KVStore, chunk_attention, reset_host_budget
+
+    reset_host_budget()
+    torch.manual_seed(9)
+    q_base = torch.randn(2, 6, 4, 8, requires_grad=True)
+    k_base = torch.randn(2, 6, 2, 8, requires_grad=True)
+    v_base = torch.randn(2, 6, 2, 8, requires_grad=True)
+
+    pk = torch.randn(2, 2, 10, 8)
+    pv = torch.randn(2, 2, 10, 8)
+    store1 = KVStore(pk, seq_len=10, offload=False)
+    store1.write(0, pk, pv)
+    store1.start_gradients([(0, 4), (4, 10)])
+
+    store2 = KVStore(pk, seq_len=10, offload=False)
+    store2.write(0, pk, pv)
+    store2.start_gradients()
+
+    # Non-contiguous views with stride(-1) == 1 (standard QKV layout after transpose(1, 2))
+    q_nc = q_base.transpose(1, 2)
+    k_nc = k_base.transpose(1, 2)
+    v_nc = v_base.transpose(1, 2)
+    assert not q_nc.is_contiguous() and q_nc.stride(-1) == 1
+
+    out_nc = chunk_attention(q_nc, k_nc, v_nc, store1, prefix=10, scale=None, block=4)
+    dout = torch.randn_like(out_nc)
+    gq_nc, gk_nc, gv_nc = torch.autograd.grad(out_nc, [q_base, k_base, v_base], dout)
+
+    out_c = chunk_attention(
+        q_nc.contiguous(), k_nc.contiguous(), v_nc.contiguous(), store2, prefix=10, scale=None, block=4
+    )
+    gq_c, gk_c, gv_c = torch.autograd.grad(out_c, [q_base, k_base, v_base], dout)
+
+    torch.testing.assert_close(out_nc, out_c, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(gq_nc, gq_c, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(gk_nc, gk_c, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(gv_nc, gv_c, atol=1e-6, rtol=1e-6)
+    gk0, gv0 = store1.pop_grad(0, 4)
+    gk1, gv1 = store1.pop_grad(4, 10)
+    torch.testing.assert_close(torch.cat([gk0, gk1], dim=-2), store2.grad_k, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(torch.cat([gv0, gv1], dim=-2), store2.grad_v, atol=1e-6, rtol=1e-6)
+

@@ -227,13 +227,22 @@ def samplings(spec, n: int) -> list[Sampling]:
 
 def truncate_scores(scores: Tensor, top_k: int, top_p: float) -> Tensor:
     """Scores outside the top_k tokens or the top_p nucleus set to -inf (the token that crosses top_p stays)."""
-    if top_k > 0 and top_k < scores.shape[-1]:
+    vocab = scores.shape[-1]
+    if 0 < top_k < vocab and top_p < 1.0:
+        vals, idx = torch.topk(scores, top_k, dim=-1, sorted=True)
+        probs = torch.softmax(vals.float(), -1)
+        drop = probs.cumsum(-1) - probs > top_p  # mass before this token already exceeds top_p
+        drop[..., 0] = False  # always keep the top-ranked token
+        kept = vals.masked_fill(drop, float("-inf"))
+        return torch.full_like(scores, float("-inf")).scatter(-1, idx, kept)
+    if 0 < top_k < vocab:
         kth = torch.topk(scores, top_k, dim=-1).values[..., -1:]
         scores = scores.masked_fill(scores < kth, float("-inf"))
     if top_p < 1.0:
         sorted_scores, order = torch.sort(scores, dim=-1, descending=True)
         probs = torch.softmax(sorted_scores.float(), -1)
         drop = probs.cumsum(-1) - probs > top_p  # mass before this token already exceeds top_p
+        drop[..., 0] = False  # always keep the top-ranked token
         scores = scores.masked_fill(drop.scatter(-1, order, drop), float("-inf"))
     return scores
 
@@ -369,20 +378,35 @@ class _RecordLogprobs:
         self.previous: Tensor | None = None
         self.logprobs: list[Tensor] = []
         self.top: list[tuple[Tensor, Tensor]] = []  # Sampling.candidates: per step ([B, k] log-probs, [B, k] ids)
+        self._seen: Tensor | None = None  # persistent [B, V] bool mask for O(1) presence-penalty updates
+        self._seen_len: int = prompt_width
 
     def _record(self, sampled: Tensor) -> None:
         self.logprobs.append(self.previous.gather(1, sampled).squeeze(1))
         if self.sampling.candidates:
             values, ids = self.previous.topk(min(self.sampling.candidates, self.previous.shape[-1]), dim=-1)
-            self.top.append((values.cpu(), ids.cpu()))
+            self.top.append((values, ids))
 
     def __call__(self, input_ids: Tensor, scores: Tensor) -> Tensor:
         if self.previous is not None:
             self._record(input_ids[:, -1:])
         if self.sampling.presence_penalty and input_ids.shape[1] > self.prompt_width:
-            seen = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, input_ids[:, self.prompt_width :], True)
-            scores = scores - self.sampling.presence_penalty * seen
-        scores = truncate_scores(scores / self.sampling.temperature, self.sampling.top_k, self.sampling.top_p)
+            if (
+                self._seen is None
+                or self._seen.shape != scores.shape
+                or self._seen.device != scores.device
+                or input_ids.shape[1] < self._seen_len
+            ):
+                self._seen = torch.zeros(scores.shape, dtype=torch.bool, device=scores.device)
+                self._seen.scatter_(1, input_ids[:, self.prompt_width :], True)
+                self._seen_len = input_ids.shape[1]
+            elif input_ids.shape[1] > self._seen_len:
+                self._seen.scatter_(1, input_ids[:, self._seen_len :], True)
+                self._seen_len = input_ids.shape[1]
+            scores.add_(self._seen, alpha=-self.sampling.presence_penalty)
+        if self.sampling.temperature != 1.0:
+            scores = scores / self.sampling.temperature
+        scores = truncate_scores(scores, self.sampling.top_k, self.sampling.top_p)
         self.previous = torch.log_softmax(scores.float(), -1)
         return scores
 
@@ -391,6 +415,11 @@ class _RecordLogprobs:
         if self.previous is not None:
             self._record(sequences[:, -1:])
             self.previous = None
+        self._seen = None
+        if self.top:
+            vals = torch.stack([v for v, _ in self.top], dim=0).cpu()
+            ids = torch.stack([i for _, i in self.top], dim=0).cpu()
+            self.top = [(vals[t], ids[t]) for t in range(vals.shape[0])]
         return torch.stack(self.logprobs, 1) if self.logprobs else sequences.new_zeros((sequences.shape[0], 0))
 
     def candidates(self, row: int, steps: int) -> Candidates:
@@ -465,6 +494,8 @@ class HFRollout:
                     raise NotImplementedError("Sampling.allowed is a vLLM engine option; score with the model itself")
                 if temperature == 0 and sampling.presence_penalty:
                     raise ValueError("presence_penalty with greedy decoding: use temperature > 0 or the vLLM engine")
+                # Sort by prompt length so each micro-batch minimizes left-padding while out[i] preserves order.
+                idx.sort(key=lambda i: len(prompts[i]))
                 for start in range(0, len(idx), self.micro_seqs):
                     chunk = idx[start : start + self.micro_seqs]
                     width = max(len(prompts[i]) for i in chunk)

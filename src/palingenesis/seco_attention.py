@@ -102,15 +102,35 @@ def _host_tensor(shape, dtype: torch.dtype) -> torch.Tensor:
         return torch.empty(shape, dtype=dtype, device="cpu")
 
 
+_COPY_STREAMS: dict[int, torch.cuda.Stream] = {}
+_COPY_STREAMS_LOCK = threading.Lock()
+
+
+def _copy_stream(device: torch.device) -> torch.cuda.Stream:
+    """Dedicated CUDA stream per device for overlapping offloaded KV H2D prefetches with attention compute."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _COPY_STREAMS.get(idx)
+    if stream is None:
+        with _COPY_STREAMS_LOCK:
+            stream = _COPY_STREAMS.get(idx)
+            if stream is None:
+                stream = torch.cuda.Stream(device=device)
+                _COPY_STREAMS[idx] = stream
+    return stream
+
+
 class KVStore:
     """One attention layer's K/V for the whole sequence, [B, Hkv, S, D].
 
     Stage 1 writes each chunk's K/V; stage 2 reads prefixes block by block.
     With `offload`, the store lives in pinned CPU memory in sequence-major
     layout [S, B, Hkv, D] so every chunk write and prefix block load is a single
-    contiguous async DMA transfer instead of a strided bounce-buffer copy. The
-    gradient buffer (stage 2) always lives on the compute device in [B, Hkv, S, D]:
-    every chunk adds to the whole prefix's gradient, so it cannot be streamed."""
+    contiguous async DMA transfer instead of a strided bounce-buffer copy, and
+    `prefetch`/`wait_prefetch` overlap loading block b+1 on a dedicated CUDA
+    copy stream while computing block b. The gradient buffer (stage 2) always
+    lives on the compute device in [B, Hkv, S, D] — either monolithic (for
+    tree sweeps) or per-chunk so each chunk's gradient buffer is freed as soon
+    as stage 2 relays it backwards."""
 
     def __init__(self, like: torch.Tensor, seq_len: int, offload: bool):
         shape = (like.shape[0], like.shape[1], seq_len, like.shape[3])
@@ -124,7 +144,10 @@ class KVStore:
         else:
             host_shape = (seq_len, like.shape[0], like.shape[1], like.shape[3])
             self.k, self.v = _host_tensor(host_shape, like.dtype), _host_tensor(host_shape, like.dtype)
-        self.grad_k = self.grad_v = None
+        self.grad_k: torch.Tensor | list[torch.Tensor | None] | None = None
+        self.grad_v: torch.Tensor | list[torch.Tensor | None] | None = None
+        self._grad_bounds: list[tuple[int, int]] | None = None
+        self._grad_index: dict[tuple[int, int], int] = {}
 
     def write(self, lo: int, k: torch.Tensor, v: torch.Tensor) -> None:
         n = k.shape[-2]
@@ -146,12 +169,113 @@ class KVStore:
             self.v[..., start:end, :].to(self.device, non_blocking=True),
         )
 
-    def start_gradients(self) -> None:
-        self.grad_k = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
-        self.grad_v = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
+    def prefetch(self, start: int, end: int):
+        """Kick off an async H2D transfer for [start, end) on the copy stream when offloaded on CUDA."""
+        if not (self.offload and self.device.type == "cuda"):
+            return None
+        stream = _copy_stream(self.device)
+        compute = torch.cuda.current_stream(self.device)
+        stream.wait_stream(compute)
+        with torch.cuda.stream(stream):
+            kb = self.k[start:end].to(self.device, non_blocking=True).permute(1, 2, 0, 3)
+            vb = self.v[start:end].to(self.device, non_blocking=True).permute(1, 2, 0, 3)
+        event = torch.cuda.Event()
+        event.record(stream)
+        return kb, vb, event
+
+    def wait_prefetch(self, handle) -> tuple[torch.Tensor, torch.Tensor]:
+        """Synchronize the current compute stream with a pending `prefetch` handle and hand off ownership."""
+        kb, vb, event = handle
+        compute = torch.cuda.current_stream(self.device)
+        compute.wait_event(event)
+        kb.record_stream(compute)
+        vb.record_stream(compute)
+        return kb, vb
+
+    def start_gradients(self, chunk_bounds: list[tuple[int, int]] | None = None) -> None:
+        if chunk_bounds is None:
+            self._grad_bounds = None
+            self._grad_index = {}
+            self.grad_k = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
+            self.grad_v = torch.zeros(self._grad_shape, dtype=self.dtype, device=self.device)
+            return
+        b, h, _, d = self._grad_shape
+        self._grad_bounds = list(chunk_bounds)
+        self._grad_index = {bounds: idx for idx, bounds in enumerate(self._grad_bounds)}
+        self.grad_k = [
+            torch.zeros((b, h, hi - lo, d), dtype=self.dtype, device=self.device) for lo, hi in self._grad_bounds
+        ]
+        self.grad_v = [
+            torch.zeros((b, h, hi - lo, d), dtype=self.dtype, device=self.device) for lo, hi in self._grad_bounds
+        ]
+
+    def has_gradients(self) -> bool:
+        if self.grad_k is None:
+            return False
+        return not isinstance(self.grad_k, list) or len(self.grad_k) > 0
+
+    def _add_to(
+        self,
+        buf: torch.Tensor | list[torch.Tensor | None] | None,
+        start: int,
+        end: int,
+        grad: torch.Tensor,
+        row: slice | None = None,
+    ) -> None:
+        if buf is None:
+            return
+        if not isinstance(buf, list):
+            dst = buf[row] if row is not None else buf
+            dst[..., start:end, :].add_(grad)
+            return
+        for (c_lo, c_hi), chunk in zip(self._grad_bounds, buf):
+            if c_hi <= start:
+                continue
+            if c_lo >= end:
+                break
+            if chunk is None:
+                continue
+            ov_lo = max(start, c_lo)
+            ov_hi = min(end, c_hi)
+            if ov_lo < ov_hi:
+                dst = chunk[row] if row is not None else chunk
+                dst[..., ov_lo - c_lo : ov_hi - c_lo, :].add_(grad[..., ov_lo - start : ov_hi - start, :])
+
+    def add_grad_k(self, start: int, end: int, dk: torch.Tensor, row: slice | None = None) -> None:
+        self._add_to(self.grad_k, start, end, dk, row=row)
+
+    def add_grad_v(self, start: int, end: int, dv: torch.Tensor, row: slice | None = None) -> None:
+        self._add_to(self.grad_v, start, end, dv, row=row)
+
+    def add_grad(
+        self, start: int, end: int, dk: torch.Tensor, dv: torch.Tensor, row: slice | None = None
+    ) -> None:
+        self._add_to(self.grad_k, start, end, dk, row=row)
+        self._add_to(self.grad_v, start, end, dv, row=row)
+
+    def pop_grad(self, lo: int, hi: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return (grad_k, grad_v) for chunk [lo, hi) and release the store's reference when chunked."""
+        if self.grad_k is None:
+            return None, None
+        if not isinstance(self.grad_k, list):
+            return self.grad_k[..., lo:hi, :], self.grad_v[..., lo:hi, :]
+        idx = self._grad_index.get((lo, hi))
+        if idx is None:
+            return None, None
+        gk, gv = self.grad_k[idx], self.grad_v[idx]
+        self.grad_k[idx] = None
+        self.grad_v[idx] = None
+        return gk, gv
 
     def nbytes_on_device(self) -> int:
-        grads = 0 if self.grad_k is None else 2 * self.grad_k.numel() * self.grad_k.element_size()
+        if self.grad_k is None:
+            grads = 0
+        elif isinstance(self.grad_k, list):
+            grads = sum(t.numel() * t.element_size() for t in self.grad_k if t is not None) + sum(
+                t.numel() * t.element_size() for t in self.grad_v if t is not None
+            )
+        else:
+            grads = 2 * self.grad_k.numel() * self.grad_k.element_size()
         store = 0 if self.k.device.type == "cpu" else 2 * self.k.numel() * self.k.element_size()
         return grads + store
 
@@ -269,9 +393,11 @@ class ChunkAttention(torch.autograd.Function):
         )
         out_acc = lse_acc = None
         parts = []
-        for start in range(0, max_p, eff_block):
-            end = min(start + eff_block, max_p)
-            kb, vb = store.load(start, end)
+        blocks = [(start, min(start + eff_block, max_p)) for start in range(0, max_p, eff_block)]
+        prefetched = store.prefetch(*blocks[0]) if blocks else None
+        for bi, (start, end) in enumerate(blocks):
+            kb, vb = store.wait_prefetch(prefetched) if prefetched is not None else store.load(start, end)
+            prefetched = store.prefetch(*blocks[bi + 1]) if bi + 1 < len(blocks) else None
             valid = [min(max(p - start, 0), end - start) for p in prefixes]
             if all(n == end - start for n in valid):
                 kx, vx = (_broadcast(kb, rows), _broadcast(vb, rows)) if shared else (kb, vb)
@@ -289,6 +415,7 @@ class ChunkAttention(torch.autograd.Function):
                     out[b : b + 1], lse[b : b + 1] = o.to(out.dtype), l_.to(lse.dtype)
                     per_row.append((b, n, a))
                 parts.append((start, end, per_row, None))
+            del kb, vb
             out_acc, lse_acc = _merge(out_acc, lse_acc, out, lse)
         out, lse, aux_local = _block_forward(q, k, v, True, scale)
         out_acc, lse_acc = _merge(out_acc, lse_acc, out, lse)
@@ -300,23 +427,31 @@ class ChunkAttention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout):
         q, k, v, out, lse = ctx.saved_tensors
-        dout = dout.to(q.dtype).contiguous()
+        dout = dout.to(q.dtype)
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
         if not ctx.parts:
             dql, dkl, dvl = _block_backward(dout, q, k, v, out, lse, True, ctx.scale, ctx.aux_local)
             return dql, dkl, dvl, None, None, None, None
         store, rows = ctx.store, q.shape[0]
         dq = torch.zeros(q.shape, dtype=torch.promote_types(q.dtype, torch.float32), device=q.device)
-        for start, end, per_row, aux in ctx.parts:
-            kb, vb = store.load(start, end)
+        has_grads = store.has_gradients()
+        prefetched = store.prefetch(ctx.parts[0][0], ctx.parts[0][1])
+        for bi, (start, end, per_row, aux) in enumerate(ctx.parts):
+            kb, vb = store.wait_prefetch(prefetched) if prefetched is not None else store.load(start, end)
+            if bi + 1 < len(ctx.parts):
+                prefetched = store.prefetch(ctx.parts[bi + 1][0], ctx.parts[bi + 1][1])
+            else:
+                prefetched = None
             if per_row is None:
                 kx, vx = (_broadcast(kb, rows), _broadcast(vb, rows)) if ctx.shared else (kb, vb)
                 dqb, dkb, dvb = _block_backward(dout, q, kx, vx, out, lse, False, ctx.scale, aux)
                 dq += dqb
-                if store.grad_k is not None:
+                if has_grads:
                     if ctx.shared:
                         dkb, dvb = dkb.sum(0, keepdim=True), dvb.sum(0, keepdim=True)
-                    store.grad_k[..., start:end, :].add_(dkb)
-                    store.grad_v[..., start:end, :].add_(dvb)
+                    store.add_grad(start, end, dkb, dvb)
+                del kb, vb
                 continue
             for b, n, a in per_row:
                 src = slice(0, 1) if ctx.shared else slice(b, b + 1)
@@ -325,9 +460,9 @@ class ChunkAttention(torch.autograd.Function):
                     dout[r], q[r], kb[src][..., :n, :], vb[src][..., :n, :], out[r], lse[r], False, ctx.scale, a
                 )
                 dq[r] += dqb
-                if store.grad_k is not None:
-                    store.grad_k[src][..., start : start + n, :].add_(dkb)
-                    store.grad_v[src][..., start : start + n, :].add_(dvb)
+                if has_grads:
+                    store.add_grad(start, start + n, dkb, dvb, row=src)
+            del kb, vb
         dql, dkl, dvl = _block_backward(dout, q, k, v, out, lse, True, ctx.scale, ctx.aux_local)
         dq += dql
         return dq.to(q.dtype), dkl, dvl, None, None, None, None
@@ -340,7 +475,13 @@ def _broadcast(t: torch.Tensor, rows: int) -> torch.Tensor:
 
 def chunk_attention(q, k, v, store: KVStore, prefix: int, scale: float | None, block: int) -> torch.Tensor:
     scale = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
-    return ChunkAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), store, prefix, scale, block)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    return ChunkAttention.apply(q, k, v, store, prefix, scale, block)
 
 
 # ── cached attention outputs across full activation checkpointing ──────────────

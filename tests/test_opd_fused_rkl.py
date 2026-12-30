@@ -178,3 +178,18 @@ def test_fused_on_gpu_is_closer_to_fp64_than_autocast():
     ours, autocast = errors(fused), errors(generic)
     assert ours[0] < 1e-5 and max(ours[1:]) < 0.02
     assert all(o < a for o, a in zip(ours, autocast))
+
+
+def test_fused_rkl_inplace_backward_scales_and_clears_ctx_refs():
+    """In-place backward scaling produces exact gradients (including bf16 weight) and drops ctx tensor refs."""
+    hidden, head, t_hidden, t_head, weights = setup(11, 8, 35, 35, dtype=torch.float32, transforms=TRANSFORMS[2])
+    targets = torch.randint(0, 35, (11,))
+    want, _ = reference(hidden, head, t_hidden, t_head, targets, weights, 35)
+    got, _ = fused_rkl.fused_full_rkl(hidden, head, t_hidden, t_head, targets, weights, 35, rows=4)
+    fn = got.grad_fn
+    assert fn._grad_hidden is not None and fn._grad_weight is not None
+    got_grads = grads(3.25 * got, hidden, head)
+    want_grads = grads(3.25 * want, hidden, head)
+    assert fn._grad_hidden is None and fn._grad_weight is None
+    for a, b in zip(got_grads, want_grads):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)

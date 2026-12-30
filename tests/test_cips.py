@@ -514,3 +514,101 @@ def test_rl_trainer_cips_lora_frozen_base_and_train_step(tmp_path):
     assert trainer.cips_coef.value == pytest.approx(saved_val)
     assert trainer.cips_coef.updates == saved_upd
 
+
+def test_mean_logprob_from_logits_vectorized_parity_and_padding_safety():
+    """Vectorized masked mean matches per-row log_softmax mean and ignores NaN/Inf in padded slots."""
+    from palingenesis.rl.cips import _mean_logprob_from_logits
+
+    torch.manual_seed(0)
+    logits = torch.randn(4, 5, 17)
+    targets = torch.randint(0, 17, (4, 5))
+    lengths = [5, 2, 0, 1]
+    # Poison padded positions with NaN / -Inf to verify zeroing via torch.where
+    logits[1, 2:, :] = float("nan")
+    logits[2, :, :] = float("-inf")
+    logits[3, 1:, :] = float("nan")
+
+    got = _mean_logprob_from_logits(logits, targets, lengths)
+    assert len(got) == 4
+    assert got[2] == 0.0
+    for i, length in enumerate(lengths):
+        if length > 0:
+            lp = torch.log_softmax(logits[i, :length].float(), dim=-1)
+            want = lp.gather(-1, targets[i, :length].unsqueeze(-1)).squeeze(-1).mean().item()
+            assert math.isclose(got[i], want, rel_tol=1e-6, abs_tol=1e-6)
+    assert _mean_logprob_from_logits(logits[:0], targets[:0], []) == []
+
+
+def test_score_answer_logprobs_hf_uses_tensor_logits_to_keep_and_falls_back_cleanly():
+    """Pure-attention path with empty answer_prefix passes tensor logits_to_keep for non-zero boundaries
+    and falls back cleanly if a model rejects tensor logits_to_keep (even after mutating past_key_values)."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(13)
+    cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+    )
+    base = LlamaForCausalLM(cfg).eval()
+    tok = _CharTokenizer()
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789\n ":
+        tok.encode(ch)
+
+    prompt_ids = tok.encode("q:2+2")
+    comp_ids = tok.encode("first\n\nsecond\n\nthird")
+    boundaries = find_prefix_boundaries(comp_ids, tok)
+    assert len(boundaries) == 3 and boundaries[0] == 0
+    answers = ["4", "55"]
+
+    seen_keep: list[object] = []
+
+    class _SpyModel(torch.nn.Module):
+        def __init__(self, inner, *, reject_tensor_keep: bool = False):
+            super().__init__()
+            self.inner = inner
+            self.config = inner.config
+            self.reject_tensor_keep = reject_tensor_keep
+
+        def forward(self, *args, **kwargs):
+            keep = kwargs.get("logits_to_keep")
+            if keep is not None:
+                seen_keep.append(keep)
+            if self.reject_tensor_keep and torch.is_tensor(keep):
+                # Simulate a model that mutates past_key_values before rejecting tensor logits_to_keep
+                _ = self.inner(*args, **{k: v for k, v in kwargs.items() if k != "logits_to_keep"})
+                raise TypeError("tensor logits_to_keep not supported")
+            return self.inner(*args, **kwargs)
+
+    spy = _SpyModel(base).eval()
+    fast = score_answer_logprobs_hf(
+        spy, tok, prompt_ids, comp_ids, boundaries, answers, device="cpu", answer_prefix="", use_incremental_cache=True
+    )
+    tensor_keeps = [k for k in seen_keep if torch.is_tensor(k)]
+    assert len(tensor_keeps) == 1
+    assert tensor_keeps[0].tolist() == [b - 1 for b in boundaries if b > 0]
+
+    ref = score_answer_logprobs_hf(
+        base, tok, prompt_ids, comp_ids, boundaries, answers, device="cpu", answer_prefix="", use_incremental_cache=False
+    )
+    rejecting = _SpyModel(base, reject_tensor_keep=True).eval()
+    fallback = score_answer_logprobs_hf(
+        rejecting,
+        tok,
+        prompt_ids,
+        comp_ids,
+        boundaries,
+        answers,
+        device="cpu",
+        answer_prefix="",
+        use_incremental_cache=True,
+    )
+    for a in answers:
+        for v_fast, v_fb, v_ref in zip(fast[a], fallback[a], ref[a]):
+            assert abs(v_fast - v_ref) < 1e-4
+            assert abs(v_fb - v_ref) < 1e-4
+

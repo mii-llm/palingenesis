@@ -233,10 +233,10 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
         # routing its gradient into the store's buffer.
         if prefix:
             pk, pv = store.load(0, prefix)
-            if torch.is_grad_enabled() and store.grad_k is not None:
+            if torch.is_grad_enabled() and store.has_gradients():
                 pk, pv = pk.requires_grad_(True), pv.requires_grad_(True)
-                pk.register_hook(lambda g: store.grad_k[..., :prefix, :].add_(g))
-                pv.register_hook(lambda g: store.grad_v[..., :prefix, :].add_(g))
+                pk.register_hook(lambda g, _s=store, _p=prefix: _s.add_grad_k(0, _p, g))
+                pv.register_hook(lambda g, _s=store, _p=prefix: _s.add_grad_v(0, _p, g))
             key, value = torch.cat([pk, key], dim=-2), torch.cat([pv, value], dim=-2)
             kv_len = key.shape[2]
     if attention_mask is not None or not causal or special or q_len == 1:
@@ -747,18 +747,20 @@ def _sweep(
         for layer, app, stored_here in zip(cache.layers, append, in_store)
     ]
     del cache
-    for store in stores.values():
-        store.start_gradients()
-    if sparse:
-        sync_routing()  # MoE: every token is routed; the routers' balancing gradients need the global counts
-
-    # ── Stage 2: reverse sweep with gradient relay ─────────────────────────
     if sparse:
         order = sorted((rng or random).sample(range(k), budget), reverse=True)
         scale = k / budget
     else:
         order, scale = list(reversed(range(k))), 1.0
+    # Allocate per-chunk KV gradient buffers only for chunks that stage 2 will relay;
+    # each chunk's buffer is freed via `pop_grad` as stage 2 sweeps backwards.
+    relay_bounds = sorted(bounds[i] for i in order[1:] if bounds[i][0] < stored)
+    for store in stores.values():
+        store.start_gradients(relay_bounds)
+    if sparse:
+        sync_routing()  # MoE: every token is routed; the routers' balancing gradients need the global counts
 
+    # ── Stage 2: reverse sweep with gradient relay ─────────────────────────
     next_leaves, next_chunk = None, None  # state leaves of the chunk processed last
     for i in order:
         lo, hi = bounds[i]
@@ -799,7 +801,8 @@ def _sweep(
             elif in_store[idx]:
                 store = stores[idx]
                 chunk_k, chunk_v = layer._chunk_kv
-                pairs += [(chunk_k, store.grad_k[..., lo:hi, :]), (chunk_v, store.grad_v[..., lo:hi, :])]
+                gk, gv = store.pop_grad(lo, hi)
+                pairs += [(chunk_k, gk), (chunk_v, gv)]
             elif app:
                 pairs += [
                     (getattr(layer, a)[..., lo:, :], None if leaf.grad is None else leaf.grad[..., lo:hi, :])

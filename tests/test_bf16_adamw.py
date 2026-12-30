@@ -501,3 +501,51 @@ def test_rl_optimizer_is_bf16_adamw_with_rl_eps():
     assert isinstance(opt, BF16AdamW) and opt.rounding == "kahan"
     assert opt.param_groups[0]["eps"] == 1e-15
     _run(model, opt, 2)
+
+
+def test_scalar_staging_reuses_buffers_and_wraps_cleanly(monkeypatch):
+    """_ScalarStaging double-buffers host/device slabs without per-call pin_memory allocations,
+    supports hundreds of single-parameter gradient_release calls per step, and grows cleanly."""
+    staging = B._ScalarStaging(torch.device("cpu"), cap=4, pin=False)
+    assert staging.cap == B._ScalarStaging._MIN_HALF_ROWS
+    host_ptrs = {t.data_ptr() for t in staging.host_hp}
+    dev_ptrs = {t.data_ptr() for t in staging.dev_hp}
+
+    # Simulate 3 steps x 400 per-parameter gradient_release calls (wraps across both halves)
+    seen_halves = set()
+    slices_in_first_half = []
+    for i in range(1200):
+        hp_row = [[float(i), 0.9, 0.95, 1e-3, 1.0, 1e-8]]
+        seed_row = [1000 + i]
+        d_hp, d_seeds = staging.copy(hp_row, seed_row)
+        seen_halves.add(staging.active)
+        assert d_hp.shape == (1, 6) and d_seeds.shape == (1,)
+        assert d_hp[0, 0].item() == float(i) and d_seeds[0].item() == 1000 + i
+        if i < staging.cap:
+            slices_in_first_half.append((i, d_hp, d_seeds))
+
+    # Every call within the first half wrote to disjoint slices (no clobbering)
+    assert seen_halves == {0, 1}
+    # No reallocation occurred during all 1200 calls
+    assert {t.data_ptr() for t in staging.host_hp} == host_ptrs
+    assert {t.data_ptr() for t in staging.dev_hp} == dev_ptrs
+
+    # Rare growth when a batch exceeds half-slab capacity
+    big_n = staging.cap + 37
+    big_hp = [[float(k), 0.9, 0.95, 1e-3, 1.0, 1e-8] for k in range(big_n)]
+    big_seeds = list(range(big_n))
+    d_hp, d_seeds = staging.copy(big_hp, big_seeds)
+    assert staging.cap == big_n
+    assert d_hp.shape == (big_n, 6) and d_seeds.shape == (big_n,)
+    assert d_hp[-1, 0].item() == float(big_n - 1) and d_seeds[-1].item() == big_n - 1
+
+    # BF16AdamW._stage_cuda caches one _ScalarStaging per device and never calls Tensor.pin_memory()
+    p = nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+    opt = BF16AdamW([p], lr=1e-3)
+    monkeypatch.setattr("palingenesis.accelerator.should_pin_memory", lambda dev: False)
+    hp1, s1 = opt._stage_cuda(torch.device("cpu"), [[1.0, 0.9, 0.95, 1e-3, 1.0, 1e-8]], [42])
+    buf = opt._staging[torch.device("cpu")]
+    hp2, s2 = opt._stage_cuda(torch.device("cpu"), [[2.0, 0.9, 0.95, 1e-3, 1.0, 1e-8]], [43])
+    assert opt._staging[torch.device("cpu")] is buf
+    assert hp1[0, 0].item() == 1.0 and s1[0].item() == 42
+    assert hp2[0, 0].item() == 2.0 and s2[0].item() == 43

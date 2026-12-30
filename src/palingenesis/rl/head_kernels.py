@@ -30,13 +30,14 @@ def available(t: Tensor) -> bool:
 
 
 if triton is not None:
+    LOG2E = tl.constexpr(1.4426950408889634)
 
     @triton.jit
     def _transform(z, multiplier, softcap, HAS_SOFTCAP: tl.constexpr):
         y = z * multiplier
         if HAS_SOFTCAP:
             # softcap · tanh(y / softcap), with tanh(x) = 2 σ(2x) - 1
-            y = softcap * (2.0 / (1.0 + tl.exp(-2.0 * y / softcap)) - 1.0)
+            y = softcap * (2.0 / (1.0 + tl.math.exp2((-2.0 * LOG2E) * (y / softcap))) - 1.0)
         return y
 
     @triton.jit
@@ -54,10 +55,10 @@ if triton is not None:
         WITH_ENTROPY: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        z_row = Z + row.to(tl.int64) * stride_z
+        row = tl.program_id(0).to(tl.int64)
+        z_row = Z + row * stride_z
         offsets = tl.arange(0, BLOCK)
-        # per-lane running max, sum of exp and sum of exp · y (reduced once at the end)
+        # per-lane running max, sum of exp and sum of exp · y (reduced once at the end; zero barriers in the loop)
         m = tl.full([BLOCK], float("-inf"), tl.float32)
         s = tl.zeros([BLOCK], tl.float32)
         t = tl.zeros([BLOCK], tl.float32)
@@ -67,17 +68,17 @@ if triton is not None:
             y = _transform(tl.load(z_row + cols, mask=valid, other=0.0), multiplier, softcap, HAS_SOFTCAP)
             y = tl.where(valid, y, float("-inf"))
             m_new = tl.maximum(m, y)
-            scale = tl.where(m_new == float("-inf"), 0.0, tl.exp(m - m_new))
-            e = tl.where(valid, tl.exp(y - m_new), 0.0)
+            scale = tl.where(m_new == float("-inf"), 0.0, tl.math.exp2((m - m_new) * LOG2E))
+            e = tl.where(valid, tl.math.exp2((y - m_new) * LOG2E), 0.0)
             s = s * scale + e
             if WITH_ENTROPY:
                 t = t * scale + tl.where(valid, e * y, 0.0)
             m = m_new
         row_max = tl.max(m, 0)
-        rescale = tl.where(m == float("-inf"), 0.0, tl.exp(m - row_max))
+        rescale = tl.where(m == float("-inf"), 0.0, tl.math.exp2((m - row_max) * LOG2E))
         total = tl.sum(s * rescale, 0)
         lse = row_max + tl.log(total)
-        target = tl.load(TARGETS + row)
+        target = tl.load(TARGETS + row).to(tl.int64)
         y_target = _transform(tl.load(z_row + target), multiplier, softcap, HAS_SOFTCAP)
         tl.store(LSE + row, lse)
         tl.store(LOGPROBS + row, y_target - lse)
@@ -99,29 +100,25 @@ if triton is not None:
         HAS_SOFTCAP: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        z_row = Z + row.to(tl.int64) * stride_z
-        out_row = OUT + row.to(tl.int64) * stride_out
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        valid = cols < V
+        out_row = OUT + row * stride_out
         g = tl.load(GRAD + row)
-        offsets = tl.arange(0, BLOCK)
         if g == 0.0:
             zeros = tl.zeros([BLOCK], dtype=OUT.dtype.element_ty)
-            for start in range(0, V, BLOCK):
-                cols = start + offsets
-                tl.store(out_row + cols, zeros, mask=cols < V)
+            tl.store(out_row + cols, zeros, mask=valid)
             return
+        z_row = Z + row * stride_z
         lse = tl.load(LSE + row)
         target = tl.load(TARGETS + row)
-        for start in range(0, V, BLOCK):
-            cols = start + offsets
-            valid = cols < V
-            y = _transform(tl.load(z_row + cols, mask=valid, other=0.0), multiplier, softcap, HAS_SOFTCAP)
-            grad = tl.where(cols == target, g, 0.0) - g * tl.exp(y - lse)
-            if HAS_SOFTCAP:
-                c = y / softcap
-                grad = grad * (1.0 - c * c)
-            grad = grad * multiplier
-            tl.store(out_row + cols, grad.to(OUT.dtype.element_ty), mask=valid)
+        y = _transform(tl.load(z_row + cols, mask=valid, other=0.0), multiplier, softcap, HAS_SOFTCAP)
+        grad = tl.where(cols == target, g, 0.0) - g * tl.math.exp2((y - lse) * LOG2E)
+        if HAS_SOFTCAP:
+            c = y / softcap
+            grad = grad * (1.0 - c * c)
+        grad = grad * multiplier
+        tl.store(out_row + cols, grad.to(OUT.dtype.element_ty), mask=valid)
 
 
 def forward(z: Tensor, targets: Tensor, multiplier: float, softcap: float | None, entropy: bool):
@@ -130,6 +127,8 @@ def forward(z: Tensor, targets: Tensor, multiplier: float, softcap: float | None
     lse = torch.empty(rows, dtype=torch.float32, device=z.device)
     lp = torch.empty(rows, dtype=torch.float32, device=z.device)
     ent = torch.empty(rows if entropy else 1, dtype=torch.float32, device=z.device)
+    if rows == 0:
+        return lp, lse, ent[:0]
     _forward_kernel[(rows,)](
         z,
         z.stride(0),
@@ -153,7 +152,9 @@ def backward(
 ) -> Tensor:
     """dL/dz for dL/dlp = grad, written into `out` [rows, V] (bf16: the backward GEMMs' input)."""
     rows, vocab = z.shape
-    _backward_kernel[(rows,)](
+    if rows == 0 or vocab == 0:
+        return out
+    _backward_kernel[(rows, triton.cdiv(vocab, BLOCK))](
         z,
         z.stride(0),
         targets,
@@ -166,6 +167,6 @@ def backward(
         float(softcap or 1.0),
         HAS_SOFTCAP=bool(softcap),
         BLOCK=BLOCK,
-        num_warps=16,
+        num_warps=8,
     )
     return out

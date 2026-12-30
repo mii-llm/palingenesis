@@ -132,6 +132,7 @@ def _linear_logps_and_unit_grad(
         return lp, ent, dh_unit
     fused = head_kernels.available(h) and h.dtype == torch.bfloat16 and w_low.dtype == torch.bfloat16
     slice_n = min(rows, n)
+    z_buf = torch.empty((slice_n, w_low.shape[0]), dtype=out_dtype, device=h.device)
     ones = torch.ones(slice_n, dtype=torch.float32, device=h.device) if fused else None
     buffer = torch.empty(slice_n, w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
     index = None if fused else torch.arange(slice_n, device=h.device)
@@ -139,18 +140,17 @@ def _linear_logps_and_unit_grad(
         b = min(a + rows, n)
         r = b - a
         if fused:
-            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
+            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32, out=z_buf[:r])
             lp[a:b], lse_s, e = head_kernels.forward(z, targets[a:b], head.multiplier, head.softcap, entropy)
             if entropy:
                 ent[a:b] = e
             grad_z = head_kernels.backward(z, targets[a:b], lse_s, ones[:r], head.multiplier, head.softcap, buffer[:r])
-            del z
             dh_unit[a:b] = torch.mm(grad_z, w_low)
             continue
         if h.is_cuda and h.dtype == torch.bfloat16 and w_low.dtype == torch.bfloat16:
-            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
+            z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32, out=z_buf[:r])
         else:
-            z = torch.mm(h[a:b].to(out_dtype), w_low.to(out_dtype).T)
+            z = torch.mm(h[a:b].to(out_dtype), w_low.to(out_dtype).T, out=z_buf[:r])
         y = z * head.multiplier if head.multiplier != 1.0 else z
         if head.softcap:
             y = head.softcap * torch.tanh(y / head.softcap)
@@ -192,24 +192,29 @@ class _LinearTargetLogProbs(torch.autograd.Function):
         lse = torch.empty(n, dtype=torch.float32, device=h.device)
         ent = torch.empty(n if entropy else 0, dtype=torch.float32, device=h.device)
         fused = head_kernels.available(h) and h.dtype == torch.bfloat16
+        z_buf = (
+            torch.empty((min(rows, n), w_low.shape[0]), dtype=torch.float32, device=h.device)
+            if fused and n > 0
+            else None
+        )
         for a in range(0, n, rows):
+            b = min(a + rows, n)
             if fused:  # one pass over the slice's logits (head_kernels)
-                z = torch.mm(h[a : a + rows], w_low.T, out_dtype=torch.float32)
-                lp[a : a + rows], lse[a : a + rows], e = head_kernels.forward(
-                    z, targets[a : a + rows], head.multiplier, head.softcap, entropy
-                )
+                z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32, out=z_buf[: b - a])
+                lp[a:b], lse[a:b], e = head_kernels.forward(z, targets[a:b], head.multiplier, head.softcap, entropy)
                 if entropy:
-                    ent[a : a + rows] = e
+                    ent[a:b] = e
                 continue
-            _, y = _logits(h[a : a + rows], w_low, head)
-            lse[a : a + rows] = y.logsumexp(-1)
-            lp[a : a + rows] = y.gather(1, targets[a : a + rows, None]).squeeze(1) - lse[a : a + rows]
+            _, y = _logits(h[a:b], w_low, head)
+            lse[a:b] = y.logsumexp(-1)
+            lp[a:b] = y.gather(1, targets[a:b, None]).squeeze(1) - lse[a:b]
             if entropy:
-                p = (y - lse[a : a + rows, None]).exp_()
-                ent[a : a + rows] = lse[a : a + rows] - (p * y).sum(-1)
+                p = (y - lse[a:b, None]).exp_()
+                ent[a:b] = lse[a:b] - (p * y).sum(-1)
         ctx.save_for_backward(h, targets, lse)
         ctx.frozen_head = False
-        ctx.head, ctx.w_low, ctx.rows, ctx.hidden_dtype = head, w_low, rows, hidden.dtype
+        ctx.head, ctx.w_low, ctx.rows = head, w_low, rows
+        ctx.hidden_dtype, ctx.weight_dtype = hidden.dtype, weight.dtype
         ctx.mark_non_differentiable(ent)
         return lp, ent
 
@@ -226,42 +231,62 @@ class _LinearTargetLogProbs(torch.autograd.Function):
         head, w_low, rows = ctx.head, ctx.w_low, ctx.rows
         want_hidden, want_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         grad_hidden = torch.zeros(h.shape, dtype=ctx.hidden_dtype, device=h.device) if want_hidden else None
-        grad_weight = torch.zeros(w_low.shape, dtype=torch.float32, device=h.device) if want_weight else None
-        index = torch.arange(rows, device=h.device)
+        grad_weight = torch.zeros(w_low.shape, dtype=ctx.weight_dtype, device=h.device) if want_weight else None
+        if (not want_hidden and not want_weight) or h.shape[0] == 0:
+            return grad_hidden, grad_weight, None, None, None, None, None
+        # Skip zero-grad rows (clipped/masked/stale RL tokens) with one compaction pass before the
+        # slice loop so 248k-vocab backward GEMMs only run on active tokens.
+        nz_idx = grad_lp.ne(0).nonzero(as_tuple=True)[0]
+        n_nz = nz_idx.shape[0]
+        if n_nz == 0:
+            return grad_hidden, grad_weight, None, None, None, None, None
+        compacted = n_nz < h.shape[0]
+        if compacted:
+            h_act = h.index_select(0, nz_idx)
+            targets_act = targets.index_select(0, nz_idx)
+            lse_act = lse.index_select(0, nz_idx)
+            g_act = grad_lp.index_select(0, nz_idx)
+        else:
+            h_act, targets_act, lse_act, g_act = h, targets, lse, grad_lp
+        slice_n = min(rows, n_nz)
         fused = head_kernels.available(h) and h.dtype == torch.bfloat16
-        buffer = torch.empty(min(rows, h.shape[0]), w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
-        starts = list(range(0, h.shape[0], rows))
-        for a in starts:
-            g = grad_lp[a : a + rows].float()
-            b = a + g.shape[0]
+        index = None if fused else torch.arange(slice_n, device=h.device)
+        buffer = torch.empty(slice_n, w_low.shape[0], dtype=h.dtype, device=h.device) if fused else None
+        z_buf = torch.empty(slice_n, w_low.shape[0], dtype=torch.float32, device=h.device) if fused else None
+        for a in range(0, n_nz, rows):
+            b = min(a + rows, n_nz)
+            r = b - a
+            h_slice = h_act[a:b]
+            g = g_act[a:b].float()
             if fused:  # one pass: softmax, one-hot, softcap / multiplier chain rule, bf16 out
-                z = torch.mm(h[a:b], w_low.T, out_dtype=torch.float32)
+                z = torch.mm(h_slice, w_low.T, out_dtype=torch.float32, out=z_buf[:r])
                 grad_z = head_kernels.backward(
-                    z, targets[a:b], lse[a:b], g.contiguous(), head.multiplier, head.softcap, buffer[: b - a]
+                    z, targets_act[a:b], lse_act[a:b], g.contiguous(), head.multiplier, head.softcap, buffer[:r]
                 )
-                del z
-                if want_hidden:
-                    grad_hidden[a:b] = torch.mm(grad_z, w_low).to(ctx.hidden_dtype)
-                if want_weight:
-                    torch.addmm(grad_weight, grad_z.T, h[a:b], out_dtype=torch.float32, out=grad_weight)
-                continue
-            _, y = _logits(h[a:b], w_low, head)
-            # d lp / d y = onehot(target) - softmax(y)
-            grad_y = (y - lse[a:b, None]).exp_().mul_(-g[:, None])
-            grad_y[index[: b - a], targets[a:b]] += g
-            if head.softcap:
-                grad_y.mul_(1 - (y / head.softcap) ** 2)
-            if head.multiplier != 1.0:
-                grad_y.mul_(head.multiplier)
-            grad_z = grad_y.to(h.dtype)
-            del y, grad_y
+            else:
+                _, y = _logits(h_slice, w_low, head)
+                # d lp / d y = onehot(target) - softmax(y)
+                grad_y = (y - lse_act[a:b, None]).exp_().mul_(-g[:, None])
+                grad_y[index[:r], targets_act[a:b]] += g
+                if head.softcap:
+                    grad_y.mul_(1 - (y / head.softcap) ** 2)
+                if head.multiplier != 1.0:
+                    grad_y.mul_(head.multiplier)
+                grad_z = grad_y.to(h.dtype)
+                del y, grad_y
             if want_hidden:
-                grad_hidden[a:b] = torch.mm(grad_z, w_low).to(ctx.hidden_dtype)
-            if want_weight:
-                if grad_z.is_cuda and grad_z.dtype == torch.bfloat16:
-                    torch.addmm(grad_weight, grad_z.T, h[a:b], out_dtype=torch.float32, out=grad_weight)
+                gh_slice = torch.mm(grad_z, w_low).to(ctx.hidden_dtype)
+                if compacted:
+                    grad_hidden.index_copy_(0, nz_idx[a:b], gh_slice)
                 else:
-                    grad_weight.addmm_(grad_z.T.float(), h[a:b].float())
+                    grad_hidden[a:b] = gh_slice
+            if want_weight:
+                if grad_weight.dtype == grad_z.dtype == h_slice.dtype:
+                    grad_weight.addmm_(grad_z.T, h_slice)
+                elif grad_weight.dtype == torch.float32 and grad_z.is_cuda and grad_z.dtype == torch.bfloat16:
+                    torch.addmm(grad_weight, grad_z.T, h_slice, out_dtype=torch.float32, out=grad_weight)
+                else:
+                    grad_weight.addmm_(grad_z.T.to(grad_weight.dtype), h_slice.to(grad_weight.dtype))
         return grad_hidden, grad_weight, None, None, None, None, None
 
 

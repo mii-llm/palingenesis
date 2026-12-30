@@ -529,3 +529,94 @@ def test_tokens_left_out_of_the_loss_stay_out_of_the_mismatch_buckets():
     where = torch.zeros(3, dtype=torch.long)
     stats = mismatch_by_bucket(lp, behaviour, where, where, _unmeasured(None, scored))
     assert sum(float(v) for k, v in stats.items() if k.startswith("abs_ratio_dev/")) == 0.0
+
+
+def test_truncate_scores_topk_topp_fast_path_matches_full_vocab_reference():
+    """When top_k > 0 and top_p < 1.0, topk-first truncation matches full-vocab sort+softmax+cumsum."""
+    torch.manual_seed(11)
+
+    def ref_truncate(scores: torch.Tensor, top_k: int, top_p: float) -> torch.Tensor:
+        if 0 < top_k < scores.shape[-1]:
+            kth = torch.topk(scores, top_k, dim=-1).values[..., -1:]
+            scores = scores.masked_fill(scores < kth, float("-inf"))
+        if top_p < 1.0:
+            sorted_scores, order = torch.sort(scores, dim=-1, descending=True)
+            probs = torch.softmax(sorted_scores.float(), -1)
+            drop = probs.cumsum(-1) - probs > top_p
+            drop[..., 0] = False
+            scores = scores.masked_fill(drop.scatter(-1, order, drop), float("-inf"))
+        return scores
+
+    for shape in [(64,), (4, 128), (2, 3, 96)]:
+        for dtype in (torch.float32, torch.bfloat16):
+            scores = torch.randn(shape, dtype=dtype)
+            # Include pre-existing -inf entries to ensure masking parity
+            scores[..., -5:] = float("-inf")
+            for top_k in (1, 5, 20):
+                for top_p in (0.0, 0.5, 0.9, 0.99):
+                    got = truncate_scores(scores.clone(), top_k, top_p)
+                    want = ref_truncate(scores.clone(), top_k, top_p)
+                    assert torch.equal(got, want), f"Mismatch for shape={shape}, dtype={dtype}, k={top_k}, p={top_p}"
+
+
+def test_record_logprobs_persistent_presence_penalty_and_deferred_candidates():
+    """Persistent presence-penalty mask matches O(T^2) reference across decoding steps, and top-k candidates
+    stay on the score device until finish() transfers them once to CPU."""
+    torch.manual_seed(17)
+    vocab = 16
+    prompt = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.long)
+    sampling = Sampling(temperature=0.8, top_p=0.9, top_k=6, presence_penalty=1.25, candidates=4)
+    rec = _RecordLogprobs(sampling, prompt_width=prompt.shape[1])
+
+    seq = prompt.clone()
+    for step in range(5):
+        raw = torch.randn(2, vocab)
+        # Reference calculation
+        ref = raw.clone()
+        if seq.shape[1] > prompt.shape[1]:
+            seen = torch.zeros_like(ref, dtype=torch.bool).scatter_(1, seq[:, prompt.shape[1] :], True)
+            ref = ref - sampling.presence_penalty * seen
+        ref = truncate_scores(ref / sampling.temperature, sampling.top_k, sampling.top_p)
+
+        got = rec(seq, raw.clone())
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+        next_tok = torch.argmax(got, dim=-1, keepdim=True)
+        seq = torch.cat([seq, next_tok], dim=1)
+
+    lps = rec.finish(seq)
+    assert lps.shape == (2, 5)
+    assert rec._seen is None
+    assert len(rec.top) == 5
+    assert all(v.device.type == "cpu" and i.device.type == "cpu" for v, i in rec.top)
+    c0 = rec.candidates(0, 5)
+    assert len(c0) == 5 and all(1 <= int(cnt) <= 4 for cnt in c0.counts)
+
+
+def test_hf_rollout_sorts_prompts_by_length_and_preserves_order():
+    """HFRollout groups similar-length prompts into micro-batches to minimize padding while preserving order."""
+    from palingenesis.opd.rollout import HFRollout
+
+    seen_widths: list[int] = []
+
+    class _FakeLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def generate(self, input_ids, attention_mask, generation_config, logits_processor, **kwargs):
+            seen_widths.append(int(input_ids.shape[1]))
+            # Echo the last prompt token as the generated token so we can verify exact index mapping.
+            last_tok = input_ids[:, -1:]
+            return torch.cat([input_ids, last_tok], dim=1)
+
+    engine = HFRollout(_FakeLM(), stop_ids=(99,), pad_id=0, micro_seqs=2)
+    prompts = [
+        [10, 11, 12, 13, 14, 15],  # len 6 -> last=15
+        [20, 21],  # len 2 -> last=21
+        [30, 31, 32, 33, 34],  # len 5 -> last=34
+        [40, 41, 42],  # len 3 -> last=42
+    ]
+    rollouts = engine.generate(prompts, [1] * 4, 0.0)
+    # Sorted by length into micro-batches of 2: [len 2, len 3] -> width 3, [len 5, len 6] -> width 6
+    assert seen_widths == [3, 6]
+    assert [r.completion_ids for r in rollouts] == [[15], [21], [34], [42]]

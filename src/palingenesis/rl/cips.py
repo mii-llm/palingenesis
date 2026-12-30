@@ -275,7 +275,9 @@ def _clone_cache_batch(cache: Any, batch_size: int, *, seq_limit: int | None = N
     return _expand_generic(cache)
 
 
-def _forward_with_logits(model: Any, input_ids: Any, *, past_key_values: Any = None, logits_to_keep: int | None = None):
+def _forward_with_logits(
+    model: Any, input_ids: Any, *, past_key_values: Any = None, logits_to_keep: int | Any | None = None
+):
     """Run a cached forward pass, passing `logits_to_keep` when supported to skip unnecessary LM-head GEMMs."""
     kwargs: dict[str, Any] = {"input_ids": input_ids, "use_cache": True}
     if past_key_values is not None:
@@ -292,21 +294,23 @@ def _mean_logprob_from_logits(logits, target_ids, lengths: list[int]) -> list[fl
     """Compute length-normalized log-prob (1/|a|) sum_t log p(a_t) for right-padded batch [M, max_len, V].
 
     Uses logsumexp + gather instead of full `log_softmax` to avoid materializing a second [M, max_len, V]
-    fp32 tensor (critical for large-vocabulary models such as Qwen3.5's 248k vocab).
+    fp32 tensor (critical for large-vocabulary models such as Qwen3.5's 248k vocab), and computes all
+    row means in a single vectorized GPU op with one `.tolist()` transfer.
     """
     import torch
 
+    if not lengths:
+        return []
     logits_f = logits.float()
     lse = torch.logsumexp(logits_f, dim=-1)  # [M, max_len]
     target_logit = logits_f.gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)  # [M, max_len]
     tok_lp = target_logit - lse
-    out: list[float] = []
-    for i, length in enumerate(lengths):
-        if length <= 0:
-            out.append(0.0)
-        else:
-            out.append(float(tok_lp[i, :length].mean().item()))
-    return out
+    device = tok_lp.device
+    len_t = torch.tensor(lengths, dtype=torch.long, device=device)  # [M]
+    mask = torch.arange(tok_lp.shape[1], device=device).unsqueeze(0) < len_t.unsqueeze(1)  # [M, max_len]
+    masked_sum = torch.where(mask, tok_lp, 0.0).sum(dim=-1)  # [M]
+    means = torch.where(len_t > 0, masked_sum / len_t.clamp(min=1).to(masked_sum.dtype), 0.0)
+    return means.tolist()
 
 
 def prefill_prompt_cache_hf(
@@ -463,15 +467,45 @@ def score_answer_logprobs_hf(
                                 for a, val in zip(non_empty_answers, row_scores):
                                     scores[a].append(val)
                         else:
-                            # Need logits at each non-zero boundary position b_pos - 1 in comp_t
-                            full_out = model(input_ids=comp_t, past_key_values=past, use_cache=True)
+                            # Project ONLY the <= max_boundaries non-zero boundary tokens via tensor logits_to_keep,
+                            # avoiding materializing [1, max_b, V] logits (1+ GiB on 248k-vocab models).
+                            unique_nz = sorted({b - 1 for b in boundaries if b > 0})
+                            idx_map = {pos: j for j, pos in enumerate(unique_nz)}
+                            keep_t = torch.tensor(unique_nz, dtype=torch.long, device=device)
+                            try:
+                                full_out = model(
+                                    input_ids=comp_t,
+                                    past_key_values=past,
+                                    use_cache=True,
+                                    logits_to_keep=keep_t,
+                                )
+                            except (TypeError, ValueError, RuntimeError):
+                                # Model rejected tensor logits_to_keep: restore KV cache to p_len (in case it
+                                # updated past before raising) and fall back to full logits projection.
+                                past = _clone_cache_batch(past, 1, seq_limit=p_len)
+                                full_out = model(input_ids=comp_t, past_key_values=past, use_cache=True)
                             full_past = full_out.past_key_values
-                            comp_logits = full_out.logits  # [1, max_b, V]
-                            for b_pos in boundaries:
-                                b_last = last_logits if b_pos == 0 else comp_logits[:, b_pos - 1 : b_pos, :]
-                                row_scores = _score_at_boundary(full_past, b_last, seq_limit=p_len + b_pos)
-                                for a, val in zip(non_empty_answers, row_scores):
-                                    scores[a].append(val)
+                            comp_logits = full_out.logits
+                            if comp_logits.shape[1] == len(unique_nz):
+                                for b_pos in boundaries:
+                                    if b_pos == 0:
+                                        b_last = last_logits
+                                    else:
+                                        k_idx = idx_map[b_pos - 1]
+                                        b_last = comp_logits[:, k_idx : k_idx + 1, :]
+                                    row_scores = _score_at_boundary(full_past, b_last, seq_limit=p_len + b_pos)
+                                    for a, val in zip(non_empty_answers, row_scores):
+                                        scores[a].append(val)
+                            elif comp_logits.shape[1] == max_b:
+                                for b_pos in boundaries:
+                                    b_last = last_logits if b_pos == 0 else comp_logits[:, b_pos - 1 : b_pos, :]
+                                    row_scores = _score_at_boundary(full_past, b_last, seq_limit=p_len + b_pos)
+                                    for a, val in zip(non_empty_answers, row_scores):
+                                        scores[a].append(val)
+                            else:
+                                raise RuntimeError(
+                                    f"Unexpected logits length {comp_logits.shape[1]} for max_b={max_b}"
+                                )
                         return scores
 
                     # Incremental path (exact for hybrid recurrent/SSM models like Qwen3.5 / Gated DeltaNet)

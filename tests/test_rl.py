@@ -886,6 +886,84 @@ def test_master_weights_accumulate_in_fp32_and_publish():
     assert all(p.dtype == torch.bfloat16 for p in model.parameters())
 
 
+def test_master_weights_transfers_fp32_storage_without_aliasing():
+    from palingenesis.rl.parallel import MasterWeights
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
+    orig_ptrs = [p.data.data_ptr() for p in model.parameters()]
+    master = MasterWeights(model, dtype=torch.bfloat16)
+    # Ownership of fp32 storage transferred directly to master (no duplicate fp32 clone)
+    assert [m.data.data_ptr() for m in master.parameters()] == orig_ptrs
+    assert all(p.data.data_ptr() != m.data.data_ptr() for p, m in zip(model.parameters(), master.parameters()))
+    with master.fp32():
+        assert all(p.data.data_ptr() == m.data.data_ptr() for p, m in zip(model.parameters(), master.parameters()))
+    assert all(p.data.data_ptr() != m.data.data_ptr() for p, m in zip(model.parameters(), master.parameters()))
+    master.publish()
+    assert all(p.data.data_ptr() != m.data.data_ptr() for p, m in zip(model.parameters(), master.parameters()))
+
+    # Edge case: dtype == torch.float32 must still never alias p.data and m.data
+    model_f32 = torch.nn.Linear(8, 4)
+    master_f32 = MasterWeights(model_f32, dtype=torch.float32)
+    assert all(p.data.data_ptr() != m.data.data_ptr() for p, m in zip(model_f32.parameters(), master_f32.parameters()))
+
+    # Edge case: already-bf16 model creates distinct fp32 masters
+    model_bf16 = torch.nn.Linear(8, 4, dtype=torch.bfloat16)
+    master_bf16 = MasterWeights(model_bf16, dtype=torch.bfloat16)
+    assert all(m.dtype == torch.float32 for m in master_bf16.parameters())
+    assert all(p.dtype == torch.bfloat16 for p in model_bf16.parameters())
+    assert all(
+        p.data.data_ptr() != m.data.data_ptr() for p, m in zip(model_bf16.parameters(), master_bf16.parameters())
+    )
+
+
+@pytest.mark.parametrize("softcap,mult", [(None, 1.0), (30.0, 1.0), (None, 0.5)])
+@pytest.mark.parametrize("zero_mode", ["partial", "all_zero", "none_zero"])
+def test_linear_target_logprobs_zero_grad_compaction_and_weight_dtype(softcap, mult, zero_mode):
+    from palingenesis.opd.fused_rkl import Head
+    from palingenesis.rl.losses import _LinearTargetLogProbs
+
+    torch.manual_seed(0)
+    n_tok, hidden_dim, vocab = 19, 16, 47
+    head_ref = torch.nn.Linear(hidden_dim, vocab, bias=False, dtype=torch.float32)
+    head_opt = torch.nn.Linear(hidden_dim, vocab, bias=False, dtype=torch.float32)
+    head_opt.weight.data.copy_(head_ref.weight.data)
+    h_ref = torch.randn(n_tok, hidden_dim, dtype=torch.float32, requires_grad=True)
+    h_opt = h_ref.detach().clone().requires_grad_(True)
+    targets = torch.randint(0, vocab, (n_tok,))
+    g = torch.randn(n_tok, dtype=torch.float32)
+    if zero_mode == "partial":
+        g[::2] = 0.0
+    elif zero_mode == "all_zero":
+        g.zero_()
+
+    z = (h_ref @ head_ref.weight.T) * mult
+    if softcap:
+        z = softcap * torch.tanh(z / softcap)
+    lp_ref = z.gather(1, targets[:, None]).squeeze(1) - z.logsumexp(-1)
+    lp_ref.backward(g)
+
+    head = Head(head_opt.weight, mult, softcap or 0.0)
+    lp_opt, _ = _LinearTargetLogProbs.apply(h_opt, head_opt.weight, targets, head, head_opt.weight.detach(), 5, False)
+    lp_opt.backward(g)
+
+    torch.testing.assert_close(lp_opt, lp_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(h_opt.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, atol=1e-5, rtol=1e-5)
+    assert head_opt.weight.grad.dtype == torch.float32
+
+    # Verify bf16 weight produces bf16 grad_weight directly
+    head_bf16 = torch.nn.Linear(hidden_dim, vocab, bias=False, dtype=torch.bfloat16)
+    h_bf16 = h_ref.detach().to(torch.bfloat16).requires_grad_(True)
+    head_b = Head(head_bf16.weight, mult, softcap or 0.0)
+    lp_b, _ = _LinearTargetLogProbs.apply(h_bf16, head_bf16.weight, targets, head_b, head_bf16.weight.detach(), 5, False)
+    lp_b.backward(g)
+    assert head_bf16.weight.grad.dtype == torch.bfloat16
+    assert h_bf16.grad.dtype == torch.bfloat16
+    if zero_mode == "all_zero":
+        assert torch.count_nonzero(h_bf16.grad) == 0 and torch.count_nonzero(head_bf16.weight.grad) == 0
+
+
 def test_eight_bit_optimizers_refuse_a_tiny_eps():
     config = RLConfig()
     for key, value in {"model.policy": "x", "data.dataset": "d.jsonl", "rewards.m.fn": "math"}.items():

@@ -34,9 +34,29 @@ except ImportError:  # pragma: no cover — CPU-only installs
     triton = None
     tl = None
 
-FUSED_CE_TARGET_BYTES = 320 * (1 << 20)  # ~320 MiB single reusable logit/grad buffer (1024-1280 rows at 128k-152k vocab)
-_FUSED_CE_BLOCK = 8192
+FUSED_CE_TARGET_BYTES = 128 * (1 << 20)  # fallback target (~128 MiB); scaled to VRAM on CUDA
+_FUSED_CE_MIN_BYTES = 64 * (1 << 20)
+_FUSED_CE_MAX_BYTES = 320 * (1 << 20)
+_FUSED_CE_TARGET_CACHE: dict[int, int] = {}
+_FUSED_CE_BLOCK = 4096
 _FUSED_CE_WARPS = 8
+
+
+def _fused_ce_target_bytes(device: torch.device) -> int:
+    """VRAM-aware logit buffer budget: min(320 MiB, max(64 MiB, total_vram // 64)) on CUDA, else fallback."""
+    if device.type != "cuda":
+        return FUSED_CE_TARGET_BYTES
+    try:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        cached = _FUSED_CE_TARGET_CACHE.get(idx)
+        if cached is not None:
+            return cached
+        total_vram = int(torch.cuda.get_device_properties(idx).total_memory)
+        target = min(_FUSED_CE_MAX_BYTES, max(_FUSED_CE_MIN_BYTES, total_vram // 64))
+        _FUSED_CE_TARGET_CACHE[idx] = target
+        return target
+    except Exception:  # noqa: BLE001 — fallback cleanly if device query fails
+        return FUSED_CE_TARGET_BYTES
 
 
 def fused_ce_available() -> bool:
@@ -52,7 +72,7 @@ if triton is not None:
         if HAS_SOFTCAP:
             # Overflow-free softcap * tanh(y / softcap) without external libdevice imports
             x = y / softcap
-            e = tl.exp(-2.0 * tl.abs(x))
+            e = tl.math.exp2(-2.0 * tl.abs(x) * 1.4426950408889634)
             t = (1.0 - e) / (1.0 + e)
             y = softcap * tl.where(x >= 0.0, t, -t)
         return y
@@ -74,29 +94,35 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         """Online fp32 LSE cross-entropy + in-place dL/dz overwrite into Z[row, :]."""
+        LOG2E = 1.4426950408889634
         row = tl.program_id(0)
         z_row = Z + row.to(tl.int64) * stride_z
         target = tl.load(TARGETS + row)
         valid_tgt = (target >= 0) & (target < V)
         offsets = tl.arange(0, BLOCK)
 
-        # Pass 1: scalar online log-sum-exp in fp32 with hardware exp2 (half the SFU ops & minimal registers)
-        m = float("-inf")
-        s = 0.0
+        # Pass 1: vectorized per-lane online LSE in fp32 with hardware exp2, reduced once after the loop
+        # (eliminates per-tile block-wide __syncthreads barriers across large vocabularies).
+        m_vec = tl.full([BLOCK], float("-inf"), dtype=tl.float32)
+        s_vec = tl.zeros([BLOCK], dtype=tl.float32)
         for start in range(0, V, BLOCK):
             cols = start + offsets
             valid = cols < V
             z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
             y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
             y = tl.where(valid, y, float("-inf"))
-            bmax = tl.max(y, 0)
-            m_new = tl.maximum(m, bmax)
-            resc = tl.where(m_new == float("-inf"), 0.0, tl.math.exp2((m - m_new) * 1.4426950408889634))
-            e = tl.where(valid, tl.math.exp2((y - m_new) * 1.4426950408889634), 0.0)
-            s = s * resc + tl.sum(e, 0)
-            m = m_new
+            m_new = tl.maximum(m_vec, y)
+            resc = tl.where(m_vec == float("-inf"), 0.0, tl.math.exp2((m_vec - m_new) * LOG2E))
+            e = tl.where(valid, tl.math.exp2((y - m_new) * LOG2E), 0.0)
+            s_vec = s_vec * resc + e
+            m_vec = m_new
+        m = tl.max(m_vec, 0)
+        s = tl.sum(
+            tl.where(m_vec == float("-inf"), 0.0, s_vec * tl.math.exp2((m_vec - m) * LOG2E)),
+            0,
+        )
         lse = m + tl.log(s)
-        lse_log2 = lse * 1.4426950408889634
+        lse_log2 = lse * LOG2E
 
         safe_tgt = tl.where(valid_tgt, target, 0)
         z_tgt = tl.load(z_row + safe_tgt).to(tl.float32)
@@ -112,7 +138,7 @@ if triton is not None:
                 valid = cols < V
                 z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
                 y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
-                p = tl.math.exp2(y * 1.4426950408889634 - lse_log2)
+                p = tl.math.exp2(y * LOG2E - lse_log2)
                 grad = g * (p - tl.where(cols == target, 1.0, 0.0))
                 if HAS_SOFTCAP:
                     c = y / softcap
@@ -130,6 +156,10 @@ def _unwrap_linear_head(lm_head: nn.Module) -> tuple[nn.Linear, float, float] | 
         head = head.head
     if type(head) is not nn.Linear or head.bias is not None:
         return None
+    # Module hooks (activation capture, tests, plugins) require calling lm_head() normally
+    for mod in (lm_head, head):
+        if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks:
+            return None
     # DTensor (FSDP2 or Tensor Parallel): use the FSDP2-aware chunked path instead
     if type(head.weight.data) is not torch.Tensor:
         return None
@@ -172,11 +202,12 @@ class _FusedLinearCEBridge(torch.autograd.Function):
     """Connect pre-computed (grad_hidden, grad_weight) from chunked in-place CE to PyTorch autograd."""
 
     @staticmethod
-    def forward(ctx, hidden_states, weight, grad_hidden, grad_weight, total_loss):
+    def forward(ctx, hidden_states, weight, grad_hidden, grad_weight, total_loss, in_place_w=False):
         # Store detached precomputed gradients on ctx so backward can scale them in-place and
         # immediately release references without allocating a second [V, H] weight-grad copy.
         ctx._grad_hidden = grad_hidden
         ctx._grad_weight = grad_weight
+        ctx._in_place_w = in_place_w
         return total_loss
 
     @staticmethod
@@ -190,7 +221,7 @@ class _FusedLinearCEBridge(torch.autograd.Function):
         grad_hidden.mul_(grad_output)
         if grad_weight is not None:
             grad_weight.mul_(grad_output)
-        return grad_hidden, grad_weight, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None
 
 
 @torch.compiler.disable
@@ -207,8 +238,16 @@ def _fused_chunked_linear_ce(
     scale: float,
     global_valid_tokens: float,
     use_triton: bool = True,
+    in_place_weight_grad: bool = False,
 ) -> torch.Tensor:
-    """In-place fused chunked linear cross-entropy with a single ~128 MiB reusable logit buffer."""
+    """In-place fused chunked linear cross-entropy with a single VRAM-scaled reusable logit buffer.
+
+    When `in_place_weight_grad=True` and `head.weight.grad` already exists with matching dtype/shape
+    (GA micro-batches 2..N), accumulates `dW` directly into `head.weight.grad` in-place, avoiding a
+    second `[V, H]` allocation and `AccumulateGrad`'s 3x HBM sweep. Callers must only enable this
+    when `loss.backward()` is called with unit `grad_output` (no multiplicative scaling / GradScaler,
+    no DDP/FSDP reducer or per-parameter backward hooks on `head.weight`).
+    """
     requires_grad = hidden_states.requires_grad
     w_param = head.weight
     want_w = requires_grad and w_param.requires_grad
@@ -224,8 +263,8 @@ def _fused_chunked_linear_ce(
         c_dtype = torch.float32
 
     elem_bytes = torch.empty((), dtype=c_dtype).element_size()
-    # Size single reusable buffer to <= 128 MiB, aligned to 128 rows for Tensor Core efficiency
-    raw_rows = FUSED_CE_TARGET_BYTES // max(vocab * elem_bytes, 1)
+    # Size single reusable buffer to VRAM-aware budget, aligned to 128 rows for Tensor Core efficiency
+    raw_rows = _fused_ce_target_bytes(device) // max(vocab * elem_bytes, 1)
     chunk_rows = max(128, min(2048, (raw_rows // 128) * 128 or 128))
     chunk_rows = min(chunk_rows, max(n_rows, 1))
 
@@ -234,9 +273,28 @@ def _fused_chunked_linear_ce(
     loss_buf = torch.empty((chunk_rows,), device=device, dtype=torch.float32)
 
     grad_buffer = (torch.empty_like(flat) if all_valid else torch.zeros_like(flat)) if requires_grad else None
+    in_place_w = False
     if want_w:
         w_acc_dtype = torch.float32 if w_param.dtype == torch.float32 else c_dtype
-        grad_w = torch.zeros((vocab, hidden_dim), device=device, dtype=w_acc_dtype)
+        existing_grad = w_param.grad
+        if (
+            in_place_weight_grad
+            and existing_grad is not None
+            and type(w_param.data) is torch.Tensor
+            and type(existing_grad) is torch.Tensor
+            and not existing_grad.requires_grad
+            and not existing_grad.is_sparse
+            and existing_grad.device == device
+            and existing_grad.dtype == w_acc_dtype
+            and existing_grad.shape == (vocab, hidden_dim)
+            and existing_grad.is_contiguous()
+            and not getattr(w_param, "_backward_hooks", None)
+            and not getattr(w_param, "_post_accumulate_grad_hooks", None)
+        ):
+            grad_w = existing_grad
+            in_place_w = True
+        else:
+            grad_w = torch.zeros((vocab, hidden_dim), device=device, dtype=w_acc_dtype)
     else:
         grad_w = None
 
@@ -309,10 +367,14 @@ def _fused_chunked_linear_ce(
     del logit_buf, loss_buf, w_compute
     if not requires_grad:
         return total_loss
-    if grad_w is not None and grad_w.dtype != w_param.dtype:
-        grad_w = grad_w.to(w_param.dtype)
+    if in_place_w:
+        grad_w_out = None
+    else:
+        if grad_w is not None and grad_w.dtype != w_param.dtype:
+            grad_w = grad_w.to(w_param.dtype)
+        grad_w_out = grad_w
     accumulated_grad = grad_buffer.view_as(hidden_states)
-    return _FusedLinearCEBridge.apply(hidden_states, w_param, accumulated_grad, grad_w, total_loss)
+    return _FusedLinearCEBridge.apply(hidden_states, w_param, accumulated_grad, grad_w_out, total_loss, in_place_w)
 
 # Try importing Cut Cross-Entropy (optional dependency)
 _CCE_AVAILABLE = False
@@ -552,6 +614,7 @@ def chunked_cross_entropy_loss(
     compiled: bool = False,
     rows: torch.Tensor | None = None,
     all_valid: bool = False,
+    in_place_weight_grad: bool = False,
 ) -> torch.Tensor:
     """FSDP2-compatible chunked cross-entropy loss over the trained positions.
 
@@ -613,7 +676,7 @@ def chunked_cross_entropy_loss(
         else None
     )
 
-    # Fast path: in-place fused chunked Linear CE (~320 MiB reusable buffer, zero separate d_logits
+    # Fast path: in-place fused chunked Linear CE (VRAM-scaled reusable buffer, zero separate d_logits
     # allocation, single outer backward pass so DDP/tied weights mark lm_head ready exactly once).
     if not stable and not fsdp_enabled:
         unwrapped = _unwrap_linear_head(lm_head)
@@ -632,6 +695,7 @@ def chunked_cross_entropy_loss(
                 scale,
                 global_valid_tokens,
                 use_triton=(flat.device.type == "cuda" and triton is not None),
+                in_place_weight_grad=in_place_weight_grad,
             )
 
     slice_rows = max(1, math.ceil(flat.shape[0] / max(num_chunks, 1)))
