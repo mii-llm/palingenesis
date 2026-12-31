@@ -26,17 +26,17 @@ pgs train --config configs/quickstart.yaml
 
 </div>
 
-<div class="pg-recipe" data-group="Train" data-keys="rl rlvr agentic grpo cispo rewards rollouts policy" markdown>
+<div class="pg-recipe" data-group="Train" data-keys="rl rlvr agentic grpo cispo rewards rollouts policy cascade tree packing" markdown>
 
 ### Agentic RL
 
-Verifiable rewards, multi-turn tool use, GRPO/CISPO with AEM & DUET, vLLM and SGLang rollouts.
+Verifiable rewards, multi-turn tool use, GRPO/CISPO with AEM & DUET, zero-gather Cascade tree packing (`packing: tree`), vLLM and SGLang rollouts.
 
 ```bash
 pgs rl --config configs/rl_math.yaml
 ```
 
-<p class="pg-more" markdown>[RL guide](guides/rl.md)</p>
+<p class="pg-more" markdown>[RL guide](guides/rl.md) [Cascade tree packing](guides/rl.md#packing-micro-batches)</p>
 
 </div>
 

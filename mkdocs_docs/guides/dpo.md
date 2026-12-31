@@ -244,8 +244,8 @@ The `[B, S, V]` logits are never materialised, and neither is any other full-voc
 
 A padded micro-batch computes every pair's prompt twice (once under the chosen answer, once under the
 rejected one), for the policy and again for the reference, and pads every row to the longest. With
-`dpo.packing: tree` a micro-batch is one packed row instead
-(the prefix-tree packing of `pgs rl`'s `train.packing: tree`):
+`dpo.packing: tree` a micro-batch is one packed prefix trie instead
+(using the same zero-gather 2-level **Cascade / Split-Prefix FlashAttention** and per-level Gated DeltaNet state inheritance as `pgs rl`'s `train.packing: tree`, via PyTorch's built-in FlashAttention-2 with no external `flash-attn` install required), forwarding each shared prompt once across chosen/rejected completions and the reference pass without materializing duplicate prompt K/V buffers:
 
 ```yaml
 model:
