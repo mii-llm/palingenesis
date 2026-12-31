@@ -180,9 +180,13 @@ def test_e1_episode_stats_tracks_reward_errors_and_batch_first_error():
     from palingenesis.rl.pipeline import RLBatch, episode_stats
     from palingenesis.rl.trajectory import Trajectory
 
-    t1 = Trajectory(group=0, row={}, prompt_ids=[1], messages=[], tokens=[2], finish="stop", scored=False, trained=False)
+    t1 = Trajectory(
+        group=0, row={}, prompt_ids=[1], messages=[], tokens=[2], finish="stop", scored=False, trained=False
+    )
     t1.info["reward_error"] = "get_reward: RuntimeError: sandbox dead"
-    t2 = Trajectory(group=0, row={}, prompt_ids=[1], messages=[], tokens=[2], finish="error", scored=False, trained=False)
+    t2 = Trajectory(
+        group=0, row={}, prompt_ids=[1], messages=[], tokens=[2], finish="error", scored=False, trained=False
+    )
     t2.info["error"] = "RuntimeError: env crashed"
 
     stats = episode_stats([[t1, t2]])
@@ -401,6 +405,23 @@ def test_e8_e9_unified_loader_and_env_ref(tmp_path):
     ref = spec.env_ref()
     assert ref == f"{file_a.resolve()}:Env"
     assert rl_load(ref) is c3
+
+
+def test_loader_thread_safe_concurrent_file_exec(tmp_path):
+    """Concurrent `load_object` calls on a new .py file must never observe a half-executed module."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from palingenesis._loader import load_object
+
+    mod_file = tmp_path / "slow_reward.py"
+    mod_file.write_text("import time\ntime.sleep(0.05)\ndef reward_fn():\n    return 42\n")
+    spec = f"{mod_file}:reward_fn"
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(lambda _: load_object(spec), range(16)))
+
+    assert len({id(fn) for fn in results}) == 1
+    assert results[0]() == 42
 
 
 # --------------------------------------------------------------------------- N7

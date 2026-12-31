@@ -12,10 +12,12 @@ import hashlib
 import importlib
 import importlib.util
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 _FILE_MODULE_PREFIX = "pgs_file_"
+_LOAD_LOCK = threading.RLock()
 
 
 def load_object(
@@ -52,26 +54,27 @@ def load_object(
         source_bytes = path.read_bytes()
         content_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
         mod_name = f"{_FILE_MODULE_PREFIX}{path.stem}_{path_hash}_{content_hash}"
-        module = sys.modules.get(mod_name)
-        if module is None:
-            loader_spec = importlib.util.spec_from_file_location(mod_name, path)
-            if loader_spec is None or loader_spec.loader is None:
-                exc = error_cls or ImportError
-                raise exc(f"cannot load {path}")
-            module = importlib.util.module_from_spec(loader_spec)
-            module.__file__ = str(path)
-            module._pgs_source_path = str(path)  # type: ignore[attr-defined]
-            sys.modules[mod_name] = module
-            try:
-                # Compile directly from the bytes we hashed so stale __pycache__ .pyc files
-                # (same-second, same-length edits in notebooks or tests) can never be served.
-                code = compile(source_bytes, str(path), "exec")
-                exec(code, module.__dict__)
-            except BaseException:
-                sys.modules.pop(mod_name, None)
-                raise
-        if entry_point_group == "palingenesis.plugins":
-            sys.modules[f"pgs_plugin_{path.stem}"] = module
+        with _LOAD_LOCK:
+            module = sys.modules.get(mod_name)
+            if module is None:
+                loader_spec = importlib.util.spec_from_file_location(mod_name, path)
+                if loader_spec is None or loader_spec.loader is None:
+                    exc = error_cls or ImportError
+                    raise exc(f"cannot load {path}")
+                module = importlib.util.module_from_spec(loader_spec)
+                module.__file__ = str(path)
+                module._pgs_source_path = str(path)  # type: ignore[attr-defined]
+                sys.modules[mod_name] = module
+                try:
+                    # Compile directly from the bytes we hashed so stale __pycache__ .pyc files
+                    # (same-second, same-length edits in notebooks or tests) can never be served.
+                    code = compile(source_bytes, str(path), "exec")
+                    exec(code, module.__dict__)
+                except BaseException:
+                    sys.modules.pop(mod_name, None)
+                    raise
+            if entry_point_group == "palingenesis.plugins":
+                sys.modules[f"pgs_plugin_{path.stem}"] = module
     else:
         module = importlib.import_module(module_name)
     try:
