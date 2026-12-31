@@ -92,14 +92,32 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset
 
 from palingenesis.data import IGNORE_INDEX, ChatDataset, _collate_fn, _Epochs, _shard_then_shuffle
-from palingenesis.loss import _BackwardBridge, precise_cross_entropy, shift_labels
+from palingenesis.logits import is_right_padded
+from palingenesis.loss import (
+    _FUSED_CE_BLOCK,
+    _FUSED_CE_WARPS,
+    _BackwardBridge,
+    _ce_slice_inplace_torch,
+    _fused_ce_target_bytes,
+    _FusedLinearCEBridge,
+    _unwrap_linear_head,
+    fused_ce_available,
+    precise_cross_entropy,
+    shift_labels,
+)
 from palingenesis.multimodal import forward_kwargs
 from palingenesis.tree_packing import PackedRow, PackingError, forward_packed, group_cost, pack_groups
+
+if fused_ce_available():
+    from palingenesis.loss import _ce_fwd_bwd_inplace_kernel
+else:  # pragma: no cover — CPU-only installs
+    _ce_fwd_bwd_inplace_kernel = None
 
 logger = logging.getLogger(__name__)
 
@@ -472,6 +490,10 @@ class PairBatches(_Epochs, IterableDataset):
         self.collate = collate
         self.share = share
 
+    def set_epoch(self, epoch: int) -> None:
+        super().set_epoch(epoch)
+        self.dataset.set_epoch(epoch)
+
     def cost(self, pair: dict) -> int:
         chosen, rejected = pair["chosen"]["input_ids"], pair["rejected"]["input_ids"]
         if not self.share:
@@ -567,6 +589,296 @@ def _loss_dtype(hidden: torch.Tensor) -> torch.dtype:
     return torch.promote_types(hidden.dtype, torch.float32)
 
 
+def _resolve_valid_rows(
+    flat_labels: torch.Tensor,
+    total_rows: int,
+    rows: torch.Tensor | None,
+    all_valid: bool,
+) -> tuple[torch.Tensor | None, bool, int, torch.Tensor]:
+    """Return `(rows, all_valid, n_valid, targets)` without calling `nonzero()` when the
+    caller already supplied precomputed `rows` or `all_valid=True`."""
+    if all_valid:
+        return None, True, total_rows, flat_labels
+    if rows is not None:
+        n_valid = rows.numel()
+        return rows, False, n_valid, (flat_labels.index_select(0, rows) if n_valid else flat_labels[:0])
+    rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
+    n_valid = rows.numel()
+    is_all = n_valid == total_rows and n_valid > 0
+    targets = flat_labels if is_all else (flat_labels.index_select(0, rows) if n_valid else flat_labels[:0])
+    return (None if is_all else rows), is_all, n_valid, targets
+
+
+def _can_use_fused_head(lm_head: nn.Module) -> tuple[nn.Linear, float, float] | None:
+    """Return `(linear, multiplier, softcap)` when `lm_head` can run through the in-place
+    fused chunked linear kernel (local, non-FSDP, bias-free Linear or PostProcessedHead)."""
+    from torch.distributed._composable.fsdp import FSDPModule
+
+    if isinstance(getattr(lm_head, "head", lm_head), FSDPModule):
+        return None
+    return _unwrap_linear_head(lm_head)
+
+
+def _fused_compute_dtype(flat: torch.Tensor) -> torch.dtype:
+    if flat.device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    if flat.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+        return flat.dtype
+    return torch.float32
+
+
+def _fused_dpo_chunk_rows(
+    n_rows: int,
+    vocab: int,
+    c_dtype: torch.dtype,
+    device: torch.device,
+) -> int:
+    """VRAM-budgeted chunk size (128-aligned for Tensor Cores), matching `loss._fused_chunked_linear_ce`."""
+    elem_bytes = torch.empty((), dtype=c_dtype).element_size()
+    raw_rows = _fused_ce_target_bytes(device) // max(vocab * elem_bytes, 1)
+    vram_rows = max(128, min(2048, (raw_rows // 128) * 128 or 128))
+    return min(vram_rows, max(n_rows, 1))
+
+
+class _FusedHeadWorkspace:
+    """Reusable compute-dtype weight cast and VRAM-budgeted `[chunk_rows, vocab]` logit buffer.
+
+    Shared across DPO's Pass 1 (no-grad policy log-probs) and Pass 2 (weighted log-prob backward)
+    so fp32->bf16 weight casting and logit-buffer allocation happen once per micro-batch.
+    """
+
+    def __init__(
+        self,
+        head: nn.Linear,
+        multiplier: float,
+        softcap: float,
+        c_dtype: torch.dtype,
+        chunk_rows: int,
+        device: torch.device,
+    ):
+        self.head = head
+        self.multiplier = multiplier
+        self.softcap = softcap
+        self.c_dtype = c_dtype
+        self.chunk_rows = chunk_rows
+        self.device = device
+        vocab = head.weight.shape[0]
+        self.w_compute = head.weight.detach().to(c_dtype)
+        self.logit_buf = torch.empty((chunk_rows, vocab), device=device, dtype=c_dtype)
+        self.loss_buf = torch.empty((chunk_rows,), device=device, dtype=torch.float32)
+
+    def release(self) -> None:
+        self.w_compute = None
+        self.logit_buf = None
+        self.loss_buf = None
+
+
+@torch.compiler.disable
+@torch.no_grad()
+def _fused_chunked_linear_logps(
+    flat_h: torch.Tensor,
+    targets: torch.Tensor,
+    rows: torch.Tensor | None,
+    all_valid: bool,
+    workspace: _FusedHeadWorkspace,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Chunked log π(target) reusing `workspace.logit_buf` and online fp32 LSE (no fp32 logit copy)."""
+    n_valid = targets.shape[0]
+    vocab = workspace.head.weight.shape[0]
+    device = workspace.device
+    c_dtype = workspace.c_dtype
+    w_compute = workspace.w_compute
+    logit_buf = workspace.logit_buf
+    loss_buf = workspace.loss_buf
+    chunk_rows = workspace.chunk_rows
+    run_triton = (
+        fused_ce_available()
+        and _ce_fwd_bwd_inplace_kernel is not None
+        and device.type == "cuda"
+        and c_dtype != torch.float64
+    )
+    valid_logps = torch.empty(n_valid, dtype=out_dtype, device=device)
+    for start in range(0, n_valid, chunk_rows):
+        end = min(start + chunk_rows, n_valid)
+        m = end - start
+        h_slice = flat_h[start:end] if all_valid else flat_h.index_select(0, rows[start:end])
+        h_c = h_slice if h_slice.dtype == c_dtype else h_slice.to(c_dtype)
+        z = logit_buf[:m]
+        torch.mm(h_c, w_compute.T, out=z)
+        slice_targets = targets[start:end]
+        if run_triton:
+            # _ce_fwd_bwd_inplace_kernel computes (lse - y_tgt) * inv_scale; inv_scale = -1 gives y_tgt - lse = logp.
+            _ce_fwd_bwd_inplace_kernel[(m,)](
+                z,
+                z.stride(0),
+                slice_targets.contiguous(),
+                loss_buf,
+                loss_buf,
+                vocab,
+                -1.0,
+                workspace.multiplier,
+                workspace.softcap if workspace.softcap else 1.0,
+                HAS_SOFTCAP=bool(workspace.softcap),
+                HAS_WEIGHTS=False,
+                COMPUTE_GRAD=False,
+                BLOCK=_FUSED_CE_BLOCK,
+                num_warps=_FUSED_CE_WARPS,
+            )
+            valid_logps[start:end].copy_(loss_buf[:m])
+        else:
+            row_logps = _ce_slice_inplace_torch(
+                z,
+                slice_targets,
+                None,
+                -1.0,
+                workspace.multiplier,
+                workspace.softcap,
+                compute_grad=False,
+            )
+            valid_logps[start:end] = row_logps.to(out_dtype)
+    return valid_logps
+
+
+@torch.compiler.disable
+def _fused_chunked_weighted_logp_backward(
+    hidden: torch.Tensor,
+    flat_h: torch.Tensor,
+    targets: torch.Tensor,
+    rows: torch.Tensor | None,
+    all_valid: bool,
+    row_w: torch.Tensor,
+    loss_value: torch.Tensor,
+    workspace: _FusedHeadWorkspace,
+    *,
+    in_place_weight_grad: bool = False,
+) -> torch.Tensor:
+    """In-place fused chunked backward for `sum(row_w * log π(target))` reusing `workspace`.
+
+    Overwrites `workspace.logit_buf[:m]` in-place with `d(sum w_i log π_i)/dz = (-w_i) * (p - one_hot) * dy/dz`
+    (exact inv_scale=-1.0 in `_ce_fwd_bwd_inplace_kernel`), avoiding separate `d_logits` and fp32 logit copies,
+    and optionally accumulating `dW` in-place into `head.weight.grad` on GA micro-batches 2..N.
+    """
+    w_param = workspace.head.weight
+    want_w = w_param.requires_grad
+    n_valid = targets.shape[0]
+    vocab, hidden_dim = w_param.shape
+    device = workspace.device
+    c_dtype = workspace.c_dtype
+    w_compute = workspace.w_compute
+    logit_buf = workspace.logit_buf
+    loss_buf = workspace.loss_buf
+    chunk_rows = workspace.chunk_rows
+
+    grad_buffer = torch.empty_like(flat_h) if all_valid else torch.zeros_like(flat_h)
+    in_place_w = False
+    if want_w:
+        w_acc_dtype = torch.float32 if w_param.dtype == torch.float32 else c_dtype
+        existing_grad = w_param.grad
+        if (
+            in_place_weight_grad
+            and existing_grad is not None
+            and type(w_param.data) is torch.Tensor
+            and type(existing_grad) is torch.Tensor
+            and not existing_grad.requires_grad
+            and not existing_grad.is_sparse
+            and existing_grad.device == device
+            and existing_grad.dtype == w_acc_dtype
+            and existing_grad.shape == (vocab, hidden_dim)
+            and existing_grad.is_contiguous()
+            and not getattr(w_param, "_backward_hooks", None)
+            and not getattr(w_param, "_post_accumulate_grad_hooks", None)
+        ):
+            grad_w = existing_grad
+            in_place_w = True
+        else:
+            grad_w = torch.zeros((vocab, hidden_dim), device=device, dtype=w_acc_dtype)
+    else:
+        grad_w = None
+
+    run_triton = (
+        fused_ce_available()
+        and _ce_fwd_bwd_inplace_kernel is not None
+        and device.type == "cuda"
+        and c_dtype != torch.float64
+    )
+
+    for start in range(0, n_valid, chunk_rows):
+        end = min(start + chunk_rows, n_valid)
+        m = end - start
+        if all_valid:
+            h_slice = flat_h[start:end]
+        else:
+            idx = rows[start:end]
+            h_slice = flat_h.index_select(0, idx)
+        h_c = h_slice if h_slice.dtype == c_dtype else h_slice.to(c_dtype)
+        z = logit_buf[:m]
+        torch.mm(h_c, w_compute.T, out=z)
+
+        slice_targets = targets[start:end]
+        slice_weights = row_w[start:end]
+        if run_triton:
+            _ce_fwd_bwd_inplace_kernel[(m,)](
+                z,
+                z.stride(0),
+                slice_targets.contiguous(),
+                slice_weights.contiguous(),
+                loss_buf,
+                vocab,
+                -1.0,
+                workspace.multiplier,
+                workspace.softcap if workspace.softcap else 1.0,
+                HAS_SOFTCAP=bool(workspace.softcap),
+                HAS_WEIGHTS=True,
+                COMPUTE_GRAD=True,
+                BLOCK=_FUSED_CE_BLOCK,
+                num_warps=_FUSED_CE_WARPS,
+            )
+        else:
+            _ce_slice_inplace_torch(
+                z,
+                slice_targets,
+                slice_weights,
+                -1.0,
+                workspace.multiplier,
+                workspace.softcap,
+                compute_grad=True,
+            )
+
+        # z now holds d(sum w_i log π_i)/dz in-place
+        if all_valid and grad_buffer.dtype == c_dtype:
+            torch.mm(z, w_compute, out=grad_buffer[start:end])
+        else:
+            dh = torch.mm(z, w_compute)
+            if dh.dtype != grad_buffer.dtype:
+                dh = dh.to(grad_buffer.dtype)
+            if all_valid:
+                grad_buffer[start:end] = dh
+            else:
+                grad_buffer.index_copy_(0, idx, dh)
+        if want_w:
+            if grad_w.dtype == torch.float32 and c_dtype in (torch.bfloat16, torch.float16):
+                try:
+                    torch.addmm(grad_w, z.T, h_c, out_dtype=torch.float32, out=grad_w)
+                except (TypeError, NotImplementedError, RuntimeError):
+                    grad_w.add_(torch.mm(z.T, h_c).to(grad_w.dtype))
+            elif grad_w.dtype == c_dtype:
+                grad_w.addmm_(z.T, h_c)
+            else:
+                grad_w.add_(torch.mm(z.T, h_c).to(grad_w.dtype))
+
+    accumulated_grad = grad_buffer.reshape(hidden.shape)
+    if not want_w:
+        return _BackwardBridge.apply(hidden, accumulated_grad, loss_value)
+    if in_place_w:
+        grad_w_out = None
+    else:
+        if grad_w.dtype != w_param.dtype:
+            grad_w = grad_w.to(w_param.dtype)
+        grad_w_out = grad_w
+    return _FusedLinearCEBridge.apply(hidden, w_param, accumulated_grad, grad_w_out, loss_value, in_place_w)
+
+
 @torch.no_grad()
 def token_logps(
     hidden: torch.Tensor,
@@ -576,30 +888,38 @@ def token_logps(
     *,
     compiled: bool | None = None,
     all_valid: bool = False,
+    rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """log pi(y_t | y_<t) at every scored position, 0 elsewhere. [B, S] float32.
 
     `shifted_labels` must already be shifted (see loss.shift_labels): position t
     holds the token that logits at t predict. Only scored positions (labels !=
-    IGNORE_INDEX) are projected through lm_head, and precise_cross_entropy avoids
-    materialising fp32 logits on CUDA."""
+    IGNORE_INDEX) are projected through lm_head, using the in-place fused chunked
+    linear kernel when available (no fp32 logit copy) and falling back cleanly to
+    `precise_cross_entropy` for FSDP2, DTensor, bias or hooked heads."""
     dtype = _loss_dtype(hidden)
     out = torch.zeros(shifted_labels.shape, dtype=dtype, device=hidden.device)
     flat_h = hidden.reshape(-1, hidden.shape[-1])
     flat_labels = shifted_labels.reshape(-1)
-    if all_valid:
-        n_valid = flat_h.shape[0]
-        if n_valid == 0:
-            return out
-        rows = None
-        targets = flat_labels
-    else:
-        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
-        n_valid = rows.numel()
-        if n_valid == 0:
-            return out
-        all_valid = n_valid == flat_h.shape[0]
-        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
+    rows, all_valid, n_valid, targets = _resolve_valid_rows(flat_labels, flat_h.shape[0], rows, all_valid)
+    if n_valid == 0:
+        return out
+
+    unwrapped = _can_use_fused_head(lm_head)
+    if unwrapped is not None:
+        head_lin, mult, cap = unwrapped
+        c_dtype = _fused_compute_dtype(flat_h)
+        chunk_rows = _fused_dpo_chunk_rows(n_valid, head_lin.weight.shape[0], c_dtype, flat_h.device)
+        ws = _FusedHeadWorkspace(head_lin, mult, cap, c_dtype, chunk_rows, flat_h.device)
+        try:
+            valid_logps = _fused_chunked_linear_logps(flat_h, targets, rows, all_valid, ws, dtype)
+        finally:
+            ws.release()
+        if all_valid:
+            return valid_logps.view_as(out)
+        out.reshape(-1).index_copy_(0, rows, valid_logps)
+        return out
+
     slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
     use_compiled = hidden.is_cuda if compiled is None else compiled
     valid_logps = torch.empty(n_valid, dtype=dtype, device=hidden.device)
@@ -652,6 +972,8 @@ def sft_token_mask(
     scope: str = "all",
     window: int = 8,
     pair_weight: torch.Tensor | None = None,
+    *,
+    shifted_labels_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """[2P, S] float mask of the chosen tokens the SFT (RPO) term covers; rejected rows are 0.
 
@@ -666,12 +988,18 @@ def sft_token_mask(
     tokens get every chosen token, as with "all"."""
     if scope not in SFT_SCOPES:
         raise ValueError(f"unknown dpo.sft_scope {scope!r}; expected one of {SFT_SCOPES}")
-    valid = shifted_labels != IGNORE_INDEX
-    mask = torch.zeros(shifted_labels.shape, dtype=torch.float32, device=shifted_labels.device)
     if scope == "all":
+        valid = shifted_labels != IGNORE_INDEX
+        mask = torch.zeros(shifted_labels.shape, dtype=torch.float32, device=shifted_labels.device)
         mask[:num_pairs] = valid[:num_pairs].float()
         return _scale_pairs(mask, num_pairs, pair_weight)
-    labels_cpu, valid_cpu = shifted_labels.cpu(), valid.cpu()
+    labels_cpu = (
+        shifted_labels_cpu
+        if shifted_labels_cpu is not None and shifted_labels_cpu.device.type == "cpu"
+        else shifted_labels.detach().cpu()
+    )
+    valid_cpu = labels_cpu != IGNORE_INDEX
+    mask_cpu = torch.zeros(labels_cpu.shape, dtype=torch.float32)
     for b in range(num_pairs):
         pos = valid_cpu[b].nonzero().squeeze(1)
         chosen = labels_cpu[b][pos].tolist()
@@ -684,13 +1012,17 @@ def sft_token_mask(
             for op, i1, i2, _, _ in matcher.get_opcodes():
                 if op != "equal":
                     keep[max(0, i1 - window) : min(len(chosen), max(i2, i1 + 1) + window)] = True
-        mask[b, pos[keep].to(mask.device)] = 1.0
+        mask_cpu[b, pos[keep]] = 1.0
+    device = shifted_labels.device
+    mask = mask_cpu.to(device, non_blocking=(device.type == "cuda")) if device.type != "cpu" else mask_cpu
     return _scale_pairs(mask, num_pairs, pair_weight)
 
 
 def _scale_pairs(mask: torch.Tensor, num_pairs: int, pair_weight: torch.Tensor | None) -> torch.Tensor:
     if pair_weight is not None:
-        mask[:num_pairs] *= pair_weight.to(device=mask.device, dtype=mask.dtype).unsqueeze(1)
+        mask[:num_pairs] *= pair_weight.to(
+            device=mask.device, dtype=mask.dtype, non_blocking=(mask.device.type == "cuda")
+        ).unsqueeze(1)
     return mask
 
 
@@ -740,19 +1072,28 @@ class PackedPairs:
         share: bool = True,
         min_saved: int | None = None,
         support=None,
+        *,
+        device: torch.device | str | None = None,
     ) -> "PackedPairs":
         """input_ids / attention_mask / labels: the collated batch (chosen rows first, right-padded, labels
-        unshifted). share: tree (True) or varlen (False)."""
+        unshifted). share: tree (True) or varlen (False). Passing CPU tensors with `device=target_device`
+        builds the packed layout purely on CPU with zero GPU->CPU host syncs."""
         if input_ids.shape[0] % 2:
             raise PackingError(f"a preference batch holds chosen and rejected rows, got {input_ids.shape[0]} rows")
         if min_saved is None and support is not None:
             min_saved = support.min_saved
-        device = labels.device
-        # Run all small index bookkeeping on CPU to avoid ~6 CUDA host syncs (bool/tolist/nonzero/unique).
-        mask_cpu = attention_mask.detach().to("cpu", dtype=torch.bool)
+        target_device = torch.device(device) if device is not None else labels.device
+        # Run all small index bookkeeping on CPU; when callers pass CPU dataloader tensors directly
+        # (with `device=...`), zero GPU->CPU host syncs occur.
+        mask_cpu = (
+            attention_mask.detach().to(torch.bool)
+            if attention_mask.device.type == "cpu"
+            else attention_mask.detach().to("cpu", dtype=torch.bool)
+        )
         if bool((mask_cpu[:, 1:] & ~mask_cpu[:, :-1]).any()):
             raise PackingError("packed preference pairs need right-padded rows")
-        ids = input_ids.detach().cpu().numpy()
+        ids_cpu = input_ids.detach() if input_ids.device.type == "cpu" else input_ids.detach().cpu()
+        ids = ids_cpu.numpy()
         lengths = mask_cpu.sum(dim=1).tolist()
         num_pairs = ids.shape[0] // 2
         sequences = [ids[b, :n] for b, n in enumerate(lengths)]
@@ -760,7 +1101,8 @@ class PackedPairs:
         where = np.zeros(ids.shape, dtype=np.int64)
         for b, n in enumerate(lengths):
             where[b, :n] = row.positions(b)
-        shifted_cpu = shift_labels(labels.detach().cpu())
+        labels_cpu = labels.detach() if labels.device.type == "cpu" else labels.detach().cpu()
+        shifted_cpu = shift_labels(labels_cpu)
         valid_cpu = shifted_cpu != IGNORE_INDEX
         if bool((valid_cpu & ~mask_cpu).any()):
             raise PackingError("a preference batch scores a token past the end of its row")
@@ -768,15 +1110,15 @@ class PackedPairs:
         where_cpu = torch.from_numpy(where)
         terms = torch.stack([where_cpu.reshape(-1)[valid_flat_cpu], shifted_cpu.reshape(-1)[valid_flat_cpu]], dim=1)
         unique, inverse = torch.unique(terms, dim=0, return_inverse=True)
-        nb = device.type == "cuda"
+        nb = target_device.type == "cuda"
         return cls(
             row,
-            valid_cpu.to(device, non_blocking=nb),
-            unique[:, 0].to(device, non_blocking=nb),
-            unique[:, 1].to(device, non_blocking=nb),
-            inverse.to(device, non_blocking=nb),
+            valid_cpu.to(target_device, non_blocking=nb),
+            unique[:, 0].to(target_device, non_blocking=nb),
+            unique[:, 1].to(target_device, non_blocking=nb),
+            inverse.to(target_device, non_blocking=nb),
             int(sum(lengths)),
-            valid_flat_cpu.to(device, non_blocking=nb),
+            valid_flat_cpu.to(target_device, non_blocking=nb),
         )
 
     @property
@@ -801,7 +1143,14 @@ class PackedPairs:
         return out
 
     def weighted_backward(
-        self, hidden: torch.Tensor, lm_head: nn.Module, weights: torch.Tensor, loss_value: torch.Tensor, num_chunks: int
+        self,
+        hidden: torch.Tensor,
+        lm_head: nn.Module,
+        weights: torch.Tensor,
+        loss_value: torch.Tensor,
+        num_chunks: int,
+        *,
+        in_place_weight_grad: bool = False,
     ) -> torch.Tensor:
         """`_weighted_logp_backward` of padded rows: weights [2P, S] = dL/dlog pi(y_t). A term shared by both
         sides of a pair carries the sum of their weights; the gathered hidden states' gradient flows back into
@@ -814,7 +1163,14 @@ class PackedPairs:
         term_hidden = self._term_hidden(hidden)
         targets = self.targets.unsqueeze(0)
         return _weighted_logp_backward(
-            term_hidden, targets, lm_head, term_weights.unsqueeze(0), loss_value, num_chunks, all_valid=True
+            term_hidden,
+            targets,
+            lm_head,
+            term_weights.unsqueeze(0),
+            loss_value,
+            num_chunks,
+            all_valid=True,
+            in_place_weight_grad=in_place_weight_grad,
         )
 
 
@@ -880,6 +1236,24 @@ def preference_loss(
     raise ValueError(f"unknown dpo.loss_type {loss_type!r}; expected one of {LOSS_TYPES}")
 
 
+_DPO_BASE_METRIC_KEYS = (
+    "dpo/loss",
+    "rewards/chosen",
+    "rewards/rejected",
+    "rewards/margins",
+    "rewards/accuracies",
+    "logps/chosen",
+    "logps/rejected",
+    "dpo/len_chosen",
+    "dpo/len_rejected",
+    "dpo/len_diff",
+    "dpo/len_ratio",
+)
+_DPO_SFT_METRIC_KEYS = (*_DPO_BASE_METRIC_KEYS, "dpo/sft_nll")
+_DEFERRED_KEYS = "__deferred_keys__"
+_DEFERRED_VEC = "__deferred_vec__"
+
+
 @dataclass
 class PreferenceStep:
     """Outcome of one preference micro-step: a loss tensor wired into the
@@ -887,6 +1261,66 @@ class PreferenceStep:
 
     loss: torch.Tensor
     metrics: dict[str, float]
+    deferred_metrics: tuple[tuple[str, ...], torch.Tensor] | None = None
+
+
+def accumulate_dpo_metrics(
+    accum: dict[str, Any],
+    step: PreferenceStep,
+    local_pairs: int,
+    local_chosen: int,
+) -> None:
+    """Weighted-sum one micro-batch's DPO metrics into `accum` without forcing a GPU->CPU sync."""
+    if step.deferred_metrics is not None:
+        d_keys, d_vec = step.deferred_metrics
+        acc_dtype = torch.float64 if d_vec.device.type != "mps" else torch.float32
+        vec = d_vec.to(acc_dtype)
+        term = vec * float(local_pairs)
+        if d_keys[-1] == "dpo/sft_nll" and local_chosen != local_pairs:
+            term[-1] = vec[-1] * float(local_chosen)
+        if _DEFERRED_VEC in accum:
+            accum[_DEFERRED_VEC] = accum[_DEFERRED_VEC] + term
+        else:
+            accum[_DEFERRED_KEYS] = d_keys
+            accum[_DEFERRED_VEC] = term
+    for k, v in step.metrics.items():
+        w = local_chosen if k == "dpo/sft_nll" else local_pairs
+        accum[k] = accum.get(k, 0.0) + v * w
+
+
+def finalize_dpo_metrics(
+    accum: dict[str, Any],
+    total_pairs: int,
+    total_chosen: int,
+    device: torch.device,
+    is_distributed: bool = False,
+) -> dict[str, float]:
+    """Reduce and materialize accumulated DPO metrics in a single device->host transfer."""
+    dev = torch.device(device)
+    acc_dtype = torch.float64 if dev.type != "mps" else torch.float32
+    host_keys = sorted(k for k in accum if k not in (_DEFERRED_KEYS, _DEFERRED_VEC))
+    d_keys = accum.get(_DEFERRED_KEYS, ())
+    d_vec = accum.get(_DEFERRED_VEC)
+    keys = list(d_keys) + host_keys
+    if not keys:
+        return {}
+    if d_vec is not None and host_keys:
+        host_t = torch.tensor([accum[k] for k in host_keys], device=dev, dtype=acc_dtype)
+        num = torch.cat([d_vec.to(device=dev, dtype=acc_dtype), host_t])
+    elif d_vec is not None:
+        num = d_vec.to(device=dev, dtype=acc_dtype)
+    else:
+        num = torch.tensor([accum[k] for k in host_keys], device=dev, dtype=acc_dtype)
+    den = torch.tensor(
+        [float(total_chosen) if k == "dpo/sft_nll" else float(total_pairs) for k in keys],
+        device=dev,
+        dtype=acc_dtype,
+    )
+    if is_distributed:
+        dist.all_reduce(num, op=dist.ReduceOp.SUM)
+        dist.all_reduce(den, op=dist.ReduceOp.SUM)
+    vals = (num / den.clamp_min(1.0)).tolist()
+    return {f"train/{k}": float(v) for k, v in zip(keys, vals)}
 
 
 def _frozen_linear_head(lm_head: nn.Module):
@@ -947,6 +1381,11 @@ def preference_step(
     packed: PackedPairs | None = None,
     length_norm: bool = False,
     length_penalty: float = 0.0,
+    rows: torch.Tensor | None = None,
+    all_valid: bool = False,
+    shifted_labels_cpu: torch.Tensor | None = None,
+    in_place_weight_grad: bool = False,
+    defer_metrics: bool = False,
 ) -> PreferenceStep:
     """The DPO loss for one micro-batch, via two chunked passes (see module doc).
 
@@ -962,110 +1401,220 @@ def preference_step(
     packed:     the batch's packed layout (dpo.packing): `hidden` is then the packed row's
                 [1, N, D], and ref_logps come from `packed_reference_logps`. Labels, weights
                 and every objective stay in the [2P, S] layout.
+    rows / all_valid: optional precomputed flat valid-token indices (e.g. from CPU labels)
+                for padded rows, avoiding per-micro-batch GPU `nonzero()` syncs.
+    shifted_labels_cpu: optional CPU copy of `shift_labels(labels)` for `sft_scope="edits"`.
+    in_place_weight_grad: accumulate `dW` directly into `lm_head.weight.grad` on GA 2..N
+                (only safe when `loss.backward()` uses unit `grad_output` and no DDP/FSDP).
+    defer_metrics: keep step metrics as a 1D device tensor on `deferred_metrics` instead of
+                calling `.tolist()` on every micro-batch (see `accumulate_dpo_metrics`).
     """
     shifted = shift_labels(labels)
     a = score_weights(shifted, num_pairs, ld_alpha)
     lengths = a.sum(dim=1)
+    dtype = _loss_dtype(hidden)
+
+    # Resolve padded valid-token indices once for both Pass 1 (logps) and Pass 2 (backward).
+    r_rows: torch.Tensor | None = None
+    r_all_valid = False
+    r_n_valid = 0
+    r_targets: torch.Tensor | None = None
+    flat_h: torch.Tensor | None = None
+    if packed is None:
+        flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
+        r_rows, r_all_valid, r_n_valid, r_targets = _resolve_valid_rows(
+            shifted.reshape(-1), flat_h.shape[0], rows, all_valid
+        )
 
     frozen_head = _frozen_linear_head(lm_head) if hidden.requires_grad else None
     frozen_cache = None  # holds (dh_unit, rows_or_term_hidden, ...) when the head is frozen (2 GEMMs total)
-    if frozen_head is not None:
-        dtype = _loss_dtype(hidden)
-        if packed is None:
-            flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
-            flat_labels = shifted.reshape(-1)
-            rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
-            policy_logps = torch.zeros(shifted.shape, dtype=dtype, device=hidden.device)
-            if rows.numel() > 0:
-                all_valid = rows.numel() == flat_h.shape[0]
-                h_val = flat_h if all_valid else flat_h.index_select(0, rows)
-                t_val = flat_labels if all_valid else flat_labels.index_select(0, rows)
-                lp_val, dh_unit = _frozen_head_logps_and_unit_grad(h_val, t_val, frozen_head, num_chunks)
-                if all_valid:
-                    policy_logps = lp_val.to(dtype).view_as(policy_logps)
+    fused_ws: _FusedHeadWorkspace | None = None
+    fused_term_hidden: torch.Tensor | None = None
+    fused_flat_term_h: torch.Tensor | None = None
+
+    try:
+        if frozen_head is not None:
+            if packed is None:
+                policy_logps = torch.zeros(shifted.shape, dtype=dtype, device=hidden.device)
+                if r_n_valid > 0:
+                    h_val = flat_h if r_all_valid else flat_h.index_select(0, r_rows)
+                    lp_val, dh_unit = _frozen_head_logps_and_unit_grad(h_val, r_targets, frozen_head, num_chunks)
+                    if r_all_valid:
+                        policy_logps = lp_val.to(dtype).view_as(policy_logps)
+                    else:
+                        policy_logps.reshape(-1).index_copy_(0, r_rows, lp_val.to(dtype))
+                    frozen_cache = ("padded", dh_unit, None if r_all_valid else r_rows)
                 else:
-                    policy_logps.reshape(-1).index_copy_(0, rows, lp_val.to(dtype))
-                frozen_cache = ("padded", dh_unit, None if all_valid else rows)
+                    frozen_cache = ("empty", None, None)
             else:
-                frozen_cache = ("empty", None, None)
+                policy_logps = torch.zeros(packed.valid.shape, dtype=dtype, device=hidden.device)
+                if packed.num_terms:
+                    term_hidden = packed._term_hidden(hidden)
+                    lp_u, dh_unit = _frozen_head_logps_and_unit_grad(
+                        term_hidden.detach().reshape(-1, hidden.shape[-1]), packed.targets, frozen_head, num_chunks
+                    )
+                    policy_logps.reshape(-1).index_copy_(
+                        0, packed.valid_flat.to(hidden.device), lp_u.to(dtype)[packed.inverse.to(hidden.device)]
+                    )
+                    frozen_cache = ("packed", dh_unit, term_hidden)
+                else:
+                    frozen_cache = ("empty", None, None)
         else:
-            policy_logps = torch.zeros(packed.valid.shape, dtype=dtype, device=hidden.device)
-            if packed.num_terms:
-                term_hidden = packed._term_hidden(hidden)
-                lp_u, dh_unit = _frozen_head_logps_and_unit_grad(
-                    term_hidden.detach().reshape(-1, hidden.shape[-1]), packed.targets, frozen_head, num_chunks
+            unwrapped = _can_use_fused_head(lm_head)
+            if unwrapped is not None:
+                head_lin, mult, cap = unwrapped
+                if packed is None:
+                    policy_logps = torch.zeros(shifted.shape, dtype=dtype, device=hidden.device)
+                    if r_n_valid > 0:
+                        c_dtype = _fused_compute_dtype(flat_h)
+                        chunk_rows = _fused_dpo_chunk_rows(r_n_valid, head_lin.weight.shape[0], c_dtype, flat_h.device)
+                        fused_ws = _FusedHeadWorkspace(head_lin, mult, cap, c_dtype, chunk_rows, flat_h.device)
+                        valid_logps = _fused_chunked_linear_logps(
+                            flat_h, r_targets, r_rows, r_all_valid, fused_ws, dtype
+                        )
+                        if r_all_valid:
+                            policy_logps = valid_logps.view_as(policy_logps)
+                        else:
+                            policy_logps.reshape(-1).index_copy_(0, r_rows, valid_logps)
+                else:
+                    policy_logps = torch.zeros(packed.valid.shape, dtype=dtype, device=hidden.device)
+                    if packed.num_terms:
+                        fused_term_hidden = packed._term_hidden(hidden)
+                        fused_flat_term_h = fused_term_hidden.detach().reshape(-1, hidden.shape[-1])
+                        c_dtype = _fused_compute_dtype(fused_flat_term_h)
+                        chunk_rows = _fused_dpo_chunk_rows(
+                            packed.num_terms, head_lin.weight.shape[0], c_dtype, fused_flat_term_h.device
+                        )
+                        fused_ws = _FusedHeadWorkspace(
+                            head_lin, mult, cap, c_dtype, chunk_rows, fused_flat_term_h.device
+                        )
+                        lp_u = _fused_chunked_linear_logps(
+                            fused_flat_term_h, packed.targets, None, True, fused_ws, dtype
+                        )
+                        policy_logps.reshape(-1).index_copy_(
+                            0, packed.valid_flat.to(hidden.device), lp_u[packed.inverse.to(hidden.device)]
+                        )
+            elif packed is None:
+                policy_logps = token_logps(
+                    hidden.detach(), shifted, lm_head, num_chunks, rows=r_rows, all_valid=r_all_valid
                 )
-                policy_logps.reshape(-1).index_copy_(
-                    0, packed.valid_flat.to(hidden.device), lp_u.to(dtype)[packed.inverse.to(hidden.device)]
-                )
-                frozen_cache = ("packed", dh_unit, term_hidden)
             else:
-                frozen_cache = ("empty", None, None)
-    elif packed is None:
-        policy_logps = token_logps(hidden.detach(), shifted, lm_head, num_chunks)
-    else:
-        policy_logps = packed.token_logps(hidden.detach(), lm_head, num_chunks)
+                policy_logps = packed.token_logps(hidden.detach(), lm_head, num_chunks)
 
-    pair_denom = float(pair_denom if pair_denom is not None else num_pairs)
-    scores = (policy_logps * a).sum(dim=1).requires_grad_(True)
-    ref_scores = (ref_logps * a).sum(dim=1) if ref_logps is not None else torch.zeros_like(scores)
-    per_pair = preference_loss(
-        scores,
-        ref_scores,
-        lengths,
-        loss_type=loss_type,
-        beta=beta,
-        label_smoothing=label_smoothing,
-        margin=pair_margin,
-        length_norm=length_norm,
-        length_penalty=length_penalty,
-    )
-    dpo_loss = per_pair.sum() / pair_denom
-    (grad_scores,) = torch.autograd.grad(dpo_loss, scores)
-    weights = grad_scores.unsqueeze(1) * a  # dL/dlog pi(y_t) for every token
+        pair_denom = float(pair_denom if pair_denom is not None else num_pairs)
+        scores = (policy_logps * a).sum(dim=1).requires_grad_(True)
+        ref_scores = (ref_logps * a).sum(dim=1) if ref_logps is not None else torch.zeros_like(scores)
+        per_pair = preference_loss(
+            scores,
+            ref_scores,
+            lengths,
+            loss_type=loss_type,
+            beta=beta,
+            label_smoothing=label_smoothing,
+            margin=pair_margin,
+            length_norm=length_norm,
+            length_penalty=length_penalty,
+        )
+        dpo_loss = per_pair.sum() / pair_denom
+        (grad_scores,) = torch.autograd.grad(dpo_loss, scores)
+        weights = grad_scores.unsqueeze(1) * a  # dL/dlog pi(y_t) for every token
 
-    chosen_mask = (
-        sft_token_mask(shifted, num_pairs, sft_scope, sft_edit_window, sft_pair_weight).to(a.dtype)
-        if sft_weight
-        else torch.zeros_like(a)
-    )
-    sft_value = torch.zeros((), device=hidden.device)
-    if sft_weight:
-        denom = float(chosen_token_denom if chosen_token_denom is not None else max(chosen_mask.sum().item(), 1.0))
-        sft_value = -(policy_logps * chosen_mask).sum() / denom
-        weights = weights - (sft_weight / denom) * chosen_mask  # d(-mean logp)/dlog pi
+        chosen_mask = (
+            sft_token_mask(
+                shifted,
+                num_pairs,
+                sft_scope,
+                sft_edit_window,
+                sft_pair_weight,
+                shifted_labels_cpu=shifted_labels_cpu,
+            ).to(a.dtype)
+            if sft_weight
+            else torch.zeros_like(a)
+        )
+        sft_value = torch.zeros((), device=hidden.device)
+        if sft_weight:
+            denom = float(chosen_token_denom if chosen_token_denom is not None else max(chosen_mask.sum().item(), 1.0))
+            sft_value = -(policy_logps * chosen_mask).sum() / denom
+            weights = weights - (sft_weight / denom) * chosen_mask  # d(-mean logp)/dlog pi
 
-    total = dpo_loss.detach() + sft_weight * sft_value
-    if frozen_cache is not None:
-        kind, dh_unit, extra = frozen_cache
-        if kind == "empty":
-            loss = _BackwardBridge.apply(hidden, torch.zeros_like(hidden), total)
-        elif kind == "padded":
-            calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
-            flat_w = weights.reshape(-1)
-            row_w = flat_w if extra is None else flat_w.index_select(0, extra)
-            grad_val = (dh_unit.to(calc_dtype) * row_w[:, None].to(calc_dtype)).to(hidden.dtype)
-            if extra is None:
-                grad_buf = grad_val.view_as(hidden)
-            else:
-                grad_buf = torch.zeros(
-                    hidden.shape[0] * hidden.shape[1], hidden.shape[2], dtype=hidden.dtype, device=hidden.device
+        total = dpo_loss.detach() + sft_weight * sft_value
+        if frozen_cache is not None:
+            kind, dh_unit, extra = frozen_cache
+            if kind == "empty":
+                loss = _BackwardBridge.apply(hidden, torch.zeros_like(hidden), total)
+            elif kind == "padded":
+                calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
+                flat_w = weights.reshape(-1)
+                row_w = flat_w if extra is None else flat_w.index_select(0, extra)
+                grad_val = (dh_unit.to(calc_dtype) * row_w[:, None].to(calc_dtype)).to(hidden.dtype)
+                if extra is None:
+                    grad_buf = grad_val.reshape(hidden.shape)
+                else:
+                    grad_buf = torch.zeros(
+                        hidden.shape[0] * hidden.shape[1], hidden.shape[2], dtype=hidden.dtype, device=hidden.device
+                    )
+                    grad_buf.index_copy_(0, extra, grad_val)
+                    grad_buf = grad_buf.reshape(hidden.shape)
+                loss = _BackwardBridge.apply(hidden, grad_buf, total)
+            else:  # packed
+                term_hidden = extra
+                term_weights = torch.zeros(packed.num_terms, dtype=weights.dtype, device=weights.device)
+                w_valid = weights.reshape(-1).index_select(0, packed.valid_flat.to(weights.device))
+                term_weights.index_add_(0, packed.inverse.to(weights.device), w_valid)
+                calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
+                grad_term = (dh_unit.to(calc_dtype) * term_weights[:, None].to(calc_dtype)).to(hidden.dtype)
+                loss = _BackwardBridge.apply(term_hidden, grad_term.reshape(term_hidden.shape), total)
+        elif fused_ws is not None:
+            if not hidden.requires_grad:
+                loss = total
+            elif packed is None:
+                flat_w = weights.reshape(-1)
+                row_w = flat_w if r_all_valid else flat_w.index_select(0, r_rows)
+                loss = _fused_chunked_weighted_logp_backward(
+                    hidden,
+                    flat_h,
+                    r_targets,
+                    r_rows,
+                    r_all_valid,
+                    row_w,
+                    total,
+                    fused_ws,
+                    in_place_weight_grad=in_place_weight_grad,
                 )
-                grad_buf.index_copy_(0, extra, grad_val)
-                grad_buf = grad_buf.view_as(hidden)
-            loss = _BackwardBridge.apply(hidden, grad_buf, total)
-        else:  # packed
-            term_hidden = extra
-            term_weights = torch.zeros(packed.num_terms, dtype=weights.dtype, device=weights.device)
-            w_valid = weights.reshape(-1).index_select(0, packed.valid_flat.to(weights.device))
-            term_weights.index_add_(0, packed.inverse.to(weights.device), w_valid)
-            calc_dtype = torch.promote_types(dh_unit.dtype, torch.float32)
-            grad_term = (dh_unit.to(calc_dtype) * term_weights[:, None].to(calc_dtype)).to(hidden.dtype)
-            loss = _BackwardBridge.apply(term_hidden, grad_term.view_as(term_hidden), total)
-    elif packed is None:
-        loss = _weighted_logp_backward(hidden, shifted, lm_head, weights, total, num_chunks)
-    else:
-        loss = packed.weighted_backward(hidden, lm_head, weights, total, num_chunks)
+            else:
+                term_weights = torch.zeros(packed.num_terms, dtype=weights.dtype, device=weights.device)
+                w_valid = weights.reshape(-1).index_select(0, packed.valid_flat.to(weights.device))
+                term_weights.index_add_(0, packed.inverse.to(weights.device), w_valid)
+                loss = _fused_chunked_weighted_logp_backward(
+                    fused_term_hidden,
+                    fused_flat_term_h,
+                    packed.targets,
+                    None,
+                    True,
+                    term_weights,
+                    total,
+                    fused_ws,
+                    in_place_weight_grad=in_place_weight_grad,
+                )
+        elif packed is None:
+            loss = _weighted_logp_backward(
+                hidden,
+                shifted,
+                lm_head,
+                weights,
+                total,
+                num_chunks,
+                rows=r_rows,
+                all_valid=r_all_valid,
+                in_place_weight_grad=in_place_weight_grad,
+            )
+        else:
+            loss = packed.weighted_backward(
+                hidden, lm_head, weights, total, num_chunks, in_place_weight_grad=in_place_weight_grad
+            )
+    finally:
+        if fused_ws is not None:
+            fused_ws.release()
 
     with torch.no_grad():
         if loss_type == "prod":
@@ -1076,6 +1625,8 @@ def preference_step(
         logps_c, logps_r = scores.detach().chunk(2)
         len_c, len_r = lengths.detach().chunk(2)
         stats_dtype = dpo_loss.dtype
+        len_c_mean = len_c.mean().to(stats_dtype)
+        len_r_mean = len_r.mean().to(stats_dtype)
         stats_tensors = [
             dpo_loss.detach().to(stats_dtype) * (pair_denom / max(num_pairs, 1)),
             r_c.mean().to(stats_dtype),
@@ -1084,32 +1635,28 @@ def preference_step(
             (r_c > r_r).to(stats_dtype).mean(),
             logps_c.mean().to(stats_dtype),
             logps_r.mean().to(stats_dtype),
-            len_c.mean().to(stats_dtype),
-            len_r.mean().to(stats_dtype),
+            len_c_mean,
+            len_r_mean,
             (len_c - len_r).mean().to(stats_dtype),
+            len_c_mean / len_r_mean.clamp(min=1.0),
         ]
         if sft_weight:
             local_chosen = chosen_mask.sum().clamp(min=1.0)
             stats_tensors.append((-(policy_logps * chosen_mask).sum() / local_chosen).to(stats_dtype))
-        vals = torch.stack(stats_tensors).tolist()
-        metrics = {
-            "dpo/loss": vals[0],
-            "rewards/chosen": vals[1],
-            "rewards/rejected": vals[2],
-            "rewards/margins": vals[3],
-            "rewards/accuracies": vals[4],
-            "logps/chosen": vals[5],
-            "logps/rejected": vals[6],
-            "dpo/len_chosen": vals[7],
-            "dpo/len_rejected": vals[8],
-            "dpo/len_diff": vals[9],
-            "dpo/len_ratio": vals[7] / max(vals[8], 1.0),
-        }
-        if sft_weight:
-            metrics["dpo/sft_nll"] = vals[10]
+            stat_keys = _DPO_SFT_METRIC_KEYS
+        else:
+            stat_keys = _DPO_BASE_METRIC_KEYS
+        stats_vec = torch.stack(stats_tensors)
+        if defer_metrics:
+            metrics: dict[str, float] = {}
+            deferred_metrics: tuple[tuple[str, ...], torch.Tensor] | None = (stat_keys, stats_vec)
+        else:
+            vals = stats_vec.tolist()
+            metrics = dict(zip(stat_keys, vals))
+            deferred_metrics = None
         if packed is not None:  # tokens forwarded per token of the pairs' sequences (1 = nothing shared)
             metrics["dpo/forwarded_share"] = packed.row.num_tokens / max(packed.sequence_tokens, 1)
-    return PreferenceStep(loss=loss, metrics=metrics)
+    return PreferenceStep(loss=loss, metrics=metrics, deferred_metrics=deferred_metrics)
 
 
 def _weighted_logp_backward(
@@ -1122,6 +1669,8 @@ def _weighted_logp_backward(
     *,
     compiled: bool | None = None,
     all_valid: bool = False,
+    rows: torch.Tensor | None = None,
+    in_place_weight_grad: bool = False,
 ) -> torch.Tensor:
     """Backpropagate sum(weights * log pi) chunk by chunk and bridge the summed
     hidden-state gradient into the backbone's graph (as chunked CE does).
@@ -1138,21 +1687,33 @@ def _weighted_logp_backward(
     flat_h = hidden.detach().reshape(-1, hidden.shape[-1])
     flat_labels = shifted_labels.reshape(-1)
     flat_w = weights.reshape(-1)
-    if all_valid:
-        n_valid = flat_h.shape[0]
-        if n_valid == 0:
-            return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
-        rows = None
-        targets = flat_labels
-        row_w = flat_w
-    else:
-        rows = torch.nonzero(flat_labels != IGNORE_INDEX).flatten()
-        n_valid = rows.numel()
-        if n_valid == 0:
-            return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
-        all_valid = n_valid == flat_h.shape[0]
-        targets = flat_labels if all_valid else flat_labels.index_select(0, rows)
-        row_w = flat_w if all_valid else flat_w.index_select(0, rows)
+    rows, all_valid, n_valid, targets = _resolve_valid_rows(flat_labels, flat_h.shape[0], rows, all_valid)
+    if n_valid == 0:
+        return _BackwardBridge.apply(hidden, torch.zeros_like(hidden), loss_value)
+    row_w = flat_w if all_valid else flat_w.index_select(0, rows)
+
+    if not fsdp_enabled:
+        unwrapped = _unwrap_linear_head(lm_head)
+        if unwrapped is not None:
+            head_lin, mult, cap = unwrapped
+            c_dtype = _fused_compute_dtype(flat_h)
+            chunk_rows = _fused_dpo_chunk_rows(n_valid, head_lin.weight.shape[0], c_dtype, flat_h.device)
+            ws = _FusedHeadWorkspace(head_lin, mult, cap, c_dtype, chunk_rows, flat_h.device)
+            try:
+                return _fused_chunked_weighted_logp_backward(
+                    hidden,
+                    flat_h,
+                    targets,
+                    rows,
+                    all_valid,
+                    row_w,
+                    loss_value,
+                    ws,
+                    in_place_weight_grad=in_place_weight_grad,
+                )
+            finally:
+                ws.release()
+
     slice_rows = max(1, math.ceil(flat_h.shape[0] / max(num_chunks, 1)))
     use_compiled = hidden.is_cuda if compiled is None else compiled
     grad_buffer = torch.empty_like(flat_h) if all_valid else torch.zeros_like(flat_h)
@@ -1204,7 +1765,7 @@ def _weighted_logp_backward(
         fsdp_head.set_reshard_after_backward(True)
         fsdp_head.set_requires_gradient_sync(True, recurse=False)
         fsdp_head.reshard()
-    return _BackwardBridge.apply(hidden, grad_buffer.view_as(hidden), loss_value)
+    return _BackwardBridge.apply(hidden, grad_buffer.reshape(hidden.shape), loss_value)
 
 
 @torch.no_grad()
@@ -1213,15 +1774,18 @@ def reference_logps(
     get_hidden,
     get_lm_head,
     input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     labels: torch.Tensor,
     num_chunks: int = 1,
     forward_kwargs: dict | None = None,
+    *,
+    rows: torch.Tensor | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """Per-token reference log-probs [2P, S] for a collated preference batch. `forward_kwargs`: the
     batch's images (palingenesis.multimodal.forward_kwargs)."""
     hidden = get_hidden(ref_model, input_ids, attention_mask, **(forward_kwargs or {}))
-    return token_logps(hidden, shift_labels(labels), get_lm_head(ref_model), num_chunks)
+    return token_logps(hidden, shift_labels(labels), get_lm_head(ref_model), num_chunks, rows=rows, all_valid=all_valid)
 
 
 # ==============================================================================
@@ -1258,13 +1822,27 @@ class PreferenceEvaluator:
         self._ref_scores: list[torch.Tensor] | None = None
 
     def _scores(self, model, get_hidden, lm_head, batch, device):
-        ids = batch["input_ids"].to(device)
-        mask = batch["attention_mask"].to(device)
-        shifted = shift_labels(batch["labels"].to(device))
+        dev = torch.device(device)
+        nb = dev.type == "cuda"
+        ids = batch["input_ids"].to(dev, non_blocking=nb)
+        raw_mask = batch["attention_mask"]
+        mask = (
+            None if (raw_mask.device.type == "cpu" and is_right_padded(raw_mask)) else raw_mask.to(dev, non_blocking=nb)
+        )
+        raw_labels = batch["labels"]
+        rows = None
+        all_valid = False
+        if raw_labels.device.type == "cpu":
+            cpu_valid = shift_labels(raw_labels).reshape(-1) != IGNORE_INDEX
+            if bool(cpu_valid.all()):
+                all_valid = True
+            else:
+                rows = torch.nonzero(cpu_valid).flatten().to(dev, non_blocking=nb)
+        shifted = shift_labels(raw_labels.to(dev, non_blocking=nb))
         num_pairs = ids.shape[0] // 2
-        images = {k: v.to(device) for k, v in forward_kwargs(batch, {}).items()}
+        images = {k: v.to(dev, non_blocking=nb) for k, v in forward_kwargs(batch, {}).items()}
         hidden = get_hidden(model, ids, mask, **images)
-        logps = token_logps(hidden, shifted, lm_head, self.num_chunks_for(ids.numel()))
+        logps = token_logps(hidden, shifted, lm_head, self.num_chunks_for(ids.numel()), rows=rows, all_valid=all_valid)
         a = score_weights(shifted, num_pairs, self.ld_alpha)
         return (logps * a).sum(dim=1), a.sum(dim=1)
 

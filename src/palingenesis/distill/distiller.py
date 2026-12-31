@@ -30,12 +30,13 @@ from torch import Tensor, nn
 from palingenesis import stable_softmax as S
 from palingenesis.distill import losses as L
 from palingenesis.distill.cache import CacheLookup, TopKCache, batch_field
-from palingenesis.distill.chunked import chunked_rows_loss, rows_per_slice
+from palingenesis.distill.chunked import SLICE_ELEMENTS, chunked_rows_loss, rows_per_slice
 from palingenesis.distill.config import DistillConfig, TeacherSpec, parse_teachers
 from palingenesis.distill.features import ModuleCapture, model_hidden_size, probe_output_dim
 from palingenesis.distill.teachers import OnlineTeacher
 from palingenesis.distill.views import TeacherView, input_field, positions_field
 from palingenesis.hooks import FeatureSpec
+from palingenesis.loss import _BackwardBridge
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ class TeacherRows:
     lp: Tensor | None = None
     gold_lp: Tensor | None = None
     features: dict = field(default_factory=dict)
+    all_covered: bool = False
 
     def subset(self, index: Tensor) -> TeacherRows:
         def pick(t):
@@ -150,7 +152,7 @@ class Distiller:
         self._lenses: dict[str, tuple] = {}
         self.projections: nn.ModuleDict | None = None
         self.metrics: dict[str, float] = {}
-        self._counts: dict[str, float] = {}
+        self._counts: dict[str, float | Tensor] = {}
         for name, cache in caches.items():
             if config.topk_mode == "tail" and abs(cache.meta.temperature - config.temperature) > 1e-6:
                 raise ValueError(
@@ -278,8 +280,9 @@ class Distiller:
         routes = self.routes()
         teachers: dict[str, TeacherRows] = {}
         for name, spec in self.specs.items():
+            all_route = name not in routes or sources is None
             route = torch.ones_like(rows, dtype=torch.bool)
-            if name in routes and sources is not None:
+            if not all_route:
                 allowed = torch.tensor(sorted(routes[name]), device=rows.device)
                 route = torch.isin(sources, allowed)
             if name in self.caches:
@@ -294,27 +297,41 @@ class Distiller:
                 )
             else:
                 teachers[name] = self._online_rows(
-                    name, batch, input_ids, rows, route, forward_kwargs, teacher_inputs, compute_dtype, autocast
+                    name,
+                    batch,
+                    input_ids,
+                    rows,
+                    route,
+                    all_route,
+                    forward_kwargs,
+                    teacher_inputs,
+                    compute_dtype,
+                    autocast,
                 )
         targets = TeacherTargets(rows=rows, gold=gold, token_weights=weights, teachers=teachers, seq_len=seq_len)
         if self.config.missing == "error" and self.config.kd_weight > 0:
-            uncovered = (~targets.covered()).sum().reshape(1).to(torch.long)
+            # Skip the reduction and host sync when a teacher statically covers every trained row
+            # (same config + batch schema on every rank, so distributed ranks stay in lockstep).
+            if not any(t.all_covered for t in teachers.values()):
+                uncovered = (~targets.covered()).sum().reshape(1).to(torch.long)
 
-            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                # every rank checks at every micro-batch and all raise together: a rank raising alone
-                # would leave the others waiting in the next FSDP collective
-                dist.all_reduce(uncovered, op=dist.ReduceOp.MAX)
-            uncovered = int(uncovered.item())
-            if uncovered:
-                raise MissingTeacherError(
-                    f"{uncovered} of {rows.numel()} trained tokens of a micro-batch (on the worst rank) have no teacher target (a cache "
-                    "built from other data or masking, or a data source routed to no teacher). Rebuild the cache "
-                    "with the training config, or set distill.missing: skip (those tokens then get only the CE term)."
-                )
+                if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                    # every rank checks at every micro-batch and all raise together: a rank raising alone
+                    # would leave the others waiting in the next FSDP collective
+                    dist.all_reduce(uncovered, op=dist.ReduceOp.MAX)
+                uncovered = int(uncovered.item())
+                if uncovered:
+                    raise MissingTeacherError(
+                        f"{uncovered} of {rows.numel()} trained tokens of a micro-batch (on the worst rank) have no teacher target (a cache "
+                        "built from other data or masking, or a data source routed to no teacher). Rebuild the cache "
+                        "with the training config, or set distill.missing: skip (those tokens then get only the CE term)."
+                    )
+                if len(teachers) == 1:
+                    next(iter(teachers.values())).all_covered = True
         return targets
 
     def _online_rows(
-        self, name, batch, input_ids, rows, route, forward_kwargs, teacher_inputs, compute_dtype, autocast
+        self, name, batch, input_ids, rows, route, all_route, forward_kwargs, teacher_inputs, compute_dtype, autocast
     ) -> TeacherRows:
         teacher = self.online[name]
         spec = teacher.spec
@@ -327,10 +344,12 @@ class Distiller:
             positions = batch[positions_field(name)].reshape(-1).index_select(0, rows)
             t_rows = (rows // input_ids.shape[-1]) * t_ids.shape[-1] + positions.clamp(min=0)
             cover = route & (positions >= 0)
+            all_covered = False
         else:
             t_ids, kwargs = (teacher_inputs or {}).get(name, (input_ids, forward_kwargs))
             t_rows = rows
             cover = route
+            all_covered = all_route
         ctx = capture.capturing() if capture is not None else contextlib.nullcontext()
         with ctx:
             hidden = teacher.hidden_states(t_ids, kwargs, compute_dtype, autocast)
@@ -341,7 +360,7 @@ class Distiller:
             for key, out in capture.take().items():
                 feats[key] = out.reshape(-1, out.shape[-1]).index_select(0, t_rows.to(out.device))
         del hidden
-        return TeacherRows(name, spec.weight, cover.to(rows.device), hidden=h, features=feats)
+        return TeacherRows(name, spec.weight, cover.to(rows.device), hidden=h, features=feats, all_covered=all_covered)
 
     def release(self) -> None:
         for teacher in self.online.values():
@@ -353,64 +372,270 @@ class Distiller:
         cfg = self.config
         temperature = self.temperature
         names = list(targets.teachers)
+        any_all_covered = any(targets.teachers[name].all_covered for name in names)
 
         def fn(logits: Tensor, a: int, b: int):
+            r = b - a
             gold = targets.gold[a:b]
-            kd_sum = logits.new_zeros(b - a)
-            w_sum = logits.new_zeros(b - a)
-            out_stats: dict[str, Tensor | float] = {}
+            kd_sum = logits.new_zeros(r)
+            w_sum = logits.new_zeros(r)
             if cfg.kd_weight > 0:
                 for name in names:
                     t = targets.teachers[name]
-                    cover = t.cover[a:b]
-                    n = int(cover.sum())
-                    if n == 0:
-                        continue
-                    sel = torch.nonzero(cover).flatten()
-                    z = logits.index_select(0, sel)
-                    if t.hidden is not None:
-                        teacher = self.online[name]
-                        tl = teacher.logits(t.hidden[a:b].index_select(0, sel.to(t.hidden.device)))
-                        if self._stable_dense(z, tl, teacher):
-                            d = S.forward_kl(z / temperature, tl / temperature) * self.t2
-                            kd_sum = kd_sum.index_add(0, sel, t.weight * d)
-                            w_sum = w_sum.index_add(0, sel, torch.full_like(d, t.weight))
-                            out_stats[f"kd_sum/{name}"] = d.detach().sum()
-                            out_stats[f"kd_tokens/{name}"] = n
-                            continue
-                        lp, lq, mask = self._dense(z, tl, teacher)
-                    else:
+                    if t.all_covered:
+                        if t.hidden is not None:
+                            teacher = self.online[name]
+                            tl = teacher.logits(t.hidden[a:b])
+                            if self._stable_dense(logits, tl, teacher):
+                                d = S.forward_kl(logits / temperature, tl / temperature) * self.t2
+                            else:
+                                lp, lq, mask = self._dense(logits, tl, teacher)
+                                d = L.divergence(lp, lq, mask, cfg.divergence, cfg.beta) * self.t2
+                        else:
+                            cache = self.caches[name]
+                            gold_lp = None if t.gold_lp is None else t.gold_lp[a:b]
+                            lp, lq, mask = L.sparse_support(
+                                logits,
+                                t.ids[a:b],
+                                t.lp[a:b],
+                                gold,
+                                gold_lp,
+                                temperature,
+                                cfg.topk_mode,
+                                cache.meta.temperature,
+                            )
+                            if cfg.topk_mode == "tail":  # the teacher's mass on its stored support
+                                _add_stat(stats, f"topk_mass/{name}", (lp[:, :-1].exp() * mask[:, :-1]).sum().detach())
+                            d = L.divergence(lp, lq, mask, cfg.divergence, cfg.beta) * self.t2
+                        kd_sum = kd_sum + t.weight * d
+                        w_sum = w_sum + t.weight
+                        _add_stat(stats, f"kd_sum/{name}", d.detach().sum())
+                        _add_stat(stats, f"kd_tokens/{name}", r)
+                    elif t.hidden is None:
+                        # Cached teacher with partial coverage: mask uncovered rows in-place on device so
+                        # we avoid per-slice cover.sum() and nonzero() host syncs.
+                        cover = t.cover[a:b]
+                        cover_f = cover.to(logits.dtype)
                         cache = self.caches[name]
+                        ids_slice = torch.where(cover[:, None], t.ids[a:b], -1)
+                        gold_lp = None if t.gold_lp is None else torch.where(cover, t.gold_lp[a:b], float("nan"))
                         lp, lq, mask = L.sparse_support(
-                            z,
-                            t.ids[a:b].index_select(0, sel),
-                            t.lp[a:b].index_select(0, sel),
-                            gold.index_select(0, sel),
-                            t.gold_lp[a:b].index_select(0, sel),
+                            logits,
+                            ids_slice,
+                            t.lp[a:b],
+                            gold,
+                            gold_lp,
                             temperature,
                             cfg.topk_mode,
                             cache.meta.temperature,
                         )
-                        if cfg.topk_mode == "tail":  # the teacher's mass on its stored support
-                            out_stats[f"topk_mass/{name}"] = (lp[:, :-1].exp() * mask[:, :-1]).sum().detach()
-                    d = L.divergence(lp, lq, mask, cfg.divergence, cfg.beta) * self.t2
-                    kd_sum = kd_sum.index_add(0, sel, t.weight * d)
-                    w_sum = w_sum.index_add(0, sel, torch.full_like(d, t.weight))
-                    out_stats[f"kd_sum/{name}"] = d.detach().sum()
-                    out_stats[f"kd_tokens/{name}"] = n
+                        if cfg.topk_mode == "tail":
+                            _add_stat(
+                                stats,
+                                f"topk_mass/{name}",
+                                ((lp[:, :-1].exp() * mask[:, :-1]).sum(-1) * cover_f).sum().detach(),
+                            )
+                        d = L.divergence(lp, lq, mask, cfg.divergence, cfg.beta) * self.t2
+                        d_masked = torch.where(cover, d, torch.zeros_like(d))
+                        kd_sum = kd_sum + t.weight * d_masked
+                        w_sum = w_sum + t.weight * cover_f
+                        _add_stat(stats, f"kd_sum/{name}", d_masked.detach().sum())
+                        _add_stat(stats, f"kd_tokens/{name}", cover_f.sum().detach())
+                    else:
+                        # Online teacher with partial coverage (source routing / context view): compact to
+                        # covered rows once so the teacher's full-vocab lm_head projection skips uncovered rows.
+                        sel = torch.nonzero(t.cover[a:b]).flatten()
+                        n = sel.numel()
+                        if n == 0:
+                            continue
+                        z = logits.index_select(0, sel)
+                        teacher = self.online[name]
+                        tl = teacher.logits(t.hidden[a:b].index_select(0, sel.to(t.hidden.device)))
+                        if self._stable_dense(z, tl, teacher):
+                            d = S.forward_kl(z / temperature, tl / temperature) * self.t2
+                        else:
+                            lp, lq, mask = self._dense(z, tl, teacher)
+                            d = L.divergence(lp, lq, mask, cfg.divergence, cfg.beta) * self.t2
+                        kd_sum = kd_sum.index_add(0, sel, t.weight * d)
+                        w_sum = w_sum.index_add(0, sel, torch.full_like(d, t.weight))
+                        _add_stat(stats, f"kd_sum/{name}", d.detach().sum())
+                        _add_stat(stats, f"kd_tokens/{name}", n)
             kd = torch.where(w_sum > 0, kd_sum / w_sum.clamp(min=1e-12), torch.zeros_like(kd_sum))
             per_row = cfg.kd_weight * kd
             # always reported (the logits are here anyway)
             ce = S.cross_entropy(logits, gold) if self.stable_softmax else L.gold_cross_entropy(logits, gold)
-            out_stats["ce_sum"] = ce.detach().sum()
+            _add_stat(stats, "ce_sum", ce.detach().sum())
             if cfg.ce_weight > 0:
                 per_row = per_row + cfg.ce_weight * ce
-            out_stats["kd_sum"] = (kd.detach() * (w_sum > 0)).sum()
-            out_stats["kd_tokens"] = int((w_sum > 0).sum())
-            out_stats["tokens"] = b - a
-            return (targets.token_weights[a:b] * per_row).sum(), out_stats
+            if any_all_covered and cfg.kd_weight > 0:
+                _add_stat(stats, "kd_sum", kd.detach().sum())
+                _add_stat(stats, "kd_tokens", r)
+            else:
+                covered_mask = w_sum > 0
+                _add_stat(stats, "kd_sum", (kd.detach() * covered_mask).sum())
+                _add_stat(stats, "kd_tokens", covered_mask.sum().detach())
+            _add_stat(stats, "tokens", r)
+            # Stats stay on device in `stats` (no per-micro-batch .tolist() sync in chunked_rows_loss).
+            return (targets.token_weights[a:b] * per_row).sum(), {}
 
         return fn
+
+    def _can_indexed_renorm(self, targets: TeacherTargets, head: nn.Module) -> tuple[nn.Linear, float, float] | None:
+        """Whether cached topk_mode='renorm' can project only the K gathered rows of `head` (O(m*K*H) vs O(m*V*H)).
+
+        Only applies when the objective strictly depends on the top-K (+gold) logits (ce_weight == 0, cached
+        teachers only) and `head` is an unsharded, unhooked plain nn.Linear (optionally under PostProcessedHead)."""
+        from torch.distributed.fsdp import FSDPModule
+
+        from palingenesis.logits import PostProcessedHead
+
+        cfg = self.config
+        if cfg.topk_mode != "renorm" or cfg.ce_weight > 0 or cfg.kd_weight <= 0 or not targets.teachers:
+            return None
+        if any(t.hidden is not None for t in targets.teachers.values()):
+            return None
+        multiplier, softcap = 1.0, 0.0
+        outer = head
+        if isinstance(head, PostProcessedHead):
+            if head._forward_hooks or head._forward_pre_hooks or head._backward_hooks or head._backward_pre_hooks:
+                return None
+            multiplier = float(head.multiplier)
+            softcap = float(head.softcap or 0.0)
+            head = head.head
+        if isinstance(outer, FSDPModule) or isinstance(head, FSDPModule):
+            return None
+        if type(head) is not nn.Linear:
+            return None
+        if head._forward_hooks or head._forward_pre_hooks or head._backward_hooks or head._backward_pre_hooks:
+            return None
+        if hasattr(head.weight, "device_mesh") or (head.bias is not None and hasattr(head.bias, "device_mesh")):
+            return None
+        vocab = int(head.weight.shape[0])
+        total_k = sum(int(t.ids.shape[-1]) + 1 for t in targets.teachers.values())
+        if total_k * 4 >= vocab:
+            return None
+        return head, multiplier, softcap
+
+    def _indexed_renorm_loss(
+        self,
+        hidden: Tensor,
+        targets: TeacherTargets,
+        linear: nn.Linear,
+        multiplier: float,
+        softcap: float,
+        denom: float,
+        stats: dict,
+    ) -> Tensor:
+        """Exact cached topk_mode='renorm' loss projecting only each row's K (+gold) teacher token ids."""
+        cfg = self.config
+        temperature = self.temperature
+        names = list(targets.teachers)
+        any_all_covered = any(targets.teachers[name].all_covered for name in names)
+        flat = hidden.reshape(-1, hidden.shape[-1])
+        n = targets.rows.numel()
+        want_hidden = hidden.requires_grad and torch.is_grad_enabled()
+        need_grad = torch.is_grad_enabled() and (
+            hidden.requires_grad
+            or linear.weight.requires_grad
+            or (linear.bias is not None and linear.bias.requires_grad)
+        )
+        total = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        if n == 0:
+            return total + hidden.sum() * 0.0 if hidden.requires_grad else total
+        vocab, h_dim = int(linear.weight.shape[0]), int(linear.weight.shape[1])
+        max_k = max(int(t.ids.shape[-1]) + 1 for t in targets.teachers.values())
+        slice_rows = (
+            self.config.rows_per_slice
+            if self.config.rows_per_slice > 0
+            else max(1, SLICE_ELEMENTS // max(1, max_k * h_dim))
+        )
+        grad = torch.zeros_like(flat) if want_hidden else None
+        source = flat.detach()
+        for a in range(0, n, slice_rows):
+            b = min(a + slice_rows, n)
+            r = b - a
+            idx = targets.rows[a:b]
+            h = source.index_select(0, idx)
+            if want_hidden:
+                h.requires_grad_(True)
+            grad_ctx = torch.enable_grad() if need_grad else torch.no_grad()
+            with grad_ctx, torch.autocast(hidden.device.type, enabled=False):
+                gold = targets.gold[a:b]
+                kd_sum = torch.zeros(r, device=hidden.device, dtype=torch.float32)
+                w_sum = torch.zeros(r, device=hidden.device, dtype=torch.float32)
+                h_fp32 = h.float().unsqueeze(-1)  # [r, H, 1]
+                for name in names:
+                    t = targets.teachers[name]
+                    cache = self.caches[name]
+                    ids = t.ids[a:b].long()
+                    tlp = t.lp[a:b].float()
+                    gold_lp = None if t.gold_lp is None else t.gold_lp[a:b]
+                    if not t.all_covered:
+                        cover = t.cover[a:b]
+                        cover_f = cover.to(torch.float32)
+                        ids = torch.where(cover[:, None], ids, -1)
+                        if gold_lp is not None:
+                            gold_lp = torch.where(cover, gold_lp, float("nan"))
+                    valid = (ids >= 0) & (ids < vocab) & torch.isfinite(tlp)
+                    if gold_lp is not None:
+                        g = gold.long()
+                        glp = gold_lp.float()
+                        in_topk = ((ids == g[:, None]) & valid).any(-1)
+                        extra_ok = (~in_topk) & (g >= 0) & (g < vocab) & torch.isfinite(glp)
+                        ids = torch.cat([ids, g.clamp(min=0)[:, None]], -1)
+                        tlp = torch.cat([tlp, glp.nan_to_num(L._NEG)[:, None]], -1)
+                        valid = torch.cat([valid, extra_ok[:, None]], -1)
+                    safe = ids.clamp(0, vocab - 1)
+                    w_gathered = F.embedding(safe, linear.weight)  # [r, K(+1), H]
+                    z = torch.bmm(w_gathered.float(), h_fp32).squeeze(-1)
+                    if linear.bias is not None:
+                        z = z + F.embedding(safe, linear.bias.unsqueeze(-1)).squeeze(-1).float()
+                    if multiplier != 1.0:
+                        z = z * multiplier
+                    if softcap:
+                        z = softcap * torch.tanh(z / softcap)
+                    lq = torch.log_softmax((z / temperature).masked_fill(~valid, L._NEG), -1)
+                    tl = (tlp * cache.meta.temperature / temperature).masked_fill(~valid, L._NEG)
+                    lp = torch.log_softmax(tl, -1)
+                    d = L.divergence(lp, lq, valid, cfg.divergence, cfg.beta) * self.t2
+                    if t.all_covered:
+                        kd_sum = kd_sum + t.weight * d
+                        w_sum = w_sum + t.weight
+                        _add_stat(stats, f"kd_sum/{name}", d.detach().sum())
+                        _add_stat(stats, f"kd_tokens/{name}", r)
+                    else:
+                        d_masked = torch.where(cover, d, torch.zeros_like(d))
+                        kd_sum = kd_sum + t.weight * d_masked
+                        w_sum = w_sum + t.weight * cover_f
+                        _add_stat(stats, f"kd_sum/{name}", d_masked.detach().sum())
+                        _add_stat(stats, f"kd_tokens/{name}", cover_f.sum().detach())
+                kd = torch.where(w_sum > 0, kd_sum / w_sum.clamp(min=1e-12), torch.zeros_like(kd_sum))
+                slice_loss = (targets.token_weights[a:b] * (cfg.kd_weight * kd)).sum()
+                scaled = slice_loss / denom
+                if any_all_covered:
+                    _add_stat(stats, "kd_sum", kd.detach().sum())
+                    _add_stat(stats, "kd_tokens", r)
+                else:
+                    covered_mask = w_sum > 0
+                    _add_stat(stats, "kd_sum", (kd.detach() * covered_mask).sum())
+                    _add_stat(stats, "kd_tokens", covered_mask.sum().detach())
+                _add_stat(stats, "tokens", r)
+            if need_grad and scaled.requires_grad:
+                scaled.backward()
+                if want_hidden and h.grad is not None:
+                    grad.index_add_(0, idx, h.grad.to(grad.dtype))
+            total = total + scaled.detach().float()
+        if not want_hidden:
+            return total
+        return _BackwardBridge.apply(hidden, grad.view_as(hidden), total)
+
+    def _head_loss(self, hidden: Tensor, targets: TeacherTargets, head: nn.Module, denom: float, stats: dict) -> Tensor:
+        indexed = self._can_indexed_renorm(targets, head)
+        if indexed is not None:
+            linear, multiplier, softcap = indexed
+            return self._indexed_renorm_loss(hidden, targets, linear, multiplier, softcap, denom, stats)
+        slice_rows = rows_per_slice(int(head.weight.shape[0]), self.config.rows_per_slice)
+        return chunked_rows_loss(hidden, targets.rows, head, self._slice_fn(targets, stats), denom, slice_rows, stats)
 
     def _stable_dense(self, z: Tensor, teacher_logits: Tensor, teacher: OnlineTeacher) -> bool:
         """The stable forward KL applies: asked for, forward KL, and one vocabulary on both sides."""
@@ -427,9 +652,15 @@ class Distiller:
         swap = teacher.bridge.swap
         lq = lq_full[:, :size]
         if swap:
-            src = torch.tensor(list(swap), device=z.device)
-            dst = torch.tensor(list(swap.values()), device=z.device)
-            lq = lq.index_copy(1, dst, torch.logaddexp(lq[:, dst], lq_full[:, src]))
+            # Group by destination so multiple source EOS tokens mapping to the same target accumulate via logaddexp
+            # instead of overwriting one another.
+            by_dst: dict[int, list[int]] = {}
+            for src_id, dst_id in swap.items():
+                by_dst.setdefault(dst_id, []).append(src_id)
+            lq = lq.clone()
+            for dst_id, src_ids in by_dst.items():
+                parts = [lq[:, dst_id : dst_id + 1]] + [lq_full[:, s : s + 1] for s in src_ids]
+                lq[:, dst_id] = torch.logsumexp(torch.cat(parts, dim=1), dim=1)
         lp = F.log_softmax(teacher_logits.float() / self.temperature, -1)[:, :size]
         if lp.shape[-1] < size:  # a teacher head narrower than its tokenizer: pad with no mass
             lp = torch.nn.functional.pad(lp, (0, size - lp.shape[-1]), value=-1e30)
@@ -446,9 +677,8 @@ class Distiller:
     ) -> tuple[Tensor, dict]:
         """The distillation loss of a micro-batch (differentiable; the head's gradients are already
         accumulated, the backbone's flow at the caller's backward)."""
-        stats: dict[str, float] = {}
-        slice_rows = rows_per_slice(int(head.weight.shape[0]), self.config.rows_per_slice)
-        loss = chunked_rows_loss(hidden, targets.rows, head, self._slice_fn(targets, stats), denom, slice_rows, stats)
+        stats: dict[str, float | Tensor] = {}
+        loss = self._head_loss(hidden, targets, head, denom, stats)
         feature_loss, feature_stats = self.feature_loss(targets, student_features, denom, progress)
         if feature_loss is not None:
             loss = loss + feature_loss
@@ -478,11 +708,16 @@ class Distiller:
             t_rows = targets.teachers.get(via)
             if s is None or t_rows is None or spec.name not in t_rows.features:
                 continue
-            cover = torch.nonzero(t_rows.cover).flatten()
-            pairs[spec.name] = (
-                s.index_select(0, cover.to(s.device)),
-                t_rows.features[spec.name].index_select(0, cover.to(t_rows.features[spec.name].device)).to(s.device),
-            )
+            if t_rows.all_covered:
+                pairs[spec.name] = (s, t_rows.features[spec.name].to(s.device))
+            else:
+                cover = torch.nonzero(t_rows.cover).flatten()
+                pairs[spec.name] = (
+                    s.index_select(0, cover.to(s.device)),
+                    t_rows.features[spec.name]
+                    .index_select(0, cover.to(t_rows.features[spec.name].device))
+                    .to(s.device),
+                )
         return pairs
 
     def feature_loss(self, targets, student_features, denom, progress) -> tuple[Tensor | None, dict]:
@@ -495,8 +730,12 @@ class Distiller:
                 continue
             s, t = pairs[spec.name]
             via = self._feature_via[spec.name]
-            cover = torch.nonzero(targets.teachers[via].cover).flatten()
-            w = targets.token_weights.index_select(0, cover).to(s.device)
+            t_rows = targets.teachers[via]
+            if t_rows.all_covered:
+                w = targets.token_weights.to(s.device)
+            else:
+                cover = torch.nonzero(t_rows.cover).flatten()
+                w = targets.token_weights.index_select(0, cover).to(s.device)
             weight = spec.weight_at(progress)
             if spec.loss == "lens_kl":
                 term, per_row = self._lens_loss(spec, s, t, w, denom)
@@ -505,7 +744,7 @@ class Distiller:
                 per_row = L.feature_loss(s, t, spec.loss)
                 term = weight * (w * per_row).sum() / denom
             total = term if total is None else total + term
-            stats[f"feature_sum/{spec.name}"] = float(per_row.detach().sum())
+            stats[f"feature_sum/{spec.name}"] = per_row.detach().sum()
             stats[f"feature_tokens/{spec.name}"] = float(per_row.numel())
         return total, stats
 
@@ -544,9 +783,8 @@ class Distiller:
             inside = torch.nonzero((r_t >= lo) & (r_t < hi)).flatten()
             local = r_b.index_select(0, inside) * (hi - lo) + (r_t.index_select(0, inside) - lo)
             sub = targets.subset(inside, local)
-            stats: dict[str, float] = {}
-            slice_rows = rows_per_slice(int(head.weight.shape[0]), self.config.rows_per_slice)
-            out = chunked_rows_loss(hidden, sub.rows, head, self._slice_fn(sub, stats), denom, slice_rows, stats)
+            stats: dict[str, float | Tensor] = {}
+            out = self._head_loss(hidden, sub, head, denom, stats)
             if torch.is_grad_enabled():  # stage 2 sees each chunk once: count it there
                 self._accumulate(stats)
             return out
@@ -557,24 +795,45 @@ class Distiller:
 
     def _accumulate(self, stats: dict) -> None:
         for k, v in stats.items():
-            self._counts[k] = self._counts.get(k, 0.0) + float(v)
+            if torch.is_tensor(v):
+                vt = v.detach().float()
+                prev = self._counts.get(k)
+                self._counts[k] = vt if prev is None else prev + vt
+            else:
+                prev = self._counts.get(k)
+                if torch.is_tensor(prev):
+                    self._counts[k] = prev + float(v)
+                else:
+                    self._counts[k] = (0.0 if prev is None else prev) + float(v)
 
     def pop_metrics(self, all_ranks: bool = False) -> dict[str, float]:
         """Means since the last call: train/kd_loss (per covered token), train/kd/<teacher>,
         train/gold_ce (CE on the gold tokens), train/feature/<name>, train/kd_coverage, train/topk_mass/<teacher>. all_ranks: the sums are
         added up over the ranks first, which must all call this at the same step."""
-        c, self._counts = self._counts, {}
+        raw, self._counts = self._counts, {}
+        c: dict[str, float] = {}
+        by_dev: dict[torch.device, list[tuple[str, Tensor]]] = {}
+        for k, v in raw.items():
+            if torch.is_tensor(v):
+                t = v.detach().float().reshape(())
+                by_dev.setdefault(t.device, []).append((k, t))
+            else:
+                c[k] = float(v)
+        for items in by_dev.values():
+            for (k, _), val in zip(items, torch.stack([t for _, t in items]).tolist()):
+                c[k] = float(val)
         if all_ranks:  # as objects: a rank whose rows had no token of a teacher does not have its keys
             import torch.distributed as dist
 
             ranks: list = [None] * dist.get_world_size()
-            dist.all_gather_object(ranks, {k: float(v) for k, v in c.items()})
+            dist.all_gather_object(ranks, c)
             c = {k: sum(r.get(k, 0.0) for r in ranks) for k in sorted({k for r in ranks for k in r})}
         out = {}
         if c.get("kd_tokens"):
             out["train/kd_loss"] = c["kd_sum"] / c["kd_tokens"]
         if c.get("tokens"):
-            out["train/gold_ce"] = c.get("ce_sum", 0.0) / c["tokens"]
+            if "ce_sum" in c:
+                out["train/gold_ce"] = c["ce_sum"] / c["tokens"]
             out["train/kd_coverage"] = c.get("kd_tokens", 0.0) / c["tokens"]
         for k, v in c.items():
             if k.startswith("kd_sum/"):
@@ -619,6 +878,14 @@ class Lens(nn.Module):
         norm_params = {k: v.detach() for k, v in self.norm.named_parameters()}
         head_params = {k: v.detach() for k, v in self.head.named_parameters()}
         return functional_call(self.head, head_params, (functional_call(self.norm, norm_params, (hidden,)),))
+
+
+def _add_stat(stats: dict, key: str, value) -> None:
+    prev = stats.get(key)
+    if prev is None:
+        stats[key] = value
+    else:
+        stats[key] = prev + value
 
 
 def _key(name: str) -> str:

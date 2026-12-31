@@ -127,6 +127,23 @@ def verify_output_head(
     return diff
 
 
+def is_right_padded(attention_mask: torch.Tensor | None) -> bool:
+    """Whether a 2D mask has padding only at the right end of each row (no 0 before a 1).
+
+    Under causal attention (including sliding-window and causal linear-attention layers),
+    right-padding tokens never affect earlier real tokens. Dropping a right-padded 2D mask
+    (`attention_mask=None`) avoids transformers' `padding_mask.all()` CUDA->CPU sync inside
+    SDPA mask creation and lets SDPA take the causal Flash Attention fast path.
+
+    Callers should pass a CPU mask to avoid introducing a host sync on CUDA tensors.
+    """
+    if attention_mask is None or attention_mask.ndim != 2:
+        return False
+    if attention_mask.shape[1] <= 1:
+        return True
+    return not bool((attention_mask[:, 1:] > attention_mask[:, :-1]).any())
+
+
 def _last_hidden(outputs):
     if hasattr(outputs, "last_hidden_state"):
         return outputs.last_hidden_state
@@ -145,6 +162,18 @@ def final_hidden_states(
     only applied to the last position (logits_to_keep=1), so its cost is negligible.
     """
     from torch.distributed.fsdp import FSDPModule
+
+    # Drop a right-padded 2D CPU mask on causal models (no KV cache) without touching CUDA tensors:
+    # avoids transformers' `padding_mask.all()` sync and enables SDPA's causal fast path.
+    if (
+        attention_mask is not None
+        and attention_mask.device.type == "cpu"
+        and attention_mask.ndim == 2
+        and kwargs.get("past_key_values") is None
+    ):
+        cfg = getattr(_unwrap_ddp(model), "config", None)
+        if cfg is not None and getattr(cfg, "is_causal", True) and is_right_padded(attention_mask):
+            attention_mask = None
 
     backbone = backbone_of(model)
     if not isinstance(model, (FSDPModule, nn.parallel.DistributedDataParallel)):

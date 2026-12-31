@@ -395,7 +395,10 @@ class RLPipeline:
             if self.duet is not None and group:
                 row_idx = group[0].info.get("_duet_index")
                 if row_idx is not None:
-                    self.duet.observe(int(row_idx), [t.reward for t in group if t.scored])
+                    self.duet.observe(
+                        int(row_idx),
+                        [t.info.get("_unaided_reward", t.reward) for t in group if t.scored],
+                    )
             finished.append(group)
             if any(t.rewards.get("env/metric/verifier_failed") for t in group):
                 counts["verifier_failed"] += 1  # a broken verifier, not a failure of the policy (the queue skips it)
@@ -404,6 +407,8 @@ class RLPipeline:
             if (
                 self.config.loss.baseline == "cips"
                 and self.config.loss.cips_train_all_incorrect
+                and any(t.trained for t in group)
+                and sum(1 for t in group if t.scored) >= 2
                 and any(t.scored and t.reward < self.config.loss.cips_reward_threshold for t in group)
                 and all(t.reward < self.config.loss.cips_reward_threshold for t in group if t.scored)
             ):
@@ -447,17 +452,26 @@ class RLPipeline:
             ):
                 break  # carry the final slowest stragglers into the next batch as partial rollouts
             done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+            done_groups: list[list[Trajectory]] = []
             for task in done:
                 group = task.result()
+                done_groups.append(group)
                 if account(group):
                     (kept if len(kept) < target else self.carry if keep_surplus else []).append(group)
-                # Mid-episode forking / Tree-GRPO (rollout.branch_at_error / rollout.branch_at_loop): fork sibling
-                # continuations from failed multi-turn trajectories right before their first failing or repeating turn
-                # so shared prefixes collapse under train.packing: tree and advantages focus on the recovery decision.
-                if (r.branch_at_error or r.branch_at_loop) and r.branch_max_forks > 0 and self.env_pool is not None:
-                    for fork_group in await self._branch_from_errors(group, temperature):
-                        if account(fork_group):
-                            (kept if len(kept) < target else self.carry if keep_surplus else []).append(fork_group)
+            # Mid-episode forking / Tree-GRPO (rollout.branch_at_error / rollout.branch_at_loop): submit sibling
+            # continuations concurrently into in_flight right before their first failing or repeating turn so
+            # forks overlap remaining rollouts instead of blocking _collect serially, and skip forking once full.
+            if (
+                len(kept) < target
+                and (r.branch_at_error or r.branch_at_loop)
+                and r.branch_max_forks > 0
+                and self.env_pool is not None
+            ):
+                for group in done_groups:
+                    if any("forked_reason" in t.info for t in group):
+                        continue
+                    for row, prefix, reason in self._fork_prefixes(group):
+                        in_flight.add(asyncio.create_task(self._run_fork_group(row, prefix, reason, temperature)))
         if keep_surplus:
             self.continuing = in_flight  # partial rollouts: they finish during the next batch
         else:
@@ -596,8 +610,11 @@ class RLPipeline:
                 if rescued_esc:
                     for t in rescued_esc:
                         t.info["effort_escalated"] = next_effort
+                        if revisit:
+                            t.info["revisit"] = True
                     order = sorted(range(len(group)), key=lambda i: group[i].reward)
                     for slot, rt in zip(order, rescued_esc):
+                        rt.info["_unaided_reward"] = group[slot].reward
                         group[slot] = rt
                 elif hint_group:
                     rescued_hint = [
@@ -606,9 +623,12 @@ class RLPipeline:
                     if rescued_hint:
                         for t in rescued_hint:
                             t.info["hint_rescued"] = True
+                            if revisit:
+                                t.info["revisit"] = True
                         # Replace the lowest-reward failed trajectories in the group so group size stays fixed
                         order = sorted(range(len(group)), key=lambda i: group[i].reward)
                         for slot, rt in zip(order, rescued_hint):
+                            rt.info["_unaided_reward"] = group[slot].reward
                             group[slot] = rt
         if training:
             if orig_scored:
@@ -640,8 +660,8 @@ class RLPipeline:
             and not any(r.accepts_all or {"env", "envs"} & r.accepts for r in self.rewards)
         )
 
-    async def _branch_from_errors(self, group: list[Trajectory], temperature: Any) -> list[list[Trajectory]]:
-        """Spawn mid-episode forked groups from failed multi-turn trajectories right before their first error or loop turn."""
+    def _fork_prefixes(self, group: list[Trajectory]) -> list[tuple[dict, list[dict], str]]:
+        """Extract up to `branch_max_forks` (row, replay_prefix, reason) tuples from failed multi-turn trajectories."""
         r = self.config.rollout
         use_error = r.branch_at_error or not r.branch_at_loop
         use_loop = r.branch_at_loop
@@ -662,27 +682,40 @@ class RLPipeline:
                 if profile:
                     fork_row["harness_profile"] = profile
                 prefixes.append((fork_row, prefix, reason))
-        fork_groups: list[list[Trajectory]] = []
-        for row, prefix, reason in prefixes:
-            fork_gid = next(self.group_ids)
-            results = await asyncio.gather(
-                *(
-                    self._episode(row, fork_gid, temperature, True, False, replay_prefix=prefix)
-                    for _ in range(r.branch_size)
-                )
+        return prefixes
+
+    async def _run_fork_group(self, row: dict, prefix: list[dict], reason: str, temperature: Any) -> list[Trajectory]:
+        """Run one mid-episode forked group of `branch_size` sibling trajectories, score, and release envs."""
+        r = self.config.rollout
+        fork_gid = next(self.group_ids)
+        results = await asyncio.gather(
+            *(
+                self._episode(row, fork_gid, temperature, True, False, replay_prefix=prefix)
+                for _ in range(r.branch_size)
             )
-            fgroup = [t for t, _ in results]
-            fenvs = [env for _, env in results]
-            for t in fgroup:
-                t.info["forked_prefix_messages"] = len(prefix)
-                t.info["forked_reason"] = reason
-            try:
-                await self._score(fgroup, fenvs)
-            finally:
-                if self.env_pool is not None:
-                    await asyncio.gather(*(self.env_pool.release(env) for env in fenvs if env is not None))
-            fork_groups.append(fgroup)
-        return fork_groups
+        )
+        fgroup = [t for t, _ in results]
+        fenvs = [env for _, env in results]
+        for t in fgroup:
+            t.info["forked_prefix_messages"] = len(prefix)
+            t.info["forked_reason"] = reason
+        try:
+            await self._score(fgroup, fenvs)
+        finally:
+            if self.env_pool is not None:
+                await asyncio.gather(*(self.env_pool.release(env) for env in fenvs if env is not None))
+        return fgroup
+
+    async def _branch_from_errors(self, group: list[Trajectory], temperature: Any) -> list[list[Trajectory]]:
+        """Spawn mid-episode forked groups from failed multi-turn trajectories right before their first error or loop turn."""
+        prefixes = self._fork_prefixes(group)
+        if not prefixes:
+            return []
+        return list(
+            await asyncio.gather(
+                *(self._run_fork_group(row, prefix, reason, temperature) for row, prefix, reason in prefixes)
+            )
+        )
 
     async def _episode(
         self,
@@ -1292,7 +1325,7 @@ class RLPipeline:
                     ) / len(full)
             return {
                 **extra,
-                "reward_all": sum(t.reward for t in ts) / len(ts),
+                "reward_all": sum(t.info.get("_unaided_reward", t.reward) for t in ts) / len(ts),
                 "pass@1": sum(_unaided_pass(t) for t in ts) / len(ts),
                 f"pass@{self.config.rollout.group_size}": sum(any(_unaided_pass(t) for t in g) for g in gs) / len(gs),
                 "surprisal": -sum(sampled) / max(1, len(sampled)),

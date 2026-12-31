@@ -105,36 +105,52 @@ if triton is not None:
         SOFTCAP_T: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Per row: lse_s, lse_t, KL, S, k1 in one streaming pass over both rows of logits."""
+        """Per row: lse_s, lse_t, KL, S, k1 in one streaming pass over both rows of logits.
+
+        Maintains per-lane online softmax accumulators in registers across the V-loop and performs
+        a single cross-lane reduction at the end of the row (instead of per-block warp reductions)."""
+        LOG2E: tl.constexpr = 1.4426950408889634
         row = tl.program_id(0).to(tl.int64)
         zs_row = zs_ptr + row * stride_s
         zt_row = zt_ptr + row * stride_t
-        m_s = -float("inf")
-        l_s = 0.0
-        m_t = -float("inf")
-        l_t = 0.0
-        a = 0.0  # sum_{v<n} exp(y_s - m_s) (y_s - y_t)
-        b = 0.0  # sum_{v<n} exp(y_s - m_s)
+        m_s = tl.full([BLOCK], -float("inf"), tl.float32)
+        l_s = tl.zeros([BLOCK], tl.float32)
+        m_t = tl.full([BLOCK], -float("inf"), tl.float32)
+        l_t = tl.zeros([BLOCK], tl.float32)
+        a = tl.zeros([BLOCK], tl.float32)  # sum_{v<n} exp(y_s - m_s) (y_s - y_t)
+        b = tl.zeros([BLOCK], tl.float32)  # sum_{v<n} exp(y_s - m_s)
         v_max = tl.maximum(v_s, v_t)
         for start in range(0, v_max, BLOCK):
             cols = start + tl.arange(0, BLOCK)
-            ys = _transform(tl.load(zs_row + cols, mask=cols < v_s, other=0.0), cols < v_s, mult_s, cap_s, SOFTCAP_S)
-            yt = _transform(tl.load(zt_row + cols, mask=cols < v_t, other=0.0), cols < v_t, mult_t, cap_t, SOFTCAP_T)
-            new_m_s = tl.maximum(m_s, tl.max(ys, 0))
-            scale = tl.exp(m_s - new_m_s)
-            e = tl.exp(ys - new_m_s)
-            shared = cols < n_shared
-            l_s = l_s * scale + tl.sum(e, 0)
-            a = a * scale + tl.sum(tl.where(shared, e * (ys - yt), 0.0), 0)
-            b = b * scale + tl.sum(tl.where(shared, e, 0.0), 0)
+            valid_s = cols < v_s
+            valid_t = cols < v_t
+            ys = _transform(tl.load(zs_row + cols, mask=valid_s, other=0.0), valid_s, mult_s, cap_s, SOFTCAP_S)
+            yt = _transform(tl.load(zt_row + cols, mask=valid_t, other=0.0), valid_t, mult_t, cap_t, SOFTCAP_T)
+            new_m_s = tl.maximum(m_s, ys)
+            scale_s = tl.where(m_s > -float("inf"), tl.math.exp2((m_s - new_m_s) * LOG2E), 0.0)
+            e_s = tl.where(ys > -float("inf"), tl.math.exp2((ys - new_m_s) * LOG2E), 0.0)
+            shared = (cols < n_shared) & (ys > -float("inf")) & (yt > -float("inf"))
+            l_s = l_s * scale_s + e_s
+            a = a * scale_s + tl.where(shared, e_s * (ys - yt), 0.0)
+            b = b * scale_s + tl.where(shared, e_s, 0.0)
             m_s = new_m_s
-            new_m_t = tl.maximum(m_t, tl.max(yt, 0))
-            l_t = l_t * tl.exp(m_t - new_m_t) + tl.sum(tl.exp(yt - new_m_t), 0)
+            new_m_t = tl.maximum(m_t, yt)
+            scale_t = tl.where(m_t > -float("inf"), tl.math.exp2((m_t - new_m_t) * LOG2E), 0.0)
+            e_t = tl.where(yt > -float("inf"), tl.math.exp2((yt - new_m_t) * LOG2E), 0.0)
+            l_t = l_t * scale_t + e_t
             m_t = new_m_t
-        lse_s = m_s + tl.log(l_s)
-        lse_t = m_t + tl.log(l_t)
-        mass = b / l_s
-        kl = a / l_s + mass * (lse_t - lse_s)
+        row_m_s = tl.max(m_s, 0)
+        final_scale_s = tl.where(m_s > -float("inf"), tl.math.exp2((m_s - row_m_s) * LOG2E), 0.0)
+        row_l_s = tl.sum(l_s * final_scale_s, 0)
+        row_a = tl.sum(a * final_scale_s, 0)
+        row_b = tl.sum(b * final_scale_s, 0)
+        row_m_t = tl.max(m_t, 0)
+        final_scale_t = tl.where(m_t > -float("inf"), tl.math.exp2((m_t - row_m_t) * LOG2E), 0.0)
+        row_l_t = tl.sum(l_t * final_scale_t, 0)
+        lse_s = row_m_s + tl.log(row_l_s)
+        lse_t = row_m_t + tl.log(row_l_t)
+        mass = row_b / row_l_s
+        kl = row_a / row_l_s + mass * (lse_t - lse_s)
         target = tl.load(target_ptr + row)
         ys_target = _transform(tl.load(zs_row + target), True, mult_s, cap_s, SOFTCAP_S)
         yt_target = _transform(tl.load(zt_row + target), True, mult_t, cap_t, SOFTCAP_T)
@@ -154,6 +170,7 @@ if triton is not None:
         weight_ptr,
         grad_ptr,
         v_s,
+        v_t,
         n_shared,
         stride_s,
         stride_t,
@@ -167,6 +184,7 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         """grad[j] = w q_j ((d_j + 1) [j < n] - (KL + S)) dy_s/dz_s, in the gradient buffer's dtype."""
+        LOG2E: tl.constexpr = 1.4426950408889634
         row = tl.program_id(0).to(tl.int64)
         cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         valid = cols < v_s
@@ -176,13 +194,15 @@ if triton is not None:
         c = tl.load(stats + 2) + tl.load(stats + 3)
         w = tl.load(weight_ptr + row)
         shared = cols < n_shared
+        shared_t = shared & (cols < v_t)
         zs = tl.load(zs_ptr + row * stride_s + cols, mask=valid, other=0.0)
         ys = _transform(zs, valid, mult_s, cap_s, SOFTCAP_S)
         yt = _transform(
-            tl.load(zt_ptr + row * stride_t + cols, mask=shared, other=0.0), shared, mult_t, cap_t, SOFTCAP_T
+            tl.load(zt_ptr + row * stride_t + cols, mask=shared_t, other=0.0), shared_t, mult_t, cap_t, SOFTCAP_T
         )
         lq = ys - lse_s
-        g = w * tl.exp(lq) * (tl.where(shared, lq - (yt - lse_t) + 1.0, 0.0) - c)
+        q = tl.where(ys > -float("inf"), tl.math.exp2(lq * LOG2E), 0.0)
+        g = w * q * (tl.where(shared & (yt > -float("inf")), lq - (yt - lse_t) + 1.0, 0.0) - c)
         if SOFTCAP_S:  # dtanh(x) = 1 - tanh(x)^2 = 4 sigmoid(2x) sigmoid(-2x): no cancellation near saturation
             x2 = 2.0 * mult_s * zs / cap_s
             g = g * mult_s * 4.0 * tl.sigmoid(x2) * tl.sigmoid(-x2)
@@ -239,6 +259,7 @@ def _slice_triton(
             weights,
             grad,
             v_s,
+            zt.shape[1],
             n_shared,
             zs.stride(0),
             zt.stride(0),

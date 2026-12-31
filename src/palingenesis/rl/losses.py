@@ -379,6 +379,7 @@ class SamplerCandidates:
     complete: [N] bool, the token's support was seen whole: fewer candidates than requested (with exactly as many,
         tokens tied at the k-th logit may be missing; such tokens are left out of the loss). All True without support.
     present: [N] bool, the token has candidates (a forced token has none: it is scored over the whole vocabulary).
+    all_present: True when every row has candidates (computed on CPU in `build` to skip `.nonzero()` GPU syncs).
     """
 
     ids: Tensor
@@ -386,6 +387,7 @@ class SamplerCandidates:
     support: bool
     complete: Tensor
     present: Tensor
+    all_present: bool | None = None
 
     @classmethod
     def build(cls, parts, requested: int, support: bool, device) -> "SamplerCandidates":
@@ -404,12 +406,14 @@ class SamplerCandidates:
         logprobs[rows, cols] = flat_lp
         present = counts > 0
         complete = counts < requested if support else np.ones(n, bool)
+        all_present = bool(present.all())
         return cls(
             torch.from_numpy(ids).to(device, non_blocking=True),
             torch.from_numpy(logprobs).to(device, non_blocking=True),
             support,
             torch.from_numpy(complete).to(device, non_blocking=True),
             torch.from_numpy(present).to(device, non_blocking=True),
+            all_present=all_present,
         )
 
 
@@ -433,11 +437,10 @@ class _GatheredLogits(torch.autograd.Function):
     or fp64 for fp64 inputs, from the head's low-precision copy, as the full-vocabulary path accumulates bf16 GEMMs
     in fp32), a slice of rows at a time; the backward recomputes the gathered rows instead of keeping them.
 
-    Memory: when the head's weight trains, the backward returns its gradient as one dense [vocabulary, hidden] fp32
-    tensor (autograd takes a dense gradient for a dense parameter), although only the gathered rows are non-zero:
-    as much as the full-vocabulary path's weight gradient (_LinearTargetLogProbs), 2.3 GiB for a 151k x 4096 head.
-    A micro-batch that also scores tokens over the vocabulary (score centering without top-p / top-k, forced
-    tokens) holds both until autograd has added them. A frozen head (LoRA) allocates none."""
+    Memory: when the head's weight trains, the backward returns its gradient in `weight.dtype` (bf16 for bf16 heads,
+    accumulating unique active token rows in fp32 first so there is neither bf16 atomicAdd drift nor an extra full
+    [V, H] fp32 buffer). Zero-gradient entries (padded candidates, clipped/masked RL tokens) are skipped so padded
+    slots (id=0) never contend on row 0 of `grad_weight`. A frozen head (LoRA) allocates none."""
 
     @staticmethod
     def forward(ctx, hidden, weight, ids, w_low, rows):
@@ -447,7 +450,13 @@ class _GatheredLogits(torch.autograd.Function):
             gathered = w_low[ids[a : a + rows]].to(dtype)  # [r, J, H]
             z[a : a + rows] = torch.bmm(gathered, hidden[a : a + rows].detach().to(dtype).unsqueeze(-1)).squeeze(-1)
         ctx.save_for_backward(hidden, ids)
-        ctx.w_low, ctx.rows, ctx.weight_shape, ctx.dtype = w_low, rows, weight.shape, dtype
+        ctx.w_low, ctx.rows, ctx.weight_shape, ctx.weight_dtype, ctx.dtype = (
+            w_low,
+            rows,
+            weight.shape,
+            weight.dtype,
+            dtype,
+        )
         return z
 
     @staticmethod
@@ -456,17 +465,54 @@ class _GatheredLogits(torch.autograd.Function):
         w_low, rows = ctx.w_low, ctx.rows
         want_hidden, want_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         grad_hidden = torch.zeros(hidden.shape, dtype=hidden.dtype, device=hidden.device) if want_hidden else None
-        grad_weight = torch.zeros(ctx.weight_shape, dtype=ctx.dtype, device=hidden.device) if want_weight else None
-        for a in range(0, ids.shape[0], rows):
-            g = grad_z[a : a + rows].to(ctx.dtype)
-            if want_hidden:
-                gathered = w_low[ids[a : a + rows]].to(ctx.dtype)
-                grad_hidden[a : a + rows] = torch.bmm(g.unsqueeze(1), gathered).squeeze(1).to(hidden.dtype)
-            if want_weight:
-                h = hidden[a : a + rows].to(ctx.dtype)
-                grad_weight.index_add_(
-                    0, ids[a : a + rows].reshape(-1), (g.unsqueeze(-1) * h.unsqueeze(1)).flatten(0, 1)
+        grad_weight = (
+            torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=hidden.device) if want_weight else None
+        )
+        if (not want_hidden and not want_weight) or ids.numel() == 0:
+            return grad_hidden, grad_weight, None, None, None
+        # Filter zero-gradient entries (padded candidate slots with id=0 and clipped/masked RL tokens) once so
+        # padded slots never scatter-add into row 0 of grad_weight.
+        nz_rows, nz_cols = grad_z.ne(0).nonzero(as_tuple=True)
+        m = nz_rows.shape[0]
+        if m == 0:
+            return grad_hidden, grad_weight, None, None, None
+        sparse_hidden = want_hidden and (m * 2 < ids.numel())
+        active_ids = ids[nz_rows, nz_cols] if (want_weight or sparse_hidden) else None
+        active_g = grad_z[nz_rows, nz_cols].to(ctx.dtype) if (want_weight or sparse_hidden) else None
+        flat_chunk = max(1, GATHER_ELEMENTS // max(1, hidden.shape[1]))
+        if want_hidden:
+            if sparse_hidden:
+                gh_acc = (
+                    grad_hidden
+                    if hidden.dtype == ctx.dtype
+                    else torch.zeros(hidden.shape, dtype=ctx.dtype, device=hidden.device)
                 )
+                for a in range(0, m, flat_chunk):
+                    b = min(a + flat_chunk, m)
+                    w_c = w_low.index_select(0, active_ids[a:b]).to(ctx.dtype)
+                    gh_acc.index_add_(0, nz_rows[a:b], active_g[a:b].unsqueeze(-1) * w_c)
+                if gh_acc is not grad_hidden:
+                    grad_hidden.copy_(gh_acc.to(hidden.dtype))
+            else:
+                for a in range(0, ids.shape[0], rows):
+                    g = grad_z[a : a + rows].to(ctx.dtype)
+                    gathered = w_low[ids[a : a + rows]].to(ctx.dtype)
+                    grad_hidden[a : a + rows] = torch.bmm(g.unsqueeze(1), gathered).squeeze(1).to(hidden.dtype)
+        if want_weight:
+            if ctx.weight_dtype == ctx.dtype:
+                for a in range(0, m, flat_chunk):
+                    b = min(a + flat_chunk, m)
+                    h_c = hidden.index_select(0, nz_rows[a:b]).to(ctx.dtype)
+                    grad_weight.index_add_(0, active_ids[a:b], active_g[a:b].unsqueeze(-1) * h_c)
+            else:
+                # Accumulate unique active token rows in fp32/fp64 then copy once into low-precision grad_weight.
+                uniq_ids, inv = torch.unique(active_ids, return_inverse=True)
+                uniq_grad = torch.zeros((uniq_ids.shape[0], hidden.shape[1]), dtype=ctx.dtype, device=hidden.device)
+                for a in range(0, m, flat_chunk):
+                    b = min(a + flat_chunk, m)
+                    h_c = hidden.index_select(0, nz_rows[a:b]).to(ctx.dtype)
+                    uniq_grad.index_add_(0, inv[a:b], active_g[a:b].unsqueeze(-1) * h_c)
+                grad_weight.index_copy_(0, uniq_ids, uniq_grad.to(ctx.weight_dtype))
         return grad_hidden, grad_weight, None, None, None
 
 
@@ -524,6 +570,20 @@ def sampled_logprobs(
     renormalised = sampler.present
     member = ((sampler.ids == targets[:, None]) & ~pad).any(1)
     valid = ~renormalised | (sampler.complete & member)
+    if sampler.all_present is True:
+        # Every token has sampler candidates (known on CPU from SamplerCandidates.build): avoid two nonzero() GPU
+        # syncs plus index_select / index_copy.
+        zs = z_c.masked_fill(pad, float("-inf"))
+        lse = torch.logsumexp(zs, -1)
+        lp = z_y - lse
+        candidate_lp = zs - lse[:, None]
+        if entropy:
+            with torch.no_grad():
+                probs = candidate_lp.detach().exp()
+                ent = lse - (probs * zs.masked_fill(pad, 0.0)).sum(-1)
+        else:
+            ent = torch.zeros(0, dtype=z.dtype, device=device)
+        return SampledLogProbs(lp, ent, candidate_lp, valid, sampler)
     lp = torch.zeros(n, dtype=z.dtype, device=device)
     ent = torch.zeros(n if entropy else 0, dtype=z.dtype, device=device)
     candidate_lp = torch.full(z_c.shape, float("-inf"), dtype=z.dtype, device=device)
@@ -773,6 +833,8 @@ def clipped_mask(
             log_u = torch.zeros_like(log_ratio) if proximal is None else lp.detach() - proximal
             if proximal is not None and sampled is not None:
                 log_u = log_u.masked_fill(~sampled.valid, 0.0)
+            if proximal is not None and fresh is not None:
+                log_u = log_u.masked_fill(~fresh, 0.0)
             u = log_u.exp()
             return ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
         obj_fn = _resolve_rl_objective(kind)
@@ -845,21 +907,31 @@ def policy_loss(
                 )
     with torch.no_grad():
         log_ratio = lp.detach() - behaviour
+        active = torch.ones(lp.shape, dtype=torch.bool, device=lp.device)
         if sampled is not None:
             # a token left out of the loss (its support may be incomplete, or lacks the sampled token) has no
             # meaningful ratio: it counts as on-policy (ρ = 1) in the sequence deviation (loss.seq_mask), gspo's
             # sequence ratio, the mismatch statistics and its (zero-weighted) coefficient, which stays finite
             log_ratio = log_ratio.masked_fill(~sampled.valid, 0.0)
+            active = active & sampled.valid
         if fresh is not None:  # too old to train: like a token left out above, it counts as on-policy
             log_ratio = log_ratio.masked_fill(~fresh, 0.0)
+            active = active & fresh
         ratio = log_ratio.exp()
         deviation = (ratio - 1).abs()
         seen = ratio  # the sampler-mismatch view of the ratios
         if forced is not None:
             deviation = deviation.masked_fill(forced, 0.0)
             seen = ratio.masked_fill(forced, 1.0)
+        eff_seq_len = (
+            torch.zeros(n_seq, dtype=seq_len.dtype, device=lp.device)
+            .index_add_(0, seq, active.to(seq_len.dtype))
+            .clamp(min=1.0)
+            if (sampled is not None or fresh is not None)
+            else seq_len
+        )
         seq_deviation = (
-            torch.zeros(n_seq, dtype=deviation.dtype, device=lp.device).index_add_(0, seq, deviation) / seq_len
+            torch.zeros(n_seq, dtype=deviation.dtype, device=lp.device).index_add_(0, seq, deviation) / eff_seq_len
         )
         keep_seq = (
             seq_deviation <= config.seq_mask
@@ -884,17 +956,20 @@ def policy_loss(
     if config.type == "gspo":
         with torch.no_grad():
             seq_log_ratio = (
-                torch.zeros(n_seq, dtype=log_ratio.dtype, device=lp.device).index_add_(0, seq, log_ratio) / seq_len
+                torch.zeros(n_seq, dtype=log_ratio.dtype, device=lp.device).index_add_(0, seq, log_ratio) / eff_seq_len
             )
             s = seq_log_ratio.exp()
+            active_adv = (
+                advantage * active.to(advantage.dtype) if (sampled is not None or fresh is not None) else advantage
+            )
             seq_adv = (
-                torch.zeros(n_seq, dtype=advantage.dtype, device=lp.device).index_add_(0, seq, advantage) / seq_len
+                torch.zeros(n_seq, dtype=advantage.dtype, device=lp.device).index_add_(0, seq, active_adv) / eff_seq_len
             )
             clipped = ((seq_adv > 0) & (s > 1 + config.gspo_eps)) | ((seq_adv < 0) & (s < 1 - config.gspo_eps))
             clipped_tok = clipped[seq]
             # Use torch.where instead of (~clipped).float() * s so an overflowed clipped s=inf yields 0.0, not NaN.
             safe_s = torch.where(clipped, torch.zeros_like(s), s)
-            coef = safe_s[seq] * advantage / seq_len[seq] * s_mask
+            coef = safe_s[seq] * advantage / eff_seq_len[seq] * s_mask
             stats["clipped"] = clipped_tok.sum().float()
             if details is not None:
                 details["clipped"] = clipped_tok
@@ -946,6 +1021,8 @@ def policy_loss(
             log_u = torch.zeros_like(log_ratio) if proximal is None else lp.detach() - proximal
             if proximal is not None and sampled is not None:
                 log_u = log_u.masked_fill(~sampled.valid, 0.0)
+            if proximal is not None and fresh is not None:
+                log_u = log_u.masked_fill(~fresh, 0.0)
             u = log_u.exp()
             omega = (log_ratio - log_u).exp()
             clipped = ((advantage > 0) & (u > 1 + config.eps_high)) | ((advantage < 0) & (u < 1 - config.eps_low))
@@ -1172,12 +1249,14 @@ def assign_advantages(
         rewards = dict(zip(map(id, scored), group_rewards(scored, pass_k)))
         r_vals = list(rewards.values())
         if min(r_vals) == max(r_vals):
-            # Exact tie: zero advantages directly instead of amplifying IEEE-754 (r - mean) rounding dust
+            # Exact tie: zero advantages directly instead of amplifying IEEE-754 (r - mean) rounding dust.
+            # For turn_rewards on tied groups, honour explicit floor > 0 and otherwise fall back to 1.0
+            # instead of dividing by eps (1e-6).
             for t in group:
                 t.advantage = 0.0
                 t.turn_advantages = []
             if std == "group":
-                denom = floor + eps
+                denom = floor if floor > 0.0 else 1.0
                 for t in scored:
                     denom_of[id(t)] = denom
         else:
@@ -1213,7 +1292,7 @@ def assign_advantages(
         denom_by_fam = {}
         for name, (sq, n, ab) in per_fam.items():
             sd = math.sqrt(sq / n) if n else 0.0
-            denom_by_fam[name] = max(sd, floor) + eps
+            denom_by_fam[name] = (max(sd, floor) + eps) if sd > 0.0 else (floor if floor > 0.0 else 1.0)
             if n:
                 stats[f"family/{name}/advantage_abs"] = ab / n
                 stats[f"family/{name}/advantage_std"] = sd
@@ -1229,7 +1308,7 @@ def assign_advantages(
             squares, count, absolute = reduce([squares, count, absolute])
         if std == "batch" and count:
             sd = math.sqrt(squares / count)
-            denom = max(sd, floor) + eps
+            denom = (max(sd, floor) + eps) if sd > 0.0 else (floor if floor > 0.0 else 1.0)
             for group in groups:
                 for t in group:
                     t.advantage /= denom
