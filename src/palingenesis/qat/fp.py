@@ -74,9 +74,9 @@ from palingenesis.qat.formats import (
     Quantized,
     lsq_fake_quantize,
     quantize,
-    quantize_activation,
     straight_through,
 )
+from palingenesis.qat.triton_quant import compiled_activation_fake_quant, fake_quantize_into
 
 logger = logging.getLogger(__name__)
 
@@ -169,8 +169,41 @@ class _FloatQuantMixin:
         if not self.spec.has_global_scale:
             return None
         if weights is None:
-            weights = [m.weight for m in (self.siblings or (self,))]
-        return torch.stack([w.detach().abs().amax().float() for w in weights]).amax()
+            group = self.siblings or (self,)
+            if len(group) == 1:
+                return torch.linalg.vector_norm(group[0].weight.detach(), ord=float("inf")).float()
+            weights = [m.weight for m in group]
+        else:
+            weights = list(weights)
+            if len(weights) == 1:
+                return torch.linalg.vector_norm(weights[0].detach(), ord=float("inf")).float()
+        return torch.stack([torch.linalg.vector_norm(w.detach(), ord=float("inf")).float() for w in weights]).amax()
+
+    @torch.no_grad()
+    def fake_quantize_into_buf(
+        self, weight: Tensor, global_amax: Tensor | None, out: Tensor | None = None, clip: Tensor | None = None
+    ) -> Tensor:
+        """Fused fake-quantisation directly into `out` (in `out.dtype` or `weight.dtype`), skipping stats."""
+        dev = weight.device
+        if self.frozen_scale is not None:
+            frozen_global = None if self.frozen_global is None else self.frozen_global.to(dev)
+            return fake_quantize_into(
+                weight,
+                self.spec,
+                out=out,
+                scale=self.frozen_scale.to(dev),
+                global_scale=frozen_global,
+                mx_rounding=self.mx_rounding,
+            )
+        clip = self.qat_clip if clip is None else clip
+        return fake_quantize_into(
+            weight,
+            self.spec,
+            out=out,
+            clip=None if clip is None else self.clip_factor(clip.detach().to(dev)),
+            global_amax=None if global_amax is None else global_amax.to(dev),
+            mx_rounding=self.mx_rounding,
+        )
 
     @torch.compiler.disable
     def quantize_now(
@@ -212,6 +245,18 @@ class _FloatQuantMixin:
         between optimizer steps (micro-batches, activation checkpointing recompute, tied embedding / head)."""
         return self.scales != "learned" or self.frozen_scale is not None
 
+    def _needs_refresh(self, versions: tuple[int, ...], force: bool = False) -> bool:
+        w = self.weight
+        return (
+            force
+            or self.freeze_pending
+            or self._wq is None
+            or self._wq.shape != w.shape
+            or self._wq.device != w.device
+            or self._wq.dtype != w.dtype
+            or self._wq_versions != versions
+        )
+
     @torch.no_grad()
     def refresh_quantized(
         self, global_amax: Tensor | None = None, shared: Tensor | None = None, force: bool = False
@@ -228,11 +273,11 @@ class _FloatQuantMixin:
             self._wq, self._wq_versions = shared, versions
         elif self._wq is None or self._wq.shape != w.shape or self._wq.device != w.device or self._wq.dtype != w.dtype:
             amax = self.global_amax() if global_amax is None else global_amax
-            self._wq = self.quantize_now(w.detach(), amax, statistics=False).dequantize().to(w.dtype)
+            self._wq = self.fake_quantize_into_buf(w.detach(), amax)
             self._wq_versions = versions
         elif force or self._wq_versions != versions:
             amax = self.global_amax() if global_amax is None else global_amax
-            self._wq.copy_(self.quantize_now(w.detach(), amax, statistics=False).dequantize().to(w.dtype))
+            self.fake_quantize_into_buf(w.detach(), amax, out=self._wq)
             self._wq_versions = versions
         return self._wq
 
@@ -253,8 +298,7 @@ class _FloatQuantMixin:
             w_q = lsq_fake_quantize(w, self.spec, self.clip_factor(), self.global_amax(), self.mx_rounding)
             s = self.strength.to(w.dtype)
             return s * w_q.to(w.dtype) + (1 - s) * w  # exactly w_q at strength 1 (see straight_through)
-        with torch.no_grad():
-            w_q = self.quantize_now(w, self.global_amax(), statistics=False).dequantize()
+        w_q = self.fake_quantize_into_buf(w.detach(), self.global_amax())
         return straight_through(w, w_q, self._strength_arg())
 
 
@@ -290,8 +334,10 @@ class FloatQuantLinear(_FloatQuantMixin, nn.Module):
         spec = self.activation
         if spec.has_global_scale and self.training:
             with torch.no_grad():
-                torch.maximum(self.act_amax, x.detach().abs().amax().float(), out=self.act_amax)
-        x_q = quantize_activation(x, spec, self.act_global_amax, self.mx_rounding)
+                torch.maximum(
+                    self.act_amax, torch.linalg.vector_norm(x.detach(), ord=float("inf")).float(), out=self.act_amax
+                )
+        x_q = compiled_activation_fake_quant(x, spec, self.act_global_amax, self.mx_rounding)
         return straight_through(x, x_q, self._strength_arg())
 
     def extra_repr(self) -> str:
@@ -344,8 +390,9 @@ def search_clip(
         best = torch.ones(groups, 1, dtype=torch.float32, device=w.device)
         best_err = torch.full((groups,), float("inf"), device=w.device)
         candidates = torch.linspace(1.0, clip_min, steps).tolist() if steps > 1 else [1.0]
+        buf = torch.empty_like(w)
         for alpha in candidates:
-            d = quantize(w, spec, clip=alpha, global_amax=global_amax, mx_rounding=mx_rounding).dequantize()
+            d = fake_quantize_into(w, spec, out=buf, clip=alpha, global_amax=global_amax, mx_rounding=mx_rounding)
             err = (d - w).pow(2).reshape(groups, -1).sum(1)
             better = err < best_err
             best_err = torch.where(better, err, best_err)
@@ -462,7 +509,7 @@ class FloatQAT(TrainerPlugin):
         self.code_metrics = boolean("code_metrics", code_metrics)
         self.cache_quantized = boolean("cache_quantized", cache_quantized)
         self._caching = False
-        self._cache_step = -1
+        self._cache_dirty = True
         self._initial_codes: dict[int, Tensor] = {}  # id(module) -> its codes at the start (code_metrics)
 
         self.modules: dict[str, nn.Module] = {}
@@ -607,7 +654,7 @@ class FloatQAT(TrainerPlugin):
         self._set_strength(ctx)
         # Sharded weights (FSDP) keep the per-forward path: a full-size buffer would not follow the shards.
         self._caching = self.cache_quantized and not ctx.is_fsdp and ctx.world_size == 1
-        self._cache_step = ctx.step
+        self._last_cache_step: int | None = ctx.step
         self._refresh_cache(force=True)
         if self.code_metrics and not self._initial_codes:
             self._record_codes()
@@ -661,6 +708,9 @@ class FloatQAT(TrainerPlugin):
 
     def _set_strength(self, ctx: PluginContext) -> None:
         value = float(self.strength(ctx.progress))
+        if getattr(self, "_last_strength", None) == value:
+            return
+        self._last_strength = value
         fast = value if value in (0.0, 1.0) else None
         for m in self.modules.values():
             m.strength.fill_(value)
@@ -682,13 +732,47 @@ class FloatQAT(TrainerPlugin):
         if not self._caching:
             return
         owners: dict[int, Tensor] = {}
+        dirty: list[tuple[list[nn.Module], list[nn.Module]]] = []
         for group in self._groups():
-            if not any(m.cacheable() for m in group):
+            cacheable = [m for m in group if m.cacheable()]
+            if not cacheable:
                 continue
-            amax = group[0].global_amax()
-            for m in group:
-                if not m.cacheable():
-                    continue
+            versions = tuple(m.weight._version for m in group)
+            if not force and not any(m._needs_refresh(versions) for m in cacheable):
+                for m in cacheable:
+                    owners[id(m.weight)] = m._wq
+                continue
+            dirty.append((group, cacheable))
+        if not dirty:
+            return
+
+        # Batch per-weight max-abs across all dirty NVFP4 groups into one multi-tensor launch per dtype.
+        per_weight_amax: dict[int, Tensor] = {}
+        if self.spec.has_global_scale:
+            by_key: dict[tuple, list[tuple[int, Tensor]]] = {}
+            for group, _ in dirty:
+                for m in group:
+                    wid = id(m.weight)
+                    if wid not in per_weight_amax:
+                        w = m.weight.detach()
+                        if w.is_cuda and type(w) is Tensor:
+                            by_key.setdefault((w.device, w.dtype), []).append((wid, w))
+            for items in by_key.values():
+                if len(items) > 1:
+                    norms = torch._foreach_norm([w for _, w in items], ord=float("inf"))
+                    for (wid, _), n in zip(items, norms):
+                        per_weight_amax[wid] = n.float()
+
+        for group, cacheable in dirty:
+            if self.spec.has_global_scale:
+                w_amaxes = [per_weight_amax.get(id(m.weight)) for m in group]
+                if all(a is not None for a in w_amaxes):
+                    amax = w_amaxes[0] if len(w_amaxes) == 1 else torch.stack(w_amaxes).amax()
+                else:
+                    amax = group[0].global_amax()
+            else:
+                amax = None
+            for m in cacheable:
                 key = id(m.weight)
                 owners[key] = m.refresh_quantized(amax, owners.get(key), force and key not in owners)
 
@@ -706,9 +790,12 @@ class FloatQAT(TrainerPlugin):
             self._frozen = True
             froze_now = True
             logger.info(f"float_qat: scales frozen at step {ctx.step} (progress {ctx.progress:.2f})")
-        force_refresh = froze_now or ctx.step != self._cache_step
-        self._cache_step = ctx.step
-        self._refresh_cache(force=force_refresh)
+        # Force a refresh whenever the optimizer step advanced (covers fused/custom kernels that update
+        # weight data without bumping _version, as well as fp32 master-weight copy-backs in RL/OPD),
+        # while staying a pure no-op across micro-batches of the same step (when _version is unchanged).
+        step_changed = getattr(self, "_last_cache_step", None) != ctx.step
+        self._last_cache_step = ctx.step
+        self._refresh_cache(force=froze_now or step_changed)
 
     def _activation_modules(self) -> list[FloatQuantLinear]:
         return [
@@ -807,8 +894,10 @@ class FloatQAT(TrainerPlugin):
                 clip = _full(m.qat_clip.detach()) if m.qat_clip is not None else None
                 with torch.no_grad():
                     w_q = m.quantize_now(w, amax, clip, statistics=False).dequantize().to(w.dtype)
-                    strength = m.strength.to(w.device)
-                    if float(strength) != 1.0:  # the ramp: what the trainer's forward computes with now
+                    if m._fast_strength == 0.0:
+                        w_q = w
+                    elif m._fast_strength != 1.0:  # the ramp: what the trainer's forward computes with now
+                        strength = m.strength.to(w.device)
                         w_q = strength * w_q + (1 - strength) * w
                 yield original, w_q
         if held:
@@ -853,7 +942,7 @@ class FloatQAT(TrainerPlugin):
                                 f"float_qat: {key}: no activation was observed for its static input scale "
                                 "(the model never ran a training forward)"
                             )
-                    self._pending[key] = (out[key] if self.export == "dequantized" else deq, pack(q, act_amax))
+                    self._pending[key] = (out[key], pack(q, act_amax))
         if self._tied_keys and self.export == "dequantized":
             # tied embedding / head: both keys get the quantised matrix (the trained model used one tensor)
             source = next((k for k in self._tied_keys if k[: -len(".weight")] in self.modules), None)

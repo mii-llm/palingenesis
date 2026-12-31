@@ -117,9 +117,11 @@ def quantize_weight(w: Tensor, group_size: int) -> Tensor:
 
 def quantize_activations(x: Tensor, bits: int = 8) -> Tensor:
     """Per-token symmetric absmax quantisation with a straight-through estimator."""
-    qmax = 2 ** (bits - 1) - 1
-    scale = x.detach().abs().amax(-1, keepdim=True).clamp(min=1e-5) / qmax
-    return x + ((x / scale).round().clamp(-qmax - 1, qmax) * scale - x).detach()
+    from palingenesis.qat.formats import straight_through
+    from palingenesis.qat.triton_quant import compiled_int8_act_fake_quant
+
+    x_q = compiled_int8_act_fake_quant(x, bits)
+    return straight_through(x, x_q, 1.0)
 
 
 class _TernaryMixin:
@@ -168,6 +170,19 @@ class _TernaryMixin:
             fixed = tuple(t.to(device=w.device, dtype=w.dtype) for t in fixed)
         return self.spec.quantize(w, fixed)
 
+    @torch.no_grad()
+    def quantize_into(self, w: Tensor, out: Tensor | None = None) -> Tensor:
+        """The ternary weight alpha * code of `w`, written directly into `out` when possible."""
+        if self._default:
+            from palingenesis.qat.triton_quant import ternary_absmean_into
+
+            return ternary_absmean_into(w, self.group_size, out=out)
+        res = self.quantize(w)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
     def cacheable(self) -> bool:
         """Whether W_q is a function of the latent weight alone (and of frozen scales): then it changes only when
         the optimizer steps, and one copy serves every forward in between (micro-batches of an accumulation window,
@@ -182,9 +197,9 @@ class _TernaryMixin:
         if shared is not None:
             self._wq, self._wq_version = shared, w._version
         elif self._wq is None or self._wq.shape != w.shape or self._wq.device != w.device or self._wq.dtype != w.dtype:
-            self._wq, self._wq_version = self.quantize(w.detach()), w._version
+            self._wq, self._wq_version = self.quantize_into(w.detach()), w._version
         elif force or self._wq_version != w._version:
-            self._wq.copy_(self.quantize(w.detach()))
+            self.quantize_into(w.detach(), out=self._wq)
             self._wq_version = w._version
         return self._wq
 
@@ -202,7 +217,7 @@ class _TernaryMixin:
         if self._wq is not None and self.training:
             return straight_through(w, self._wq, s)
         if self._default:
-            w_q = quantize_weight(w, self.group_size)
+            w_q = self.quantize_into(w.detach())
             return straight_through(w, w_q, s)
         fixed = None
         if self.scale_mode != "dynamic":
@@ -296,7 +311,9 @@ def _scale_local(p: Tensor, group_size: int) -> Tensor:
     )
     total = torch.stack([w.abs().sum().float(), torch.tensor(float(w.numel()), device=w.device)]).to(comm_dev)
     dist.all_reduce(total, group=group)
-    return (total[0] / total[1].clamp(min=1)).clamp(min=_eps(w.dtype)).reshape(1, 1, 1).to(device=w.device, dtype=w.dtype)
+    return (
+        (total[0] / total[1].clamp(min=1)).clamp(min=_eps(w.dtype)).reshape(1, 1, 1).to(device=w.device, dtype=w.dtype)
+    )
 
 
 def _local_codes(p: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
@@ -593,6 +610,9 @@ class TernaryQAT(TrainerPlugin):
         value = float(self.strength(ctx.progress))
         fast = value if value in (0.0, 1.0) else None
         sharp = float(self.ste_sharpness(ctx.progress)) if self.ste_sharpness is not None else None
+        if getattr(self, "_last_strength_pair", None) == (value, sharp):
+            return
+        self._last_strength_pair = (value, sharp)
         for m in self.modules.values():
             m.strength.fill_(value)
             m._fast_strength = fast
@@ -635,7 +655,7 @@ class TernaryQAT(TrainerPlugin):
             grad.add_(residual.to(grad.dtype), alpha=2.0 * lam)
             sq = residual.float().pow(2).sum()
             total_sq = sq if total_sq is None else total_sq + sq
-        self._grid_value = lam * float(total_sq) if total_sq is not None else 0.0
+        self._grid_value = (lam * total_sq) if total_sq is not None else 0.0
 
     @torch.no_grad()
     def on_after_optimizer_step(self, model: nn.Module, optimizer, ctx: PluginContext) -> None:
@@ -656,7 +676,9 @@ class TernaryQAT(TrainerPlugin):
 
     @torch.no_grad()
     def metrics(self, model: nn.Module, ctx: PluginContext) -> dict[str, float]:
-        out = {"strength": float(self.strength(ctx.progress)), "grid_reg": self._grid_value}
+        gv = self._grid_value
+        grid_reg = float(gv.item()) if torch.is_tensor(gv) else float(gv)
+        out = {"strength": float(self.strength(ctx.progress)), "grid_reg": grid_reg}
         if ctx.step % self.metrics_every and ctx.step != ctx.total_steps:
             return out
         # Accumulate per-layer stats on-device so we pay one sync at the end instead of 4 per layer.
@@ -830,9 +852,7 @@ class TernaryQAT(TrainerPlugin):
         scales: dict[str, dict[str, Tensor]] = {}
         for name, m in self.modules.items():
             entry = {
-                key: getattr(m, key).detach().cpu()
-                for key in _AUX_KEYS
-                if isinstance(getattr(m, key, None), Tensor)
+                key: getattr(m, key).detach().cpu() for key in _AUX_KEYS if isinstance(getattr(m, key, None), Tensor)
             }
             if entry:
                 scales[name] = entry

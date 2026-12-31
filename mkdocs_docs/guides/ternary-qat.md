@@ -90,7 +90,9 @@ Each is one argument of the plugin, and one function in a registry of `palingene
 
 Two arguments set the cost of the plugin rather than the quantiser: `cache_quantized` (default `true`) quantises each
 weight once per optimizer step instead of once per forward (one process only; under FSDP or several ranks every
-forward quantises), and `metrics_every` (default 50) is the number of steps between the metrics below.
+forward quantises), and `metrics_every` (default 50) is the number of steps between the metrics below. On CUDA, default
+`absmean` weight quantisation and 8-bit per-token activation quantisation use single-pass bit-exact Triton kernels
+(`palingenesis.qat.triton_quant`, zero temporary weight allocations, `torch.compile`-compatible).
 
 ### Each variant, as a change to the baseline
 
