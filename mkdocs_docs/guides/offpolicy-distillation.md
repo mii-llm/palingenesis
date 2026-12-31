@@ -315,7 +315,7 @@ Before a large run, `pgs profile --config kd.yaml` counts the teachers' weights 
 
 Command-line overrides reach named teachers (see the [CLI reference](../reference/cli.md) and the [configuration reference](../reference/configuration.md)): `--distill.teachers.qwen3_4b.placement shard`, `--distill.teachers.qwen3_4b.cache caches/qwen3_4b`.
 
-**Not combinable** (refused by validation): `dpo.enabled`, the gated SFT objectives (`plugins.deft`, `dft`, `cadft`, `info_sft`, `pre_rl`), `memory.gradient_release`; feature matching with `memory.seco`; an online teacher view with `parallel.context_parallel`; an online teacher view with packing or pretokenize; teacher views with loop-recovery augmentation; `sources` routing of an online teacher with pretokenize.
+**Not combinable** (refused by validation): `dpo.enabled`, the gated SFT objectives (`plugins.deft`, `dft`, `cadft`, `info_sft`, `bv_sft`, `pre_rl`), `memory.gradient_release`; feature matching with `memory.seco`; an online teacher view with `parallel.context_parallel`; an online teacher view with packing or pretokenize; teacher views with loop-recovery augmentation; `sources` routing of an online teacher with pretokenize.
 
 ## Examples
 

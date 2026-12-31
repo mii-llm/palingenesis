@@ -108,21 +108,24 @@ INFOSFT_PBAR_DEFAULT = 0.93
 def _infosft_fused(logits: torch.Tensor, labels: torch.Tensor, logit_pbar: float) -> torch.Tensor:
     """Fused InfoSFT: weight computation + weighted CE in one compilable function.
 
-    All ops are standard PyTorch -- inductor fuses them into minimal kernels:
-    softmax -> gather -> log -> sub -> clamp -> mul -> CE -> mul -> sum
-    becomes ~2-3 fused CUDA kernels instead of 8+ separate launches.
+    Computes cross-entropy once (in float32 for bf16/fp16/fp32 or float64 for fp64) and
+    derives q = exp(-ce) without materializing an extra [B, S, V] probs tensor.
     """
     IGNORE_INDEX = -100
     B, S, V = logits.shape
 
-    # 1. Get q = P(correct token) for each position. The weight is a stop-gradient
-    #    quantity (the paper's objective is sg(q * Omega(q)) * log pi): no gradient
-    #    flows through it.
-    probs = torch.softmax(logits.float().detach(), dim=-1)  # [B, S, V]
+    logits_c = logits if logits.dtype in (torch.float32, torch.float64) else logits.float()
+    loss_flat = F.cross_entropy(
+        logits_c.reshape(-1, V),
+        labels.reshape(-1),
+        reduction="none",
+        ignore_index=IGNORE_INDEX,
+    ).view(B, S)
+
+    # 1. Get q = P(correct token) = exp(-CE). The weight is a stop-gradient quantity
+    #    (the paper's objective is sg(q * Omega(q)) * log pi): no gradient flows through it.
     valid_mask = labels != IGNORE_INDEX
-    safe_labels = labels.clamp(min=0)
-    q = probs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)  # [B, S]
-    q = q.clamp(min=1e-8, max=1.0 - 1e-8)
+    q = torch.exp(-loss_flat.detach().float()).clamp(min=1e-8, max=1.0 - 1e-8)
 
     # 2. InfoSFT weight: w(q) = q * [logit(p_bar) - logit(q)]_+
     # Using log(q) - log(1-q) instead of log(q/(1-q)) for numerical stability
@@ -139,13 +142,8 @@ def _infosft_fused(logits: torch.Tensor, labels: torch.Tensor, logit_pbar: float
     weights = weights / mean_w.clamp(min=1e-8)
 
     # 4. Weighted cross-entropy
-    loss_flat = F.cross_entropy(
-        logits.reshape(-1, V),
-        labels.reshape(-1),
-        reduction="none",
-        ignore_index=IGNORE_INDEX,
-    )  # [B*S]
-    weighted = loss_flat.view(B, S) * weights
+    weighted = loss_flat * weights.to(loss_flat.dtype)
+    weighted = torch.where(valid_mask, weighted, torch.zeros_like(weighted))
     return weighted.sum()
 
 
@@ -235,7 +233,8 @@ def _deft_loss_fused(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor
     return weighted.sum()
 
 
-GATED_OBJECTIVES = ("deft", "dft", "info_sft", "cadft")
+GATED_OBJECTIVES = ("deft", "dft", "info_sft", "cadft", "bv_sft")
+BV_SFT_GAMMA_DEFAULT = 0.5
 
 
 @dataclass(slots=True)
@@ -295,13 +294,19 @@ def chunked_gated_loss(
     weights: torch.Tensor | None = None,
     info_sft_pbar: float = INFOSFT_PBAR_DEFAULT,
     cadft_beta: float = 1.0,
+    bv_sft_gamma: float = BV_SFT_GAMMA_DEFAULT,
+    rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gated cross-entropy, sum_t gate_t * CE_t / global_valid_tokens, with the logits
     built one sequence chunk at a time (never [B, S, V]).
 
-    `objective` is one of `GATED_OBJECTIVES` (`deft`, `dft`, `info_sft`, `cadft`) or any
+    `objective` is one of `GATED_OBJECTIVES` (`deft`, `dft`, `info_sft`, `cadft`, `bv_sft`) or any
     custom `token_gates` component (a `TokenGate` subclass/instance with optional two-phase
     `prepare`/`finalize` + `gate`, or a one-phase `callable(chunk) -> Tensor[B, S]`).
+
+    When `rows` (1-D flat indices of valid positions, e.g. precomputed on CPU from `labels != -100`)
+    is provided for a purely per-token built-in objective (`deft`, `dft`, `info_sft`, `bv_sft`),
+    only those valid positions are projected through `lm_head`, skipping masked prompt/pad tokens.
     """
     from torch.distributed._composable.fsdp import FSDPModule
 
@@ -318,10 +323,26 @@ def chunked_gated_loss(
     gate_sum = torch.zeros((), device=device, dtype=torch.float32)
     valid_count = torch.zeros((), device=device, dtype=torch.long)
 
-    h_chunks = [c.contiguous() for c in torch.chunk(hidden_states.detach(), num_chunks, dim=1)]
-    label_chunks = list(torch.chunk(labels, num_chunks, dim=1))
-    weight_chunks = list(torch.chunk(weights, num_chunks, dim=1)) if weights is not None else [None] * len(h_chunks)
+    # Purely per-token built-ins can gather only valid positions when `rows` is non-empty,
+    # avoiding wasted lm_head projections on masked prompt/padding tokens.
+    use_rows = rows is not None and rows.numel() > 0 and is_builtin and objective != "cadft"
+    if use_rows:
+        work_hidden = hidden_states.detach().reshape(-1, hidden_states.shape[-1])[rows].unsqueeze(0)
+        work_labels = labels.reshape(-1)[rows].unsqueeze(0)
+        work_weights = weights.reshape(-1)[rows].unsqueeze(0) if weights is not None else None
+    else:
+        work_hidden = hidden_states.detach()
+        work_labels = labels
+        work_weights = weights
+
+    eff_chunks = max(1, min(num_chunks, work_hidden.shape[1]))
+    h_chunks = [c.contiguous() for c in torch.chunk(work_hidden, eff_chunks, dim=1)]
+    label_chunks = list(torch.chunk(work_labels, eff_chunks, dim=1))
+    weight_chunks = (
+        list(torch.chunk(work_weights, eff_chunks, dim=1)) if work_weights is not None else [None] * len(h_chunks)
+    )
     logit_pbar = math.log(info_sft_pbar / (1.0 - info_sft_pbar))
+    needs_probs = (not is_builtin) or objective == "deft"
 
     def token_stats(logits, l_chunk):
         probs = torch.softmax(logits.float(), dim=-1)
@@ -329,40 +350,58 @@ def chunked_gated_loss(
         p_t = probs.gather(-1, l_chunk.clamp(min=0).unsqueeze(-1)).squeeze(-1)
         return probs, valid, p_t
 
+    def ce_and_pt(logits, l_chunk):
+        # Single fused cross-entropy kernel in float32 (or float64 for double models):
+        # derives p_t = exp(-ce) without materializing an extra [B, chunk, V] probs tensor.
+        logits_c = logits if logits.dtype in (torch.float32, torch.float64) else logits.float()
+        ce = F.cross_entropy(
+            logits_c.reshape(-1, logits.shape[-1]),
+            l_chunk.reshape(-1),
+            reduction="none",
+            ignore_index=IGNORE_INDEX,
+        ).view(l_chunk.shape)
+        valid = l_chunk != IGNORE_INDEX
+        p_t = torch.exp(-ce.detach().float())
+        return ce, valid, p_t
+
     def info_raw(p_t):
         q = p_t.clamp(min=1e-8, max=1.0 - 1e-8)
         return q * (logit_pbar - (torch.log(q) - torch.log1p(-q))).clamp(min=0.0)
+
+    def bv_raw(p_t):
+        # Bernoulli-variance frontier weight: (4 * p_t * (1 - p_t))^gamma, peak 1 at p_t = 0.5.
+        base = (4.0 * p_t * (1.0 - p_t)).clamp(min=0.0)
+        return torch.sqrt(base) if bv_sft_gamma == 0.5 else torch.pow(base, bv_sft_gamma)
 
     if fsdp_enabled:
         fsdp_head.set_reshard_after_forward(False)
         fsdp_head.set_reshard_after_backward(False)
 
-    # ── Batch statistics (info_sft / cadft / two-phase custom TokenGate) ──
+    # ── Batch statistics (info_sft / bv_sft / cadft / two-phase custom TokenGate) ──
     info_mean = None
+    bv_mean = None
     row_weight = None
     custom_state: Any = {}
-    if is_builtin and objective in ("info_sft", "cadft"):
-        info_total = torch.zeros((), device=device, dtype=torch.float32)
-        nll_rows = torch.zeros(labels.shape[0], device=device, dtype=torch.float32)
-        count_rows = torch.zeros(labels.shape[0], device=device, dtype=torch.float32)
+    if is_builtin and objective in ("info_sft", "bv_sft", "cadft"):
+        norm_total = torch.zeros((), device=device, dtype=torch.float32)
+        nll_rows = torch.zeros(work_labels.shape[0], device=device, dtype=torch.float32)
+        count_rows = torch.zeros(work_labels.shape[0], device=device, dtype=torch.float32)
         with torch.no_grad():
             for h_chunk, l_chunk in zip(h_chunks, label_chunks):
                 logits = lm_head(h_chunk)
-                _, valid, p_t = token_stats(logits, l_chunk)
+                ce, valid, p_t = ce_and_pt(logits, l_chunk)
                 if objective == "info_sft":
-                    info_total += torch.where(valid, info_raw(p_t), torch.zeros_like(p_t)).sum()
+                    norm_total += torch.where(valid, info_raw(p_t), torch.zeros_like(p_t)).sum()
+                elif objective == "bv_sft":
+                    norm_total += torch.where(valid, bv_raw(p_t), torch.zeros_like(p_t)).sum()
                 else:
-                    ce = F.cross_entropy(
-                        logits.reshape(-1, logits.shape[-1]).float(),
-                        l_chunk.reshape(-1),
-                        reduction="none",
-                        ignore_index=IGNORE_INDEX,
-                    ).view(l_chunk.shape)
-                    nll_rows += torch.where(valid, ce, torch.zeros_like(ce)).sum(dim=1)
+                    nll_rows += torch.where(valid, ce.float(), torch.zeros_like(ce, dtype=torch.float32)).sum(dim=1)
                     count_rows += valid.sum(dim=1)
-                del logits
+                del logits, ce
         if objective == "info_sft":
-            info_mean = (info_total / (labels != IGNORE_INDEX).sum().clamp(min=1)).clamp(min=1e-8)
+            info_mean = (norm_total / (work_labels != IGNORE_INDEX).sum().clamp(min=1)).clamp(min=1e-8)
+        elif objective == "bv_sft":
+            bv_mean = (norm_total / (work_labels != IGNORE_INDEX).sum().clamp(min=1)).clamp(min=1e-8)
         else:
             c_raw = nll_rows / count_rows.clamp(min=1)
             z = (c_raw - c_raw.mean()) / c_raw.std().clamp(min=1e-6) if c_raw.numel() > 1 else torch.zeros_like(c_raw)
@@ -380,7 +419,7 @@ def chunked_gated_loss(
     if requires_grad:
         for c in h_chunks:
             c.requires_grad_(True)
-    grad_buffer = torch.zeros_like(hidden_states, dtype=torch.float32) if requires_grad else None
+    grad_work = torch.zeros_like(work_hidden, dtype=torch.float32) if requires_grad else None
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     if fsdp_enabled:
         fsdp_head.set_requires_gradient_sync(False, recurse=False)
@@ -394,31 +433,38 @@ def chunked_gated_loss(
 
         logits = lm_head(h_chunk)
         V = logits.shape[-1]
-        probs, valid_mask, p_t = token_stats(logits, l_chunk)
-        with torch.no_grad():
-            if is_builtin:
-                if objective == "deft":
+        if needs_probs:
+            probs, valid_mask, p_t = token_stats(logits, l_chunk)
+            with torch.no_grad():
+                if is_builtin:  # deft
                     gate = torch.pow(p_t.clamp(min=1e-8), (probs * probs).sum(dim=-1))
-                elif objective == "dft":
+                else:
+                    chunk = GateChunk(logits.detach(), l_chunk, probs, p_t, valid_mask)
+                    gate = (
+                        custom_gate.gate(chunk, custom_state)
+                        if hasattr(custom_gate, "gate") and callable(custom_gate.gate)
+                        else custom_gate(chunk)
+                    )
+            gate = gate.detach()
+            del probs
+            logits_c = logits if logits.dtype in (torch.float32, torch.float64) else logits.float()
+            ce_flat = F.cross_entropy(
+                logits_c.reshape(-1, V), l_chunk.reshape(-1), reduction="none", ignore_index=IGNORE_INDEX
+            ).view(h_chunk.shape[0], chunk_len)
+        else:
+            ce_flat, valid_mask, p_t = ce_and_pt(logits, l_chunk)
+            with torch.no_grad():
+                if objective == "dft":
                     gate = p_t
                 elif objective == "info_sft":
                     gate = info_raw(p_t) / info_mean
+                elif objective == "bv_sft":
+                    gate = bv_raw(p_t) / bv_mean
                 else:  # cadft
                     gate = p_t * row_weight[:, None]
-            else:
-                chunk = GateChunk(logits.detach(), l_chunk, probs, p_t, valid_mask)
-                gate = (
-                    custom_gate.gate(chunk, custom_state)
-                    if hasattr(custom_gate, "gate") and callable(custom_gate.gate)
-                    else custom_gate(chunk)
-                )
-        gate = gate.detach()
-        del probs
+            gate = gate.detach()
 
-        ce_flat = F.cross_entropy(
-            logits.reshape(-1, V), l_chunk.reshape(-1), reduction="none", ignore_index=IGNORE_INDEX
-        ).view(h_chunk.shape[0], chunk_len)
-        weighted = ce_flat * gate
+        weighted = ce_flat * gate.to(ce_flat.dtype)
         if w_chunk is not None:
             weighted = weighted * w_chunk.to(weighted.dtype)
         weighted = torch.where(valid_mask, weighted, torch.zeros_like(weighted))
@@ -427,14 +473,14 @@ def chunked_gated_loss(
 
         if stats is not None:
             with torch.no_grad():
-                ce_sum += torch.where(valid_mask, ce_flat, torch.zeros_like(ce_flat)).sum()
-                gate_sum += torch.where(valid_mask, gate, torch.zeros_like(gate)).sum()
+                ce_sum += torch.where(valid_mask, ce_flat.float(), torch.zeros_like(ce_flat, dtype=torch.float32)).sum()
+                gate_sum += torch.where(valid_mask, gate.float(), torch.zeros_like(gate, dtype=torch.float32)).sum()
                 valid_count += valid_mask.sum()
 
         # Backward for this chunk (frees logits immediately)
         if requires_grad:
             chunk_loss.backward()
-            grad_buffer[:, seq_offset : seq_offset + chunk_len] = h_chunk.grad.float()
+            grad_work[:, seq_offset : seq_offset + chunk_len] = h_chunk.grad.float()
             h_chunk.grad = None
         seq_offset += chunk_len
 
@@ -453,10 +499,16 @@ def chunked_gated_loss(
     if not requires_grad:
         return total_loss
 
+    if use_rows:
+        grad_buffer = torch.zeros_like(hidden_states, dtype=hidden_states.dtype)
+        grad_buffer.reshape(-1, hidden_states.shape[-1])[rows] = grad_work.squeeze(0).to(hidden_states.dtype)
+    else:
+        grad_buffer = grad_work.to(hidden_states.dtype)
+
     # Bridge gradients back to decoder
     from palingenesis.loss import _BackwardBridge
 
-    return _BackwardBridge.apply(hidden_states, grad_buffer.to(hidden_states.dtype), total_loss)
+    return _BackwardBridge.apply(hidden_states, grad_buffer, total_loss)
 
 
 def chunked_deft_loss(
@@ -561,6 +613,51 @@ def dft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return _compiled(_dft_loss_fused)(logits, labels)
     except Exception:
         return _dft_loss_fused(logits, labels)
+
+
+# ===== BV-SFT: BERNOULLI-VARIANCE FRONTIER SFT =====
+# Weights each token's cross-entropy by its Bernoulli outcome standard deviation
+# (or power gamma thereof): r_t = (4 * p_t * (1 - p_t))^gamma, normalized to mean 1
+# over valid tokens in the micro-batch so standard SFT learning rates apply directly.
+#
+# Peaks at p_t = 0.5 (model's learning frontier), suppresses both p_t -> 0 outliers
+# (preventing catastrophic forgetting and repetition loops) and p_t -> 1 boilerplate
+# (preventing DFT's mode collapse and preserving pass@k diversity for downstream RL).
+
+
+def _bv_sft_loss_fused(logits: torch.Tensor, labels: torch.Tensor, gamma: float = BV_SFT_GAMMA_DEFAULT) -> torch.Tensor:
+    """Bernoulli-Variance SFT loss: mean-1 normalized (4 * p_t * (1 - p_t))^gamma * CE."""
+    IGNORE_INDEX = -100
+    B, S, V = logits.shape
+
+    logits_c = logits if logits.dtype in (torch.float32, torch.float64) else logits.float()
+    ce_flat = F.cross_entropy(
+        logits_c.reshape(-1, V),
+        labels.reshape(-1),
+        reduction="none",
+        ignore_index=IGNORE_INDEX,
+    ).view(B, S)
+
+    valid_mask = labels != IGNORE_INDEX
+    with torch.no_grad():
+        p_t = torch.exp(-ce_flat.detach().float())
+        base = (4.0 * p_t * (1.0 - p_t)).clamp(min=0.0)
+        raw = torch.sqrt(base) if gamma == 0.5 else torch.pow(base, gamma)
+        raw = torch.where(valid_mask, raw, torch.zeros_like(raw))
+        mean_w = raw.sum() / valid_mask.sum().clamp(min=1)
+        gate = raw / mean_w.clamp(min=1e-8)
+
+    weighted = ce_flat * gate.to(ce_flat.dtype)
+    weighted = torch.where(valid_mask, weighted, torch.zeros_like(weighted))
+    return weighted.sum()
+
+
+def bv_sft_loss(logits: torch.Tensor, labels: torch.Tensor, gamma: float = BV_SFT_GAMMA_DEFAULT) -> torch.Tensor:
+    """Bernoulli-Variance SFT loss (sum-reduced; divide by valid_tokens externally)."""
+    try:
+        return _compiled(_bv_sft_loss_fused)(logits, labels, gamma)
+    except Exception:
+        return _bv_sft_loss_fused(logits, labels, gamma)
 
 
 # ===== CADFT: COMPATIBILITY-AWARE DYNAMIC FINE-TUNING =====

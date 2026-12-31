@@ -20,6 +20,7 @@ REFERENCE = {
     "dft": lambda logits, labels: plugins._dft_loss_fused(logits, labels),
     "info_sft": lambda logits, labels: plugins._infosft_fused(logits, labels, torch.logit(torch.tensor(0.93)).item()),
     "cadft": lambda logits, labels: plugins.cadft_loss(logits, labels, beta=1.0),
+    "bv_sft": lambda logits, labels: plugins._bv_sft_loss_fused(logits, labels, gamma=0.5),
 }
 
 

@@ -62,7 +62,7 @@ validated on a GPU are listed on the [status page](status.md).
 | `turn_scaling` | str | `uniform` | Per-turn loss weight. `uniform` (equal), `progressive` (later turns heavier, $\sqrt{\text{idx}/\text{total}}$), `last_heavy` (final turn 2×). Weights have mean 1 per conversation. Applied by CE, chunked CE, Cut Cross-Entropy, chunked DEFT and SeCO; rejected with other objectives and DPO. |
 | `loop_recovery` | float | `0.0` | Share of agent rows (0–1) that get a repeated tool call: about one site per 10 calls, the call and its observations pasted again 1–3 times without loss, the gold continuation trained. Teaches the escape from a repeated action. Load-time only (files untouched); a row whose copies would not fit `max_seq_length` stays unaugmented. See [Agentic training](../guides/agentic-training.md#repetition-loops-and-runaway-episodes). |
 | `reasoning_loop_recovery` | float | `0.0` | Share of rows (0–1) where one reasoning sentence in about every third trained turn is written again 1–4 times without loss; the rest of the reasoning is trained. Works with `reasoning_content` and `reasoning` fields. Needs a fast tokenizer. |
-| `repeat_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on the token that would continue a repeat, at the positions where the gold stops repeating: after an exact repeat of a call or sentence, or where a near-repeat diverges inside an argument value or sentence. Each target counts like this many tokens. Works on standard SFT (chunked or plain loss) and SeCO; incompatible with `data.pretokenize`, DPO, distillation, multimodal, context/tensor/pipeline parallel, and special loss plugins (`dft`, `cadft`, `deft`, `info_sft`, `pre_rl`). Logged as `train/repeat_p`, `train/repeat_targets`. |
+| `repeat_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on the token that would continue a repeat, at the positions where the gold stops repeating: after an exact repeat of a call or sentence, or where a near-repeat diverges inside an argument value or sentence. Each target counts like this many tokens. Works on standard SFT (chunked or plain loss) and SeCO; incompatible with `data.pretokenize`, DPO, distillation, multimodal, context/tensor/pipeline parallel, and special loss plugins (`dft`, `cadft`, `deft`, `info_sft`, `bv_sft`, `pre_rl`). Logged as `train/repeat_p`, `train/repeat_targets`. |
 | `stop_unlikelihood` | float | `0.0` | Weight of $-\log(1 - p)$ on starting another tool call in the final reply of a trace that used tools (the call opener at the reply start and after each separator, the separator at the end of the turn). The opener and separator are derived from the chat template (an added or special token is required, otherwise the term is off with a warning). Same requirements as `repeat_unlikelihood`; logged as `train/stop_p`, `train/stop_targets`. |
 | `last_turn_only` | bool | `false` | Mask every assistant turn except the final one: in training, loss only on the last answer; in `eval_sources`, score only the last answer. Use when earlier assistant turns are a fixed context that must not be fitted or scored (e.g. few-shot exemplar answers). No-op for single-turn data. Overridable per source in `sources` / `eval_sources`. |
 | `eval_dataset` | str | `""` | Single validation dataset. Enables best-model tracking. Empty = no validation (or `preprocess.eval_holdout`'s set when there is one). Superseded by `eval_sources` when set. |
@@ -239,7 +239,7 @@ Mixture-of-Experts models (ignored for dense models). The same section exists in
 
 ## plugins
 
-The token-weighting objectives (`deft`, `dft`, `cadft`, `info_sft`) and `pre_rl` are exclusive with each other; see
+The token-weighting objectives (`deft`, `dft`, `cadft`, `info_sft`, `bv_sft`) and `pre_rl` are exclusive with each other; see
 [Loss Functions](loss.md) for what each computes and what is known about its effect.
 
 | Parameter | Type | Default | Description |
@@ -250,6 +250,8 @@ The token-weighting objectives (`deft`, `dft`, `cadft`, `info_sft`) and `pre_rl`
 | `cadft_beta` | float | `1.0` | CADFT compatibility sensitivity. |
 | `info_sft` | bool | `false` | InfoSFT (arXiv:2605.14967): information-aware token weighting. |
 | `info_sft_pbar` | float | `0.93` | InfoSFT calibration constant. |
+| `bv_sft` | bool | `false` | Bernoulli-Variance SFT: weights each token by $(4\,p_t(1-p_t))^\gamma$, normalized to mean 1 over valid tokens in the micro-batch. Peaks at the frontier ($p_t = 0.5$), suppressing both low-probability outliers and high-probability boilerplate to reduce forgetting and preserve `pass@k` diversity for downstream RL. |
+| `bv_sft_gamma` | float | `0.5` | Exponent $\gamma > 0$ for `bv_sft` (`0.5` = Bernoulli standard deviation $2\sqrt{p_t(1-p_t)}$). |
 | `sym_noise` | bool | `false` | Symmetric noise on the input embeddings during training (NEFTune-style regularisation). |
 | `sym_noise_alpha` | float | `5.0` | Noise magnitude (the NEFTune paper's default). Higher = stronger noise. |
 | `schedule_free` | bool | `false` | Schedule-Free AdamW: replaces both `train.optimizer` and `train.lr_scheduler` (iterate averaging, linear warmup over `warmup_ratio`; no decay). See [Plugins](plugins.md). |
@@ -325,7 +327,7 @@ Preference optimization (DPO and variants), a mode of `pgs train`. When `enabled
 `train.per_device_batch_size` counts **pairs**. Use `model.torch_dtype: float32` (a warning otherwise): without an
 fp32 master copy, DPO-sized updates round to zero in bf16. Refused by validation: `data.packing`, `data.sources`,
 `data.eval_sources`, `data.pretokenize`, `data.msft_tracking`, `data.pretrain_replay_dataset`, `preprocess.enabled`,
-`parallel.context_parallel`, `memory.gradient_release`, `plugins.dft` / `cadft` / `deft` / `info_sft` / `pre_rl`
+`parallel.context_parallel`, `memory.gradient_release`, `plugins.dft` / `cadft` / `deft` / `info_sft` / `bv_sft` / `pre_rl`
 and `train.stable_softmax`.
 
 ---

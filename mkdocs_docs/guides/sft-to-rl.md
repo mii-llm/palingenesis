@@ -62,11 +62,14 @@ Do not pick the RL starting point by SFT loss. Save checkpoints along the run (f
 
 ### 3. Preserve diversity actively
 
-Stopping early is not the only lever: the `pre_rl` plugin ([arXiv:2605.29303](https://arxiv.org/abs/2605.29303)) changes the SFT objective itself.
+Stopping early is not the only lever: two SFT objectives directly protect exploration diversity for downstream RL:
+
+- **`plugins.bv_sft: true`** (Bernoulli-Variance SFT; [Loss Functions](../reference/loss.md#bv-sft)): weights each token by $(4\,p_t(1-p_t))^\gamma$ ($\gamma = 0.5$ default), normalized to mean 1. Because it suppresses both $p_t \to 0$ outliers (forgetting and repetition loops) and $p_t \to 1$ boilerplate (the mode-sharpening that collapses `pass@k` under DFT), it keeps `pass@k` diversity intact without needing a reference model or full logits (runs chunked under `memory.chunked_loss`, and works with MoE models).
+- **`plugins.pre_rl: true`** ([arXiv:2605.29303](https://arxiv.org/abs/2605.29303)): explicitly splits tokens by entropy and KL against a frozen copy of the starting model.
 
 ```yaml
 plugins:
-  pre_rl: true           # one objective per run: no deft/dft/cadft/info_sft
+  pre_rl: true           # one objective per run: no deft/dft/cadft/info_sft/bv_sft
   pre_rl_entropy_coeff: 0.1
   pre_rl_kl_coeff: 0.5
 ```
@@ -88,7 +91,7 @@ where $p_\theta$ is the model's next-token distribution, $p_{\text{ref}}$ the st
 Together, these slow the entropy collapse while still allowing the model to learn the task format.
 
 !!! warning "pre_rl is one objective among alternatives, not an add-on"
-    The training loop runs **exactly one** loss objective; enabling `pre_rl` together with `deft`, `dft`, `cadft` or `info_sft` is a configuration error, and it is refused with `memory.seco`. It needs the full logits, so `memory.chunked_loss` is not used while it is on (a log line says so): batch × seq × vocab logits are materialized, plus float32 copies inside the loss and the reference's logits, roughly 15–20 GB extra at batch 4 × seq 4096 × 150k vocabulary. The reference costs one copy of the weights (each GPU keeps its own shards) and one forward without gradients per micro-batch. Refused on MoE models (the reference forward would count in the router balancing).
+    The training loop runs **exactly one** loss objective; enabling `pre_rl` together with `deft`, `dft`, `cadft`, `info_sft` or `bv_sft` is a configuration error, and it is refused with `memory.seco`. It needs the full logits, so `memory.chunked_loss` is not used while it is on (a log line says so): batch × seq × vocab logits are materialized, plus float32 copies inside the loss and the reference's logits, roughly 15–20 GB extra at batch 4 × seq 4096 × 150k vocabulary. The reference costs one copy of the weights (each GPU keeps its own shards) and one forward without gradients per micro-batch. Refused on MoE models (the reference forward would count in the router balancing).
 
 `train.base_merge` (experimental) is another lever: every `base_merge_every` steps it moves the weights a fraction `base_merge_ratio` back toward the starting model (`base_merge_method: lerp` or `slerp`). It also modifies the weights outside the optimizer, so combining it with `train.ema` logs a warning that the interaction is unverified at scale: use one of the two.
 
@@ -139,7 +142,7 @@ train:
   ema_decay: 0.999
 
 plugins:
-  pre_rl: true           # cannot combine with deft / dft / cadft / info_sft
+  pre_rl: true           # cannot combine with deft / dft / cadft / info_sft / bv_sft
   pre_rl_entropy_coeff: 0.1
   pre_rl_kl_coeff: 0.5
 

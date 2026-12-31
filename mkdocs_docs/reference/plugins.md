@@ -2,7 +2,7 @@
 
 *Opt-in training objectives and regularisers, each after a specific paper, and your own trainer plugins.*
 
-This page has two parts: the built-in switches under `plugins:` (DEFT, SymNoise, Pre-RL, DFT / CADFT / InfoSFT, Schedule-Free), and [trainer plugins](#trainer-plugins), your own code (or a shipped plugin) inside `pgs train` (and, with [some hooks](#in-pgs-distill-and-pgs-rl), `pgs distill` and `pgs rl`). Three trainer plugins ship with the library:
+This page has two parts: the built-in switches under `plugins:` (DEFT, SymNoise, Pre-RL, DFT / CADFT / InfoSFT / BV-SFT, Schedule-Free), and [trainer plugins](#trainer-plugins), your own code (or a shipped plugin) inside `pgs train` (and, with [some hooks](#in-pgs-distill-and-pgs-rl), `pgs distill` and `pgs rl`). Three trainer plugins ship with the library:
 
 | Plugin | Entry point | What it does | Guide |
 |---|---|---|---|
@@ -52,21 +52,22 @@ plugins:
 ```
 
 !!! warning "Loss objectives don't stack"
-    One objective per run: enabling more than one of `deft`, `dft`, `cadft`, `info_sft`, `pre_rl` is a configuration error. DEFT, DFT, CADFT and InfoSFT run chunked under `memory.chunked_loss` (never the full logits); `pre_rl` compares full logits with a reference copy, so it forms them whatever `chunked_loss` says.
+    One objective per run: enabling more than one of `deft`, `dft`, `cadft`, `info_sft`, `bv_sft`, `pre_rl` is a configuration error. DEFT, DFT, CADFT, InfoSFT and BV-SFT run chunked under `memory.chunked_loss` (never the full logits); `pre_rl` compares full logits with a reference copy, so it forms them whatever `chunked_loss` says.
 
 See [SFT → RL Transition](../guides/sft-to-rl.md) for the full guide.
 
 ---
 
-## DFT / CADFT / InfoSFT
+## DFT / CADFT / InfoSFT / BV-SFT
 
-Other token-weighting schemes. DEFT contains DFT as its confident-token limit; InfoSFT and CADFT weight differently. All run chunked under `memory.chunked_loss`, and at most one objective can be enabled. Formulas: [Loss Functions](loss.md#dft).
+Other token-weighting schemes. DEFT contains DFT as its confident-token limit; InfoSFT, CADFT and BV-SFT weight differently. All run chunked under `memory.chunked_loss`, and at most one objective can be enabled. Formulas: [Loss Functions](loss.md#dft).
 
 | Plugin | Token weight | Option |
 |--------|--------------|--------|
 | `dft` | $p_\theta(y_t)$, the model's probability of the target | |
 | `cadft` | DFT's weight times a per-row weight that shrinks rows whose mean NLL is far above the batch's | `cadft_beta` (1.0) |
 | `info_sft` | $q\,[\operatorname{logit}(\bar p) - \operatorname{logit}(q)]_+$, $q = p_\theta(y_t)$, normalized to mean 1 | `info_sft_pbar` (0.93) |
+| `bv_sft` | $(4\,p_t(1-p_t))^\gamma$, $p_t = p_\theta(y_t)$, normalized to mean 1 (peaks at the $p_t = 0.5$ frontier; suppresses both rare outliers and already-certain boilerplate) | `bv_sft_gamma` (0.5) |
 
 ---
 

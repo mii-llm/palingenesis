@@ -85,9 +85,11 @@ from palingenesis.dpo import (
     PackedPairs,
     PreferenceDataset,
     PreferenceEvaluator,
+    accumulate_dpo_metrics,
     build_preference_dataloader,
     collate_preferences,
     disable_dropout,
+    finalize_dpo_metrics,
     packed_reference_logps,
     preference_step,
     reference_logps,
@@ -146,6 +148,7 @@ from palingenesis.plugins import (
     ReferenceWeights,
     SymNoiseHook,
     build_schedule_free_optimizer,
+    bv_sft_loss,
     cadft_loss,
     chunked_gated_loss,
     deft_loss,
@@ -236,6 +239,8 @@ def _cpu_dpo_counts(batch: dict[str, torch.Tensor], dpo) -> tuple[int, int]:
     """Exact (pairs, chosen_sft_tokens) on CPU for one DPO micro-batch."""
     raw_labels = batch["labels"]
     num_pairs = raw_labels.shape[0] // 2
+    if dpo.sft_weight <= 0.0:
+        return num_pairs, 0
     sft_pair_weight = batch.get("sft_pair_weight")
     if dpo.sft_scope == "all" and sft_pair_weight is None:
         chosen = int((raw_labels[:num_pairs, 1:] != IGNORE_INDEX).sum().item()) if raw_labels.shape[1] > 1 else 0
@@ -1671,6 +1676,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         or config.plugins.cadft
         or config.plugins.deft
         or config.plugins.info_sft
+        or config.plugins.bv_sft
         or config.plugins.pre_rl
         or config.train.stable_softmax  # its cross-entropy needs the logits (CCE never forms them)
     )
@@ -1786,7 +1792,13 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
             worst_case = _dynamic_num_chunks(
                 config.train.per_device_batch_size * config.data.max_seq_length, _loss_vocab_size
             )
-            kind = {"deft": "DEFT", "dft": "DFT", "info_sft": "InfoSFT", "cadft": "CADFT"}.get(_chunked_objective, "CE")
+            kind = {
+                "deft": "DEFT",
+                "dft": "DFT",
+                "info_sft": "InfoSFT",
+                "cadft": "CADFT",
+                "bv_sft": "BV-SFT",
+            }.get(_chunked_objective, "CE")
             logger.info(
                 f"Chunked {kind} loss: dynamic chunking (per-batch, ≤{LOSS_CHUNK_TARGET_GB:.2f}GB "
                 f"logits per chunk; worst case {worst_case} chunks at seq {config.data.max_seq_length})"
@@ -2316,6 +2328,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
         or config.plugins.dft
         or config.plugins.cadft
         or config.plugins.info_sft
+        or config.plugins.bv_sft
         or config.plugins.pre_rl
         or dpo is not None
         or distiller is not None  # train/loss is the distillation objective (train/gold_ce is the CE)
@@ -2476,6 +2489,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     _adamc.step()
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
+            plugin_ctx.step = global_step
             if _ema is not None and global_step % config.train.ema_every == 0:
                 _ema.update()
             cur_lr = float(optimizer.param_groups[0]["lr"])
@@ -2799,19 +2813,36 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     # Rows [0, P) are chosen answers, [P, 2P) the paired rejected ones.
                     num_pairs = input_ids.shape[0] // 2
                     raw_labels = batch["labels"]
+                    _cpu_ids = cpu_batch.get("input_ids")
+                    _cpu_mask = cpu_batch.get("attention_mask")
+                    _cpu_lbl = cpu_batch.get("labels")
+                    _cpu_shifted = shift_labels(_cpu_lbl) if _cpu_lbl is not None else None
                     packed_pairs = None
+                    _dpo_rows = None
+                    _dpo_all_valid = False
                     _dpo_bpl = 2 if (device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)) else 4
                     if dpo_packing is not None:
                         # one packed row: every pair's shared prefix once (tree), no padding; the loss chunks
-                        # cover the scored terms only
-                        packed_pairs = PackedPairs.build(
-                            input_ids, batch["attention_mask"], raw_labels, share=dpo.packing == "tree"
-                        )
+                        # cover the scored terms only. Build from prefetched CPU tensors so zero GPU->CPU syncs occur.
+                        if _cpu_ids is not None and _cpu_mask is not None and _cpu_lbl is not None:
+                            packed_pairs = PackedPairs.build(
+                                _cpu_ids, _cpu_mask, _cpu_lbl, share=dpo.packing == "tree", device=input_ids.device
+                            )
+                        else:
+                            packed_pairs = PackedPairs.build(
+                                input_ids, batch["attention_mask"], raw_labels, share=dpo.packing == "tree"
+                            )
                         num_chunks = _dynamic_num_chunks(
                             packed_pairs.num_terms, _loss_vocab_size, bytes_per_logit=_dpo_bpl
                         )
                     else:
                         num_chunks = _dynamic_num_chunks(input_ids.numel(), _loss_vocab_size, bytes_per_logit=_dpo_bpl)
+                        if _cpu_shifted is not None and _cpu_shifted.shape == raw_labels.shape:
+                            _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
+                            if bool(_cpu_valid.all()):
+                                _dpo_all_valid = True
+                            else:
+                                _dpo_rows = torch.nonzero(_cpu_valid).flatten().to(device, non_blocking=True)
                     # Exact window-level denominators (pairs and chosen SFT tokens summed over all DP
                     # ranks and all micro-batches in this accumulation window on CPU).
                     sft_pair_weight = batch.get("sft_pair_weight")
@@ -2832,6 +2863,10 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                             ref_logps = None
                         hidden = forward_packed(model, dpo_packing[0], packed_pairs.row, input_ids.device)
                     else:
+                        # Right-padded causal batches pass attention_mask=None (already verified on CPU
+                        # in `fwd_kwargs`): avoids transformers' `padding_mask.all()` CUDA->CPU sync and
+                        # enables SDPA's causal Flash Attention fast path.
+                        dpo_mask = fwd_kwargs.get("attention_mask")
                         image_kwargs = multimodal.forward_kwargs(batch, {})
                         if _dpo_ref_lora is not None:
                             with _dpo_ref_mode():
@@ -2840,10 +2875,12 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                                     _get_hidden_states,
                                     _get_lm_head,
                                     input_ids,
-                                    attention_mask,
+                                    dpo_mask,
                                     raw_labels,
                                     num_chunks,
                                     forward_kwargs=image_kwargs,
+                                    rows=_dpo_rows,
+                                    all_valid=_dpo_all_valid,
                                 )
                         elif ref_model is not None:
                             ref_logps = reference_logps(
@@ -2851,14 +2888,16 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                                 _get_hidden_states,
                                 _get_lm_head,
                                 input_ids,
-                                attention_mask,
+                                dpo_mask,
                                 raw_labels,
                                 num_chunks,
                                 forward_kwargs=image_kwargs,
+                                rows=_dpo_rows,
+                                all_valid=_dpo_all_valid,
                             )
                         else:
                             ref_logps = None
-                        hidden = _get_hidden_states(model, input_ids, attention_mask, **image_kwargs)
+                        hidden = _get_hidden_states(model, input_ids, dpo_mask, **image_kwargs)
                     step_out = preference_step(
                         hidden,
                         raw_labels,
@@ -2880,12 +2919,17 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         packed=packed_pairs,
                         length_norm=dpo.length_norm,
                         length_penalty=dpo.length_penalty,
+                        rows=_dpo_rows,
+                        all_valid=_dpo_all_valid,
+                        shifted_labels_cpu=_cpu_shifted,
+                        in_place_weight_grad=(
+                            not is_ddp and not is_fsdp and _grad_release is None and tp is None and pipe is None
+                        ),
+                        defer_metrics=device.type == "cuda",
                     )
                     loss = step_out.loss
                     del ref_logps
-                    for k, v in step_out.metrics.items():
-                        w = meta.local_chosen if k == "dpo/sft_nll" else meta.local_pairs
-                        accum_dpo[k] = accum_dpo.get(k, 0.0) + v * w
+                    accumulate_dpo_metrics(accum_dpo, step_out, meta.local_pairs, meta.local_chosen)
                     accum_dpo_pairs += meta.local_pairs
                     accum_dpo_chosen += meta.local_chosen
                 elif use_cce:
@@ -2900,17 +2944,43 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                 elif _chunked_objective:
                     hidden = _get_hidden_states(model, **fwd_kwargs)
                     _gate_stats: dict = {}
+                    # Precompute valid-token indices on CPU (zero GPU sync) so per-token gated
+                    # objectives skip projecting masked prompt/pad positions through lm_head.
+                    _gated_rows = None
+                    _gated_n_toks = input_ids.numel()
+                    _cpu_lbl = cpu_batch.get("labels")
+                    if _cpu_lbl is not None and tp is None and _chunked_objective != "cadft":
+                        _cpu_pos = cpu_batch.get("position_ids") if position_ids is not None else None
+                        if position_ids is None:
+                            _cpu_shifted = shift_labels(_cpu_lbl)
+                            if cp is not None:
+                                _cpu_shifted = cp.shard(_cpu_shifted, pad_value=IGNORE_INDEX)
+                        elif _cpu_pos is not None:
+                            _cpu_shifted = shift_labels(_cpu_lbl, _cpu_pos)
+                            if cp is not None:
+                                _cpu_shifted = cp.shard(_flatten_rows(_cpu_shifted), pad_value=IGNORE_INDEX)
+                        else:
+                            _cpu_shifted = None
+                        if _cpu_shifted is not None and _cpu_shifted.numel() == labels.numel():
+                            _cpu_valid = _cpu_shifted.reshape(-1) != IGNORE_INDEX
+                            if not bool(_cpu_valid.all()):
+                                _idx = torch.nonzero(_cpu_valid).flatten()
+                                if _idx.numel() > 0:
+                                    _gated_rows = _idx.to(device, non_blocking=True)
+                                    _gated_n_toks = int(_idx.numel())
                     loss = chunked_gated_loss(
                         hidden,
                         labels,
                         lm_head,
                         _chunked_objective,
-                        num_chunks=_dynamic_num_chunks(input_ids.numel(), _loss_vocab_size),
+                        num_chunks=_dynamic_num_chunks(_gated_n_toks, _loss_vocab_size),
                         global_valid_tokens=loss_denom,
                         stats=_gate_stats,
                         weights=loss_weights,
                         info_sft_pbar=config.plugins.info_sft_pbar,
                         cadft_beta=config.plugins.cadft_beta,
+                        bv_sft_gamma=config.plugins.bv_sft_gamma,
+                        rows=_gated_rows,
                     )
                     if _gate_stats.get("valid"):
                         accum_ce += _gate_stats["ce_sum"]
@@ -2996,6 +3066,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
                     loss = infosft_weighted_loss(logits, labels, p_bar=config.plugins.info_sft_pbar)
                     loss = loss / loss_denom
+                elif config.plugins.bv_sft:
+                    outputs = model(**fwd_kwargs)
+                    logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+                    loss = bv_sft_loss(logits, labels, gamma=config.plugins.bv_sft_gamma)
+                    loss = loss / loss_denom
                 elif config.plugins.pre_rl:
                     # the KL anchor: the starting model's logits on this same micro-batch
                     with torch.no_grad(), _pre_rl_reference.active():
@@ -3011,8 +3086,11 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         entropy_coeff=config.plugins.pre_rl_entropy_coeff,
                         kl_coeff=config.plugins.pre_rl_kl_coeff,
                     )
-                    # pre_rl_loss returns a per-microbatch mean; weight by its token share of the window
-                    loss = loss * (meta.local_valid / loss_denom)
+                    # pre_rl_loss returns a per-microbatch mean; weight by this rank's sharded token share
+                    shard_valid = (
+                        counted_tokens(labels, observed) if (cp is not None or tp is not None) else meta.local_valid
+                    )
+                    loss = loss * (shard_valid / loss_denom)
                 else:
                     outputs = model(**fwd_kwargs)
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
@@ -3275,8 +3353,8 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                     _grad_release is None
                     and is_log_step
                     and (
-                        global_step % health.tier2_every == 0
-                        or (global_step % health.tier3_every == 0 and global_step > 0)
+                        (health.tier2_every > 0 and global_step % health.tier2_every == 0)
+                        or (health.tier3_every > 0 and global_step % health.tier3_every == 0 and global_step > 0)
                     )
                 )
                 # Eagerly release gradients right after optimizer.step() whenever HealthMonitor
@@ -3406,18 +3484,9 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                             metrics[f"train/{name}_targets"] = n
 
                     if accum_dpo_pairs:
-                        keys = sorted(accum_dpo)
-                        num = torch.tensor([accum_dpo[k] for k in keys], device=device, dtype=torch.float64)
-                        den = torch.tensor(
-                            [float(accum_dpo_chosen) if k == "dpo/sft_nll" else float(accum_dpo_pairs) for k in keys],
-                            device=device,
-                            dtype=torch.float64,
+                        metrics.update(
+                            finalize_dpo_metrics(accum_dpo, accum_dpo_pairs, accum_dpo_chosen, device, is_distributed)
                         )
-                        if is_distributed:
-                            dist.all_reduce(num, op=dist.ReduceOp.SUM)
-                            dist.all_reduce(den, op=dist.ReduceOp.SUM)
-                        vals = (num / den.clamp_min(1.0)).tolist()
-                        metrics.update({f"train/{k}": float(v) for k, v in zip(keys, vals)})
 
                     if distiller is not None:
                         metrics.update(distiller.pop_metrics(all_ranks=is_distributed))

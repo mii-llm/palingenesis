@@ -10,11 +10,11 @@ Cross-entropy by default; token-weighting objectives are opt-in.*
 | [Cut Cross-Entropy](#cut-cross-entropy) | the default when the `cut-cross-entropy` package is installed and the [conditions](#cut-cross-entropy) hold | always, when it applies: the logits are never formed |
 | [Chunked cross-entropy](#chunked-cross-entropy) | the default otherwise (`memory.chunked_loss: true`) | large vocabularies or long sequences: at most one slice of the logits exists at a time |
 | [Plain cross-entropy](#plain-cross-entropy) | `memory.chunked_loss: false` | debugging; small models and short sequences |
-| [DEFT](#deft), [DFT](#dft), [CADFT](#cadft), [InfoSFT](#infosft) | `plugins.deft` / `dft` / `cadft` / `info_sft: true` | experiments; read the [measurement](#deft) first |
+| [DEFT](#deft), [DFT](#dft), [CADFT](#cadft), [InfoSFT](#infosft), [BV-SFT](#bv-sft) | `plugins.deft` / `dft` / `cadft` / `info_sft` / `bv_sft: true` | experiments; read the [measurement](#deft) first |
 | [Pre-RL](#pre-rl) | `plugins.pre_rl: true` | an SFT stage before RL, when output diversity matters |
 
 The three cross-entropy paths compute the same loss. The token-weighting objectives (`deft`, `dft`, `cadft`,
-`info_sft`, `pre_rl`) are exclusive: enabling more than one is a configuration error. Other modes have their own
+`info_sft`, `bv_sft`, `pre_rl`) are exclusive: enabling more than one is a configuration error. Other modes have their own
 objectives: [DPO](../guides/dpo.md#objectives), [off-policy distillation](../guides/offpolicy-distillation.md#losses),
 [on-policy distillation](../guides/distillation.md#teachers-and-losses) and [RL](../guides/rl.md#the-objective).
 
@@ -147,12 +147,31 @@ $q\,[\operatorname{logit}(\bar p) - \operatorname{logit}(q)]_+$ with $q = p_t$, 
 trained tokens (so the loss keeps the scale of cross-entropy). Tokens the model already predicts with probability
 above $\bar p$ get no weight. `plugins.info_sft: true`, $\bar p$ = `plugins.info_sft_pbar` (default 0.93).
 
+## BV-SFT
+
+Bernoulli-Variance SFT: each token's cross-entropy is multiplied by a stop-gradient gate peaked at the learning
+frontier ($p_t = 0.5$) and normalized to mean 1 over the micro-batch's trained tokens:
+
+$$
+r_t = \big(4\,p_t(1 - p_t)\big)^\gamma, \qquad w_t = \frac{\operatorname{sg}(r_t)}{\bar r + 10^{-8}}, \qquad \ell_t = -w_t \log p_t
+$$
+
+where $\gamma$ = `plugins.bv_sft_gamma` (default 0.5, giving $r_t = 2\sqrt{p_t(1-p_t)}$) and $\bar r$ is the mean of
+$r_t$ over trained tokens in the micro-batch.
+{: .pg-where }
+
+Unlike cross-entropy (which amplifies rare $p_t \to 0$ tokens) and DFT (which keeps full weight on already-certain
+$p_t \to 1$ tokens and sharpens away `pass@k` diversity), BV-SFT down-weights both extremes and concentrates updates
+where the model is actively uncertain. Keeping $\bar w = 1$ preserves standard SFT learning rates. Enable with
+`plugins.bv_sft: true`.
+
 ### Chunked token-gated objectives
 
-With `memory.chunked_loss: true` (the default), DEFT, DFT, InfoSFT and CADFT are computed chunk by chunk along the
-sequence, never forming the full `[B, S, V]` logits; the result equals the full-logit definitions
-(`tests/test_chunked_gated_losses.py`). InfoSFT and CADFT need batch statistics (InfoSFT's mean weight, CADFT's
-per-row NLL z-scores), which one extra no-grad pass over the chunks provides.
+With `memory.chunked_loss: true` (the default), DEFT, DFT, InfoSFT, CADFT and BV-SFT are computed chunk by chunk along
+the sequence, never forming the full `[B, S, V]` logits; the result equals the full-logit definitions
+(`tests/test_chunked_gated_losses.py`, `tests/test_bv_sft.py`). InfoSFT, CADFT and BV-SFT need batch statistics
+(mean weight or per-row NLL z-scores), which one extra no-grad pass over the chunks provides. Per-token objectives
+(`deft`, `dft`, `info_sft`, `bv_sft`) skip projecting masked prompt and padding positions through `lm_head`.
 
 ## Pre-RL
 

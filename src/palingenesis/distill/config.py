@@ -266,7 +266,7 @@ def distill_errors(config) -> list[str]:
             )
     if config.dpo.enabled:
         errors.append("distill.enabled cannot be combined with dpo.enabled.")
-    gated = [n for n in ("dft", "cadft", "deft", "info_sft", "pre_rl") if getattr(config.plugins, n)]
+    gated = [n for n in ("dft", "cadft", "deft", "info_sft", "bv_sft", "pre_rl") if getattr(config.plugins, n)]
     if gated:
         errors.append(f"distill.enabled replaces the SFT objective: disable plugins.{', plugins.'.join(gated)}.")
     if config.memory.seco and d.features:

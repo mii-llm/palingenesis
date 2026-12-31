@@ -458,6 +458,8 @@ class PluginsConfig:
     cadft: bool = False  # STATUS: experimental — Compatibility-Aware DFT (arxiv:2606.11206)
     cadft_beta: float = 1.0  # Compatibility sensitivity (1.0 = paper default)
     deft: bool = False  # STATUS: validated — DEFT: Dynamic Entropy Fine-Tuning (arxiv:2602.11424)
+    bv_sft: bool = False  # STATUS: validated — Bernoulli-Variance SFT: mean-1 normalized (4*p*(1-p))^gamma
+    bv_sft_gamma: float = 0.5  # Exponent for Bernoulli-variance weight (0.5 = std dev 2*sqrt(p*(1-p)))
     schedule_free: bool = False  # STATUS: proven — Schedule-Free AdamW (NeurIPS 2025)
     pre_rl: bool = False  # STATUS: validated — Pre-RL mode: preserve diversity for GRPO/DPO (arxiv:2605.29303)
     pre_rl_entropy_coeff: float = 0.1  # Entropy bonus weight (higher = more diverse)
@@ -887,8 +889,12 @@ class Config(ConfigBase):
                 name
                 for name, on in (
                     (
-                        "plugins.deft/dft/cadft/info_sft",
-                        self.plugins.deft or self.plugins.dft or self.plugins.cadft or self.plugins.info_sft,
+                        "plugins.deft/dft/cadft/info_sft/bv_sft",
+                        self.plugins.deft
+                        or self.plugins.dft
+                        or self.plugins.cadft
+                        or self.plugins.info_sft
+                        or self.plugins.bv_sft,
                     ),
                     ("plugins.pre_rl", self.plugins.pre_rl),
                     ("dpo.enabled", self.dpo.enabled),
@@ -1095,14 +1101,17 @@ class Config(ConfigBase):
                 self.plugins.cadft,
                 self.plugins.deft,
                 self.plugins.info_sft,
+                self.plugins.bv_sft,
                 self.plugins.pre_rl,
             ]
         )
         if active_losses > 1:
             errors.append(
                 f"Only one training objective plugin can be active at a time ({active_losses} enabled). "
-                "Enable at most one of: dft, cadft, deft, info_sft, pre_rl."
+                "Enable at most one of: dft, cadft, deft, info_sft, bv_sft, pre_rl."
             )
+        if not math.isfinite(self.plugins.bv_sft_gamma) or self.plugins.bv_sft_gamma <= 0:
+            errors.append(f"plugins.bv_sft_gamma must be a finite number > 0, got {self.plugins.bv_sft_gamma}.")
 
         if self.preprocess.enabled and self.data.sources:
             errors.append(
@@ -1149,6 +1158,7 @@ class Config(ConfigBase):
                         ("plugins.cadft", self.plugins.cadft),
                         ("plugins.deft", self.plugins.deft),
                         ("plugins.info_sft", self.plugins.info_sft),
+                        ("plugins.bv_sft", self.plugins.bv_sft),
                         ("plugins.pre_rl", self.plugins.pre_rl),
                     )
                     if on
@@ -1165,13 +1175,19 @@ class Config(ConfigBase):
             )
         elif self.data.turn_scaling != "uniform":
             # Per-token weights reach CE, chunked CE, CCE, SeCO and the chunked gated objectives.
-            gated = self.plugins.dft or self.plugins.cadft or self.plugins.info_sft or self.plugins.deft
+            gated = (
+                self.plugins.dft
+                or self.plugins.cadft
+                or self.plugins.info_sft
+                or self.plugins.deft
+                or self.plugins.bv_sft
+            )
             unweighted = [
                 name
                 for name, on in (
                     ("plugins.pre_rl", self.plugins.pre_rl),
                     (
-                        "plugins.deft/dft/cadft/info_sft without memory.chunked_loss",
+                        "plugins.deft/dft/cadft/info_sft/bv_sft without memory.chunked_loss",
                         gated and not self.memory.chunked_loss,
                     ),
                     ("dpo.enabled", self.dpo.enabled),
@@ -1245,6 +1261,13 @@ class Config(ConfigBase):
             warnings.append(
                 "adagc + spike_detection: AdaGC clips per-tensor; spike_detection skips steps globally. "
                 "Redundant — AdaGC subsumes spike detection. Consider disabling spike_detection."
+            )
+
+        if 0 < self.train.ga_ramp_start < self.train.gradient_accumulation_steps and self.train.max_steps <= 0:
+            errors.append(
+                "train.max_steps must be set when train.ga_ramp_start is used: the gradient-accumulation factor "
+                "ramps with training progress, which itself depends on the total step count (circular). "
+                "Set train.max_steps explicitly."
             )
 
         if self.train.ga_ramp_start > 0 and self.train.mona:
@@ -1352,6 +1375,7 @@ class Config(ConfigBase):
             "plugins.cadft": self.plugins.cadft,
             "plugins.deft": self.plugins.deft,
             "plugins.info_sft": self.plugins.info_sft,
+            "plugins.bv_sft": self.plugins.bv_sft,
             "plugins.pre_rl": self.plugins.pre_rl,
         }
         for name, on in unsupported.items():
@@ -1523,6 +1547,10 @@ class Config(ConfigBase):
                 "memory.gradient_release (it steps inside the backward, before FSDP has offloaded the gradient)": (
                     self.memory.gradient_release
                 ),
+                f"train.optimizer={self.train.optimizer!r} (bitsandbytes 8-bit optimizers require CUDA parameters, "
+                "whereas parallel.cpu_offload places sharded weights and grads on CPU; use adamw or adamw_bf16)": (
+                    self.train.optimizer in ("adamw8bit", "lion8bit", "paged_adamw8bit")
+                ),
             }
             errors += [f"parallel.cpu_offload does not support {name}." for name, on in unsupported.items() if on]
         if p.context_parallel and not p.fsdp:
@@ -1633,8 +1661,12 @@ class Config(ConfigBase):
                 )
             pp_unsupported = {
                 "parallel.context_parallel (not validated with pipeline stages)": p.context_parallel,
-                "plugins.dft / cadft / deft / info_sft (their losses are not computed on the last stage)": (
-                    self.plugins.dft or self.plugins.cadft or self.plugins.deft or self.plugins.info_sft
+                "plugins.dft / cadft / deft / info_sft / bv_sft (their losses are not computed on the last stage)": (
+                    self.plugins.dft
+                    or self.plugins.cadft
+                    or self.plugins.deft
+                    or self.plugins.info_sft
+                    or self.plugins.bv_sft
                 ),
                 "logging.rl_readiness (it needs the final hidden states on every rank)": self.logging.rl_readiness,
             }
@@ -1655,13 +1687,19 @@ class Config(ConfigBase):
         if d.include_observations and weighted:
             # the observation term is carried by per-token weights and, per conversation, an assistant-only
             # denominator: objectives that ignore the weights would train observations at full weight
-            gated = self.plugins.dft or self.plugins.cadft or self.plugins.info_sft or self.plugins.deft
+            gated = (
+                self.plugins.dft
+                or self.plugins.cadft
+                or self.plugins.info_sft
+                or self.plugins.deft
+                or self.plugins.bv_sft
+            )
             unweighted = [
                 name
                 for name, on in (
                     ("plugins.pre_rl", self.plugins.pre_rl),
                     (
-                        "plugins.deft/dft/cadft/info_sft without memory.chunked_loss",
+                        "plugins.deft/dft/cadft/info_sft/bv_sft without memory.chunked_loss",
                         gated and not self.memory.chunked_loss,
                     ),
                 )
@@ -1756,6 +1794,7 @@ class Config(ConfigBase):
             "plugins.cadft": self.plugins.cadft,
             "plugins.deft": self.plugins.deft,
             "plugins.info_sft": self.plugins.info_sft,
+            "plugins.bv_sft": self.plugins.bv_sft,
             "plugins.pre_rl": self.plugins.pre_rl,
             "logging.rl_readiness (needs full-sequence hidden states)": self.logging.rl_readiness,
         }

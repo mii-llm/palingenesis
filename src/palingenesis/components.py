@@ -62,7 +62,7 @@ COMPONENT_KINDS: dict[str, ComponentKind] = {
     "token_gates": ComponentKind(
         name="token_gates",
         entry_point_group="palingenesis.token_gates",
-        builtins=("deft", "dft", "info_sft", "cadft"),
+        builtins=("deft", "dft", "info_sft", "cadft", "bv_sft"),
         contract="gate(chunk, state) -> Tensor[B, S] (optional prepare(chunk, state) / finalize(state))",
         description="Two-phase SFT token gates (chunked_gated_loss)",
     ),
