@@ -3109,7 +3109,7 @@ def _train_on_iter(config: Config, run: dict, extra_plugins, rank: int, world_si
                         raise ConfigError(
                             "data.repeat_unlikelihood / data.stop_unlikelihood are not supported with Cut Cross-Entropy."
                         )
-                    # Keep logged loss equal to CE alone (matching SeCO) so loss curves stay comparable.
+                    # Keep logged loss equal to the primary objective alone (matching SeCO) so loss curves stay comparable.
                     if loss_val is None and loss_tensor is None:
                         loss_tensor = loss.detach().float()
                     _cpu_pos_u = cpu_batch.get("position_ids") if position_ids is not None else None

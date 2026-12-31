@@ -448,6 +448,13 @@ def test_repeat_unlikelihood_works_without_seco_and_validates_combinations(knob)
     with pytest.raises(ConfigError, match="pretokenize"):
         cfg.validate()
 
+    # Composes cleanly with gated SFT objectives and pre_rl (without SeCO)
+    for plugin in ("dft", "cadft", "deft", "info_sft", "bv_sft", "pre_rl"):
+        cfg = Config()
+        setattr(cfg.data, knob, 5.0)
+        setattr(cfg.plugins, plugin, True)
+        _check_valid(cfg)
+
     # Clear errors for every unsupported combination
     unsupported_cases = [
         ("dpo.enabled", lambda c: setattr(c.dpo, "enabled", True)),
@@ -456,11 +463,6 @@ def test_repeat_unlikelihood_works_without_seco_and_validates_combinations(knob)
         ("parallel.tp_degree > 1", lambda c: setattr(c.parallel, "tp_degree", 2)),
         ("parallel.pp_degree > 1", lambda c: setattr(c.parallel, "pp_degree", 2)),
         ("multimodal.enabled", lambda c: setattr(c.multimodal, "enabled", True)),
-        ("plugins.dft", lambda c: setattr(c.plugins, "dft", True)),
-        ("plugins.cadft", lambda c: setattr(c.plugins, "cadft", True)),
-        ("plugins.deft", lambda c: setattr(c.plugins, "deft", True)),
-        ("plugins.info_sft", lambda c: setattr(c.plugins, "info_sft", True)),
-        ("plugins.pre_rl", lambda c: setattr(c.plugins, "pre_rl", True)),
     ]
     for label, mutate in unsupported_cases:
         cfg = Config()

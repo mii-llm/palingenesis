@@ -211,18 +211,24 @@ def test_bv_sft_config_validation():
         with pytest.raises(Exception, match="Only one training objective"):
             c.validate()
 
-    # Incompatible with DPO, SeCO, distill, repeat_unlikelihood
+    # Incompatible with DPO, SeCO, distill; composable with repeat_unlikelihood & stop_unlikelihood
     c_dpo = Config()
     c_dpo.dpo.enabled = True
     c_dpo.plugins.bv_sft = True
     with pytest.raises(Exception, match="bv_sft"):
         c_dpo.validate()
 
+    c_seco = Config()
+    c_seco.memory.seco = True
+    c_seco.plugins.bv_sft = True
+    with pytest.raises(Exception, match="bv_sft"):
+        c_seco.validate()
+
     c_rep = Config()
     c_rep.plugins.bv_sft = True
     c_rep.data.repeat_unlikelihood = 5.0
-    with pytest.raises(Exception, match="bv_sft"):
-        c_rep.validate()
+    c_rep.data.stop_unlikelihood = 2.5
+    c_rep.validate()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

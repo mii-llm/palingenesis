@@ -1154,12 +1154,6 @@ class Config(ConfigBase):
                         ("parallel.tp_degree > 1", self.parallel.tp_degree > 1),
                         ("parallel.pp_degree > 1", self.parallel.pp_degree > 1),
                         ("multimodal.enabled", self.multimodal.enabled),
-                        ("plugins.dft", self.plugins.dft),
-                        ("plugins.cadft", self.plugins.cadft),
-                        ("plugins.deft", self.plugins.deft),
-                        ("plugins.info_sft", self.plugins.info_sft),
-                        ("plugins.bv_sft", self.plugins.bv_sft),
-                        ("plugins.pre_rl", self.plugins.pre_rl),
                     )
                     if on
                 ]
