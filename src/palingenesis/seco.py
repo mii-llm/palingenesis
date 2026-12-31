@@ -68,6 +68,7 @@ import contextvars
 import logging
 import math
 import random
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -127,15 +128,61 @@ _TRANSIENT = ("_store_ctx", "_chunk_kv")
 # kernels. Anything else (sliding windows, sinks, padding masks, position bias)
 # goes through HF's own sdpa unchanged.
 
+
+class _ThreadLocalDict:
+    """Per-thread dict proxy so concurrent threads (e.g. async TraceTrainer teacher scoring + student
+    training) never race on SeCO's active KV-store map or cached causal biases."""
+
+    def __init__(self) -> None:
+        self._tls = threading.local()
+
+    def _d(self) -> dict:
+        d = getattr(self._tls, "data", None)
+        if d is None:
+            d = {}
+            self._tls.data = d
+        return d
+
+    def __getitem__(self, key):
+        return self._d()[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._d()[key] = value
+
+    def __delitem__(self, key) -> None:
+        del self._d()[key]
+
+    def __contains__(self, key) -> bool:
+        return key in self._d()
+
+    def __len__(self) -> int:
+        return len(self._d())
+
+    def __bool__(self) -> bool:
+        return bool(self._d())
+
+    def get(self, key, default=None):
+        return self._d().get(key, default)
+
+    def clear(self) -> None:
+        self._d().clear()
+
+    def pop(self, key, *args):
+        return self._d().pop(key, *args)
+
+    def items(self):
+        return self._d().items()
+
+
 _ATTN = "palingenesis_seco_sdpa"
 _REGISTERED = False
 # Lower-right causal biases, created per chunk OUTSIDE the layers: the CausalBias
 # tensor subclass cannot be constructed inside selective activation
 # checkpointing (its dispatch mode intercepts the construction).
-_BIASES: dict[tuple[int, int], object] = {}
+_BIASES: dict[tuple[int, int], object] = _ThreadLocalDict()  # type: ignore[assignment]
 # Full-attention layers served from a KVStore in the current forward:
 # layer_idx -> (store, prefix length, block size). Filled by the layers' update().
-_ACTIVE: dict[int, tuple[KVStore, int, int]] = {}
+_ACTIVE: dict[int, tuple[KVStore, int, int]] = _ThreadLocalDict()  # type: ignore[assignment]
 KV_BLOCK = 8192  # prefix tokens per attention block (bounds per-block memory and transfers)
 
 

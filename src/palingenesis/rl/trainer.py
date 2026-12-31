@@ -1420,6 +1420,7 @@ class RLTrainer:
             forced_t = torch.tensor(forced, dtype=torch.bool).to(device, non_blocking=True) if any(forced) else None
             reference_lp = torch.cat([self.ref_lp[id(t)] for t in micro]) if self.ref_lp else None
             loss_details = {} if self.scenario is not None else None
+            fresh_t = _fresh_tokens(longs[3]) if self.mask_stale else None
             loss, stats = policy_loss(
                 lp,
                 floats[0],
@@ -1432,7 +1433,7 @@ class RLTrainer:
                 forced_t,
                 scored,
                 proximal=reference_lp if self.proximal_reference else None,
-                fresh=_fresh_tokens(longs[3]) if self.mask_stale else None,
+                fresh=fresh_t,
                 details=loss_details,
             )
             stats.update(mismatch_by_bucket(lp, floats[0], longs[2], longs[3], _unmeasured(forced_t, scored)))
@@ -1456,7 +1457,8 @@ class RLTrainer:
                     )
                 )
             if self.ref_lp:
-                loss = self._kl_term(loss, stats, lp, reference_lp, floats[2])
+                kl_w = floats[2] * fresh_t.to(floats[2].dtype) if fresh_t is not None else floats[2]
+                loss = self._kl_term(loss, stats, lp, reference_lp, kl_w)
             if echo:
                 loss = loss + self._observation_term(stats, echo_hidden, echo_targets, echo_weight)
             if balancer is not None:
@@ -1701,6 +1703,7 @@ class RLTrainer:
                     [sampled, _sampled_by(t, sampled, current, stale_limit)], dtype=torch.long, device=device
                 )
                 loss_details = {} if self.scenario is not None else None
+                fresh_t = _fresh_tokens(where[1]) if self.mask_stale else None
                 loss, stats = policy_loss(
                     lp,
                     floats[0],
@@ -1713,7 +1716,7 @@ class RLTrainer:
                     forced,
                     scored,
                     proximal=self.ref_lp[id(t)] if self.proximal_reference else None,
-                    fresh=_fresh_tokens(where[1]) if self.mask_stale else None,
+                    fresh=fresh_t,
                     details=loss_details,
                 )
                 stats.update(mismatch_by_bucket(lp, floats[0], where[0], where[1], _unmeasured(forced, scored)))
@@ -1738,7 +1741,8 @@ class RLTrainer:
                         )
                     )
                 if self.ref_lp:
-                    loss = self._kl_term(loss, stats, lp, self.ref_lp[id(t)], floats[2])
+                    kl_w = floats[2] * fresh_t.to(floats[2].dtype) if fresh_t is not None else floats[2]
+                    loss = self._kl_term(loss, stats, lp, self.ref_lp[id(t)], kl_w)
                 if echo:
                     targets = [t.tokens[j] for j in t.observation_targets]
                     loss = loss + self._observation_term(stats, echo_hidden, targets, [observed[id(t)]] * len(targets))

@@ -31,6 +31,7 @@ data:
 train:
   output_dir: ./checkpoints/qwen35_35b_moe_b200
   epochs: 2
+  max_steps: 5000            # required when ga_ramp_start is enabled
   per_device_batch_size: 4
   gradient_accumulation_steps: 4    # effective = 16
   ga_ramp_start: 2

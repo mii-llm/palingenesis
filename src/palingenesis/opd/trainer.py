@@ -1092,9 +1092,10 @@ class OPDTrainer:
             elif kind == "topk_kl":
                 topk_ids = torch.cat([s.scores.topk_ids for s in samples]).to(device)
                 topk_lp = torch.cat([s.scores.topk_lp for s in samples]).to(device)
-                realized_in_topk = (topk_ids == teacher_ids[:, None]).any(1, keepdim=True)
+                topk_valid = topk_lp.isfinite()
+                realized_in_topk = ((topk_ids == teacher_ids[:, None]) & topk_valid).any(1, keepdim=True)
                 support = torch.cat([topk_ids, teacher_ids[:, None]], 1)
-                valid = torch.cat([topk_lp.isfinite(), ~realized_in_topk], 1) & (support < vocab.size)
+                valid = torch.cat([topk_valid, ~realized_in_topk], 1) & (support < vocab.size)
                 value, stats = losses.topk_kl(
                     hidden,
                     self.head,
@@ -1204,7 +1205,14 @@ class OPDTrainer:
         mapped = torch.where(support < t2s.numel(), t2s[support.clamp(max=t2s.numel() - 1)], -1)
         teacher_lp = torch.stack(dense_lp).to(device)
         valid = (mapped >= 0) & teacher_lp.isfinite()
-        valid[:, -1] &= ~(support[:, -1:] == support[:, :-1]).any(1)  # actual token already in the top-k
+        # Deduplicate mapped student IDs per row (two teacher tokens may map to the same student ID, or the
+        # actual token may duplicate a top-k entry): keep the first occurrence so coarse_kl never double-counts q(s).
+        if mapped.shape[1] > 1:
+            k_cols = mapped.shape[1]
+            eq = mapped.unsqueeze(2) == mapped.unsqueeze(1)  # [N, K, K]
+            earlier = torch.tril(torch.ones((k_cols, k_cols), dtype=torch.bool, device=device), diagonal=-1)
+            dup = (eq & earlier.unsqueeze(0) & valid.unsqueeze(1)).any(dim=2)
+            valid = valid & ~dup
         return chunks, losses.DenseTargets(torch.tensor(dense_rows, device=device), mapped, teacher_lp, valid)
 
     def _micro_batches(self, samples: list[Sample], name: str) -> list[list[Sample]]:
@@ -1311,13 +1319,6 @@ class OPDTrainer:
                     for i, group in enumerate(self.opt.param_groups):
                         group["lr"] = lr * self.lr_scales[i] if self.lr_scales else lr
                     t1 = time.perf_counter()
-                    self.student.train()
-                    if self.cmr is not None:  # its own forward / backward on the twins; grads cleared before the task's
-                        self.cmr.pre_step()
-                    every = config.logging.dump_trajectories
-                    if dumps is not None and (step + 1) % every == 0:  # plain values: the batch's tensors are not kept
-                        dumps.submit(step + 1, self._dump_items(batch, step + 1))
-                    self.plugins.on_step_start(self.student, step)
                     _score_guard = (
                         self._student_lock
                         if self._has_shared_student_teacher and self._student_lock is not None
@@ -1325,6 +1326,16 @@ class OPDTrainer:
                     )
                     with _score_guard:
                         self.student.train()
+                        if (
+                            self.cmr is not None
+                        ):  # its own forward / backward on the twins; grads cleared before the task's
+                            self.cmr.pre_step()
+                        every = config.logging.dump_trajectories
+                        if (
+                            dumps is not None and (step + 1) % every == 0
+                        ):  # plain values: the batch's tensors are not kept
+                            dumps.submit(step + 1, self._dump_items(batch, step + 1))
+                        self.plugins.on_step_start(self.student, step)
                         stats = self._scores(batch, train=True)
                     with self.weights.lock:
                         self.plugins.on_before_optimizer_step(self.student, self.opt)

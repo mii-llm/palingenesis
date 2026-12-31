@@ -46,25 +46,40 @@ def chunked_rows_loss(
     stats = {} if stats is None else stats
     flat = hidden.reshape(-1, hidden.shape[-1])
     n = rows.numel()
-    total = torch.zeros((), device=hidden.device, dtype=torch.float32)
-    if n == 0:
-        # still a graph node, so the caller's backward runs (no-op gradient)
-        return total + hidden.sum() * 0.0 if hidden.requires_grad else total
     requires_grad = hidden.requires_grad and torch.is_grad_enabled()
     fsdp_head = getattr(head, "head", head)
     fsdp = isinstance(fsdp_head, FSDPModule)
+    total = torch.zeros((), device=hidden.device, dtype=torch.float32)
+    if n == 0:
+        if fsdp and requires_grad and flat.shape[0] > 0:
+            # Every FSDP rank must participate in head AllGather / ReduceScatter even when this rank
+            # has 0 trained tokens in this chunk/micro-batch; otherwise other ranks deadlock in NCCL.
+            h_dummy = flat[:1].detach().requires_grad_(True)
+            with torch.enable_grad():
+                dummy_loss = head(h_dummy).float().sum() * 0.0
+            if dummy_loss.requires_grad:
+                dummy_loss.backward()
+        # still a graph node, so the caller's backward runs (no-op gradient)
+        return total + hidden.sum() * 0.0 if hidden.requires_grad else total
     grad = torch.zeros_like(flat) if requires_grad else None
     source = flat.detach()
     bounds = [(a, min(a + slice_rows, n)) for a in range(0, n, slice_rows)]
     gpu_stats: dict[str, Tensor] = {}
+    prev_sync = True
     if fsdp:
+        # Preserve the outer training loop's gradient-sync flag (set_requires_gradient_sync(is_last_micro))
+        # so multi-microbatch GA doesn't trigger extra ReduceScatters on intermediate micro-batches.
+        state = getattr(fsdp_head, "_get_fsdp_state", lambda: None)()
+        pg = getattr(state, "_fsdp_param_group", None)
+        if pg is not None and hasattr(pg, "reduce_grads"):
+            prev_sync = bool(pg.reduce_grads)
         fsdp_head.set_reshard_after_forward(False)
         fsdp_head.set_reshard_after_backward(False)
         fsdp_head.set_requires_gradient_sync(False, recurse=False)
     try:
         for i, (a, b) in enumerate(bounds):
             if fsdp and i == len(bounds) - 1:
-                fsdp_head.set_requires_gradient_sync(True, recurse=False)
+                fsdp_head.set_requires_gradient_sync(prev_sync, recurse=False)
             idx = rows[a:b]
             h = source.index_select(0, idx)
             if requires_grad:
@@ -91,7 +106,7 @@ def chunked_rows_loss(
         if fsdp:
             fsdp_head.set_reshard_after_forward(True)
             fsdp_head.set_reshard_after_backward(True)
-            fsdp_head.set_requires_gradient_sync(True, recurse=False)
+            fsdp_head.set_requires_gradient_sync(prev_sync, recurse=False)
             fsdp_head.reshard()
     if gpu_stats:
         keys = list(gpu_stats)

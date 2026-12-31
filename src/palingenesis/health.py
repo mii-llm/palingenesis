@@ -96,9 +96,7 @@ class HealthMonitor:
     def start(self) -> None:
         """Before the first step (on every rank): the weight norms that health/weight_drift_* compares with."""
         self._init_weight_norms = {
-            name: _weight_norm(p)
-            for name, p in self.model.named_parameters()
-            if p.ndim >= 2 and p.numel() > 1000
+            name: _weight_norm(p) for name, p in self.model.named_parameters() if p.ndim >= 2 and p.numel() > 1000
         }
 
     def _warn(self, step: int | None, name: str, message: str | None) -> int:
@@ -292,11 +290,11 @@ class HealthMonitor:
         metrics.update(self._tier1_metrics())
 
         # ── Tier 2: every N steps ────────────────────────────────────
-        if global_step % self.tier2_every == 0:
+        if self.tier2_every > 0 and global_step % self.tier2_every == 0:
             metrics.update(self._tier2_metrics(model))
 
         # ── Tier 3: every M steps ────────────────────────────────────
-        if global_step % self.tier3_every == 0 and global_step > 0:
+        if self.tier3_every > 0 and global_step % self.tier3_every == 0 and global_step > 0:
             metrics.update(self._tier3_metrics(model, global_step))
 
         return metrics

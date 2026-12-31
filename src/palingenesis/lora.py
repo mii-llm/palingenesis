@@ -430,8 +430,18 @@ class LoRALinear(nn.Module):
             a = self.lora_A.float()  # [r, in]
             b = self.lora_B.float()  # [out, r]
             s = float(self.scaling)
-            # Exact identity: ||W_i + s B_i A||^2 = ||W_i||^2 + 2s (B_i · (W A^T)_i) + s^2 (B_i · (B (A A^T))_i)
-            w_at = F.linear(self.weight, a.to(self.weight.dtype)).float()  # [out, r]
+            # Exact identity in fp32 (chunked along out_features so peak scratch is <= 16 MB, avoiding bf16
+            # truncation error in cross that could cancel w_norm_sq):
+            # ||W_i + s B_i A||^2 = ||W_i||^2 + 2s (B_i · (W A^T)_i) + s^2 (B_i · (B (A A^T))_i)
+            out_f = self.weight.shape[0]
+            if self.weight.dtype == torch.float32:
+                w_at = F.linear(self.weight, a)
+            else:
+                chunk = 1024
+                w_at = torch.empty((out_f, a.shape[0]), device=self.weight.device, dtype=torch.float32)
+                for start in range(0, out_f, chunk):
+                    end = min(start + chunk, out_f)
+                    w_at[start:end] = F.linear(self.weight[start:end].float(), a)
             cross = (b * w_at).sum(dim=1)
             quad = (b * (b @ (a @ a.T))).sum(dim=1)
             norm = (w_norm_sq + 2.0 * s * cross + (s * s) * quad).clamp_min(ROW_NORM_FLOOR**2).sqrt()
@@ -457,7 +467,9 @@ class LoRALinear(nn.Module):
                 if w.dtype != dtype:
                     w = w.to(dtype)
             else:
-                dtype = x.dtype
+                dtype = w.dtype if x.is_floating_point() else x.dtype
+                if x.is_floating_point() and x.dtype != dtype:
+                    x = x.to(dtype)
             if a.dtype != dtype:
                 a = a.to(dtype)
             if b.dtype != dtype:
@@ -490,7 +502,11 @@ class LoRALinear(nn.Module):
                     if bias is not None and bias.dtype != dtype:
                         bias = bias.to(dtype)
                 else:
-                    dtype = x.dtype
+                    dtype = w.dtype if x.is_floating_point() else x.dtype
+                    if x.is_floating_point() and x.dtype != dtype:
+                        x = x.to(dtype)
+                    if bias is not None and bias.dtype != dtype:
+                        bias = bias.to(dtype)
                 if a.dtype != dtype:
                     a = a.to(dtype)
                 if b.dtype != dtype:
@@ -524,7 +540,10 @@ class LoRALinear(nn.Module):
             ).reshape(out.shape)
         out = F.linear(x, self.weight)
         d = self.delta(x)
-        y = ((out + (d if d.dtype == out.dtype else d.to(out.dtype))) * self.dora_scale()).to(out.dtype)
+        scale = self.dora_scale()
+        y = (out + (d if d.dtype == out.dtype else d.to(out.dtype))) * (
+            scale if scale.dtype == out.dtype else scale.to(out.dtype)
+        )
         return y if self.bias is None else y + self.bias
 
     @torch.no_grad()
@@ -771,17 +790,24 @@ class LoRA(TrainerPlugin):
             math.sqrt(float(delta_sq) / self._base_sq) if delta_sq is not None and self._base_sq > 0 else 0.0
         )
         if self.dora and self._magnitude0:
-            change = total = 0.0
+            change_t: Tensor | None = None
+            total_t: Tensor | None = None
             for n, m in self.modules.items():
-                m0 = self._magnitude0[n].to(_local(m.lora_magnitude).device)
-                change += float((_local(m.lora_magnitude).float() - m0).abs().sum())
-                total += float(m0.abs().sum())
-            sums = torch.tensor([change, total], dtype=torch.float64)
-            if ctx.is_fsdp and dist.is_available() and dist.is_initialized():
-                sums = sums.to(ctx.device)
-                dist.all_reduce(sums)
-                sums = sums.cpu()
-            out["magnitude_change"] = float(sums[0] / sums[1].clamp(min=1e-12))
+                mag = _local(m.lora_magnitude).float()
+                m0 = self._magnitude0[n].to(mag.device)
+                c = (mag - m0).abs().sum().double()
+                t = m0.abs().sum().double()
+                change_t = c if change_t is None else change_t + c.to(change_t.device)
+                total_t = t if total_t is None else total_t + t.to(total_t.device)
+            if change_t is not None and total_t is not None:
+                sums = torch.stack([change_t, total_t])
+                if ctx.is_fsdp and dist.is_available() and dist.is_initialized():
+                    sums = sums.to(ctx.device)
+                    dist.all_reduce(sums)
+                c_val, t_val = sums.cpu().tolist()
+                out["magnitude_change"] = float(c_val / max(t_val, 1e-12))
+            else:
+                out["magnitude_change"] = 0.0
         self._last = out
         return dict(out)
 

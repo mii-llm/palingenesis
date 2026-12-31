@@ -102,7 +102,8 @@ def analyze_run(
     kind = _verdict.kind(records)
 
     avg_tok_s = sum(s.tokens_per_sec for s in recent) / len(recent)
-    avg_step_time = sum(s.step_time for s in recent) / len(recent) if recent[0].step_time > 0 else 0
+    timed_steps = [s.step_time for s in recent if s.step_time > 0]
+    avg_step_time = sum(timed_steps) / len(timed_steps) if timed_steps else 0.0
 
     # ETA
     eta_steps = (max_steps - latest.step) if max_steps and max_steps > latest.step else None

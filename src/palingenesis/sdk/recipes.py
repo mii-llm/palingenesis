@@ -104,8 +104,16 @@ class _TrainRecipe:
         self.config = _apply_overrides(cfg, shortcuts, overrides, self._recipe_name)
         if lora_rank is not None and lora_rank > 0:
             r = int(lora_rank)
+            kept = [
+                entry
+                for entry in list(self.config.plugins.custom)
+                if not (
+                    (isinstance(entry, str) and "lora" in entry.lower())
+                    or (isinstance(entry, dict) and "lora" in str(entry.get("class", "")).lower())
+                )
+            ]
             self.config.plugins.custom = [
-                *list(self.config.plugins.custom),
+                *kept,
                 {"class": "palingenesis.lora:LoRA", "args": {"rank": r, "alpha": r * 2}},
             ]
         self.data = data
@@ -172,9 +180,7 @@ class _TrainRecipe:
                 else:
                     msg_col = self.config.data.messages_field
                     if msg_col not in first and "text" not in first:
-                        warnings.append(
-                            f"data[0] has neither {msg_col!r} nor 'text' (keys: {sorted(first)})."
-                        )
+                        warnings.append(f"data[0] has neither {msg_col!r} nor 'text' (keys: {sorted(first)}).")
             if self.tokenizer is None:
                 try:
                     from transformers import AutoTokenizer
@@ -361,6 +367,9 @@ class RL:
         except (RLConfigError, ConfigError) as exc:
             errors.append(str(exc))
 
+        errors.extend(_check_in_memory_arg(self.data, "data"))
+        errors.extend(_check_in_memory_arg(self.eval_data, "eval_data"))
+
         if cfg.plugins.custom:
             from palingenesis.hooks import PluginError, load_plugins
 
@@ -530,7 +539,15 @@ class OPD:
 
         if data and not errors:
             for sname, src in cfg.sources.items():
-                if src.path and not Path(src.path).exists() and "/" not in src.path:
+                if not src.path:
+                    continue
+                p = Path(src.path).expanduser()
+                looks_local = (
+                    src.path.startswith(("/", "./", "../", "~"))
+                    or "/" not in src.path
+                    or p.suffix.lower() in (".jsonl", ".json", ".parquet", ".csv", ".txt")
+                )
+                if looks_local and not p.exists():
                     errors.append(f"sources.{sname}.path {src.path!r} does not exist.")
 
         return Report(ok=not errors, recipe="OPD", errors=errors, warnings=warnings, facts=facts)
@@ -620,7 +637,9 @@ class Eval:
         if suite or tasks:
             from palingenesis.eval.config import load_suite, load_task
 
-            task_refs = [t.strip() for t in tasks.split(",") if t.strip()] if isinstance(tasks, str) else list(tasks or ())
+            task_refs = (
+                [t.strip() for t in tasks.split(",") if t.strip()] if isinstance(tasks, str) else list(tasks or ())
+            )
             cfg.tasks = (load_suite(suite) if suite else []) + [load_task(ref) for ref in task_refs]
         if overrides:
             cfg = cfg.replace(overrides)

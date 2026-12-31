@@ -7,7 +7,7 @@
 #   Weights (bf16): ~70GB (full model must be on GPU for forward pass)
 #   → DOES NOT FIT without FSDP or CPU offload!
 #
-# Strategy: CPU offload for weights not currently in use + lion8bit.
+# Strategy: CPU offload for weights not currently in use + CPU-compatible AdamW.
 # This will be SLOW but functional for fine-tuning.
 # Recommend multi-GPU config instead for serious training.
 #
@@ -37,15 +37,16 @@ data:
 train:
   output_dir: ./checkpoints/qwen35_35b_moe
   epochs: 1
+  max_steps: 2000            # required when ga_ramp_start is enabled
   per_device_batch_size: 1
   gradient_accumulation_steps: 16
   ga_ramp_start: 4           # batch ramp: 4→16 over training
-  learning_rate: 2.0e-6         # Lion: 3-10x below an AdamW LR
-  min_learning_rate: 2.0e-7
+  learning_rate: 1.0e-5
+  min_learning_rate: 1.0e-6
   weight_decay: 0.1
   warmup_ratio: 0.05
   lr_scheduler: wsd          # WSD: anytime stopping (important for slow runs)
-  optimizer: lion8bit         # Absolute minimum optimizer memory
+  optimizer: adamw           # bitsandbytes 8-bit optimizers require CUDA params; cpu_offload runs optimizer on CPU
   gradient_checkpointing: full  # Maximum activation savings
   adagc: true
   adamc: true

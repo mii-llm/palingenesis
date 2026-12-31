@@ -128,12 +128,29 @@ def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidat
     for chunk in chunks:
         if seco_on and chunk == config.memory.seco_chunk_size and not config.memory.seco_kv_offload:
             continue  # the config as it is
-        out.append(Candidate(f"SeCO, {chunk}-token chunks", {"memory.seco": True, "memory.seco_chunk_size": chunk}))
+        out.append(
+            Candidate(
+                f"SeCO, {chunk}-token chunks",
+                {
+                    "memory.seco": True,
+                    "memory.seco_chunk_size": chunk,
+                    "memory.seco_kv_offload": False,
+                    "memory.activation_offload": False,
+                    "parallel.cpu_offload": False,
+                },
+            )
+        )
     if chunks:
         out.append(
             Candidate(
                 f"SeCO, {chunks[-1]}-token chunks, K/V offloaded",
-                {"memory.seco": True, "memory.seco_chunk_size": chunks[-1], "memory.seco_kv_offload": True},
+                {
+                    "memory.seco": True,
+                    "memory.seco_chunk_size": chunks[-1],
+                    "memory.seco_kv_offload": True,
+                    "memory.activation_offload": False,
+                    "parallel.cpu_offload": False,
+                },
             )
         )
     if not config.parallel.cpu_offload:
@@ -141,7 +158,12 @@ def candidates(config: Config, *, unified_memory: bool = False) -> list[Candidat
         out.append(
             Candidate(
                 "full checkpointing, CPU offload",
-                {"train.gradient_checkpointing": "full", "memory.seco": False, "parallel.cpu_offload": True},
+                {
+                    "train.gradient_checkpointing": "full",
+                    "memory.seco": False,
+                    "memory.activation_offload": False,
+                    "parallel.cpu_offload": True,
+                },
             )
         )
     for c in out:

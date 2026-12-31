@@ -89,7 +89,10 @@ def check_gradients(config: Config, console: Console | None = None) -> dict:
 
     # Forward-backward
     with terminal.activity(console, "", "forward and backward pass"):
-        with torch.amp.autocast("cuda", dtype=model_dtype, enabled=config.train.bf16):
+        autocast_dtype = torch.bfloat16 if config.train.bf16 else model_dtype
+        with torch.amp.autocast(
+            device.type, dtype=autocast_dtype, enabled=bool(config.train.bf16 and device.type == "cuda")
+        ):
             outputs = model(**batch)
             loss = outputs.loss
 
@@ -280,7 +283,9 @@ def _print_depth(console: Console, stacks: dict[str, list[tuple[int, float]]]) -
             norms = sorted(norm for _, norm in part if not math.isnan(norm)) or [math.nan]
             highest = math.nan if any(math.isnan(norm) for _, norm in part) else norms[-1]
             first, last = part[0][0], part[-1][0]
-            rows.append((str(first) if first == last else f"{first}-{last}", f"{norms[0]:.2e}", f"{highest:.2e}", bar(highest)))
+            rows.append(
+                (str(first) if first == last else f"{first}-{last}", f"{norms[0]:.2e}", f"{highest:.2e}", bar(highest))
+            )
         terminal.table(console, [("layers", "left"), ("lowest", "right"), ("highest", "right"), ("", "left")], rows)
         terminal.note(console, f"{scale}, of the highest")
 

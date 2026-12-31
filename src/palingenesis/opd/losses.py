@@ -119,7 +119,8 @@ class _ChunkedHead(torch.autograd.Function):
                     grad_hidden[a:b] = g
                 if w_leaf is not None:
                     if w_leaf.requires_grad and (g := grads.pop(0)) is not None:
-                        w_grad_acc = g if w_grad_acc is None else w_grad_acc + g
+                        gf = g.float()
+                        w_grad_acc = gf if w_grad_acc is None else w_grad_acc + gf
                 else:
                     for i, p in enumerate(params):
                         if p.requires_grad and (g := grads.pop(0)) is not None:

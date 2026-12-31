@@ -309,9 +309,11 @@ def _build_llrd_groups(
       - layer N-1: lr * decay^1
       - lm_head + norm: lr (full rate)
     """
-    # Discover layer count
+    # Discover language decoder layer count (ignore vision tower layers on multimodal models)
     num_layers = 0
     for name, _ in model.named_parameters():
+        if "vision" in name.lower():
+            continue
         m = re.search(r"layers?\.(\d+)\.", name)
         if m:
             num_layers = max(num_layers, int(m.group(1)) + 1)
@@ -329,7 +331,7 @@ def _build_llrd_groups(
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        m = re.search(r"layers?\.(\d+)\.", name)
+        m = None if "vision" in name.lower() else re.search(r"layers?\.(\d+)\.", name)
         if m:
             layer_idx = int(m.group(1))
             layer_params.setdefault(layer_idx, []).append((name, p))
@@ -341,15 +343,10 @@ def _build_llrd_groups(
     # Build groups sorted by depth (shallowest LR first)
     groups = []
 
-    # Embedding: deepest, lowest LR
+    # Embedding: deepest, lowest LR (no weight decay on embeddings, matching _decay_groups)
     if embed_params:
         embed_lr = lr * (decay ** (num_layers + 1))
-        decay_p = [p for n, p in embed_params if p.ndim > 1]
-        no_decay_p = [p for n, p in embed_params if p.ndim <= 1]
-        if decay_p:
-            groups.append({"params": decay_p, "lr": embed_lr, "weight_decay": weight_decay})
-        if no_decay_p:
-            groups.append({"params": no_decay_p, "lr": embed_lr, "weight_decay": 0.0})
+        groups.append({"params": [p for _, p in embed_params], "lr": embed_lr, "weight_decay": 0.0})
 
     # Transformer layers: progressively higher LR
     for layer_idx in sorted(layer_params.keys()):
@@ -614,11 +611,16 @@ class Hyperball:
 
     def wrapper_state_dict(self):
         """Hyperball-only state (without duplicating the base optimizer's state dict)."""
+
+        def _cpu_scalar(r):
+            if not torch.is_tensor(r):
+                return r
+            if hasattr(r, "full_tensor"):
+                r = r.full_tensor()
+            return r.detach().cpu()
+
         return {
-            "radius": [
-                r.detach().cpu() if torch.is_tensor(r) else r
-                for r in (self._radius.get(id(p)) for p in self._constrained)
-            ],
+            "radius": [_cpu_scalar(self._radius.get(id(p))) for p in self._constrained],
             "eta": [self._eta.get(id(p)) for p in self._constrained],
         }
 
@@ -626,7 +628,15 @@ class Hyperball:
         """Restore Hyperball's radius and calibrated angular step size."""
         for p, r, e in zip(self._constrained, state.get("radius", []), state.get("eta", [])):
             if r is not None:
-                self._radius[id(p)] = r.to(p.device) if torch.is_tensor(r) else r
+                if torch.is_tensor(r):
+                    val = r.to(p.device)
+                    if hasattr(p, "device_mesh") and hasattr(p, "placements"):
+                        from torch.distributed.tensor import DTensor, Replicate
+
+                        val = DTensor.from_local(val, p.device_mesh, [Replicate()] * p.device_mesh.ndim)
+                    self._radius[id(p)] = val
+                else:
+                    self._radius[id(p)] = r
             if e is not None:
                 self._eta[id(p)] = e
 
@@ -804,12 +814,16 @@ class MONAAcceleration:
 
     def state_dict(self) -> dict:
         """Serialize MONA step count and per-parameter buffers keyed by parameter name."""
+
+        def _local_cpu(t: torch.Tensor) -> torch.Tensor:
+            return (t.to_local() if hasattr(t, "to_local") else t).detach().cpu()
+
         prev, accel = {}, {}
         for name, p in self.model.named_parameters():
             pid = id(p)
             if pid in self._prev_gradients:
-                prev[name] = self._prev_gradients[pid].detach().cpu()
-                accel[name] = self._acceleration_buffers[pid].detach().cpu()
+                prev[name] = _local_cpu(self._prev_gradients[pid])
+                accel[name] = _local_cpu(self._acceleration_buffers[pid])
         return {"step_count": self._step_count, "prev_gradients": prev, "acceleration_buffers": accel}
 
     def load_state_dict(self, state: dict) -> None:
@@ -821,10 +835,12 @@ class MONAAcceleration:
             pid = id(p)
             if pid in self._prev_gradients and name in prev:
                 buf = self._prev_gradients[pid]
-                buf.copy_(prev[name].to(dtype=buf.dtype, device=buf.device))
+                dst = buf.to_local() if hasattr(buf, "to_local") else buf
+                dst.copy_(prev[name].to(dtype=dst.dtype, device=dst.device))
             if pid in self._acceleration_buffers and name in accel:
                 buf = self._acceleration_buffers[pid]
-                buf.copy_(accel[name].to(dtype=buf.dtype, device=buf.device))
+                dst = buf.to_local() if hasattr(buf, "to_local") else buf
+                dst.copy_(accel[name].to(dtype=dst.dtype, device=dst.device))
 
 
 # ==============================================================================
@@ -900,13 +916,13 @@ class SAGE(torch.optim.Optimizer):
                 if len(state) == 0:
                     state["step"] = 0
                     state["momentum"] = torch.zeros_like(p.data)
-                    # Adaptive state: O(d) — per-dimension mean absolute gradient
+                    # Adaptive state: O(d) in fp32 (<=16 KB) so beta2=0.99 EMA never stalls in bf16
                     if p.ndim == 2:
                         # Embedding: track per-dimension (column) statistics
-                        state["s_ema"] = torch.zeros(p.shape[1], device=p.device, dtype=p.dtype)
+                        state["s_ema"] = torch.zeros(p.shape[1], device=p.device, dtype=torch.float32)
                     else:
                         # 1D params: per-element
-                        state["s_ema"] = torch.zeros_like(p.data)
+                        state["s_ema"] = torch.zeros_like(p.data, dtype=torch.float32)
 
                 state["step"] += 1
                 t = state["step"]
@@ -917,12 +933,12 @@ class SAGE(torch.optim.Optimizer):
                 if wd > 0:
                     p.data.mul_(1.0 - lr * wd)
 
-                # Compute per-dimension scale (s_t)
+                # Compute per-dimension scale (s_t) in fp32
                 if p.ndim == 2:
                     # Embedding: s_t = mean(|grad|) along vocab dimension
-                    s_t = grad.abs().mean(dim=0)  # shape: (d,)
+                    s_t = grad.float().abs().mean(dim=0)  # shape: (d,)
                 else:
-                    s_t = grad.abs()
+                    s_t = grad.float().abs()
 
                 # Update EMA of absolute gradient scale
                 s_ema.mul_(beta2).add_(s_t, alpha=(1.0 - beta2))
@@ -943,7 +959,7 @@ class SAGE(torch.optim.Optimizer):
 
                 # H_t = min(D_ema, D_inst, 1.0) — bounded adaptive scale
                 h_t = torch.minimum(d_ema, d_inst)
-                h_t = torch.clamp(h_t, max=1.0)
+                h_t = torch.clamp(h_t, max=1.0).to(p.dtype)
 
                 # Lion-style update direction: sign(β1 * momentum + (1-β1) * grad)
                 update_direction = torch.sign(beta1 * momentum + (1.0 - beta1) * grad)

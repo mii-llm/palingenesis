@@ -1122,10 +1122,11 @@ def materialize(
                 for k in f.keys():
                     tensors[k] = f.get_tensor(k)
             for head_key in hits:
-                src_t = ckpt.tensor(tied_head_fill[head_key])
+                embed_key = tied_head_fill[head_key]
+                src_t = ckpt.tensor(embed_key)
                 target_dtype = out_dtype or tensors[head_key].dtype
                 if src_t.dtype != target_dtype and src_t.is_floating_point():
-                    src_t = cast_tensor(src_t, target_dtype, rounding, seed, head_key)
+                    src_t = cast_tensor(src_t, target_dtype, rounding, seed, embed_key)
                 tensors[head_key] = src_t.contiguous()
             save_file(tensors, str(shard_file), metadata={"format": "pt"})
         report.from_template -= len(tied_head_fill)
@@ -1838,9 +1839,7 @@ def _eval_cmd_runner(cmd_template: str) -> Callable[[Path], float | dict[str, An
 
 def main(argv: list[str] | None = None) -> int:
 
-    ap = Parser(
-        prog="pgs merge", description="weight-space merging of checkpoints (palingenesis.merge)"
-    )
+    ap = Parser(prog="pgs merge", description="weight-space merging of checkpoints (palingenesis.merge)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, template=True):
@@ -1939,7 +1938,12 @@ def main(argv: list[str] | None = None) -> int:
     common(p)
     p = sub.add_parser("ternary", help="merge ternary models into a ternary model (palingenesis.qat.merge)")
     p.add_argument("models", nargs="*", metavar="MODEL[:WEIGHT]")
-    p.add_argument("--method", choices=("requantize", "vote", "ties", "consensus"), default="vote", help="how the ternary codes are combined")
+    p.add_argument(
+        "--method",
+        choices=("requantize", "vote", "ties", "consensus"),
+        default="vote",
+        help="how the ternary codes are combined",
+    )
     p.add_argument("--base", default=None, help="the shared start: required by consensus, optional for ties")
     p.add_argument("--group-size", type=int, default=None, help="default: the models' ternary_config.json")
     p.add_argument("--scale", default=None, help="scale scheme of re-ternarisation (default: the models')")
@@ -1953,7 +1957,9 @@ def main(argv: list[str] | None = None) -> int:
         "--check", metavar="MODEL", default=None, help="only verify that MODEL's ternary tensors are ternary"
     )
     p.add_argument("-o", "--out", default=None)
-    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)")
+    p.add_argument(
+        "--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)"
+    )
     p.add_argument("--overwrite", action="store_true")
     p = sub.add_parser("materialize", help="complete a partial checkpoint from a full export")
     p.add_argument("checkpoint")
@@ -1978,8 +1984,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--metric", default="score", help="primary metric key to maximize")
     p.add_argument("--pareto", default="", help="comma-separated metric keys for Pareto frontier tagging")
     p.add_argument("-o", "--out", default=None, help="optional output directory to write the winning merge")
-    p.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)")
-    p.add_argument("--rounding", choices=ROUNDINGS, default="nearest", help="how the merged weights are rounded to the output's dtype")
+    p.add_argument(
+        "--dtype", choices=("bf16", "fp16", "fp32"), default=None, help="of the output (default: the template's)"
+    )
+    p.add_argument(
+        "--rounding",
+        choices=ROUNDINGS,
+        default="nearest",
+        help="how the merged weights are rounded to the output's dtype",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--json", action="store_true")

@@ -606,11 +606,9 @@ class RouterBalancer:
             keep = mask.to(p.dtype)
             p, entropy, lse_sq = p * keep[:, None], entropy * keep, lse_sq * keep
             tokens = keep.sum()
-            if mask.dtype == torch.bool:
-                row[:e] += torch.bincount(chosen[mask].reshape(-1), minlength=e)[:e]
-            else:  # per-token counts: every choice of a token counts as often as the token
-                counts = mask.to(row.dtype)[:, None].expand(chosen.shape).reshape(-1)
-                row[:e] += torch.bincount(chosen.reshape(-1), weights=counts, minlength=e)[:e]
+            # Weighted bincount handles both bool and numeric masks without boolean-indexing nonzero() GPU syncs.
+            counts = mask.to(row.dtype)[:, None].expand(chosen.shape).reshape(-1)
+            row[:e] += torch.bincount(chosen.reshape(-1), weights=counts, minlength=e)[:e]
         else:
             tokens = torch.tensor(float(logits.shape[0]), device=logits.device)
             row[:e] += torch.bincount(chosen.reshape(-1), minlength=e)[:e]
@@ -633,8 +631,13 @@ class RouterBalancer:
                 )
             self.sync()
         e = self.max_experts
-        tokens = float(self._tokens or self._batch[layer.index, 2 * e + _TOKENS].clamp(min=1.0))
-        scale = weight / (tokens * self._grad_accum * len(self.layers))
+        if self._tokens:
+            scale = weight / (self._tokens * self._grad_accum * len(self.layers))
+        else:
+            # Keep tokens on device (0-D tensor) to avoid a per-layer cudaStreamSynchronize inside backward.
+            scale = weight / (
+                self._batch[layer.index, 2 * e + _TOKENS].clamp(min=1.0) * (self._grad_accum * len(self.layers))
+            )
         with torch.enable_grad():
             z = _full_precision(logits.detach().reshape(-1, logits.shape[-1])).requires_grad_(True)
             per_token = torch.zeros(z.shape[0], dtype=z.dtype, device=z.device)
@@ -748,7 +751,7 @@ def _calibrate_gates(layer: MoELayer, logits: Tensor, index: Tensor, weights: Te
     index = index.reshape(logits.shape[0], -1)
     weights = weights.reshape(index.shape).float()
     chosen = router_scores(logits, layer.scoring).gather(1, index).float()
-    for normalised in (True, False):
+    for normalised in (False, True):
         base = chosen / chosen.sum(-1, keepdim=True).clamp(min=1e-20) if normalised else chosen
         scale = float((weights.sum() / base.sum().clamp(min=1e-20)))
         if torch.allclose(base * scale, weights, rtol=2e-2, atol=1e-4):
@@ -773,7 +776,7 @@ def _replay_routing(layer: MoELayer, logits: Tensor, index: Tensor, weights: Ten
     own = index.reshape(logits.shape[0], -1)
     k = own.shape[1]
     recorded = replay[:, :k].to(own.dtype)
-    use = (recorded[:, 0] >= 0) & (recorded.max(-1).values < layer.num_experts)
+    use = (recorded.min(-1).values >= 0) & (recorded.max(-1).values < layer.num_experts)
     if mask is not None:
         use = use & mask
     safe = torch.where(use[:, None], recorded, own)

@@ -197,17 +197,22 @@ def _is_edit_tool(name: str, schema: dict[str, Any] | None) -> bool:
     return bool(EDIT_TOOLS.search(name))
 
 
+def _parse_call_args(call) -> dict[str, Any]:
+    """Decode `call.arguments` JSON into a dict (empty dict on malformed or non-mapping JSON)."""
+    try:
+        args = json.loads(call.arguments)
+    except (TypeError, ValueError):
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
 def effect(call, tool_schema: dict[str, Any] | None = None) -> str:
     """ "edit" (changed something), "read" (cannot have), or "unknown" (a command that may have).
 
     Uses `tool_schema` (from the dataset/dump `tools` column, including MCP `annotations.readOnlyHint`,
     parameter schemas, and descriptions) whenever available, falling back to name heuristics only when no
     schema metadata is present, and inspecting command strings only for generic shell-execution tools."""
-    try:
-        args = json.loads(call.arguments)
-    except ValueError:
-        args = {}
-    args = args if isinstance(args, dict) else {}
+    args = _parse_call_args(call)
 
     if tool_schema is not None:
         explicit = tool_schema.get("effect")
@@ -260,7 +265,12 @@ def repeating_calls(t: Trajectory) -> list[tuple[int, int, tuple]]:
     for turn, position, call in t.calls:
         schema = tools.get(call.name)
         key, kind = (call.key, same_result(call)), effect(call, schema)
-        if key in seen or (_is_edit_tool(call.name, schema) and NO_CHANGE.search(call.result or "")):
+        call_args = _parse_call_args(call)
+        subcmd = call_args.get("command")
+        is_edit_attempt = _is_edit_tool(call.name, schema) and not (
+            isinstance(subcmd, str) and subcmd.lower() in VIEW_SUBCOMMANDS
+        )
+        if key in seen or (is_edit_attempt and NO_CHANGE.search(call.result or "")):
             out.append((turn, position, key))
         elif kind != "read" and key not in ever:
             seen = set(edits)

@@ -635,16 +635,22 @@ class Evaluator:
                 )
         paths = result_paths(out_dir, task.name, mode) if out_dir is not None else None
         rows: list[dict] = []
+        pruned_stale = False
         if paths is not None:
             paths["results"].parent.mkdir(parents=True, exist_ok=True)
             if resume and paths["results"].exists():
                 wanted = {item.id for item in items}
-                rows = [
-                    r
-                    for r in read_rows(paths["results"])
+                raw_rows = read_rows(paths["results"])
+                dedup: dict[Any, dict] = {}
+                for r in raw_rows:
                     # Reuse a row ONLY when its recorded key matches this exact model, sampling, k, mode, and task version.
-                    if r["id"] in wanted and r.get("key") is not None and r.get("key") == resume_keys.get(r["id"])
-                ]
+                    if r["id"] in wanted and r.get("key") is not None and r.get("key") == resume_keys.get(r["id"]):
+                        dedup[r["id"]] = r
+                rows = list(dedup.values())
+                pruned_stale = len(rows) != len(raw_rows)
+                if not rows and raw_rows:
+                    for name in ("results", "samples"):
+                        paths[name].unlink(missing_ok=True)
             else:
                 for name in ("results", "samples"):
                     paths[name].unlink(missing_ok=True)
@@ -697,29 +703,35 @@ class Evaluator:
                     )
                 elif executor == "direct":
                     sandbox = make_sandbox(config.sandbox) if _needs_sandbox(config, rewards) else None
-                    if not rewards:
-                        raise EvalConfigError("no score: the task has no scorer and its environment has no get_reward")
-                    self.warm(len(todo) * k)
-                    chat = self._chat(kwargs)
-                    rows += self._await(
-                        direct.run_generate(
-                            client=self._generation_client(),
-                            tokenizer=self.tokenizer,
-                            task=task,
-                            requests=[requests[item.id] for item in todo],
-                            sampling=engine_spec,
-                            k=k,
-                            rewards=rewards,
-                            stop_ids=self.stop_ids(kwargs),
-                            tool_parser=config.env.tool_parser,
-                            writer=writer,
-                            row_of=row_of,
-                            cache=cache,
-                            pool=self._pool,
-                            sandbox=sandbox,
-                            think_close=chat.think_tags[1] if template == "completion" else "",
+                    try:
+                        if not rewards:
+                            raise EvalConfigError(
+                                "no score: the task has no scorer and its environment has no get_reward"
+                            )
+                        self.warm(len(todo) * k)
+                        chat = self._chat(kwargs)
+                        rows += self._await(
+                            direct.run_generate(
+                                client=self._generation_client(),
+                                tokenizer=self.tokenizer,
+                                task=task,
+                                requests=[requests[item.id] for item in todo],
+                                sampling=engine_spec,
+                                k=k,
+                                rewards=rewards,
+                                stop_ids=self.stop_ids(kwargs),
+                                tool_parser=config.env.tool_parser,
+                                writer=writer,
+                                row_of=row_of,
+                                cache=cache,
+                                pool=self._pool,
+                                sandbox=sandbox,
+                                think_close=chat.think_tags[1] if template == "completion" else "",
+                            )
                         )
-                    )
+                    finally:
+                        if sandbox is not None:
+                            self._await(sandbox.close())
                 else:
                     sandbox = make_sandbox(config.sandbox) if _needs_sandbox(config, rewards) else None
                     pipeline = self._pipeline(config, todo, rewards, kwargs, sandbox)
@@ -732,7 +744,7 @@ class Evaluator:
         seconds = time.perf_counter() - progress.started if todo else 0.0
         order = {item.id: i for i, item in enumerate(items)}
         rows.sort(key=lambda r: order[r["id"]])
-        if paths is not None and todo:  # streamed in completion order; the finished file is in item order
+        if paths is not None and (todo or pruned_stale):  # streamed in completion order; finished file is in item order
             ordered = paths["results"].with_suffix(".jsonl.tmp")
             with ordered.open("wb") as f:
                 f.writelines(direct.dumps(r) for r in rows if r["scores"])

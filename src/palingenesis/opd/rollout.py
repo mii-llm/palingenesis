@@ -671,22 +671,28 @@ class VLLMColocateRollout:
         self.stop_ids = stop_ids
         self.sleep_mode = sleep_mode
 
-        def engine(max_num_seqs):
+        def engine(seq_limit):
+            llm_kwargs = {
+                "model": model,
+                "dtype": "bfloat16",
+                "gpu_memory_utilization": gpu_memory_utilization,
+                "max_model_len": max_model_len,
+                "enforce_eager": enforce_eager,
+                "seed": seed,
+                "enable_sleep_mode": sleep_mode,
+                "logprobs_mode": "processed_logprobs",
+                "enable_prefix_caching": prefix_caching,
+                "max_num_seqs": seq_limit,
+            }
+            if external_launcher:
+                llm_kwargs["distributed_executor_backend"] = "external_launcher"
+            if engine_kwargs:
+                llm_kwargs.update(engine_kwargs)
+                if seq_limit is not None and seq_limit != max_num_seqs:
+                    # Mamba cache retry lowered seq_limit below the user's configured cap.
+                    llm_kwargs["max_num_seqs"] = seq_limit
             try:
-                return vllm.LLM(
-                    model=model,
-                    dtype="bfloat16",
-                    gpu_memory_utilization=gpu_memory_utilization,
-                    max_model_len=max_model_len,
-                    enforce_eager=enforce_eager,
-                    seed=seed,
-                    enable_sleep_mode=sleep_mode,
-                    logprobs_mode="processed_logprobs",
-                    enable_prefix_caching=prefix_caching,
-                    max_num_seqs=max_num_seqs,
-                    **({"distributed_executor_backend": "external_launcher"} if external_launcher else {}),
-                    **(engine_kwargs or {}),
-                )
+                return vllm.LLM(**llm_kwargs)
             finally:
                 # vLLM registered its own config classes with AutoConfig for the model's type: give later
                 # Hugging Face loads in this process transformers' classes back (palingenesis.hf_configs).

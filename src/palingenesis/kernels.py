@@ -510,7 +510,9 @@ def _swiglu_matches_original(mod: nn.Module, orig_forward) -> bool:
     w = getattr(mod.gate_proj, "weight", None)
     if w is None or not isinstance(w, torch.Tensor) or w.device.type == "meta":
         return type(mod).__name__ in _KNOWN_STANDARD_SWIGLU
+    was_training = mod.training
     try:
+        mod.eval()
         with torch.no_grad():
             x = torch.randn(1, 2, mod.gate_proj.in_features, device=w.device, dtype=w.dtype)
             ref = orig_forward(x)
@@ -520,6 +522,8 @@ def _swiglu_matches_original(mod: nn.Module, orig_forward) -> bool:
             return ref.shape == cand.shape and torch.allclose(ref.float(), cand.float(), rtol=1e-3, atol=1e-4)
     except Exception:
         return False
+    finally:
+        mod.train(was_training)
 
 
 def apply_lean_swiglu(model: nn.Module) -> int:

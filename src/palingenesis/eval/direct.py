@@ -613,8 +613,12 @@ async def run_choices(
     rows: list[dict] = []
 
     def finish(item: EvalItem, texts: list[str], scores: ll.ChoiceScores) -> None:
-        gold = lookup(item.row, task.gold_field)
-        gold = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".index(gold.strip().upper()) if isinstance(gold, str) else int(gold)
+        raw_gold = lookup(item.row, task.gold_field)
+        if isinstance(raw_gold, str):
+            s_gold = raw_gold.strip().upper()
+            gold = int(s_gold) if s_gold.lstrip("-").isdigit() else "ABCDEFGHIJKLMNOPQRSTUVWXYZ".index(s_gold)
+        else:
+            gold = int(raw_gold)
         metrics = ll.choice_metrics(scores, texts, gold)
         row = {
             "id": item.id,

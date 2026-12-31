@@ -122,7 +122,6 @@ if triton is not None:
             0,
         )
         lse = m + tl.log(s)
-        lse_log2 = lse * LOG2E
 
         safe_tgt = tl.where(valid_tgt, target, 0)
         z_tgt = tl.load(z_row + safe_tgt).to(tl.float32)
@@ -138,7 +137,7 @@ if triton is not None:
                 valid = cols < V
                 z_val = tl.load(z_row + cols, mask=valid, other=0.0).to(tl.float32)
                 y = _ce_transform(z_val, multiplier, softcap, HAS_SOFTCAP)
-                p = tl.math.exp2(y * LOG2E - lse_log2)
+                p = tl.math.exp2((y - lse) * LOG2E)
                 grad = g * (p - tl.where(cols == target, 1.0, 0.0))
                 if HAS_SOFTCAP:
                     c = y / softcap
@@ -176,7 +175,7 @@ def _ce_slice_inplace_torch(
     compute_grad: bool,
 ) -> torch.Tensor:
     """Plain-PyTorch equivalent of `_ce_fwd_bwd_inplace_kernel` (CPU tests and non-Triton fallback)."""
-    zf = z.float()
+    zf = z if z.dtype == torch.float64 else z.float()
     y = zf * multiplier
     if softcap:
         y = torch.tanh(y / softcap) * softcap
@@ -184,12 +183,12 @@ def _ce_slice_inplace_torch(
     safe_tgt = torch.where(valid_tgt, targets, torch.zeros_like(targets))
     lse = torch.logsumexp(y, dim=-1)
     y_tgt = y.gather(1, safe_tgt.unsqueeze(1)).squeeze(1)
-    w = weights.float() if weights is not None else torch.ones_like(lse)
+    w = weights.to(zf.dtype) if weights is not None else torch.ones_like(lse)
     g = torch.where(valid_tgt, w * inv_scale, torch.zeros_like(lse))
     loss = torch.where(valid_tgt, (lse - y_tgt) * g, torch.zeros_like(lse))
     if compute_grad:
         p = torch.exp(y - lse.unsqueeze(1))
-        p.scatter_add_(1, safe_tgt.unsqueeze(1), -valid_tgt.float().unsqueeze(1))
+        p.scatter_add_(1, safe_tgt.unsqueeze(1), -valid_tgt.to(zf.dtype).unsqueeze(1))
         grad = g.unsqueeze(1) * p
         if softcap:
             grad = grad * (1.0 - (y / softcap).square())
@@ -257,7 +256,7 @@ def _fused_chunked_linear_ce(
 
     if device.type == "cuda" and torch.is_autocast_enabled("cuda"):
         c_dtype = torch.get_autocast_dtype("cuda")
-    elif flat.dtype in (torch.bfloat16, torch.float16, torch.float32):
+    elif flat.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
         c_dtype = flat.dtype
     else:
         c_dtype = torch.float32
@@ -300,7 +299,7 @@ def _fused_chunked_linear_ce(
 
     inv_scale = float(scale) / float(global_valid_tokens)
     total_loss = torch.zeros((), device=device, dtype=loss_dtype(hidden_states.dtype))
-    run_triton = use_triton and triton is not None and device.type == "cuda"
+    run_triton = use_triton and triton is not None and device.type == "cuda" and c_dtype != torch.float64
 
     for start in range(0, n_rows, chunk_rows):
         end = min(start + chunk_rows, n_rows)
@@ -354,11 +353,11 @@ def _fused_chunked_linear_ce(
                 else:
                     grad_buffer.index_copy_(0, idx, dh)
             if want_w:
-                if grad_w.dtype == torch.float32 and c_dtype == torch.bfloat16:
+                if grad_w.dtype == torch.float32 and c_dtype in (torch.bfloat16, torch.float16):
                     try:
                         torch.addmm(grad_w, z.T, h_c, out_dtype=torch.float32, out=grad_w)
-                    except TypeError:
-                        grad_w.add_(torch.mm(z.T, h_c))
+                    except (TypeError, NotImplementedError, RuntimeError):
+                        grad_w.add_(torch.mm(z.T, h_c).to(grad_w.dtype))
                 elif grad_w.dtype == c_dtype:
                     grad_w.addmm_(z.T, h_c)
                 else:

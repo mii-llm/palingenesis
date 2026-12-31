@@ -204,10 +204,16 @@ def _padded(branches: list[Branch], group: list[int]) -> tuple[torch.Tensor, tor
     return ids, starts[:, None] + torch.arange(width, device=device)
 
 
-def _batchable(in_store: list[bool], append: list[bool]) -> bool:
+def _batchable(in_store: list[bool], append: list[bool], layers: list | None = None) -> bool:
     """Branches from different positions can share one forward when every full-attention
     layer reads the trunk from a KV store (per-row prefix lengths); layers that keep K/V
-    in the cache itself (non-sdpa attention, hybrid attention layers) cannot."""
+    in the cache itself (non-sdpa attention, hybrid attention layers, sliding-window layers
+    with variable KV length or 0-D cumulative_length tensors) cannot."""
+    if layers is not None and any(
+        getattr(layer, "sliding_window", None) is not None or type(layer).__name__ == "DynamicSlidingWindowLayer"
+        for layer in layers
+    ):
+        return False
     return all(stored or not app for stored, app in zip(in_store, append))
 
 
@@ -232,6 +238,7 @@ def _tree(model, trunk_ids, branches, loss_fn, trunk_loss_fn, bounds, branch_tok
     cache = _new_cache(backbone, cast)
     append = [_is_append_only(layer) for layer in cache.layers]
     in_store = [app and use_stores and _storable(layer) for layer, app in zip(cache.layers, append)]
+    can_batch = _batchable(in_store, append, cache.layers)
     starts: list[list[dict]] = []
     rng_states = []
     with torch.no_grad():
@@ -278,7 +285,7 @@ def _tree(model, trunk_ids, branches, loss_fn, trunk_loss_fn, bounds, branch_tok
     total = 0.0
 
     # ── Stage 2a: every branch (they depend on nothing but the trunk) ───────
-    batched = branch_tokens > 0 and _batchable(in_store, append)
+    batched = branch_tokens > 0 and can_batch
     first = [i for i, b in enumerate(branches) if b.start > 0] if batched else []
     groups = _batches(branches, first, branch_tokens) if batched else []
     groups += [[i] for i in range(len(branches)) if not batched or branches[i].start == 0]
@@ -381,7 +388,7 @@ def _tree_hidden(model, trunk_ids, branches, trunk_positions, bounds, branch_tok
         cache = _new_cache(backbone, cast)
         append = [_is_append_only(layer) for layer in cache.layers]
         in_store = [app and use_stores and _storable(layer) for layer, app in zip(cache.layers, append)]
-        batched = branch_tokens > 0 and _batchable(in_store, append)
+        batched = branch_tokens > 0 and _batchable(in_store, append, cache.layers)
         out: list[torch.Tensor | None] = [None] * len(branches)
         wanted = sorted(trunk_positions or [])
         collected: list[torch.Tensor] = []

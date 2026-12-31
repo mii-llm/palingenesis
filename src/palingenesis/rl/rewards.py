@@ -302,13 +302,20 @@ async def judge_reward(
         timeout,
     )
     clean = re.sub(r"[*_`]+", "", text)
+    # Prefer an explicit "Score: N" or "Score: N/M" marker before scanning arbitrary prose fractions (e.g. "1/2", dates).
+    explicit = re.findall(r"[Ss]core\s*(?:is|[:=])\s*(-?\d+(?:\.\d+)?)(?:\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?))?", clean)
+    if explicit:
+        num_s, den_s = explicit[-1]
+        den = float(den_s) if den_s else float(max_score)
+        if den > 0:
+            return max(0.0, min(1.0, float(num_s) / den))
     fracs = re.findall(r"(-?\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", clean, re.I)
     if fracs:
         num_s, den_s = fracs[-1]
         den = float(den_s)
         if den > 0:
             return max(0.0, min(1.0, float(num_s) / den))
-    scores = re.findall(r"[Ss]core\s*(?:is|[:=])\s*(-?\d+(?:\.\d+)?)", clean) or re.findall(r"-?\d+(?:\.\d+)?", clean)
+    scores = re.findall(r"-?\d+(?:\.\d+)?", clean)
     if not scores:
         raise SkipSample("the judge gave no score")
     return max(0.0, min(1.0, float(scores[-1]) / max_score))

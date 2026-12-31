@@ -75,6 +75,20 @@ def _meta_model(config: Config, model_config):
         from palingenesis.train import _freeze_non_attention_layers
 
         _freeze_non_attention_layers(model)
+    if config.train.freeze_embeddings:
+        from palingenesis.train import _freeze_embeddings
+
+        _freeze_embeddings(model)
+    if config.plugins.custom:
+        try:
+            from palingenesis.hooks import PluginContext, load_plugins
+
+            ctx = PluginContext(config=config, device="meta", rank=0, world_size=1)
+            for plugin in load_plugins(config.plugins.custom):
+                if getattr(plugin, "name", "") == "lora":
+                    plugin.transform_model(model, ctx)
+        except Exception:
+            pass
     return model
 
 
@@ -199,7 +213,20 @@ def estimate_memory(config: Config, gpu_memory_gb: float = 80.0, world_size: int
     grads_gb = trainable * param_bytes / GB
     if config.memory.gradient_release and config.train.gradient_accumulation_steps <= 1:
         grads_gb = 0.0
-    reference_gb = params_gb if config.dpo.enabled else 0.0  # frozen reference policy
+    if config.dpo.enabled:
+        from palingenesis.dpo import REFERENCE_FREE_LOSSES
+
+        has_lora = any(
+            (isinstance(e, str) and "lora" in e.lower())
+            or (isinstance(e, dict) and "lora" in str(e.get("class", "")).lower())
+            for e in (config.plugins.custom or ())
+        )
+        needs_ref = (config.dpo.loss_type not in REFERENCE_FREE_LOSSES) and not (
+            has_lora and not config.dpo.reference_model
+        )
+        reference_gb = params_gb if needs_ref else 0.0
+    else:
+        reference_gb = 0.0
 
     # Sequences per micro-batch, and tokens whose activations are alive at once.
     rows = config.train.per_device_batch_size * (2 if config.dpo.enabled else 1)
@@ -360,14 +387,15 @@ def _worst_case_rows(config: Config, tokenizer, count: int) -> list[dict]:
     target = config.data.max_seq_length
 
     def fill(prefix_messages, budget):
-        n = budget
-        while True:
+        n = max(1, budget)
+        for _ in range(32):
             text = tokenizer.decode([rng.randrange(tokenizer.vocab_size) for _ in range(n)])
             messages = prefix_messages + [{"role": "assistant", "content": text}]
             length = len(tokenizer(tokenizer.apply_chat_template(messages, tokenize=False))["input_ids"])
-            if length <= target:
+            if length <= target or n <= 1:
                 return messages[-1]
-            n -= length - target + 8
+            n = max(1, n - (length - target + 8))
+        return messages[-1]
 
     prompt = [{"role": "user", "content": "go"}]
     rows = []
@@ -447,7 +475,8 @@ def _table(console: Console, parts: list[tuple[str, float, str, str]], total: fl
     of the GPU."""
     parts = [*parts, ("overhead", total - total / 1.10, "", "10% of the parts")]
     rows = [
-        (name, _gib(gb), f"{gb / total:.0%}", terminal.meter(gb / total), basis, note) for name, gb, basis, note in parts
+        (name, _gib(gb), f"{gb / total:.0%}", terminal.meter(gb / total), basis, note)
+        for name, gb, basis, note in parts
     ]
     against = f"of {have:.0f} GiB on the GPU: {total / have:.0%}"
     rows.append((Text("total", terminal.NAME), Text(_gib(total), style), "", "", "", against))
@@ -493,7 +522,9 @@ def print_report(est: dict, console: Console | None = None, run_facts: list[tupl
     always = ("weights", "optimizer", "gradients", "logits", "activations")
     terminal.heading(console, "Memory on one GPU, before any FSDP sharding")
     style = terminal.GOOD if est["fits"] else terminal.BAD
-    _table(console, [p for p in parts if p[1] or p[0] in always], est["total_estimated_gb"], est["gpu_memory_gb"], style)
+    _table(
+        console, [p for p in parts if p[1] or p[0] in always], est["total_estimated_gb"], est["gpu_memory_gb"], style
+    )
     if est.get("activation_offload_host_gb"):
         host = f"Host memory, pinned: {est['activation_offload_host_gb']:.1f} GiB (memory.activation_offload)"
         terminal.paragraph(console, host)

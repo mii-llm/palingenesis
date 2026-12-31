@@ -331,11 +331,14 @@ class AsyncEval:
             return []
         self.ended = True
         if self.transport == "push" and named is not None and self.due(final_step, final_step):
-            if self.main and self.client is not None:
-                self.client.submit(final_step, named, wait=True)
-            else:
-                for _ in named:
-                    pass
+            can_push = bool(self.main and self.client is not None)
+            do_push = bool(self.agree(can_push)) if self.agree is not None else can_push
+            if do_push:
+                if self.main and self.client is not None:
+                    self.client.submit(final_step, named, wait=True)
+                else:
+                    for _ in named:
+                        pass
         if not self.main:
             return []
         handoff.write_json(
@@ -358,7 +361,7 @@ class AsyncEval:
             launched = self.process is not None and self.process.poll() is None
             if finished and not launched:
                 break  # (an evaluator this trainer started ends by itself once nothing is left)
-            if not finished and not launched and self.process is None and not self.alive():
+            if not finished and not launched and not self.alive():
                 logger.warning("eval_tasks: the evaluator is not running: step %d is not evaluated", final_step)
                 break
             if time.monotonic() > deadline:

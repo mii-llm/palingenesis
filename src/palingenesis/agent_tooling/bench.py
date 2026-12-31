@@ -576,8 +576,15 @@ def _meter_plugin(
 
                 pynvml.nvmlInit()
                 visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-                index = int(visible.split(",")[torch.cuda.current_device()]) if visible else torch.cuda.current_device()
-                handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                if visible:
+                    token = visible.split(",")[torch.cuda.current_device()].strip()
+                    handle = (
+                        pynvml.nvmlDeviceGetHandleByIndex(int(token))
+                        if token.isdigit()
+                        else pynvml.nvmlDeviceGetHandleByUUID(token)
+                    )
+                else:
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
             except Exception:  # noqa: BLE001 — the process peak is optional
                 return
             pid = os.getpid()
@@ -835,6 +842,11 @@ def run_one(
         cfg.train.max_steps = steps_per_run(warmup, timed, profile, stacks, memory)
         cfg.train.epochs = max(cfg.train.epochs, 10_000)  # never run out of data before the last step
         cfg.train.save_steps, cfg.train.save_final, cfg.train.resume_from = 0, False, None
+        cfg.data.eval_every = 0
+        cfg.eval_tasks.every = 0
+        cfg.eval_tasks.tasks = []
+        cfg.logging.health_tier2_every = 10**9
+        cfg.logging.health_tier3_every = 10**9
         cfg.train.output_dir = f"{tmp}/out"
         cfg.logging.use_wandb = cfg.logging.use_trackio = False
         cfg.logging.trackers = []
@@ -1248,7 +1260,9 @@ def main(argv: list[str] | None = None) -> int:
         terminal.timed(console, position, f"{name}: {_run_line(variants, v, [x for x, _ in todo[n:]])}")
     summaries = [summary(v) for v in variants]
     if args.json:
-        print(terminal.strict_json_dumps({"variants": summaries, "runs": {v.name: v.results for v in variants}}, indent=2))
+        print(
+            terminal.strict_json_dumps({"variants": summaries, "runs": {v.name: v.results for v in variants}}, indent=2)
+        )
     else:
         print_report(summaries, console, variants)
     return 0 if all(s["ok"] == s["runs"] for s in summaries) else 1
