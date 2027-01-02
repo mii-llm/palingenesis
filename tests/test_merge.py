@@ -378,7 +378,9 @@ def test_selective_transplant_and_module_geometry(tmp_path, capsys):
     )
     w_mlp = weights(tmp_path / "only_mlp")
     assert torch.allclose(w_mlp["model.layers.0.mlp.down_proj.weight"], torch.full((4, 4), 0.25))
-    assert torch.equal(w_mlp["model.layers.0.linear_attn.in_proj.weight"], base_w["model.layers.0.linear_attn.in_proj.weight"])
+    assert torch.equal(
+        w_mlp["model.layers.0.linear_attn.in_proj.weight"], base_w["model.layers.0.linear_attn.in_proj.weight"]
+    )
     assert torch.equal(w_mlp["model.embed_tokens.weight"], base_w["model.embed_tokens.weight"])
 
 
@@ -721,3 +723,106 @@ def test_consensus_five_regimes_bf16_fp32_even_k_and_cli(tmp_path, capsys):
     cli_text = capsys.readouterr().out
     assert "Consensus" in cli_text and "denoised" in cli_text and "0.3333" not in cli_text
     assert torch.equal(weights(cli_out)["w"], wo_bf)
+
+
+def test_delta_geometry_mixed_dtypes_warning_and_common_grid(tmp_path, capsys, caplog):
+    u = 2.0**-7  # exact bf16 1-ULP at 1.5
+    # FP32 base carries sub-bf16 rounding residuals (-0.4u) that vanish once cast to bf16
+    base_fp32 = torch.full((4, 4), 1.5 - 0.4 * u, dtype=torch.float32)
+    attn_k = "model.layers.0.self_attn.q_proj.weight"
+    emb_k = "model.embed_tokens.weight"
+    base = _save_ckpt(tmp_path / "base_fp32", {attn_k: base_fp32, emb_k: base_fp32})
+
+    # RL checkpoint saved in bf16: embed_tokens unchanged in bf16, self_attn moves by +1 ULP on half the elements
+    attn_rl = base_fp32.to(torch.bfloat16).float()
+    attn_rl[:2] += u
+    rl = _save_ckpt(
+        tmp_path / "rl_bf16",
+        {attn_k: attn_rl.to(torch.bfloat16), emb_k: base_fp32.to(torch.bfloat16)},
+    )
+
+    # 1. Default raw comparison warns about mixed dtypes and shows raw cast-rounding L2
+    with caplog.at_level("WARNING", logger="palingenesis.merge"):
+        raw = M.delta_geometry([(base, rl)], labels=["rl"], by_module=True)
+    d_raw = raw["deltas"][0]
+    assert d_raw["dtype_mismatches"] == 2
+    assert d_raw["mixed_dtypes"] == ["fp32->bf16"]
+    assert d_raw["ulp1_share"] is None
+    assert d_raw["l2_norm"] > 0.01  # dominated by 0.4u cast residual across all 32 elements
+    assert "mixed dtypes" in caplog.text
+
+    assert M.main(["geometry", f"rl={base}:{rl}", "--by-module"]) == 0
+    raw_out = capsys.readouterr().out
+    assert "--dtype common" in raw_out and "fp32->bf16" in raw_out
+
+    # 2. dtype="common" aligns mixed pair to bf16: exact 0 on embed_head, exact 1-ULP on 8 attn elements
+    common = M.delta_geometry([(base, rl)], labels=["rl"], by_module=True, dtype="common")
+    assert common["dtype"] == "common"
+    d_com = common["deltas"][0]
+    assert d_com["l2_norm"] == pytest.approx((8 * u * u) ** 0.5, abs=1e-6)
+    assert d_com["active_share"] == pytest.approx(8 / 32, abs=1e-6)
+    assert d_com["ulp1_share"] == 1.0
+    assert common["by_module"]["embed_head"]["deltas"][0]["l2_norm"] == 0.0
+    assert common["by_module"]["self_attn"]["deltas"][0]["ulp1_share"] == 1.0
+
+    # 3. CLI --dtype bf16 matches and emits no mixed-dtype warning
+    assert M.main(["geometry", f"rl={base}:{rl}", "--by-module", "--dtype", "bf16"]) == 0
+    bf_out = capsys.readouterr().out
+    assert "dtype bf16" in bf_out and "100.0%" in bf_out and "--dtype common" not in bf_out
+
+    # 4. Unknown dtype fails cleanly
+    with pytest.raises(M.MergeError, match="common"):
+        M.delta_geometry([(base, rl)], dtype="int8")
+
+
+def test_consensus_mixed_fp32_and_bf16_aligns_to_coarse_grid(tmp_path, capsys, caplog):
+    u = 2.0**-7  # exact bf16 1-ULP at 1.5
+    w = 1.5
+    # M0 is fp32 with a -0.4u sub-bf16 residual (still rounds to exact w in bf16); M1 and M2 are bf16.
+    # Without coarse-grid alignment, Row 1 (M0=-0.4u, M1=+u, M2=+u) has |M0 - anchor| = 1.4u > tau,
+    # falsely treating M0 as a large signal and diluting the 2-of-3 consensus move!
+    t0 = torch.full((4, 4), w - 0.4 * u, dtype=torch.float32)
+    t1 = torch.full((4, 4), w, dtype=torch.float32)
+    t2 = torch.full((4, 4), w, dtype=torch.float32)
+    # Row 0: unchanged in bf16 (w, w, w)
+    # Row 1: 2-of-3 consensus +1u -> exact w + u (zero dilution!)
+    t1[1] += u
+    t2[1] += u
+    # Row 2: 1-of-3 jitter +1u -> exact w (denoised!)
+    t2[2] += u
+    # Row 3: 1-of-3 large +2u signal -> preserved (w + 2/3 u)
+    t2[3] += 2 * u
+
+    # Shared pure-fp32 tensor across all 3 models (like frozen fp32 embed_tokens) must remain bit-exact fp32!
+    emb_val = torch.full((2, 2), w - 0.4 * u, dtype=torch.float32)
+
+    m0 = _save_ckpt(tmp_path / "m0_fp32", {"trunk": t0, "embed": emb_val})
+    m1 = _save_ckpt(tmp_path / "m1_bf16", {"trunk": t1.to(torch.bfloat16), "embed": emb_val})
+    m2 = _save_ckpt(tmp_path / "m2_bf16", {"trunk": t2.to(torch.bfloat16), "embed": emb_val})
+
+    out_dir = tmp_path / "out_mixed"
+    with caplog.at_level("WARNING", logger="palingenesis.merge"):
+        M.consensus([m0, m1, m2], out_dir)
+    assert "aligned 1 mixed-precision" in caplog.text
+
+    out_w = weights(out_dir)
+    # Mixed trunk tensor aligned cleanly before ULP consensus:
+    trunk = out_w["trunk"]
+    assert torch.allclose(trunk[0], torch.full((4,), w), atol=0, rtol=0)
+    assert torch.allclose(trunk[1], torch.full((4,), w + u), atol=1e-6)  # exact 2-of-3 consensus, NOT w + 0.533u!
+    assert torch.allclose(trunk[2], torch.full((4,), w), atol=0, rtol=0)
+    assert torch.allclose(trunk[3], torch.full((4,), w + 2 * u / 3), atol=1e-6)
+    # Pure-fp32 shared tensor stayed bit-exact fp32 (not quantized to bf16!):
+    assert torch.equal(out_w["embed"], emb_val)
+
+    cfg = json.loads((out_dir / "merge_config.json").read_text())
+    assert cfg["aligned_tensors"] == 1
+    # 4 unchanged trunk + 4 unchanged embed = 8/20; 8 denoised trunk (rows 1 & 2) = 8/20; 4 preserved (row 3) = 4/20
+    assert cfg["unchanged_share"] == pytest.approx(8 / 20, abs=1e-4)
+    assert cfg["denoised_share"] == pytest.approx(8 / 20, abs=1e-4)
+    assert cfg["preserved_share"] == pytest.approx(4 / 20, abs=1e-4)
+
+    # CLI reports the mixed-dtype alignment count
+    cli_out = tmp_path / "out_mixed_cli"
+    assert M.main(["consensus", str(m0), str(m1), str(m2), "-o", str(cli_out)]) == 0
+    assert "1 mixed-dtype tensors aligned" in capsys.readouterr().out

@@ -248,7 +248,7 @@ pgs merge linear A:0.7 B:0.3 -o OUT                       # weights sum to 1 (--
 pgs merge soup A B C -o OUT                               # mean
 pgs merge task-arithmetic --base BASE A:1 B:0.3 -o OUT    # BASE + sum l_i (W_i - BASE)
 pgs merge transplant --anchor A S1:E1:0.8 S2:E2:0.35 [--include/--exclude B] -o OUT  # A + sum l_i (E_i - S_i)
-pgs merge geometry a=S1:E1 b=S2:E2 [--eps 1e-5] [--by-module] [--json]               # float64 norms, active share & cosines
+pgs merge geometry a=S1:E1 b=S2:E2 [--eps 1e-5] [--dtype common|bf16|fp16|fp32] [--by-module] [--json]  # norms, active share & cosines
 pgs merge model-stock --base BASE A B C -o OUT            # BASE + t (mean - BASE), t per tensor from agreement
 pgs merge ram --base BASE A B -o OUT                      # unique changes kept whole, shared ones averaged
 pgs merge materialize CKPT --template EXPORT -o OUT       # complete a partial checkpoint

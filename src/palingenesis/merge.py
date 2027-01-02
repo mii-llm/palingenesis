@@ -189,12 +189,42 @@ class MergeReport:
         return f"{self.method}: {self.tensors} tensors{extra} -> {self.out}"
 
 
+_DTYPE_PRECISION = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2, torch.float64: 3}
+_DTYPE_SHORT = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32", torch.float64: "fp64"}
+
+
+def _dtype_label(dt: torch.dtype) -> str:
+    return _DTYPE_SHORT.get(dt, str(dt).removeprefix("torch."))
+
+
+def _coarser_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
+    if a == b:
+        return a
+    ra, rb = _DTYPE_PRECISION.get(a), _DTYPE_PRECISION.get(b)
+    if ra is not None and rb is not None:
+        return a if ra <= rb else b
+    return torch.float32
+
+
 def _parse_dtype(dtype) -> torch.dtype | None:
     if dtype is None or isinstance(dtype, torch.dtype):
         return dtype
     if str(dtype) not in DTYPES:
         raise MergeError(f"unknown dtype {dtype!r}; one of {sorted(set(DTYPES))}")
     return DTYPES[str(dtype)]
+
+
+def _parse_geometry_dtype(dtype) -> tuple[str | None, torch.dtype | None]:
+    if dtype is None:
+        return None, None
+    if isinstance(dtype, torch.dtype):
+        return _dtype_label(dtype), dtype
+    if str(dtype) == "common":
+        return "common", None
+    if str(dtype) not in DTYPES:
+        raise MergeError(f"unknown dtype {dtype!r}; one of {sorted({'common', *DTYPES})}")
+    dt = DTYPES[str(dtype)]
+    return _dtype_label(dt), dt
 
 
 def _prepare_out(out: str | Path, overwrite: bool, inputs: Iterable[Path] = ()) -> Path:
@@ -615,6 +645,7 @@ def delta_geometry(
     labels: list[str] | None = None,
     by_module: bool = False,
     missing: str = "error",
+    dtype: str | torch.dtype | None = None,
     on_tensor: OnTensor | None = None,
 ) -> dict:
     """Streaming float64 geometry of task vectors (end - start) across arbitrary checkpoint pairs.
@@ -629,6 +660,9 @@ def delta_geometry(
     `missing`: "error" (default, require identical tensor key sets) or "intersect" (compare tensors present in every
     checkpoint, e.g. when one checkpoint materializes a tied `lm_head.weight` or drops vision weights; the number left
     out is logged).
+    `dtype`: None (default, raw storage float64 difference; warns when a pair mixes dtypes such as fp32 -> bf16 where
+    cast rounding dominates small RL deltas), "common" (cast each mixed pair to its coarser dtype per tensor, enabling
+    clean training-delta norms and `ulp1_share`), or an explicit dtype ("bf16", "fp16", "fp32").
     """
     if not pairs:
         raise MergeError("delta_geometry needs at least one (start, end) pair")
@@ -636,6 +670,7 @@ def delta_geometry(
         raise MergeError("labels must match pairs in length")
     if missing not in ("error", "intersect"):
         raise MergeError(f"missing must be 'error' or 'intersect', not {missing!r}")
+    dtype_mode, target_dtype = _parse_geometry_dtype(dtype)
     k = len(pairs)
     ck_pairs = [
         (s if isinstance(s, Checkpoint) else Checkpoint(s), e if isinstance(e, Checkpoint) else Checkpoint(e))
@@ -670,6 +705,8 @@ def delta_geometry(
     active = [0] * k
     ulp_changed = [0] * k
     ulp1_count = [0] * k
+    dtype_mismatches = [0] * k
+    mixed_dtypes: list[set[str]] = [set() for _ in range(k)]
     joint_active = [[0] * k for _ in range(k)]
     joint_same = [[0] * k for _ in range(k)]
     n_float = 0
@@ -702,6 +739,17 @@ def delta_geometry(
             if s.shape(name) != shape or e.shape(name) != shape:
                 raise MergeError(f"tensor {name!r}: shape mismatch across geometry pairs")
             ts, te = s.tensor(name), e.tensor(name)
+            if ts.dtype != te.dtype:
+                dtype_mismatches[i] += 1
+                mixed_dtypes[i].add(f"{_dtype_label(ts.dtype)}->{_dtype_label(te.dtype)}")
+                if dtype_mode == "common":
+                    cd = _coarser_dtype(ts.dtype, te.dtype)
+                    ts, te = ts.to(cd), te.to(cd)
+            if target_dtype is not None:
+                if ts.dtype != target_dtype:
+                    ts = ts.to(target_dtype)
+                if te.dtype != target_dtype:
+                    te = te.to(target_dtype)
             d = te.double() - ts.double()
             if ts.dtype == te.dtype and ts.dtype in SR_DTYPES:
                 udiff = (ordered_int16(te) - ordered_int16(ts)).abs()
@@ -764,11 +812,23 @@ def delta_geometry(
             if joint_active[i][j] > 0:
                 sign_agree[i][j] = round(joint_same[i][j] / joint_active[i][j], 4)
 
+    if dtype_mode is None:
+        for i in range(k):
+            if dtype_mismatches[i] > 0:
+                logger.warning(
+                    "%s compares mixed dtypes (%s across %d tensors); raw L2/cosine/energy include cast rounding "
+                    "(pass dtype='common' or dtype='bf16' to compare on the shared precision grid)",
+                    names[i],
+                    ", ".join(sorted(mixed_dtypes[i])),
+                    dtype_mismatches[i],
+                )
+
     result = {
         "tensors": n_float,
         "changed_tensors": n_changed,
         "elements": total_elems,
         "eps": eps,
+        **({"dtype": dtype_mode} if dtype_mode is not None else {}),
         "deltas": [
             {
                 "label": names[i],
@@ -778,6 +838,14 @@ def delta_geometry(
                 "rms": round(norms[i] / math.sqrt(denom), 8),
                 "active_share": round(active[i] / denom, 6),
                 "ulp1_share": round(ulp1_count[i] / ulp_changed[i], 4) if ulp_changed[i] > 0 else None,
+                **(
+                    {
+                        "dtype_mismatches": dtype_mismatches[i],
+                        "mixed_dtypes": sorted(mixed_dtypes[i]),
+                    }
+                    if dtype_mismatches[i] > 0
+                    else {}
+                ),
             }
             for i in range(k)
         ],
@@ -997,6 +1065,7 @@ def consensus(
     cks = _checkpoints(models)
     tpl = Checkpoint(template) if template is not None else cks[0]
     counts = {"unchanged": 0, "denoised": 0, "preserved": 0}
+    aligned_tensors = 0
 
     def _ulp_grid(name: str) -> torch.dtype | None:
         target = out_dtype or tpl.dtype(name)
@@ -1009,7 +1078,12 @@ def consensus(
         return None
 
     def fn(name, _base, tensors):
+        nonlocal aligned_tensors
         ws = torch.stack(tensors, dim=0)
+        grid = _ulp_grid(name) if threshold is None else None
+        if grid is not None and len({c.dtype(name) for c in cks}) > 1:
+            ws = ws.to(grid).float()
+            aligned_tensors += 1
         k = ws.shape[0]
         if k % 2 == 1:
             anchor = ws.kthvalue(k // 2 + 1, dim=0).values
@@ -1020,7 +1094,6 @@ def consensus(
         if threshold is not None:
             tau: float | torch.Tensor = float(threshold)
         else:
-            grid = _ulp_grid(name)
             tau = ulp_scale * dtype_ulp(anchor, grid) if grid is not None else 1e-5 * ulp_scale
         deviated = (ws - anchor).abs() > tau
         same = (ws == anchor).all(dim=0)
@@ -1028,7 +1101,7 @@ def consensus(
         counts["unchanged"] += int(same.sum().item())
         counts["denoised"] += int(((~same) & (~any_dev)).sum().item())
         counts["preserved"] += int(any_dev.sum().item())
-        return torch.where(deviated, ws, anchor).mean(dim=0)
+        return torch.where(any_dev, torch.where(deviated, ws, anchor).mean(dim=0), anchor)
 
     report = _combine(
         "consensus",
@@ -1045,10 +1118,16 @@ def consensus(
         seed=seed,
         on_tensor=on_tensor,
     )
+    if aligned_tensors > 0:
+        logger.warning(
+            "consensus: aligned %d mixed-precision tensors to their shared coarse 16-bit grid before ULP voting",
+            aligned_tensors,
+        )
     total = max(sum(counts.values()), 1)
     meta = {
         "threshold": threshold,
         "ulp_scale": ulp_scale,
+        **({"aligned_tensors": aligned_tensors} if aligned_tensors > 0 else {}),
         **{f"{k}_share": round(v / total, 4) for k, v in counts.items()},
     }
     return _relabel(report, "consensus", meta)
@@ -1334,11 +1413,16 @@ def _method_facts(config: dict) -> list[tuple[str, str]]:
             if config.get("threshold") is not None
             else f"ulp_scale {config['ulp_scale']:g}"
         )
+        aligned = (
+            f", {config['aligned_tensors']} mixed-dtype tensors aligned to coarse grid"
+            if config.get("aligned_tensors")
+            else ""
+        )
         rows.append(
             (
                 "Consensus",
                 f"unchanged {config['unchanged_share']:.2%}, denoised {config['denoised_share']:.2%}, "
-                f"preserved {config['preserved_share']:.2%} of elements ({thresh})",
+                f"preserved {config['preserved_share']:.2%} of elements ({thresh}{aligned})",
             )
         )
     if "transplanted_tensors" in config:
@@ -1364,7 +1448,13 @@ def _geometry_main(a) -> int:
         console.print()
         with _progress(console) as on_tensor:
             res = delta_geometry(
-                pairs, eps=a.eps, labels=labels, by_module=a.by_module, missing=a.missing, on_tensor=on_tensor
+                pairs,
+                eps=a.eps,
+                labels=labels,
+                by_module=a.by_module,
+                missing=a.missing,
+                dtype=a.dtype,
+                on_tensor=on_tensor,
             )
     except MergeError as e:
         return _fail(a, e)
@@ -1379,7 +1469,8 @@ def _print_geometry(res: dict) -> None:
     console = terminal.make_console()
     if not terminal.is_live(console):
         console.print()
-    changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g})"
+    dtype_note = f", dtype {res['dtype']}" if res.get("dtype") else ""
+    changed = f"{res['changed_tensors']} of {res['tensors']} tensors changed (eps {res['eps']:g}{dtype_note})"
     terminal.paragraph(console, changed, style=terminal.NAME)
     has_ulp1 = any(d.get("ulp1_share") is not None for d in res["deltas"])
     columns = [("delta", "left"), ("l2", "right"), ("rms", "right"), ("active", "right")]
@@ -1398,6 +1489,17 @@ def _print_geometry(res: dict) -> None:
         for d in res["deltas"]
     ]
     terminal.table(console, columns, rows)
+    if not res.get("dtype"):
+        mixed = [d for d in res["deltas"] if d.get("dtype_mismatches")]
+        if mixed:
+            parts = [f"{d['label']} ({', '.join(d['mixed_dtypes'])}, {d['dtype_mismatches']} tensors)" for d in mixed]
+            terminal.paragraph(
+                console,
+                "Warning: mixed storage dtypes in "
+                + "; ".join(parts)
+                + ". Raw L2, cosine, and module energy include cast rounding noise; "
+                "re-run with --dtype common (or --dtype bf16) for the shared-grid training delta.",
+            )
     labels = [d["label"] for d in res["deltas"]]
     square = [("", "left"), *((label, "right") for label in labels)]
     terminal.heading(console, "Cosine")
@@ -1838,7 +1940,6 @@ def _eval_cmd_runner(cmd_template: str) -> Callable[[Path], float | dict[str, An
 
 
 def main(argv: list[str] | None = None) -> int:
-
     ap = Parser(prog="pgs merge", description="weight-space merging of checkpoints (palingenesis.merge)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1906,6 +2007,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=("error", "intersect"),
         default="error",
         help="differing tensor sets: error, or intersect common tensors",
+    )
+    p.add_argument(
+        "--dtype",
+        choices=("common", "bf16", "fp16", "fp32"),
+        default=None,
+        help="align tensors before diffing: common (coarser dtype per pair) or an explicit dtype",
     )
     p.add_argument("--json", action="store_true", help="emit JSON")
     p = sub.add_parser("model-stock", help="base + t (mean_i W_i - base), t per tensor from task-vector agreement")
